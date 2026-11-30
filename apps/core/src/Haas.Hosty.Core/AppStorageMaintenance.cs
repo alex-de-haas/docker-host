@@ -62,6 +62,9 @@ internal sealed class AppStorageMaintenance(AppRegistryStore apps, AppIdentitySe
             var updated = await store.ReplaceAsync(appId, input.InstallationId, groupId, current =>
             {
                 VerifyRevision(input.Revision, current);
+                if (current?.Pending is not null)
+                    throw new CoreProviderException("storage_policy_apply_pending",
+                        "Wait for the existing storage cleanup request to finish before changing this policy.", 409);
                 var revision = Guid.NewGuid().ToString("N");
                 return new(appId, input.InstallationId, groupId, provider.Key, stamp, revision, input.Policy, now,
                     approval, input.Policy is { } enabled ? now.AddMinutes(enabled.IntervalMinutes) : null);

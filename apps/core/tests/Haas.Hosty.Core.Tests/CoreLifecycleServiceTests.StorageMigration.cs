@@ -87,6 +87,33 @@ public sealed partial class CoreLifecycleServiceTests
     }
 
     [Fact]
+    public async Task StorageLayoutUpdate_ContractReplacedDuringTargetReadiness_DoesNotRetireTheOriginal()
+    {
+        var fixture = await CreateStorageLifecycleFixtureAsync();
+        var root = Path.Combine(fixture.Paths.AppsRoot, MigrationApp);
+        var source = Path.Combine(root, "data", "legacy-indexes", "index.dat");
+        var target = Path.Combine(root, "cache", "index-v2", "index.dat");
+        var installedManifest = Path.Combine(root, "manifest.json");
+        var previousManifest = await File.ReadAllTextAsync(installedManifest);
+        await fixture.Service.StartAsync(MigrationApp);
+        fixture.Adapter.StartContextProbe = async (context, ct) =>
+        {
+            if (context.App.Version == "2.0.0")
+                await File.WriteAllTextAsync(installedManifest, previousManifest, ct);
+        };
+        var manifest = await WriteStorageMigrationManifestAsync(fixture);
+        var plan = await fixture.Service.CreateUpdatePlanAsync(MigrationApp, new AppUpdatePlanRequest(manifest));
+
+        var blocked = await Assert.ThrowsAsync<AppLifecycleException>(() =>
+            fixture.Service.ApplyUpdateAsync(MigrationApp, new AppUpdateApplyRequest(plan.PlanDigest)));
+
+        Assert.Equal("storage_migration_pending", blocked.Code);
+        Assert.Equal(MigrationPayload, await File.ReadAllTextAsync(source));
+        Assert.Equal(MigrationPayload, await File.ReadAllTextAsync(target));
+        Assert.Equal(previousManifest, await File.ReadAllTextAsync(installedManifest));
+    }
+
+    [Fact]
     public async Task StorageLayoutUpdate_DestinationConflictAfterReview_DoesNotStopOrMutate()
     {
         var fixture = await CreateStorageLifecycleFixtureAsync();
@@ -390,4 +417,3 @@ public sealed partial class CoreLifecycleServiceTests
         return path;
     }
 }
-

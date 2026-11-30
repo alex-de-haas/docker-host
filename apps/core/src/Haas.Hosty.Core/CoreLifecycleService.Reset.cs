@@ -118,7 +118,9 @@ internal sealed partial class CoreLifecycleService
                 await appSecrets.DeleteAllAsync(id, ct);
                 var defaults = selection.Manifest.Settings.Where(s => journal.Review.SettingKeys.Contains(s.Key, StringComparer.Ordinal))
                     .ToDictionary(s => s.Key, s => s.Default, StringComparer.Ordinal);
-                await apps.UpdateAppAsync(id, current => current with { Settings = MergeSettings(current.Settings, defaults) }, ct);
+                // The registry and secrets share a directory. Durably publishing the defaults
+                // also commits the earlier secrets unlink before recording the next phase.
+                await apps.UpdateDurableAppAsync(id, current => current with { Settings = MergeSettings(current.Settings, defaults) }, ct);
                 journal = journal with { Files = null };
                 await Advance("starting", ct);
             }

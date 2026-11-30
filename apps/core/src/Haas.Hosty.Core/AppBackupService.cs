@@ -106,6 +106,7 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
         if (policy is not null && !policy.IsValid())
             throw new AppLifecycleException("backup_settings_policy_invalid", "The installed settings backup policy is invalid.");
         var coverage = AppBackupScope.For(policy, installed?.StorageGroups);
+        var durableCheckpoint = reason is "pre-reset" or "pre-update";
         GroupedRestore.RequireSettled(paths, appId);
         var dataPath = GetAppDataPath(appId);
         if (coverage?.Mode != AppBackupScope.Grouped && !Directory.Exists(dataPath))
@@ -133,6 +134,9 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
             {
                 if (!AppBackupScope.Same(saved.Coverage, coverage))
                     throw new AppLifecycleException("backup_changed", "The existing development backup has different backup coverage.");
+                // The archive was flushed before metadata was published. Reestablish the
+                // metadata checkpoint if a previous attempt stopped during directory sync.
+                if (durableCheckpoint) await PublishCheckpointMetadataAsync(metadataPath, saved, cancellationToken);
                 return saved;
             }
             // The caller holds the app lifecycle lock and has verified Stop. An incomplete archive
@@ -159,6 +163,7 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
                 else fileCount = coverage is null
                     ? await new AppBackupCoverage(dataPath).WriteArchiveAsync(dataPath, archiveStream, cancellationToken)
                     : await SettingsBackup.WriteAsync(paths.AppsRoot, appId, coverage, archiveStream, cancellationToken);
+                if (durableCheckpoint) archiveStream.Flush(flushToDisk: true);
             }
 
             var archiveInfo = new FileInfo(archivePath);
@@ -175,7 +180,8 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
                 Note: note,
                 Retention: null,
                 Coverage: coverage, LogicalBytes: logicalBytes);
-            await JsonStorage.WriteAsync(metadataPath, record, restrictToOwner: true, cancellationToken);
+            if (durableCheckpoint) await PublishCheckpointMetadataAsync(metadataPath, record, cancellationToken);
+            else await JsonStorage.WriteAsync(metadataPath, record, restrictToOwner: true, cancellationToken);
         }
         catch
         {
@@ -250,6 +256,13 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
         }
 
         return Task.CompletedTask;
+    }
+
+    private async Task PublishCheckpointMetadataAsync(string metadataPath, AppBackupRecord record, CancellationToken ct)
+    {
+        await JsonStorage.WriteDurablePrivateAsync(metadataPath, record, ct);
+        StorageFileSystem.FlushMigrationDirectory(paths.BackupsRoot);
+        StorageFileSystem.FlushMigrationDirectory(paths.DataRoot);
     }
 
     public async Task<AppBackupRecord?> RestoreBackupAsync(

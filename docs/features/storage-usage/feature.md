@@ -105,7 +105,8 @@ offered by a disposable cache group. Saving a policy requires the separate optio
 `core.storage.policy.manage` grant through an app client. Each run has file and byte budgets,
 revalidates the initiating administrator and client, and uses the owner's current pins and
 reader/writer coordination. Core records its result and reuses the confirmed request after
-an interruption. Documents implements age, size and free-space triggers for its parsed
+an interruption. A policy edit or disable waits until a pending owner request settles.
+Documents implements age, size and free-space triggers for its parsed
 document cache. Source documents remain available for rebuilding.
 
 ### Reset one installation
@@ -118,8 +119,8 @@ App-mediated access requires the additional `apps.reset` grant. Installations wh
 cannot guarantee exclusive ownership after Stop have no such declaration.
 
 Core locks the installation, records the confirmed operation privately and verifies the stop.
-It checkpoints when selected, verifies the complete private data/cache trees and detaches
-only the reviewed filesystem objects. Mounted paths and files with aliases block reset.
+It durably publishes the checkpoint archive and metadata when selected, verifies the complete
+private data/cache trees and detaches only the reviewed filesystem objects. Mounted paths and files with aliases block reset.
 Core restores declared settings to defaults through its registry, clears app-owned secrets
 and prepares fresh private directories. Host logs, mounts, host settings, grants, installed
 code and existing archives survive. A previously stopped app stays stopped. A previously
@@ -199,7 +200,9 @@ keeps an independent original even on one volume because a candidate can modify 
 during startup. It verifies the copied inventory and publishes the destination by an exclusive
 rename on that volume. The filesystem journal and installation receipt survive a Core restart.
 
-Core keeps the previous layout through target readiness. An update of a stopped application
+Core keeps the previous layout through target readiness. It makes the target manifest, registry
+binding and acceptance receipt durable before retiring the previous files.
+An update of a stopped application
 leaves validation pending until its first healthy start. When a candidate fails, Core restores
 the previous binding and preserves independently changed candidate files for recovery.
 A conflicting path or changed installation identity blocks automatic deletion. The application

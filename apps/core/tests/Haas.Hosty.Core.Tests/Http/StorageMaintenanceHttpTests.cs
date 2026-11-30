@@ -72,6 +72,43 @@ public sealed class StorageMaintenanceHttpTests
     }
 
     [Fact]
+    public async Task PolicyEditAndDisable_WaitForTheExactPendingOwnerRequest()
+    {
+        var clock = new TestClock();
+        using var transport = new OwnerTransportStub { FailFirstApply = true };
+        await using var host = await CoreHttpHarness.StartAsync(clock, services => services.AddSingleton<IHttpClientFactory>(transport));
+        using var client = host.CreateClient();
+        await Login(host, client);
+        var app = await AddOwner(host, transport);
+        var store = host.Services.GetRequiredService<StorageMaintenanceStore>();
+        var scheduler = host.Services.GetRequiredService<AppStorageMaintenance>();
+        var input = new StoragePolicyInput(PanelIdentity.Installation(app), "0", Policy);
+        using var enabled = await client.PutAsJsonAsync(Route, input);
+        enabled.EnsureSuccessStatusCode();
+        clock.UtcNow = clock.UtcNow.AddHours(1);
+        await scheduler.RunDueAsync(default);
+        var pending = Assert.Single(await store.ReadAsync(default));
+        Assert.NotNull(pending.Pending);
+
+        var change = input with { Revision = pending.Revision, Policy = Policy with { MaxFiles = 3 } };
+        using var edited = await client.PutAsJsonAsync(Route, change);
+        using var disabled = await client.PutAsJsonAsync(Route, change with { Policy = null });
+        Assert.Equal(HttpStatusCode.Conflict, edited.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, disabled.StatusCode);
+        Assert.Contains("storage_policy_apply_pending", await disabled.Content.ReadAsStringAsync());
+        Assert.Equal(pending, Assert.Single(await store.ReadAsync(default)));
+
+        clock.UtcNow = clock.UtcNow.AddMinutes(15);
+        await scheduler.RunDueAsync(default);
+        Assert.Equal(3, transport.Bodies.Count);
+        Assert.Equal(transport.Bodies[1], transport.Bodies[2]);
+        Assert.Null(Assert.Single(await store.ReadAsync(default)).Pending);
+        using var stopped = await client.PutAsJsonAsync(Route, change with { Policy = null });
+        stopped.EnsureSuccessStatusCode();
+        Assert.Null(Assert.Single(await store.ReadAsync(default)).NextRunAt);
+    }
+
+    [Fact]
     public async Task Scheduler_UncertainApply_ReplaysSamePayloadAndObservesCurrentAdministrator()
     {
         var clock = new TestClock();

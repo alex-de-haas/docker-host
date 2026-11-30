@@ -26,6 +26,28 @@ public sealed class AppBackupServiceTests
     }
 
     [Fact]
+    public async Task PreResetCheckpoint_ReopensAndReusesTheFirstCompleteArchive()
+    {
+        const string appId = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        var file = Path.Combine(fixture.DataPath, "notes.txt");
+        await File.WriteAllTextAsync(file, "before reset");
+        var request = Guid.NewGuid().ToString("D");
+        var created = await fixture.Service.CreateBackupAsync(appId, "pre-reset", operationId: request);
+        Assert.NotNull(created);
+        await File.WriteAllTextAsync(file, "later state");
+
+        var reopened = new AppBackupService(fixture.Paths, fixture.Clock);
+        var replay = await reopened.CreateBackupAsync(appId, "pre-reset", operationId: request);
+        Assert.NotNull(replay);
+        Assert.Equal(created.BackupId, replay.BackupId);
+        Assert.Equal(created.ArchiveSha256, replay.ArchiveSha256);
+        Assert.Single(await reopened.ListBackupsAsync(appId));
+        await reopened.RestoreBackupAsync(appId, replay.BackupId, createPreRestoreBackup: false);
+        Assert.Equal("before reset", await File.ReadAllTextAsync(file));
+    }
+
+    [Fact]
     public async Task BackupAndRestore_IgnoreTheCacheSibling()
     {
         var fixture = BackupFixture.Create();

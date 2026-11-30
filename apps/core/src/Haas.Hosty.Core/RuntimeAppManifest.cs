@@ -173,11 +173,12 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
         await RestoreInstalledManifestAsync(selection.ManifestJson, targetPath, cancellationToken);
     }
 
-    internal async Task RestoreInstalledManifestAsync(string manifestJson, string targetPath, CancellationToken cancellationToken)
+    internal async Task RestoreInstalledManifestAsync(string manifestJson, string targetPath, CancellationToken cancellationToken, bool durable = false)
     {
         // Atomic temp+rename: a plain WriteAllText that crashes mid-write leaves a truncated manifest that
         // fails validation (manifest_json_invalid) on every later lifecycle verb with no self-heal.
-        await JsonStorage.WriteTextAsync(targetPath, manifestJson, cancellationToken);
+        if (durable) await JsonStorage.WriteDurableTextAsync(targetPath, manifestJson, cancellationToken);
+        else await JsonStorage.WriteTextAsync(targetPath, manifestJson, cancellationToken);
         // Same-size atomic replacements can retain the timestamp on fast filesystems.
         localManifestCache.TryRemove(Path.GetFullPath(targetPath), out _);
         InstalledManifestSaved?.Invoke(Path.GetFullPath(targetPath));

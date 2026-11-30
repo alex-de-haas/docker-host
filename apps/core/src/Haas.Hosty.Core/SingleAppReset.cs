@@ -26,6 +26,8 @@ internal static class SingleAppReset
         var file = completed ? CompletedPath(paths, journal.Review.AppId, journal.Review.RequestId) : FilePath(paths, journal.Review.AppId, active);
         if (CoreDataPaths.ContainsSymbolicLink(paths.DataRoot, file)) throw Pending();
         await JsonStorage.WriteDurablePrivateAsync(file, journal, ct);
+        StorageFileSystem.FlushMigrationDirectory(Path.Combine(paths.CoreRoot, "app-resets"));
+        StorageFileSystem.FlushMigrationDirectory(paths.CoreRoot);
     }
     internal static string CompletedPath(CoreDataPaths paths, string id, string requestId)
         => Path.Combine(Path.GetDirectoryName(FilePath(paths, id, false))!, "completed-" + Guid.ParseExact(requestId, "D").ToString("N") + ".json");

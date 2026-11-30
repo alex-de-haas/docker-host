@@ -100,11 +100,19 @@ internal sealed partial class CoreLifecycleService
     {
         var file = StorageLayoutReceiptPath(receipt.AppId);
         if (CoreDataPaths.ContainsSymbolicLink(paths.DataRoot, file)) throw StorageMigrationRecoveryRequired();
-        await JsonStorage.WriteAsync(file, receipt, restrictToOwner: true, ct);
+        await JsonStorage.WriteDurablePrivateAsync(file, receipt, ct);
+        // The first receipt may create both directories. Publish their names before the independent
+        // filesystem journal can advance.
+        StorageFileSystem.FlushMigrationDirectory(Path.Combine(paths.CoreRoot, "storage-layout"));
+        StorageFileSystem.FlushMigrationDirectory(paths.CoreRoot);
     }
 
     private void DeleteStorageLayoutReceipt(AppStorageLayoutReceipt receipt)
-        => File.Delete(StorageLayoutReceiptPath(receipt.AppId));
+    {
+        var file = StorageLayoutReceiptPath(receipt.AppId);
+        File.Delete(file);
+        StorageFileSystem.FlushMigrationDirectory(Path.GetDirectoryName(file)!);
+    }
 
     private static AppLifecycleException StorageMigrationRecoveryRequired()
         => new("storage_migration_pending", "The current storage transition could not be safely verified. Keep the application stopped and retry recovery under the same installation.");
@@ -140,6 +148,12 @@ internal sealed partial class CoreLifecycleService
     {
         if (receipt.Phase != "accepted")
         {
+            // The destination is already in use. Retire the source only after the target
+            // manifest and registry binding have durable directory entries.
+            var current = await RequireAppAsync(receipt.AppId, ct);
+            var selection = await LoadStorageMigrationTargetAsync(current, receipt, ct);
+            await manifests.RestoreInstalledManifestAsync(selection.ManifestJson, current.ManifestPath!, ct, durable: true);
+            StorageFileSystem.FlushMigrationDirectory(paths.AppsRoot);
             receipt = receipt with { Phase = "accepted" };
             await WriteStorageLayoutReceiptAsync(receipt, ct);
         }
@@ -266,7 +280,7 @@ internal sealed partial class CoreLifecycleService
         {
             if (CoreDataPaths.ContainsSymbolicLink(paths.DataRoot, previous.ManifestPath!)) throw StorageMigrationRecoveryRequired();
             if (receipt.SourceRollbackHeld) await sources.ActivateStorageManagedCheckoutAsync(previous, ct);
-            await manifests.RestoreInstalledManifestAsync(receipt.PreviousManifest!, previous.ManifestPath!, ct);
+            await manifests.RestoreInstalledManifestAsync(receipt.PreviousManifest!, previous.ManifestPath!, ct, durable: true);
             // Operators may configure the stopped target before its first launch. Keep edits
             // also understood by the previous manifest while restoring its reviewed permissions.
             var settings = previous.Settings.ToDictionary(pair => pair.Key,
@@ -287,7 +301,7 @@ internal sealed partial class CoreLifecycleService
                 LastError = reason,
                 UpdateProgress = new("failed", clock.UtcNow),
             };
-            await apps.UpsertAppAsync(restored, ct);
+            await apps.UpsertDurableAppAsync(restored, ct);
         }
         if (restart && previous is not null && receipt.PreviousWasRunning)
         {
@@ -403,4 +417,3 @@ internal sealed partial class CoreLifecycleService
         }
     }
 }
-

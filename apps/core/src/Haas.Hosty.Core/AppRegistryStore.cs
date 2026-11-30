@@ -72,13 +72,19 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
     // Serializes operator browser-name changes across apps and Core.
     internal SemaphoreSlim BrowserOriginGate { get; } = new(1, 1);
 
-    public async Task<AppStateDocument> UpsertAppAsync(AppRecord app, CancellationToken cancellationToken = default)
+    public Task<AppStateDocument> UpsertAppAsync(AppRecord app, CancellationToken cancellationToken = default)
+        => UpsertAppAsync(app, cancellationToken, durable: false);
+
+    internal Task<AppStateDocument> UpsertDurableAppAsync(AppRecord app, CancellationToken cancellationToken)
+        => UpsertAppAsync(app, cancellationToken, durable: true);
+
+    private async Task<AppStateDocument> UpsertAppAsync(AppRecord app, CancellationToken cancellationToken, bool durable)
     {
         var mutex = GetAppLock(app.Id);
         await mutex.WaitAsync(cancellationToken);
         try
         {
-            return await UpsertAppCoreAsync(app, cancellationToken);
+            return await UpsertAppCoreAsync(app, cancellationToken, durable);
         }
         finally
         {
@@ -143,10 +149,16 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
         return record;
     }
 
-    public async Task<AppStateDocument> UpdateAppAsync(
-        string appId,
-        Func<AppRecord, AppRecord> update,
-        CancellationToken cancellationToken = default)
+    public Task<AppStateDocument> UpdateAppAsync(
+        string appId, Func<AppRecord, AppRecord> update, CancellationToken cancellationToken = default)
+        => UpdateAppAsync(appId, update, cancellationToken, durable: false);
+
+    internal Task<AppStateDocument> UpdateDurableAppAsync(
+        string appId, Func<AppRecord, AppRecord> update, CancellationToken cancellationToken)
+        => UpdateAppAsync(appId, update, cancellationToken, durable: true);
+
+    private async Task<AppStateDocument> UpdateAppAsync(
+        string appId, Func<AppRecord, AppRecord> update, CancellationToken cancellationToken, bool durable)
     {
         var mutex = GetAppLock(appId);
         await mutex.WaitAsync(cancellationToken);
@@ -154,7 +166,7 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
         {
             var current = await GetAppAsync(appId, cancellationToken) ??
                 throw new InvalidOperationException($"Runtime app '{appId}' was not found.");
-            return await UpsertAppCoreAsync(update(current), cancellationToken);
+            return await UpsertAppCoreAsync(update(current), cancellationToken, durable);
         }
         finally
         {
@@ -185,7 +197,7 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
         events?.PublishAppEvent(CoreEventHub.AppRemoved, appId);
     }
 
-    private async Task<AppStateDocument> UpsertAppCoreAsync(AppRecord app, CancellationToken cancellationToken)
+    private async Task<AppStateDocument> UpsertAppCoreAsync(AppRecord app, CancellationToken cancellationToken, bool durable = false)
     {
         app = RemoveUnsupportedGrants(NormalizeSourcePermissions(app));
         var now = DateTimeOffset.UtcNow;
@@ -197,7 +209,9 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
         };
         var document = new AppStateDocument(CurrentSchemaVersion, normalized);
         // Owner-only: this document carries setting values, including ones flagged secret.
-        await JsonStorage.WriteOwnerFileAsync(GetAppStatePath(app.Id), document, cancellationToken);
+        if (durable || app.StorageGroups is { Version: 2 })
+            await JsonStorage.WriteDurableOwnerFileAsync(GetAppStatePath(app.Id), document, cancellationToken);
+        else await JsonStorage.WriteOwnerFileAsync(GetAppStatePath(app.Id), document, cancellationToken);
         recordCache.TryRemove(app.Id, out _);
         // Both public writers (UpsertAppAsync, UpdateAppAsync) funnel through here, so every commit
         // — install, any lifecycle verb, a supervisor RuntimeState flip, a reconcile — emits exactly
