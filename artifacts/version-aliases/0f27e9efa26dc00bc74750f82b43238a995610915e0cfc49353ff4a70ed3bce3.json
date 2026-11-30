@@ -1,0 +1,1 @@
+{"appId":"hosty.telemetry","digest":"sha256:77d87beb0969e08d89346c06150bba7abc43c56da7a3d3a2465f62275a2e107f","platforms":["linux/amd64","linux/arm64"],"repository":"ghcr.io/alex-de-haas/hosty-telemetry-backend","version":"0.19.0"}
