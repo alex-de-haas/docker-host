@@ -310,7 +310,7 @@ internal sealed partial class StorageWindowsFileSystem
     {
         WithMigrationParent(root, source, (fullSource, _) => WithMigrationParent(root, target, (fullTarget, _) =>
         {
-            if (!SameMigrationEntry(ReadManagedEntry(root, source, fullSource), expected)
+            if (!SameMigrationEntry(root, source, expected)
                 || !expected.Directory && expected.Version is not { Links: 1 }
                 || !MoveMigrationDirectory(fullSource, fullTarget, 8)) // MOVEFILE_WRITE_THROUGH, no replace/copy
                 throw new IOException("The migration rename could not be completed without replacement.", Marshal.GetLastPInvokeError());
@@ -338,7 +338,7 @@ internal sealed partial class StorageWindowsFileSystem
     {
         WithMigrationParent(root, relative, (path, _) =>
         {
-            if (!SameMigrationEntry(ReadManagedEntry(root, relative, path), expected))
+            if (!SameMigrationEntry(root, relative, expected))
                 throw new IOException("A retiring entry changed before deletion.");
             if (expected.Directory) Directory.Delete(path);
             else File.Delete(path);
@@ -353,7 +353,7 @@ internal sealed partial class StorageWindowsFileSystem
         WithMigrationParent(root, relative, (path, _) =>
         {
             using var handle = Open(path, ReadAttributes);
-            if (handle.IsInvalid || !SameMigrationEntry(ReadManagedEntry(root, relative, path), expected))
+            if (handle.IsInvalid || !SameMigrationEntry(root, relative, expected))
                 throw new IOException("A migration entry changed before reading access restrictions.");
             attributes = File.GetAttributes(path) & ~(FileAttributes.Directory | FileAttributes.Normal);
             const FileAttributes supported = FileAttributes.Hidden | FileAttributes.System
@@ -379,7 +379,7 @@ internal sealed partial class StorageWindowsFileSystem
         WithMigrationParent(root, relative, (path, _) =>
         {
             using var handle = Open(path, ReadAttributes | 0x100); // FILE_WRITE_ATTRIBUTES
-            if (handle.IsInvalid || !SameMigrationEntry(ReadManagedEntry(root, relative, path), expected))
+            if (handle.IsInvalid || !SameMigrationEntry(root, relative, expected))
                 throw new IOException("A migration entry changed before setting access restrictions.");
             if (modified is { } timestamp) File.SetLastWriteTimeUtc(handle, timestamp);
             if (previous.Attributes != access.Attributes)
@@ -404,14 +404,19 @@ internal sealed partial class StorageWindowsFileSystem
     private const AccessControlSections MigrationSecuritySections =
         AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group;
 
-    private static bool SameMigrationEntry(StorageFileEntry? actual, StorageFileEntry expected)
-        => actual is not null && actual.Device == expected.Device && actual.Inode == expected.Inode
+    private static bool SameMigrationEntry(string root, string relative, StorageFileEntry expected)
+    {
+        // Recheck against the lexical root with its own path spelling. Win32 calls below
+        // the pinned parents still use the canonical path, including its verbatim prefix.
+        var actual = StorageFileSystem.ReadManagedEntry(root, relative);
+        return actual is not null && actual.Device == expected.Device && actual.Inode == expected.Inode
             && actual.InodeHigh == expected.InodeHigh && actual.Directory == expected.Directory
             && (expected.Directory || actual.Version == expected.Version && actual.LogicalBytes == expected.LogicalBytes);
+    }
 
     private static void WithMigrationParent(string root, string relative, Action<string, SafeFileHandle> use)
     {
-        if (!CoreDataPaths.TryResolveContainedRelativePath(root, relative, out var full))
+        if (!CoreDataPaths.TryResolveContainedRelativePath(root, relative, out _))
             throw new IOException("The migration path is not relative and contained.");
         var pinned = new List<SafeFileHandle>();
         try
