@@ -3,7 +3,7 @@ import type { AgentCapabilities } from "@hosty-sdk/app/agent";
 import { skillAdapter } from "@hosty/agent-provider-runtime/worker/skills";
 import { constants as fsConstants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, cp, lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { AgentConnections, ConnectionError, type AgentConnection, type ConnectionBinding, type AdapterPreparation, type RegistryState, type ConnectionLogin } from "@hosty/agent-provider-runtime/connections/registry";
@@ -647,8 +647,9 @@ export class CodexConnections extends AgentConnections {
       if (!info.isFile() || info.size > 64000) throw new Error("Invalid native authorization file.");
       JSON.parse(await readFile(source, "utf8")); await copyFile(source, target);
     };
-    return skillAdapter(adapter, { selected: context.skillPath, relativePath: ".agents/skills", directory: context.sessionDirectory,
-      prepare: async root => ({ nativeConfigHome: root }),
+    const nativeSkillRoot = await realpath(context.skillPath);
+    return skillAdapter(adapter, { directory: context.sessionDirectory,
+      prepare: async root => ({ nativeConfigHome: root, nativeSkillRoot }),
       beforeProbe: root => copyAuthorization(path.join(home, "auth.json"), path.join(root, "auth.json")),
       close: root => copyAuthorization(path.join(root, "auth.json"), path.join(home, "auth.json")) });
   }

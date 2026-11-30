@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Haas.Hosty.Core;
 
 // Persisted only in Core's owner-only auth state. Never return this record from an endpoint.
@@ -9,8 +11,8 @@ internal sealed record UserConnectionSummary(string Id, string Label, string Pro
     string AccountId, string AccountName, string Method, DateTimeOffset? ExpiresAt, DateTimeOffset? CheckedAt, string Status, string[]? GrantedScopes = null);
 internal sealed record UserProfileResponse(string Id, string? Email, string? DisplayName,
     UserConnectionSummary[] Connections, SourceProviderDescriptor[] Providers, PublicationIdentity? GitIdentity = null);
-internal sealed record UserProfileUpdate(string DisplayName);
-internal sealed record BasicUserProfile(string Id, string? Email, string? DisplayName);
+internal sealed record UserProfileUpdate(JsonElement DisplayName = default, JsonElement PreferredLanguage = default, JsonElement AutoTranslateReadAloud = default);
+internal sealed record BasicUserProfile(string Id, string? Email, string? DisplayName, string? PreferredLanguage, bool AutoTranslateReadAloud);
 internal sealed record SourceConnectionsResponse(UserConnectionSummary[] Connections, SourceProviderDescriptor[] Providers, PublicationIdentity? GitIdentity);
 internal sealed record SourceIdentityUpdate(PublicationIdentity? GitIdentity);
 internal sealed record UserConnectionInput(string? Label, string Provider, string? Organization = null,

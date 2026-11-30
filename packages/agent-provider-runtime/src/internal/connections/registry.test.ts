@@ -56,10 +56,11 @@ it("closes the original shared profile at agent exit and leaves the next run's c
   cleanup.push(async () => { start.mockRestore(); finishDrain(); });
   const close = vi.fn(async () => {});
   const prepare = () => connections.adapter(binding).then(adapter => skillAdapter(adapter, {
-    selected: directory, relativePath: "discovery/skills", directory: path.join(directory, "shared-profile"), close,
+    directory: path.join(directory, "shared-profile"), prepare: async () => ({ nativeSkillRoot: directory }), close,
   }));
   const firstAdapter = await prepare();
   const first = firstAdapter.start({ sessionId: "first", cwd: directory, onEvent() {} });
+  expect(start.mock.calls[0]?.[0]).toMatchObject({ nativeHome: path.join(directory, "shared-profile"), nativeSkillRoot: directory });
   const firstClosure = await first.stopForCancellation!();
   expect(close).toHaveBeenCalledOnce();
   expect(stopAndWait).not.toHaveBeenCalled();

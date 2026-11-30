@@ -137,17 +137,20 @@ public sealed class HostyProviderClientTests
         }
     }
     [Theory]
-    [InlineData("work", true)]
-    [InlineData("personal", false)]
-    public async Task StreamsOnlyFromTheSelectedImplementation(string issuedId, bool matches)
+    [InlineData("work", true, null, null)]
+    [InlineData("personal", false, null, null)]
+    [InlineData("work", true, "nl-nl", "nl-NL")]
+    public async Task StreamsOnlyFromTheSelectedImplementation(string issuedId, bool matches, string? targetLanguage, string? expectedLanguage)
     {
-        using var handler = new SynthesisHandler(issuedId);
+        using var handler = new SynthesisHandler(issuedId, expectedLanguage);
         using var http = new HttpClient(handler);
         var client = new HostyProviderClient(http, new() { AppId = "reader", CoreOrigin = "http://core.test", ServiceToken = "private-service" });
         var provider = new HostyProvider("voice", "Voice · Work", "text-to-speech", "default", 1, [], null, true, "install") { ImplementationId = "work" };
         if (matches)
         {
-            using var response = await client.SynthesizeAsync(provider, "Москва");
+            using var response = targetLanguage is null
+                ? await client.SynthesizeAsync(provider, "Москва")
+                : await client.SynthesizeAsync(provider, "Москва", targetLanguage, default);
             Assert.Equal(new byte[] { 1, 2 }, await response.Content.ReadAsByteArrayAsync());
             Assert.Equal(2, handler.Calls);
         }
@@ -159,7 +162,7 @@ public sealed class HostyProviderClientTests
         }
     }
 
-    private sealed class SynthesisHandler(string issuedId) : HttpMessageHandler
+    private sealed class SynthesisHandler(string issuedId, string? expectedLanguage) : HttpMessageHandler
     {
         public int Calls { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -176,6 +179,10 @@ public sealed class HostyProviderClientTests
             Assert.Equal("http://voice.test/v1/speech", request.RequestUri.AbsoluteUri);
             Assert.Equal("Bearer scoped", request.Headers.Authorization!.ToString());
             Assert.Equal("Москва", json.RootElement.GetProperty("text").GetString());
+            if (expectedLanguage is null)
+                Assert.False(json.RootElement.TryGetProperty("targetLanguage", out _));
+            else
+                Assert.Equal(expectedLanguage, json.RootElement.GetProperty("targetLanguage").GetString());
             var audio = new ByteArrayContent([1, 2]);
             audio.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("audio/pcm;rate=24000");
             return new(HttpStatusCode.OK) { Content = audio };

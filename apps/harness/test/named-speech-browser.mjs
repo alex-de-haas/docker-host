@@ -36,11 +36,29 @@ try {
     }));
     const result = await page.request.post(origin + "/api/auth/app-code", { headers: { Origin: origin }, data: { code, codeVerifier: verifier } });
     assert.equal(result.status(), 200);
+    return result;
   }
   await loginApp(config.shellId, config.shellLink);
-  await loginApp(config.appId, config.link);
+  const harnessLogin = await loginApp(config.appId, config.link);
+  const { accessToken: harnessGrant } = await harnessLogin.json();
+  assert.equal(typeof harnessGrant, "string");
   console.log("PASS: Chromium signed in to Core and exchanged both Shell and Harness launch codes");
   const shell = new URL(config.shellLink).origin;
+  async function setProfileLanguage(preferredLanguage) {
+    const csrf = await json(await page.request.get(core + "/api/auth/csrf"));
+    const profile = await json(await page.request.get(core + "/api/profile"));
+    return json(await page.request.put(core + "/api/profile", {
+      headers: { Origin: core, "X-Hosty-CSRF": csrf.token },
+      data: { displayName: profile.displayName, preferredLanguage, autoTranslateReadAloud: true },
+    }));
+  }
+  await page.goto(shell + "/settings?tab=profile");
+  await page.getByLabel("Preferred language", { exact: true }).fill("nl-NL");
+  const autoTranslate = page.getByRole("switch", { name: "Automatically translate when reading aloud" });
+  assert.equal(await autoTranslate.getAttribute("aria-checked"), "false");
+  await autoTranslate.click();
+  await page.getByRole("button", { name: "Save profile", exact: true }).click();
+  await page.getByText("Profile saved.", { exact: true }).waitFor();
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: shell });
   const embeddedUrl = path => shell + "/workspace?" + new URLSearchParams({ app: config.appId, path });
   const frame = page.frameLocator('iframe[title^="Hosty Harness:"]');
@@ -116,18 +134,18 @@ try {
   await heading.hover();
   const prior = await readFile(config.evidence, "utf8").catch(e => { if (e.code === "ENOENT") return ""; throw e; });
   await heading.getByRole("button", { name: "Read section aloud" }).click();
-  async function receipt(match) {
+  async function receipt(match, since = prior.length) {
     const deadline = Date.now() + 20000;
     do {
       let log = "";
       try { log = await readFile(config.evidence, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; }
-      if (log.slice(prior.length).trim().split("\n").filter(Boolean).map(s => JSON.parse(s)).some(match)) return;
+      if (log.slice(since).trim().split("\n").filter(Boolean).map(s => JSON.parse(s)).some(match)) return;
       await wait(80);
     } while (Date.now() < deadline);
     throw Error("Missing speech provider receipt");
   }
   const expected = createHash("sha256").update("Алтай\nВремя — 12:30.\nИмена\nАнна и Лев.").digest("hex");
-  await receipt(row => row.textHash === expected);
+  await receipt(row => row.appId === config.localId && row.textHash === expected && row.targetLanguage === undefined);
   await textbox.focus();
   await textbox.hover();
   await expectFooterVisibility(true);
@@ -192,6 +210,43 @@ try {
   assert.equal(await overall.inputValue(), "Overall retained");
   assert.equal(await textbox.inputValue(), "Chat retained");
   console.log("PASS: feedback dictation reaches only its chosen field while the chat draft stays intact");
+
+  await page.goto(embeddedUrl("/settings/speech"));
+  await frame.getByRole("combobox", { name: "Read aloud", exact: true }).click();
+  await frame.getByRole("option", { name: config.translatedName, exact: true }).click();
+  await frame.getByText("Read aloud saved.", { exact: true }).waitFor();
+  await page.goto(chat(first.id));
+  await heading.hover();
+  const beforeTranslation = (await readFile(config.evidence, "utf8")).length;
+  await heading.getByRole("button", { name: "Read section aloud" }).click();
+  await receipt(row => row.appId === config.translatedId && row.textHash === expected && row.targetLanguage === "nl-NL", beforeTranslation);
+  await footer.getByRole("button", { name: "Stop reading", exact: true }).click();
+
+  const roster = await json(await page.request.get(config.harness + "/api/speech/providers?kind=text-to-speech"));
+  const query = new URLSearchParams({ binding: roster.binding });
+  const prepared = await json(await page.request.post(config.harness + "/api/speech/playback?" + query,
+    { headers, data: { sessionId: first.id } }));
+  async function playChunk(text) {
+    const since = (await readFile(config.evidence, "utf8")).length;
+    const hash = createHash("sha256").update(text).digest("hex");
+    await heading.evaluate(async (_element, { origin, grant, query, body }) => {
+      if (location.origin !== origin) throw Error("Unexpected speech frame origin");
+      const response = await fetch("/api/speech/synthesis?" + query, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + grant },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok || !response.body) throw Error("Speech chunk failed with " + response.status);
+      const reader = response.body.getReader();
+      await reader.read();
+      await reader.cancel();
+    }, { origin: config.harness, grant: harnessGrant, query: query.toString(),
+      body: { sessionId: first.id, text, playback: prepared.playback } });
+    await receipt(row => row.appId === config.translatedId && row.textHash === hash && row.targetLanguage === "nl-NL", since);
+  }
+  await playChunk("First chunk.");
+  await setProfileLanguage("nl-BE");
+  await playChunk("Second chunk.");
+  console.log("PASS: regional profile target reaches a capable provider and stays fixed across the playback");
 } catch (error) {
   if (activePage) {
     const frames = await Promise.all(activePage.frames().map(async frame => ({

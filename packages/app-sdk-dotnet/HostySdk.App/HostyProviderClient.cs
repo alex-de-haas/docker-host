@@ -29,8 +29,21 @@ public sealed record HostyImplementationSnapshot(string Key, long Revision, IRea
 /// <summary>The accepted publication revision.</summary>
 public sealed record HostyImplementationReceipt(long Revision);
 /// <summary>The selected provider's text-to-speech capabilities and readiness.</summary>
-public sealed record HostyTextToSpeechCapabilities(int Version, string[] MediaTypes, int MaxCharacters, string Backend, bool Ready);
-internal sealed record SpeechSynthesisRequest(string Text);
+public sealed record HostyTextToSpeechCapabilities(int Version, string[] MediaTypes, int MaxCharacters, string Backend, bool Ready)
+{
+    /// <summary>Whether the selected implementation advertises translation during synthesis.</summary>
+    public bool? SupportsTranslation { get; init; }
+
+    /// <summary>Supported target tags. A translation-capable provider can omit the restriction.</summary>
+    public string[]? TargetLanguages { get; init; }
+}
+/// <summary>The acting user's optional preferred language and automatic read-aloud preference.</summary>
+/// <param name="PreferredLanguage">The preferred language tag, if configured.</param>
+/// <param name="AutoTranslateReadAloud">Whether to apply the preferred language to read-aloud playback.</param>
+public sealed record HostySpeechLanguagePreferences(string? PreferredLanguage = null, bool AutoTranslateReadAloud = false);
+
+internal sealed record SpeechSynthesisRequest(string Text,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? TargetLanguage);
 /// <summary>The recognized text. Language is absent when the engine did not report one.</summary>
 public sealed record HostySpeechResult(string Text, string? Language = null);
 /// <summary>A provider's speech input contract and readiness.</summary>
@@ -169,14 +182,26 @@ public sealed partial class HostyProviderClient(HttpClient http, HostyAppOptions
     }
 
     /// <summary>Stream 24 kHz mono PCM16LE. Dispose the response to stop playback and supply a cancellation token when reading.</summary>
-    public async Task<HttpResponseMessage> SynthesizeAsync(HostyProvider provider, string text, CancellationToken cancellationToken = default)
+    public Task<HttpResponseMessage> SynthesizeAsync(HostyProvider provider, string text, CancellationToken cancellationToken = default)
+        => SynthesizeAsync(provider, text, null, cancellationToken);
+
+    /// <summary>Stream the passage, translated first when a resolved target language is supplied.</summary>
+    /// <param name="provider">The selected speech provider and implementation.</param>
+    /// <param name="text">The original text to read or translate.</param>
+    /// <param name="targetLanguage">A target resolved against the selected provider, or null to read the original.</param>
+    /// <param name="cancellationToken">Cancels the synthesis request.</param>
+    /// <returns>A 24 kHz mono PCM16LE stream. Dispose the response to stop playback.</returns>
+    public async Task<HttpResponseMessage> SynthesizeAsync(HostyProvider provider, string text, string? targetLanguage, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > 4000)
             throw new ArgumentException("Provide between 1 and 4000 UTF-16 code units of text.", nameof(text));
+        var normalizedLanguage = LanguageTag.Normalize(targetLanguage);
+        if (targetLanguage is not null && normalizedLanguage is null)
+            throw InvalidSpeechTargetLanguage();
         var binding = await ConnectAsync(provider, "text-to-speech", null, cancellationToken);
         using var request = ProviderRequest(binding, HttpMethod.Post, "/speech");
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("audio/pcm"));
-        request.Content = JsonContent.Create(new SpeechSynthesisRequest(text), ProviderJsonContext.Default.SpeechSynthesisRequest);
+        request.Content = JsonContent.Create(new SpeechSynthesisRequest(text, normalizedLanguage), ProviderJsonContext.Default.SpeechSynthesisRequest);
         var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         try
         {

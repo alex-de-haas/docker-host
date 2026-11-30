@@ -1,6 +1,6 @@
 import type { IncomingMessage } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { exchangeLaunchCode, readAppCredential, getAppRecoveryParams } from "./app-session.js";
+import { exchangeLaunchCode, readAppCredential, getAppRecoveryParams, readSpeechLanguagePreferences } from "./app-session.js";
 import { resolveAdminActor } from "./auth.js";
 import { delegationCredential } from "./session-delegation.js";
 
@@ -13,6 +13,25 @@ describe("app-owned browser identity", () => {
     vi.stubEnv("HOSTY_APP_SERVICE_TOKEN", "own-service");
   });
   afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+
+  it("reads speech preferences only from the current actor's Core profile", async () => {
+    const core = vi.fn()
+      .mockResolvedValueOnce(Response.json({ id: "another-user", preferredLanguage: "de", autoTranslateReadAloud: true }))
+      .mockResolvedValueOnce(Response.json({ id: "operator", preferredLanguage: "nl-NL", autoTranslateReadAloud: true }))
+      .mockResolvedValueOnce(Response.json({ id: "operator" }));
+    vi.stubGlobal("fetch", core);
+    const signal = new AbortController().signal;
+    expect(await readSpeechLanguagePreferences(null, "operator", signal)).toBeUndefined();
+    expect(core).not.toHaveBeenCalled();
+    expect(await readSpeechLanguagePreferences("hostyg_own", "operator", signal)).toBeUndefined();
+    expect(await readSpeechLanguagePreferences("hostyg_own", "operator", signal))
+      .toEqual({ preferredLanguage: "nl-NL", autoTranslateReadAloud: true });
+    expect(await readSpeechLanguagePreferences("hostyg_own", "operator", signal))
+      .toEqual({ preferredLanguage: null, autoTranslateReadAloud: false });
+    expect(String(core.mock.calls[0]![0])).toBe("http://core.test/api/profile");
+    expect(core.mock.calls[0]![1]).toMatchObject({ headers: { authorization: "Bearer own-service", "X-Hosty-App-Identity": "hostyg_own" },
+      cache: "no-store", redirect: "error" });
+  });
 
   it("prefers the recovered frame grant over a stale browser cookie", () => {
     expect(readAppCredential(request({ authorization: "Bearer hostyg_fresh", cookie: "hosty_harness_identity=hostyg_stale" })))

@@ -5,6 +5,7 @@ import { appendFile } from "node:fs/promises";
 
 const core = new URL("/api/internal/apps/" + encodeURIComponent(process.env.HOSTY_APP_ID) + "/provider/introspect", process.env.HOSTY_CORE_ORIGIN);
 const evidence = process.env.HOSTY_SPEECH_FIXTURE_RECEIPTS;
+const translates = process.env.HOSTY_SPEECH_FIXTURE_TRANSLATION === "1";
 async function serve(req, res) {
   const path = new URL(req.url, "http://fixture").pathname;
   const json = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
@@ -15,7 +16,8 @@ async function serve(req, res) {
   }, body: JSON.stringify({ token: req.headers.authorization?.replace(/^Bearer /, ""), kind, key: "default" }) });
   if (!response.ok) return json(403, { code: "access_denied" });
   if (path === "/stt/capabilities") return json(200, { version: 1, ready: true, mediaTypes: ["audio/wav"], maxBytes: 3200044, maxDurationSeconds: 100, backend: "fixture" });
-  if (path === "/tts/capabilities") return json(200, { version: 1, ready: true, mediaTypes: ["audio/pcm"], maxCharacters: 4000, backend: "fixture" });
+  if (path === "/tts/capabilities") return json(200, { version: 1, ready: true, mediaTypes: ["audio/pcm"],
+    maxCharacters: 4000, backend: "fixture", ...(translates ? { supportsTranslation: true, targetLanguages: ["nl"] } : {}) });
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
@@ -27,8 +29,11 @@ async function serve(req, res) {
   if (path === "/stt/transcriptions" && data.toString("ascii", 0, 4) === "RIFF")
     return json(200, { text: "Проверка диктовки" });
   if (path !== "/tts/speech") return json(404, {});
-  const { text } = JSON.parse(data);
-  await appendFile(evidence, JSON.stringify({ textHash: createHash("sha256").update(text).digest("hex") }) + "\n");
+  const { text, targetLanguage } = JSON.parse(data);
+  if (targetLanguage !== undefined && (!translates || typeof targetLanguage !== "string" || !/^nl(-|$)/.test(targetLanguage)))
+    return json(400, { code: "speech_target_language_unsupported" });
+  await appendFile(evidence, JSON.stringify({ appId: process.env.HOSTY_APP_ID,
+    textHash: createHash("sha256").update(text).digest("hex"), targetLanguage }) + "\n");
   res.writeHead(200, { "content-type": "audio/pcm;rate=24000" });
   // Keep generating audio until the listener stops so cancellation reaches this provider.
   const pcm = Buffer.alloc(2400);

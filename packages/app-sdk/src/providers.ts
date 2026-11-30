@@ -32,8 +32,14 @@ export type MediatedProviderInvocation = {
 export type MediatedProviderRequest = { operation: string; method: string; path: string; body: Uint8Array | string };
 export type SpeechResult = { text: string; language?: string | null };
 export type SpeechCapabilities = { version: 1; mediaTypes: string[]; maxBytes: number; maxDurationSeconds: number; backend: string; ready: boolean };
-export type TextToSpeechCapabilities = { version: 1; mediaTypes: string[]; maxCharacters: number; backend: string; ready: boolean };
-export type SpeechSynthesisRequest = { text: string };
+export type TextToSpeechCapabilities = {
+  version: 1; mediaTypes: string[]; maxCharacters: number; backend: string; ready: boolean;
+  supportsTranslation?: boolean;
+  /** When omitted by a translation-capable provider, there is no advertised language restriction. */
+  targetLanguages?: string[];
+};
+export type SpeechSynthesisRequest = { text: string; targetLanguage?: string };
+export type SpeechLanguagePreferences = { preferredLanguage?: string | null; autoTranslateReadAloud?: boolean };
 export type TranslationRequest = { text: string; targetLanguage: string; sourceLanguage?: string; format?: "text" | "markdown" };
 export type TranslationResult = { text: string; targetLanguage: string; sourceLanguage: string };
 export type TranslationCapabilities = { version: 1; formats: string[]; maxCharacters: number; maxSegmentCharacters: number; maxBytes: number; maxOutputBytes: number; timeoutSeconds: number; backend: string; ready: boolean; reason?: string };
@@ -41,6 +47,54 @@ export type TranslationCapabilities = { version: 1; formats: string[]; maxCharac
 /** Errors retain Core/provider codes so consumers can distinguish denial from unavailable service. */
 export class ProviderError extends Error {
   constructor(public readonly code: string, message: string, public readonly status: number) { super(message); }
+}
+
+// Keep the language-tag grammar and casing aligned with the .NET SDK's LanguageTag.cs.
+const languageTag = /^([a-z]{2,3}(?:-[a-z]{3}){0,3}|[a-z]{4,8})(-[a-z]{4})?(-(?:[a-z]{2}|[0-9]{3}))?((?:-(?:[a-z0-9]{5,8}|[0-9][a-z0-9]{3}))*)((?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*)(-x(?:-[a-z0-9]{1,8})+)?$/;
+
+/** @internal Shared language-tag validation for provider client and transport. */
+export function normalizeLanguageTag(value: unknown): { tag: string; withoutRegion: string } | undefined {
+  if (typeof value !== "string") return undefined;
+  // Match .NET's Unicode whitespace trimming, which retains a BOM for validation to reject.
+  const tag = value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  if (tag.length > 63 || !/^[A-Za-z0-9-]+$/.test(tag)) return undefined;
+  const match = languageTag.exec(tag.toLowerCase());
+  if (!match) return undefined;
+
+  const [, language = "", script = "", region = "", variants = "", extensions = "", privateUse = ""] = match;
+  const variantTags = variants.split("-").slice(1);
+  const extensionKeys = extensions.split("-").filter(part => part.length === 1);
+  if (new Set(variantTags).size !== variantTags.length || new Set(extensionKeys).size !== extensionKeys.length)
+    return undefined;
+
+  const prefix = script ? language + "-" + script[1]!.toUpperCase() + script.slice(2) : language;
+  const suffix = variants + extensions + privateUse;
+  return { tag: prefix + region.toUpperCase() + suffix, withoutRegion: prefix + suffix };
+}
+
+/** Resolve the language once for playback using the selected implementation's capabilities. */
+export function resolveSpeechTargetLanguage(
+  requested: string | undefined,
+  preferences: SpeechLanguagePreferences | undefined,
+  capabilities: Pick<TextToSpeechCapabilities, "supportsTranslation" | "targetLanguages">,
+): string | undefined {
+  const explicit = requested !== undefined;
+  const preferred = preferences?.autoTranslateReadAloud === true ? preferences.preferredLanguage : undefined;
+  const language = normalizeLanguageTag(explicit ? requested : preferred);
+  if (!language) {
+    if (explicit) throw new ProviderError("speech_target_language_invalid", "Provide a valid target language tag.", 400);
+    return undefined;
+  }
+
+  const targets = capabilities.targetLanguages;
+  if (capabilities.supportsTranslation === true && (targets == null ||
+      Array.isArray(targets) && targets.some(target => {
+        const advertised = normalizeLanguageTag(target)?.tag;
+        return advertised === language.tag || advertised === language.withoutRegion;
+      }))) return language.tag;
+  if (explicit)
+    throw new ProviderError("speech_target_language_unsupported", "The selected speech provider does not support this target language.", 400);
+  return undefined;
 }
 
 /** Non-secret receipt reference. Only its reviewed source and executor installations can use it. */
