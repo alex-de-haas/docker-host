@@ -337,4 +337,3 @@ export async function persistInstalledPluginBundleIdentity(snapshot: InstalledPl
   }
   await durableWriteFile(target, serialized);
 }
-

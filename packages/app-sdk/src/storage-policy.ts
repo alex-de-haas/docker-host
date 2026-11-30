@@ -1,4 +1,4 @@
-import type { StorageCleanupApplyRequest, StorageCleanupPreviewRequest } from "./providers";
+import type { StorageCleanupApplyRequest, StorageCleanupPreviewRequest } from "./providers.js";
 
 export type StorageMaintenanceTrigger = "age" | "size" | "pressure" | "generations";
 export type StorageMaintenancePolicy = {

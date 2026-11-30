@@ -133,5 +133,5 @@ export type StorageCleanupPreview = { groupId: string; planDigest: string; eligi
 export type StorageCleanupResult = { groupId: string; requestId: string; removedBytes: number; removedFiles: number; skippedFiles: number };
 
 export type { StorageMaintenancePolicy, StorageMaintenanceTrigger, StoragePolicyCandidate, StoragePolicyObservation,
-  StoragePolicyApplyRequest, StoragePolicyPreviewRequest, StoragePolicyPreview } from "./storage-policy";
-export { isStorageMaintenancePolicy, selectStoragePolicyCandidates } from "./storage-policy";
+  StoragePolicyApplyRequest, StoragePolicyPreviewRequest, StoragePolicyPreview } from "./storage-policy.js";
+export { isStorageMaintenancePolicy, selectStoragePolicyCandidates } from "./storage-policy.js";

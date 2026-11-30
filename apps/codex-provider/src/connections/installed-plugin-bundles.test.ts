@@ -185,4 +185,3 @@ test("a native reader delays installed evidence until it has released exclusive 
   expect(await verify()).toMatchObject({ acquired: true });
   expect(await lstat(receipt)).toBeDefined();
 });
-
