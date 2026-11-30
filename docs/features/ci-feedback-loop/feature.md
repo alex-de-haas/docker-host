@@ -1,6 +1,6 @@
 ---
 created: 2026-10-20
-updated: 2026-11-16
+updated: 2026-11-27
 summary: Affected component CI, explicit local integration checks and publication of verified main revisions.
 components: [.github, scripts]
 ---
@@ -64,7 +64,9 @@ GitHub CI has no activation,
 Windows process-control, Docker transport, provider-native acceptance or native speech jobs, nightly risk schedule
 or integration dispatch scopes. Ordinary component suites remain intact, including their
 existing isolated HTTP/component tests. NativeAOT and Docker-based artifact builds remain
-build checks.
+build checks. The Windows NativeAOT matrix entry also runs the focused storage migration
+and grouped recovery tests and exercises an old localCommand installation against real
+Windows filesystem and locking behavior before publishing the native test artifact.
 
 Use the console entry point from a registered development worktree:
 
@@ -97,6 +99,7 @@ GitHub Actions. Its small command-construction tests remain in the CI policy job
 | --- | --- |
 | activation | Requires .NET, Git, Python and Docker; builds Core/CLI and runs Return plus detached-helper recovery in parent-owned isolated Core environments. |
 | windows | Requires Windows, Git and .NET; runs the focused process/path/document/storage Core tests, workspace deletion regressions and CLI shared-receipt tests. Other operating systems receive an explicit refusal. |
+| storage-layout | Requires .NET, Git, Python and Docker. A parent-managed child Core updates a synthetic app with populated storage, checks legacy and grouped ZIPs, restores across layouts, and measures the bytes before and after owner cleanup. |
 | dependencies | Requires .NET, Python and Docker; builds Core/CLI and checks dependency waits, recovery, cancellation and boot in a parent-owned isolated Core. |
 | skills | Requires .NET, Git, Python and Docker; builds Core/CLI, verifies selected public Git imports, table/JSON output, exports and atomic failures in a parent-owned child Core, then probes the requested awesome-copilot package and Finishes the child. |
 | transport | Requires .NET, Python and Docker; builds Core and runs its isolated real-Docker listener/transport fixture. |
@@ -108,6 +111,14 @@ GitHub Actions. Its small command-construction tests remain in the CI policy job
 | pull-requests | Requires .NET, Git, Python and Docker; uses a test-only provider executable in a parent-managed child Core to verify installed repositories, PR reads, scoped SSE, access isolation and Finish cleanup. |
 | sessions | Requires .NET, Git, Python and Docker; builds Core/CLI and the Harness consumer image, then runs multi-user workspace acceptance in a parent-managed child Core with separate password-authenticated users and data. |
 | opus | Requires Node 24 and uv; builds the app, verifies real OPUS-MT Big inference, cancellation and model-cache reuse/recovery. `HOSTY_OPUS_TEST_CACHE` reuses a dedicated cache. |
+
+On an isolated native test host without Docker, build Core and CLI in Debug and run
+`python3 scripts/check-workspace-activation.py . storage-layout` (use `python` on Windows).
+This variant starts a temporary source generation through the CLI and runs the same
+localCommand storage checks. Its output identifies the OS and whether a parent Core managed
+the child. Each checkpoint reports logical payload bytes, compressed payload bytes, total ZIP
+size and elapsed time for the explicit backup. Cleanup reports owner eligibility and measured
+usage before and after eviction.
 
 The launcher uses `python3` on Unix and `python` on Windows. Existing fixture entry points
 remain available for focused scenarios and supported native modes; see

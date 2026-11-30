@@ -34,8 +34,10 @@ builder.Services.AddSingleton(new TelemetryCallerAuth(
     Environment.GetEnvironmentVariable("HOSTY_DELEGATED_TOKEN_PUBLIC_KEY"),
     Environment.GetEnvironmentVariable("HOSTY_APP_ID") ?? "hosty.telemetry"));
 builder.Services.AddHostedService<TelemetryIngestService>();
+builder.Services.AddIngressCleanup(Environment.GetEnvironmentVariable("HOSTY_APP_INSTALLATION_ID"));
 
 var app = builder.Build();
+app.MapIngressCleanup();
 
 // Warm the store eagerly so schema init failures surface at startup, not on first query.
 app.Services.GetRequiredService<SqliteTelemetryStore>();
@@ -97,6 +99,7 @@ app.MapPost("/api/mcp", async (HttpRequest request, TelemetryQueryService query,
     return refusal ?? TelemetryMcpEndpoint.Handle(body, query);
 });
 
+app.MapTelemetryRetention();
 app.Run();
 
 static IReadOnlyCollection<string>? ParseAppFilter(string? apps)

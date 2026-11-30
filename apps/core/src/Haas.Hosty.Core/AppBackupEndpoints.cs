@@ -58,9 +58,12 @@ internal static class AppBackupEndpoints
             {
                 // Match the status mapping used by LifecycleEndpoints.HandleLifecycleError:
                 // these are caller errors, not server faults.
-                var statusCode = string.Equals(ex.Code, "app_not_found", StringComparison.Ordinal)
-                    ? StatusCodes.Status404NotFound
-                    : StatusCodes.Status400BadRequest;
+                var statusCode = ex.Code switch
+                {
+                    "app_not_found" => StatusCodes.Status404NotFound,
+                    "backup_source_busy" => StatusCodes.Status409Conflict,
+                    _ => StatusCodes.Status400BadRequest,
+                };
                 return CoreJson.Json(new ErrorResponse(ex.Code, ex.Message), statusCode: statusCode);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

@@ -3,10 +3,11 @@
   "id": "hosty.telemetry",
   "name": "Hosty Telemetry",
   "description": "OpenTelemetry collector + telemetry backend + UI: receives OTLP from Hosty runtime apps, stores metrics/logs/traces in an embedded SQLite store, and serves the Metrics/Structured logs/Traces pages that read the backend directly.",
-  "version": "0.18.1",
+  "version": "0.19.0",
   "role": "system",
   "provides": [
-    "otlp-collector"
+    "otlp-collector",
+    "storage-maintenance"
   ],
   "runtimeProfiles": [
     {
@@ -82,7 +83,7 @@
           "type": "docker",
           "image": {
             "repository": "ghcr.io/alex-de-haas/hosty-telemetry-backend",
-            "tag": "0.18.1"
+            "tag": "0.19.0"
           },
           "environment": {
             "HOSTY_TELEMETRY_LOGS_FILE": "/etc/otelcol-contrib/otlp-logs/logs.jsonl",
@@ -126,7 +127,7 @@
           "type": "docker",
           "image": {
             "repository": "ghcr.io/alex-de-haas/hosty-telemetry-ui",
-            "tag": "0.18.1"
+            "tag": "0.19.0"
           },
           "environment": {
             "PORT": "3000",
@@ -171,12 +172,18 @@
     "targets": [
       {
         "runtime": "docker",
-        "containerPath": "/etc/otelcol-contrib"
+        "containerPath": "/etc/otelcol-contrib",
+        "environment": "HOSTY_APP_DATA_DIR"
       },
       {
         "runtime": "dev",
         "service": "collector",
         "containerPath": "/etc/otelcol-contrib"
+      },
+      {
+        "runtime": "dev",
+        "service": "backend",
+        "environment": "HOSTY_APP_DATA_DIR"
       }
     ]
   },
@@ -232,7 +239,11 @@
         "path": "/traces",
         "iconAsset": "assets/nav/traces.svg"
       }
-    ]
+    ],
+    "settings": {
+      "endpoint": "http",
+      "path": "/retention"
+    }
   },
   "capabilities": [
     "logs"
@@ -268,6 +279,18 @@
         "endpoint": "query",
         "path": "/api/mcp"
       }
+    ],
+    "storage-maintenance": [
+      {
+        "key": "default",
+        "endpoint": "query",
+        "path": "/api/storage/v1",
+        "version": 1,
+        "capabilities": [
+          "preview",
+          "apply"
+        ]
+      }
     ]
   },
   "source": {
@@ -283,5 +306,32 @@
   "corePermissions": [
     "apps.read",
     "core.read"
-  ]
+  ],
+  "storageGroups": {
+    "version": 1,
+    "groups": [
+      {
+        "id": "observability-history",
+        "label": "Telemetry history and retention settings",
+        "kind": "essential",
+        "description": "SQLite metrics, structured logs, spans, ingestion receipts and retention settings.",
+        "paths": [
+          "data/store"
+        ],
+        "recovery": "Restore application data from a backup."
+      },
+      {
+        "id": "consumed-ingress",
+        "label": "Consumed telemetry input",
+        "kind": "cache",
+        "description": "Collector log and trace streams. Only verified, fully consumed rotations can be removed.",
+        "paths": [
+          "data/otlp-logs",
+          "data/otlp-traces"
+        ],
+        "cleanupInterface": "default",
+        "recovery": "Acknowledged records are already stored in the telemetry database and follow its retention policy."
+      }
+    ]
+  }
 }

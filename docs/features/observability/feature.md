@@ -1,6 +1,6 @@
 ---
 created: 2026-06-28
-updated: 2026-11-03
+updated: 2026-11-30
 summary: OpenTelemetry from apps flows to a collector, an SQLite-backed telemetry backend and the telemetry UI app.
 components: [apps/telemetry, apps/telemetry-backend, apps/telemetry-ui, apps/core]
 ---
@@ -286,6 +286,28 @@ Retention is a **per-signal age cap plus a global size ceiling** — metrics 14 
 so an unbounded pass starves them (on a ceiling-pinned database this produced logs arriving in 3–4
 minute bursts). An in-progress pass resumes on later ticks at roughly a 25 % duty cycle.
 
+### Administrator retention review
+
+Telemetry exposes its **Retention** page as its declared app settings. Host administrators can
+use the environment defaults or set each signal's maximum age and the database size limit. The
+preview counts rows beyond each age cutoff and shows active SQLite page bytes. Counts above
+100,000 appear as a lower bound. The ceiling can also evict newer rows from the largest signal
+tables, so a preview does not promise a specific number of bytes freed. A ten-minute review is
+bound to the administrator and current policy. Confirmation changes the policy in SQLite and
+the existing bounded pruner enforces it on its normal schedule. Returning to host defaults follows
+the current environment after each restart.
+
+### Consumed collector files
+
+Storage includes the SQLite store and separately measures the log and trace exporter directories.
+**Clear cache** offers ordinary, timestamp-named rotated files only after ingestion has committed
+every complete record from that physical file and an acknowledgment of its full content in one
+transaction. The active file, partial records, unqualified legacy offsets and unrelated files
+remain in place. The owner verifies the file identity and digest again before removal. Retrying
+a reviewed operation preserves newer rotations at a reused name. Deleting an acknowledged input
+leaves its SQLite observations available under the normal history policy. Existing app-data
+backups continue to include the SQLite store and any remaining exporter inputs.
+
 ## Query API
 
 The backend serves appId-keyed reads on its `query` port. All of them answer 200 with an empty result
@@ -453,6 +475,8 @@ so Shell policy hides app navigation after reloads and standalone navigation fin
 
 ## Testing Expectations
 
+- Check a signed-in administrator can preview, confirm and reset retention through the app settings. Verify age counts, saved overrides after restart, unchanged host defaults, denied origins and stale reviews.
+- Send OTLP to the collector and confirm its acknowledged rotation can be removed through Core. Preserve active streams, unknown copies, rejected records, retained database history and new files on replay.
 - Build the backend Docker image from the repository root for both `linux/amd64` and
   `linux/arm64`; SDK-linked Core contracts must be available during `dotnet publish`.
 

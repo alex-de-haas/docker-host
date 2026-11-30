@@ -1,5 +1,6 @@
 "use client";
 
+import { backupCoverageLabel } from "../backup-coverage";
 import { AppMetricsPanel } from "../resources/resource-usage";
 import { AppStoragePanel } from "../storage/storage-view";
 
@@ -240,7 +241,11 @@ function BackupsPanel({
 
   return (
     <DialogBody className="space-y-4">
-      <section className="rounded-xl border bg-card px-4 py-4" aria-label="Backup coverage"><h3 className="text-sm font-medium">App data</h3><p className="mt-1 text-sm text-muted-foreground">Backups include only this app’s primary data directory. Cache, attached host folders and additional storage mappings are excluded.</p></section>
+      <section className="rounded-xl border bg-card px-4 py-4" aria-label="Backup coverage">
+        <h3 className="text-sm font-medium">New backups</h3>
+        <p className="mt-1 text-sm text-muted-foreground">{backupCoverageLabel(app.backupCoverage)}</p>
+        <p className="mt-1 text-xs text-muted-foreground">Each archive shows the coverage it was created with.</p>
+      </section>
       <div className="flex flex-wrap gap-2">
         {canCreate && <Button onClick={() => onCreateBackup(app)} disabled={busyAction === `${app.id}:backup`}>
           {busyAction === `${app.id}:backup` ? <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <Archive className="h-4 w-4" />}
@@ -284,6 +289,7 @@ function BackupsPanel({
           <TableHeader>
             <TableRow>
               <TableHead>Reason</TableHead>
+              <TableHead>Coverage</TableHead>
               <TableHead>Files</TableHead>
               <TableHead>Size</TableHead>
               <TableHead>Retention</TableHead>
@@ -298,6 +304,7 @@ function BackupsPanel({
                   <div className="text-xs text-muted-foreground">{new Date(backup.createdAt).toLocaleString()}</div>
                   <code className="text-xs text-muted-foreground">{backup.backupId}</code>
                 </TableCell>
+                <TableCell>{backupCoverageLabel(backup.coverage)}</TableCell>
                 <TableCell>{backup.fileCount}</TableCell>
                 <TableCell>{formatBytes(backup.archiveSize)}</TableCell>
                 <TableCell>{backup.retention?.reason || "unknown"}</TableCell>
@@ -449,7 +456,8 @@ function SettingsDialog({
       <TabsContent value={active} className="flex min-h-0 flex-1 flex-col gap-4">
       {active === "services" && <AppServicesPanel key={app.id} app={app} coreOrigin={coreOrigin} serviceRevision={serviceRevision} />}
       {active === "metrics" && <AppMetricsPanel key={app.id} app={app} coreOrigin={coreOrigin} />}
-      {active === "storage" && canManageApps && <AppStoragePanel key={app.id} appId={app.id} />}
+      {active === "storage" && canManageApps && <AppStoragePanel key={app.installationId ?? app.id} appId={app.id} installationId={app.installationId}
+        appLabel={app.displayName} resetSupported={app.supportsAppReset} />}
       {active === "logs" && app.capabilities.includes("logs") && <ConsoleLogsPanel key={app.id} app={app} coreOrigin={coreOrigin} />}
       {hasPermissions && <div className={cn("min-h-0 overflow-y-auto", active !== "permissions" && "hidden")}><AppPermissions key={app.id} app={app} active={active === "permissions"} /></div>}
       {backups && <div className={cn("flex min-h-0 flex-1 flex-col", active !== "backups" && "hidden")}>{backups}</div>}
@@ -763,7 +771,7 @@ function MountsForm({
   return (
     <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col gap-4">
       <DialogBody className="space-y-4">
-        <section className="overflow-hidden rounded-xl border bg-card" aria-label="Primary app data"><div className="flex flex-wrap items-center justify-between gap-3 border-b bg-muted/25 px-4 py-3"><h3 className="text-sm font-medium">App data</h3><Badge variant="outline">Included in Core backups</Badge></div><div className="space-y-1 px-4 py-4"><p className="text-sm text-muted-foreground">Hosty keeps this app’s primary data separately from attached host folders.</p><p className="text-xs text-muted-foreground">Size unavailable</p></div></section>
+        <section className="overflow-hidden rounded-xl border bg-card" aria-label="Primary app data"><div className="flex flex-wrap items-center justify-between gap-3 border-b bg-muted/25 px-4 py-3"><h3 className="text-sm font-medium">App data</h3><Badge variant="outline">{backupCoverageLabel(app.backupCoverage)}</Badge></div><div className="space-y-1 px-4 py-4"><p className="text-sm text-muted-foreground">Hosty keeps this app’s primary data separately from attached host folders.</p><p className="text-xs text-muted-foreground">Size unavailable</p></div></section>
         {slots.length === 0 && managed.length === 0 && <p className="rounded-xl border px-4 py-5 text-sm text-muted-foreground">This app does not declare any external mount slots.</p>}
         {(slots.length > 0 || managed.length > 0) && <p className="text-sm text-muted-foreground">
           Global mounts come from Shared mounts — label and path are fixed. Local paths bind a host folder directly; they must be absolute and outside the Hosty data root. External folders are never backed up or deleted by Hosty.

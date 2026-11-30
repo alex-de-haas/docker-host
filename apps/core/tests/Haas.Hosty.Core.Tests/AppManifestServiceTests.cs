@@ -1359,6 +1359,54 @@ public sealed class AppManifestServiceTests
         Assert.Equal(expectedIcons, selection.Manifest.Ui!.Panels.Select(panel => panel.Icon));
     }
 
+    [Theory]
+    [InlineData("codex-provider")]
+    [InlineData("claude-code-provider")]
+    [InlineData("ollama-provider")]
+    public async Task LoadAsync_NativeProvidersLimitBackupsAndOfferOnlyReviewedCleanup(string app)
+    {
+        var selection = await new AppManifestService().LoadAsync(
+            ResolveRepoFile(Path.Combine("apps", app, "manifest.json")), validateAllProfiles: true);
+        var layout = Assert.IsType<StorageGroupLayout>(selection.Manifest.StorageGroups);
+        Assert.Contains(PlatformCapabilities.StorageMaintenance, selection.Manifest.Provides);
+        Assert.Equal(["connections.json"], Assert.IsType<SettingsBackupPolicy>(selection.Manifest.Backup).Files);
+        var settings = Assert.Single(layout.Groups, group => group.Id == "provider-settings");
+        Assert.Equal(["data/connections.json"], settings.Paths);
+        Assert.Equal("essential", settings.Kind);
+        Assert.All(layout.Groups.Where(group => group.Kind == "essential"), group => Assert.Null(group.CleanupInterface));
+        var native = Assert.Single(layout.Groups, group => group.Id == "native-context");
+        Assert.Equal("optional", native.Kind);
+        Assert.Equal("default", native.CleanupInterface);
+        Assert.Contains(app == "codex-provider" ? "data/native-sessions" : "data/provider-sessions", native.Paths);
+        var execution = Assert.Single(layout.Groups, group => group.Id == "provider-execution");
+        Assert.Equal("essential", execution.Kind);
+        Assert.Contains("data/agent-sessions", execution.Paths);
+        var attachments = Assert.Single(layout.Groups, group => group.Id == "provider-attachments");
+        Assert.Equal("essential", attachments.Kind);
+        Assert.Equal(["data/attachments"], attachments.Paths);
+        var builds = Assert.Single(layout.Groups, group => group.Id == "provider-runtime");
+        Assert.Equal("cache", builds.Kind);
+        Assert.Equal(["cache/provider-runtime/" + app], builds.Paths);
+        Assert.NotNull(builds.Recovery);
+        Assert.Equal("default", builds.CleanupInterface);
+
+        if (app == "codex-provider")
+        {
+            Assert.Contains("data/native-sessions", native.Paths);
+            var discovery = Assert.Single(layout.Groups, group => group.Id == "codex-discovery");
+            Assert.Equal("cache", discovery.Kind);
+            Assert.Equal(["cache/codex-native-sessions"], discovery.Paths);
+            Assert.Equal("default", discovery.CleanupInterface);
+            var catalog = Assert.Single(layout.Groups, group => group.Id == "codex-marketplace");
+            Assert.Equal(native.Paths, layout.ResolvePaths(catalog).Paths);
+            Assert.Equal("cache", catalog.Kind);
+        }
+        else
+        {
+            Assert.DoesNotContain(layout.Groups, group => group.Id == "codex-discovery");
+        }
+    }
+
     [Fact]
     public async Task LoadAsync_AcceptsBundledCollectorManifest()
     {
@@ -1595,6 +1643,25 @@ public sealed class AppManifestServiceTests
     {
         var selection = await new AppManifestService().LoadAsync(await WriteManifestAsync("com.example.notes"));
         Assert.Null(selection.Manifest.Agent);
+    }
+
+    [Theory]
+    [InlineData("cache/models","cache/MODELS/archive")]
+    [InlineData("cache/models","cache/../data")]
+    [InlineData("cache/models","/cache/images")]
+    [InlineData("cache/models","cache/CON.json")]
+    [InlineData("cache/models","data/private")]
+    public async Task StorageDeclarationsRejectInvalidOrDisabledBindings(string first, string second)
+    {
+        var property = $$"""
+            , "cache": { "enabled": true }, "storageGroups": { "version": 1, "groups": [
+              { "id":"assets", "label":"Assets", "kind":"recoverable", "description":"Downloaded assets.",
+                "recovery":"Download on demand.", "paths":["{{first}}","{{second}}"] }
+            ] }
+            """;
+        var source = await WriteManifestAsync("net.independent.test", role: property);
+        var error = await Assert.ThrowsAsync<AppManifestException>(() => new AppManifestService().LoadAsync(source));
+        Assert.Contains("app_manifest_storage_groups_invalid", error.Message);
     }
 
     private static async Task<string> WriteManifestAsync(string appId, string? externalMounts = null, string? ports = null, string? runtimeNetwork = null, string? dependencies = null, string? runtimeArtifact = null, string? restartPolicy = null, string? healthcheck = null, string? telemetry = null, string? catalogMetadata = null, string? role = null, string? agent = null)

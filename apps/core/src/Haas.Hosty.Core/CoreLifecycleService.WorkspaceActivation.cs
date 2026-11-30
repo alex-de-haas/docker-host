@@ -26,7 +26,7 @@ internal sealed partial class CoreLifecycleService
                     (consumer.ActiveSourcePaths ?? []).Any(p => DevelopmentWorkspaceService.IsUnder(p, plan.SourcePath!) ||
                         DevelopmentWorkspaceService.IsUnder(plan.SourcePath!, p))))
                 throw DevError("preparation_source_in_use", "The candidate source is already used by a running app. Stop it explicitly or choose a separate worktree before preparation.");
-            _ = await DevDataHashAsync(GetAppDataPath(app.Id), ct); // Link/coverage checks before teardown.
+            _ = await DevDataHashAsync(app.Id, AppBackupScope.For(app.Backup, app.StorageGroups), ct); // Link/coverage checks before teardown.
             var backupRoot = Path.Combine(paths.BackupsRoot, app.Id);
             SecureFileSystem.EnsurePrivateDirectory(backupRoot);
             var probe = Path.Combine(backupRoot, ".preflight-" + Guid.NewGuid().ToString("N"));
@@ -69,7 +69,7 @@ internal sealed partial class CoreLifecycleService
             op = new(id, app.Id, app.InstalledAt, new(activation.UserId, activation.Authority?.Via ?? "workspace-local", TrustedLocalOperator: activation.Authority is null),
                 plan.TargetRuntime!, plan.SourcePath!, plan.WorktreeId, previous.ManifestDigest, saved, app.SelectedRuntime,
                 app.SourceState, app.ArtifactLocks, AppRuntimeStates.IsUp(app.RuntimeState), await DevConfigurationHashAsync(app, ct),
-                "prepared", Receipts: [new(id, activation.Fingerprint, "enter", "pending")], SourceHead: plan.Head, ActivationId: activation.Id);
+                "prepared", Receipts: [new(id, activation.Fingerprint, "enter", "pending")], SourceHead: plan.Head, ActivationId: activation.Id, BackupCoverage: plan.BackupCoverage);
             op = await SaveExecutionCandidateAsync(op, await PrepareExecutionCandidateAsync(app, plan.SourcePath!,
                 plan.TargetRuntime!, op.Actor, ct), ct);
             await ClaimExecutionTargetAsync(app, id, ct);

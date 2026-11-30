@@ -26,7 +26,7 @@ internal sealed partial class CoreLifecycleService
             try
             {
                 if (op.Phase == "stopped") op = await BackupStoppedDevDataAsync(op, ct);
-                else if (op.Phase == "backed-up" && op.BackupId is { } backupId && op.DataHash == await DevDataHashAsync(GetAppDataPath(app.Id), ct))
+                else if (op.Phase == "backed-up" && op.BackupId is { } backupId && op.DataHash == await DevDataHashAsync(app.Id, op.BackupCoverage, ct))
                     await backups.VerifyWorkspaceBackupAsync(app.Id, backupId, ct);
                 else throw DevError("backup_data_changed", "The outgoing data changed. Select the workspace again for a fresh backup.");
             }

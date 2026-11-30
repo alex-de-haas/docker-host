@@ -11,7 +11,7 @@ internal sealed record PlatformReplacement(string Role, string Target, string St
 internal sealed record PlatformUpdateOperation(string SchemaVersion, string Id, string Root,
     PlatformReleaseSelection Selection, string Rid, string Phase, PlatformCoreObservation? PreviousCore,
     IReadOnlyList<PlatformReplacement> Replacements, DateTimeOffset CreatedAt, DateTimeOffset? LaunchRequestedAt = null,
-    PlatformCoreObservation? ReadyCore = null, string? Error = null);
+    PlatformCoreObservation? ReadyCore = null, string? Error = null, bool Unchanged = false);
 internal sealed record PlatformUpdateOwner(string Root, string OperationId);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, RespectNullableAnnotations = true)]
@@ -53,8 +53,7 @@ internal sealed class PlatformUpdateTransaction(PlatformReleaseReader reader, IP
         var completed = CoreLaunchFiles.Read(JournalPath(root), PlatformUpdateJson.Default.PlatformUpdateOperation);
         if (requestId is not null && completed?.Id == requestId && completed.Phase == "completed")
         {
-            if (PlatformAcceptedUpdates.Read(root, requestId) is { } acceptance)
-                CoreLaunchFiles.Write(PlatformAcceptedUpdates.PathFor(root, requestId), acceptance with { Status = "completed", Error = null }, PlatformAcceptanceJson.Default.PlatformUpdateAcceptance);
+            MarkAccepted(completed);
             return completed;
         }
         var operation = Pending(root);
@@ -79,6 +78,20 @@ internal sealed class PlatformUpdateTransaction(PlatformReleaseReader reader, IP
                     PlatformReleaseReader.Asset(selection.Release, item.Role, rid))).ToArray();
             operation = new("hosty-platform-update.0.1", id, root, selection, rid, "preparing",
                 await host.ObserveAsync(ct), replacements, DateTimeOffset.UtcNow);
+            if (completed?.Phase == "completed")
+                PlatformUpdateArtifacts.Remember(completed, root, cliPath, corePath);
+
+            // Exact occupied targets need neither staging and rollback copies nor a restart.
+            if (replacements.All(replacement => replacement.PreviousSha256 == replacement.Asset.Sha256
+                && new FileInfo(replacement.Target).Length == replacement.Asset.Size))
+            {
+                // Keep the last actual transaction journal, including the shared executable's
+                // owner pointer. An accepted no-op records completion on its own acceptance.
+                operation = CompleteInstallation(operation with { Unchanged = true }, writeJournal: false);
+                MarkAccepted(operation);
+                PlatformUpdateArtifacts.Collect(completed ?? operation, cliPath, corePath);
+                return operation;
+            }
             Save(operation);
         }
         ValidateTargets(operation, cliPath, corePath);
@@ -170,12 +183,9 @@ internal sealed class PlatformUpdateTransaction(PlatformReleaseReader reader, IP
             foreach (var replacement in operation.Replacements)
                 if (!await PlatformReleaseReader.MatchesAssetAsync(replacement.Target, replacement.Asset, ct))
                     throw new PlatformReleaseException("platform_installation_changed", "Installed bytes differ from the frozen release; no completion receipt was written.");
-            var receipt = new PlatformInstallReceipt("hosty-platform-install.0.1", operation.Selection, operation.Rid, DateTimeOffset.UtcNow);
-            CoreLaunchFiles.Write(PlatformFeedFiles.ReceiptPath(root), receipt, PlatformReleaseJson.Default.PlatformInstallReceipt);
-            CoreLaunchFiles.Write(PlatformFeedFiles.BootstrapPath(cliPath), receipt, PlatformReleaseJson.Default.PlatformInstallReceipt);
-            operation = Save(operation with { Phase = "completed", Error = null });
-            if (PlatformAcceptedUpdates.Read(root, operation.Id) is { } accepted)
-                CoreLaunchFiles.Write(PlatformAcceptedUpdates.PathFor(root, operation.Id), accepted with { Status = "completed", Error = null }, PlatformAcceptanceJson.Default.PlatformUpdateAcceptance);
+            operation = CompleteInstallation(operation);
+            MarkAccepted(operation);
+            PlatformUpdateArtifacts.Collect(operation, cliPath, corePath);
             return operation;
         }
         catch (Exception error)
@@ -183,6 +193,23 @@ internal sealed class PlatformUpdateTransaction(PlatformReleaseReader reader, IP
             Save(operation with { Error = error.Message });
             throw;
         }
+    }
+
+    private static PlatformUpdateOperation CompleteInstallation(PlatformUpdateOperation operation, bool writeJournal = true)
+    {
+        var receipt = new PlatformInstallReceipt("hosty-platform-install.0.1", operation.Selection, operation.Rid, DateTimeOffset.UtcNow);
+        var cli = operation.Replacements.Single(replacement => replacement.Role == "cli").Target;
+        CoreLaunchFiles.Write(PlatformFeedFiles.ReceiptPath(operation.Root), receipt, PlatformReleaseJson.Default.PlatformInstallReceipt);
+        CoreLaunchFiles.Write(PlatformFeedFiles.BootstrapPath(cli), receipt, PlatformReleaseJson.Default.PlatformInstallReceipt);
+        operation = operation with { Phase = "completed", Error = null };
+        return writeJournal ? Save(operation) : operation;
+    }
+
+    private static void MarkAccepted(PlatformUpdateOperation operation)
+    {
+        if (PlatformAcceptedUpdates.Read(operation.Root, operation.Id) is { } accepted)
+            CoreLaunchFiles.Write(PlatformAcceptedUpdates.PathFor(operation.Root, operation.Id),
+                accepted with { Status = "completed", Error = null }, PlatformAcceptanceJson.Default.PlatformUpdateAcceptance);
     }
 
     private static async Task RestoreBeforeLaunchAsync(PlatformUpdateOperation operation, CancellationToken ct)
@@ -215,7 +242,7 @@ internal sealed class PlatformUpdateTransaction(PlatformReleaseReader reader, IP
         return operation;
     }
 
-    private static void ValidateTargets(PlatformUpdateOperation operation, string cli, string core)
+    internal static void ValidateTargets(PlatformUpdateOperation operation, string cli, string core)
     {
         if (operation.Rid != PlatformFeedSource.CurrentRid || operation.Replacements.Count != 2)
             throw new PlatformReleaseException("platform_operation_invalid", "The retained update targets another platform.");
@@ -230,12 +257,12 @@ internal sealed class PlatformUpdateTransaction(PlatformReleaseReader reader, IP
         }
     }
 
-    private static bool SamePath(string first, string second) => string.Equals(Path.GetFullPath(first), Path.GetFullPath(second),
+    internal static bool SamePath(string first, string second) => string.Equals(Path.GetFullPath(first), Path.GetFullPath(second),
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
     private static bool SameInstance(PlatformCoreObservation? first, PlatformCoreObservation? second)
         => first is not null && second is not null && first.Launch.ProcessId == second.Launch.ProcessId
             && first.Launch.StartedAt == second.Launch.StartedAt;
-    private static string FileHash(string path)
+    internal static string FileHash(string path)
     {
         using var stream = File.OpenRead(path);
         return Convert.ToHexStringLower(SHA256.HashData(stream));

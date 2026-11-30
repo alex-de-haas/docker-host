@@ -216,7 +216,7 @@ internal sealed partial class CoreLifecycleService
     private AppRecord BuildDevelopmentRecord(AppRecord app, RuntimeAppManifestSelection selection, AppDevOperation operation)
     {
         var next = BuildAppRecord(selection, app.ManifestPath!, app.ManifestUrl, app.System, app);
-        return next with { Version = app.Version, InstallManifestPath = app.InstallManifestPath, SourceState = app.SourceState,
+        return next with { Version = app.Version, InstallManifestPath = app.InstallManifestPath, SourceState = app.SourceState, Backup = app.Backup,
             RequiredCorePermissions = selection.Manifest.CorePermissions.ToArray(),
             OptionalCorePermissions = selection.Manifest.OptionalCorePermissions.ToArray(),
             GrantedCorePermissions = (operation.BaseGrantedPermissions ?? DevelopmentBaseGrants(app, operation)).Concat(operation.ExecutionGrantedPermissions ?? [])

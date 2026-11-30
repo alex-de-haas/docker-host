@@ -50,8 +50,8 @@ export const AGENT_SCHEMAS: Record<string, Schema> = {
   DecisionResponse: { oneOf: [object({ kind: { const: "approval" }, decision: { enum: ["allow", "deny"] }, message: { type: "string", maxLength: 65536 } }, ["kind", "decision"]),
     object({ kind: { const: "question" }, answers: { type: "object", maxProperties: 128, propertyNames: id, additionalProperties: { oneOf: [{ type: "string", maxLength: 65536 }, list({ type: "string", maxLength: 65536 }, 128)] } } })] },
   ResponseInput: object({ ...baseControl, decisionId: id, decisionRevision: revision, response: ref("DecisionResponse") }),
-  DiscardInput: object({ requestId: uuid }),
-  DiscardReceipt: object({ requestId: uuid, runId: uuid, state: { const: "discarded" } }),
+  DiscardInput: object({ requestId: uuid, deleteNativeContext: { const: true } }, ["requestId"]),
+  DiscardReceipt: object({ requestId: uuid, runId: uuid, state: { const: "discarded" }, nativeContextDeleted: { const: true } }, ["requestId", "runId", "state"]),
   CancelInput: { oneOf: [object({ requestId: uuid }), object(baseControl), object({ requestId: uuid, fenceIfNotAdmitted: object({ sessionId: id, startDigest: digest }) })] },
   ControlInput: { oneOf: [
     object({ ...baseControl, command: { const: "park" }, decisionId: id, decisionRevision: revision, reason: text(8192) }, [...Object.keys(baseControl), "command", "decisionId", "decisionRevision"]),

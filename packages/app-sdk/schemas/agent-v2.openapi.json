@@ -4393,6 +4393,9 @@
           "requestId": {
             "type": "string",
             "format": "uuid"
+          },
+          "deleteNativeContext": {
+            "const": true
           }
         },
         "required": [
@@ -4413,6 +4416,9 @@
           },
           "state": {
             "const": "discarded"
+          },
+          "nativeContextDeleted": {
+            "const": true
           }
         },
         "required": [

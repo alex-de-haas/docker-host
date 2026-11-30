@@ -157,7 +157,89 @@ http.createServer(async(q,s)=>{try {
             if port.get('expose') == 'host': port['localPort'] = context['free_port']()
     install(telemetry, 'telemetry')
     request('/api/core/settings', {'settings':{'HOSTY_CORE_TRACE_SAMPLE_RATIO':'1'}}, method='PUT', confirm_settings=True)
-    start('hosty.telemetry'); telemetry_browser = AppBrowser('hosty.telemetry')
+    start('hosty.telemetry')
+    telemetry_browser = AppBrowser('hosty.telemetry')
+    settings = telemetry_browser.get('/api/retention')
+    assert settings['source'] == 'host' and settings['limits'] == settings['hostDefaults']
+    def retention(action, data):
+        return telemetry_browser.call(telemetry_browser.origin, '/api/retention', {'action':action, 'data':data})
+    custom = {**settings['limits'], 'metricsDays':15}
+    review = retention('preview', {'revision':settings['revision'], 'source':'custom', 'limits':custom})
+    assert review['limits'] == custom and review['activeDatabaseBytes'] > 0
+    assert telemetry_browser.get('/api/retention') == settings
+    applied = retention('apply', {'reviewId':review['id']})
+    assert applied['source'] == 'custom' and applied['limits'] == custom
+    assert retention('apply', {'reviewId':review['id']}) == applied
+    restore = retention('preview', {'revision':applied['revision'], 'source':'host', 'limits':None})
+    assert retention('apply', {'reviewId':restore['id']})['limits'] == settings['hostDefaults']
+    say('PASS: signed-in retention review, confirmed policy, exact replay and host defaults')
+    app_data = root/'apps'/'hosty.telemetry'/'data'
+    assert app_data.resolve().is_relative_to(root.resolve()) and root.resolve().is_relative_to(base.resolve())
+    signal_dir = app_data/'otlp-logs'
+    active = signal_dir/'logs.jsonl'
+    port = next(p['localPort'] for s in telemetry['services'] if s['key']=='collector'
+        for p in s['runtimes']['docker']['ports'] if p['key']=='otlp-http')
+    marker = 'reviewed-log-' + uuid.uuid4().hex
+    def send_otlp(message, padding=0):
+        record = {'timeUnixNano':str(time.time_ns()),'body':{'stringValue':message}}
+        if padding:
+            record['attributes'] = [{'key':'hosty.synthetic_padding','value':{'stringValue':'a' * padding}}]
+        batch = {'resourceLogs':[{'resource':{'attributes':[{'key':'hosty.app.id','value':{'stringValue':caller}}]},
+            'scopeLogs':[{'logRecords':[record]}]}]}
+        with client.open(urllib.request.Request(f'http://127.0.0.1:{port}/v1/logs', data=json.dumps(batch).encode(),
+                headers={'Content-Type':'application/json'}), timeout=10) as accepted:
+            assert accepted.status == 200
+
+    # Use the running backend's authenticated query to observe each stored record.
+    # The Core cleanup preview verifies the complete file against the durable acknowledgment.
+    def visible_in_database(message):
+        response = telemetry_browser.get('/api/observability/logs?limit=1&q='+urllib.parse.quote(message))
+        return any(row['body']==message for row in response['records'])
+
+    def native_rotation():
+        for candidate in signal_dir.glob('logs-*-size.jsonl'):
+            if marker.encode() in candidate.read_bytes():
+                return candidate
+        return None
+
+    send_otlp(marker)
+    wait_for(lambda: visible_in_database(marker) and active.exists(), 30)
+    rotated = None
+    for sequence in range(15):
+        length = active.stat().st_size
+        entry = f'rotation-padding-{sequence}-{uuid.uuid4().hex}'
+        send_otlp(entry, 768 * 1024)
+        wait_for(lambda: (native_rotation() or active.stat().st_size > length) and visible_in_database(entry), 30)
+        rotated = native_rotation()
+        if rotated is not None:
+            break
+    assert rotated is not None, 'The real collector did not rotate its active log'
+    assert active.exists() and active.stat().st_ino != rotated.stat().st_ino
+    say(f'PASS: real pinned exporter named a closed rotation using -size.jsonl ({rotated.stat().st_size} bytes)')
+    # This legacy rotation name is recognized by cleanup. Copying the bytes does not copy
+    # the original acknowledgment, and the current collector does not rotate this name.
+    unknown = signal_dir/'logs-2026-01-02T03-04-05.679.jsonl'
+    assert not unknown.exists()
+    original = rotated.read_bytes()
+    unknown.write_bytes(original)
+    groups = request('/api/storage/cleanup/preview', {'mode':'cache'})['groups']
+    row = next(g for g in groups if g['ownerId']=='hosty.telemetry' and g['groupId']=='consumed-ingress')
+    assert row['state']=='eligible' and row['eligibleFiles']==1 and row['eligibleBytes']==rotated.stat().st_size, row
+    scope = {'appId':'hosty.telemetry','installationId':row['installationId'],'mode':'cache'}
+    row = next(g for g in request('/api/storage/cleanup/preview', scope)['groups'] if g['groupId']=='consumed-ingress')
+    assert row['state']=='eligible' and row['eligibleFiles']==1
+    chosen = {k:row[k] for k in ('ownerId','installationId','groupId','planDigest')}
+    approval = {**scope,'requestId':str(uuid.uuid4()), 'groups':[chosen]}
+    outcome = request('/api/storage/cleanup/apply', approval)['results'][0]
+    assert outcome['state']=='completed' and outcome['removedBytes']==len(original), outcome
+    assert not rotated.exists() and active.exists()
+    rotated.write_bytes(b'new rotation')
+    again = request('/api/storage/cleanup/apply', approval)['results'][0]
+    assert again == outcome and rotated.read_bytes() == b'new rotation', again
+    assert unknown.read_bytes() == original and active.exists()
+    retained = telemetry_browser.get('/api/observability/logs?q='+marker)
+    assert any(row['body']==marker for row in retained['records'])
+    say('PASS: real OTLP exporter and SQLite acknowledgment, global and per-app reviews, exact physical removal, protected copy and replay')
     # The same Core catalog route used by Harness settings mints a discovery-only hosty_mcp.1
     # credential. Normal password login and app code exchange supply the acting administrator.
     assistant_browser = AppBrowser(caller)

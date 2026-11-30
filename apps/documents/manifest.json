@@ -3,7 +3,7 @@
   "id": "hosty.documents",
   "name": "Hosty Documents",
   "description": "Current application documentation, plans and workspace progress from Git.",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "role": "system",
   "source": {
     "type": "git",
@@ -34,7 +34,7 @@
           "type": "docker",
           "image": {
             "repository": "ghcr.io/alex-de-haas/hosty-documents",
-            "tag": "0.10.0"
+            "tag": "0.11.0"
           },
           "environment": {
             "PORT": "3000",
@@ -81,6 +81,31 @@
       }
     }
   ],
+  "data": {
+    "enabled": true,
+    "targets": [
+      { "runtime": "docker", "service": "api", "containerPath": "/var/lib/hosty-documents", "environment": "HOSTY_APP_DATA_DIR" },
+      { "runtime": "dev", "service": "api", "environment": "HOSTY_APP_DATA_DIR" }
+    ]
+  },
+  "storageGroups": {
+    "version": 1,
+    "reset": "private-state-v1",
+    "groups": [
+      {
+        "id": "parsed-documents",
+        "cleanupInterface": "default",
+        "maintenance": { "version": 1, "triggers": ["age", "size", "pressure"] },
+        "label": "Parsed documents",
+        "kind": "cache",
+        "description": "Cached document content and parsed views from repository sources.",
+        "paths": [
+          "cache/documents"
+        ],
+        "recovery": "Recreated when the document is opened."
+      }
+    ]
+  },
   "cache": {
     "enabled": true,
     "targets": [
@@ -153,7 +178,17 @@
       }
     ]
   },
+  "provides": ["storage-maintenance"],
   "interfaces": {
+    "storage-maintenance": [
+      {
+        "key": "default",
+        "endpoint": "http",
+        "path": "/api/storage/v1",
+        "version": 1,
+        "capabilities": ["preview", "apply", "policy-preview", "policy-apply"]
+      }
+    ],
     "mcp": [
       {
         "key": "default",

@@ -1418,6 +1418,29 @@ it("opens the backup archive for a stopped logs-only app after package return wi
   expect(container.querySelector<HTMLButtonElement>('[aria-label="Restore"]')?.disabled).toBe(true);
 });
 
+it("lists mixed backup coverage and confirms exactly what each archive will replace", async () => {
+  const coverage = { version: 1, mode: "settings-only", files: ["connections.json"] } as const;
+  apps = [{ ...target, capabilities: ["backup"], runtimeState: "stopped", backupCoverage: { ...coverage, files: [...coverage.files] } }];
+  const path = `/api/apps/${target.id}/backups`;
+  const saved = { appId: target.id, reason: "pre-update", createdAt: "2026-11-20T10:00:00Z", fileCount: 1, archiveSize: 42 };
+  overrideRequests(request => request === path ? Response.json({ backups: [
+    { ...saved, backupId: "old-primary" },
+    { ...saved, backupId: "new-settings", coverage },
+  ] }) : undefined);
+  setRoute(getManageAppHref(target.id, "backups")); await mount();
+  const old = [...container.querySelectorAll("tr")].find(row => row.textContent.includes("old-primary"))!;
+  const settings = [...container.querySelectorAll("tr")].find(row => row.textContent.includes("new-settings"))!;
+  expect(old.textContent).toContain("Primary data");
+  expect(settings.textContent).toContain("Settings only (connections.json)");
+  fixture.confirm.mockResolvedValue(false);
+  await act(async () => settings.querySelector<HTMLButtonElement>('[aria-label="Restore"]')!.click());
+  expect(fixture.confirm).toHaveBeenLastCalledWith(expect.objectContaining({ description: expect.stringContaining("Replace only connections.json.") }));
+  await act(async () => old.querySelector<HTMLButtonElement>('[aria-label="Restore"]')!.click());
+  expect(fixture.confirm).toHaveBeenLastCalledWith(expect.objectContaining({
+    description: expect.stringContaining("Replace the app’s entire primary data directory. The pre-restore backup covers only connections.json."),
+  }));
+});
+
 it.each(["host.admin", "host.user"])("routes the contextual Logs shortcut to the app Logs tab for %s", async role => {
   apps = [{ ...target, updateCheck: null, capabilities: ["logs"], health: observedHealth("degraded") }];
   overrideRequests(path => path === "/api/auth/session"

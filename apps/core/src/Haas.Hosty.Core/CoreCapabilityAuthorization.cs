@@ -28,7 +28,7 @@ internal sealed record CoreCapabilityCaller(HostUserRecord User, string Principa
 }
 
 internal sealed partial class CoreCapabilityAuthorization(UserDirectoryStore users, OAuthStore oauth,
-    CoreSettingsService settings, IClock clock, AssistantMcpAccess assistants, AppRegistryStore registry, AppIdentityService identity, CoreHistoryExportStore historyExports, CoreProviderOperationStore providerOperations)
+    CoreSettingsService settings, IClock clock, AssistantMcpAccess assistants, AppRegistryStore registry, AppIdentityService identity, CoreHistoryExportStore historyExports, CoreProviderOperationStore providerOperations, StorageMaintenanceStore storagePolicies)
 {
     internal async Task<CoreCapabilityCaller> RequireAsync(HttpRequest request, IReadOnlyList<string> scopes,
         IReadOnlyList<string> permissions, CancellationToken ct, bool administrator = true)

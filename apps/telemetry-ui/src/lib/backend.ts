@@ -25,6 +25,10 @@ export function backendBaseUrl(): string | null {
 }
 
 export async function backendGet(path: string): Promise<Response> {
+  return backendRequest(path);
+}
+
+export async function backendRequest(path: string, init: RequestInit = {}): Promise<Response> {
   const base = backendBaseUrl();
   if (!base) {
     throw new BackendUnavailableError("HOSTY_SERVICE_BACKEND_URL is not configured.");
@@ -41,9 +45,12 @@ export async function backendGet(path: string): Promise<Response> {
     );
   }
 
+  const headers = new Headers(init.headers);
+  headers.set("authorization", `Bearer ${identity}`);
   return fetch(`${base}${path}`, {
+    ...init,
     cache: "no-store",
-    headers: { authorization: `Bearer ${identity}` },
+    headers,
     signal: AbortSignal.timeout(backendTimeoutMs),
   });
 }

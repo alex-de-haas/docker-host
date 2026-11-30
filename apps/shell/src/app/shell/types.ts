@@ -245,6 +245,7 @@ export type CoreAppSurface = {
 };
 
 export type CoreNavigationItem = {
+  workspaceReview?: boolean;
   endpoint?: string | null;
   label: string;
   path: string;
@@ -259,7 +260,9 @@ export type CoreNavigationItem = {
 };
 
 export type CoreApp = {
+  supportsAppReset?: boolean;
   installationId?: string | null;
+  backupCoverage?: CoreBackupCoverage | null;
   framePolicy?: { microphone: boolean; popupEscape: boolean } | null;
   configurationReadiness?: { required: boolean; missingSettings: string[]; mounts: { key: string; label?: string | null; reason: string }[]; error?: string | null } | null;
   id: string;
@@ -472,6 +475,8 @@ export type CoreSettingsState = {
   authenticationDiagnostics?: string[];
 };
 
+export type CoreBackupCoverage = { version: number; mode: "settings-only" | "groups"; files: string[]; layoutRevision?: number; groups?: { id: string; paths: string[]; backup: "include" | "exclude" }[] };
+
 export type CoreBackup = {
   appId: string;
   backupId: string;
@@ -484,6 +489,7 @@ export type CoreBackup = {
   fileCount: number;
   isWorkspaceReturnBackup?: boolean;
   retention?: CoreBackupRetentionStatus | null;
+  coverage?: CoreBackupCoverage | null;
 };
 
 export type BackupsResponse = {
@@ -640,6 +646,9 @@ export type CoreUpdatePlan = {
   manifestDigest: string;
   planDigest: string;
   willCreatePreUpdateBackup: boolean;
+  backupCoverage?: CoreBackupCoverage | null;
+  targetBackupCoverage?: CoreBackupCoverage | null;
+  storageMigration?: { id: string; from: string; to: string; state: string; logicalBytes?: number | null; temporaryBytes?: number | null; reason?: string | null }[] | null;
   changes: string[];
   // False when no external source is configured and Recheck could only read Core's internal copy,
   // so an empty `changes` list does not mean the app is up to date. Optional for backwards compatibility
@@ -658,6 +667,7 @@ export type CoreRuntimeSwitchPlan = {
   targetRuntimeType: string;
   planDigest: string;
   automaticBackup: boolean;
+  backupCoverage?: CoreBackupCoverage | null;
   changes: string[];
 };
 

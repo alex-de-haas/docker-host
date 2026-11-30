@@ -3,7 +3,7 @@
   "id": "hosty.shell",
   "name": "Hosty Shell",
   "description": "Hosty browser management shell.",
-  "version": "0.125.0",
+  "version": "0.126.0",
   "role": "system",
   "source": {
     "type": "git",
@@ -122,6 +122,9 @@
     "core.environments.api"
   ],
   "optionalCorePermissions": [
+    "core.storage.cleanup",
+    "core.storage.policy.manage",
+    "apps.reset",
     "providers.assistant",
     "sources.connections",
     "core.workspace.activate",

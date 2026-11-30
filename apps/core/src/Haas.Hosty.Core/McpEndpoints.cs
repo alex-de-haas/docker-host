@@ -528,7 +528,8 @@ internal sealed class HostyCoreTools
                 // the second would have an agent announce an app is up to date on the strength of a
                 // question that was never asked.
                 plan.SourceConfigured,
-                plan.Error));
+                plan.Error,
+                plan.BackupCoverage));
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -757,7 +758,8 @@ internal sealed record McpUpdatePlan(
     bool WillCreatePreUpdateBackup,
     IReadOnlyList<string> Changes,
     bool SourceConfigured,
-    string? Error);
+    string? Error,
+    AppBackupScope? BackupCoverage = null);
 
 internal sealed record McpAppList(IReadOnlyList<McpAppSummary> Apps);
 

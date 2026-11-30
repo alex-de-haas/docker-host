@@ -661,6 +661,7 @@ internal static class InstallationApprovalEndpoints
             review += RenderConfigurationWarning(installPlan.ConfigurationReadiness, installPlan.AppId == "hosty.shell");
         if (entry.EnvironmentPlan is not null) optionalReview = "<p><label><input type=checkbox name=saveEnvironmentConsent value=true>Remember for matching launches by this installation until revoked</label></p><p class=muted>Leave unchecked to allow only this creation request and its lifecycle.</p>";
         var installChoices = entry.InstallPlan is { } installation ? RenderInstallChoices(installation, entry.Autostart) : "";
+        var storageConflict = (entry.InstallPlan?.StorageMigration ?? entry.UpdatePlan?.StorageMigration)?.Any(item => item.State == "blocked") == true;
         var removalChoices = entry.RemovalPlan is { } removalChoicesPlan ? RenderRemovalChoices(removalChoicesPlan) : "";
         var unavailableRemoval = entry.RemovalPlan is { } removalPlan &&
             (removalPlan.Options.DeleteSource && (removalPlan.Options.IgnoreRuntimeErrors || removalPlan.SourceReview?.Unknown == true));
@@ -670,7 +671,7 @@ internal static class InstallationApprovalEndpoints
         var action = entry.AssistantAccessBatch is not null ? "Save MCP access" : entry.WorkspaceManifest is not null ? "Allow workspace access" : entry.EnvironmentPlan is not null ? "Allow launch" : entry.AssistantAccessPlan is not null ? "Save MCP access" : entry.HostPathPlan is not null ? "Approve change" : entry.RemovalPlan is not null ? "Remove app" : entry.PermissionPlan is not null ? "Save permissions" : installing ? "Install app" : "Apply update";
         var buttonClass = entry.RemovalPlan is null ? "primary" : "danger";
         var body = entry.Status == "pending"
-            ? $"{(notice is null ? "" : $"<p role=status>{E(notice)}</p>")}{review}<form method=post>{installChoices}{removalChoices}{optionalReview}<div class=actions><input type=hidden name=nonce value=\"{E(nonce)}\"><button name=decision value=deny>Cancel</button><button class={buttonClass} name=decision value=approve{(unavailableRuntime || unavailableRemoval || entry.UpdatePlan?.Error is not null ? " disabled" : "")}>{action}</button></div></form>"
+            ? $"{(notice is null ? "" : $"<p role=status>{E(notice)}</p>")}{review}<form method=post>{installChoices}{removalChoices}{optionalReview}<div class=actions><input type=hidden name=nonce value=\"{E(nonce)}\"><button name=decision value=deny>Cancel</button><button class={buttonClass} name=decision value=approve{(unavailableRuntime || unavailableRemoval || storageConflict || entry.UpdatePlan?.Error is not null ? " disabled" : "")}>{action}</button></div></form>"
             : RenderOutcome(entry);
         if (closeWindow) body += $"<script>{CloseWindowScript}</script>";
         return CoreBrowserPages.Approval(title, name, version, entry.CallerName, body);
@@ -713,9 +714,11 @@ internal static class InstallationApprovalEndpoints
             .Select(profile => new AppInstallRuntimeChoice(profile.Key, profile.Type, profile.Default, true)).ToArray();
         var options = string.Join("", choices.Select(choice =>
             $"<option value=\"{E(choice.Key)}\"{(choice.Key == plan.TargetRuntime ? " selected" : "")}{(!choice.Available ? " disabled" : "")}>{E(choice.Key)} · {E(choice.Type)}{(choice.Default ? " (default)" : "")}{(!choice.Available ? " (unavailable)" : "")}</option>"));
+        var backup = plan.BackupCoverage is null ? "" :
+            $"<p>Backup coverage: {E(CoreLifecycleService.DescribeBackupCoverage(plan.BackupCoverage))}.</p>";
         var unavailable = choices.FirstOrDefault(choice => choice.Key == plan.TargetRuntime) is { Available: false } current
             ? $"<p class=warning>{E(current.Error ?? "The selected runtime is unavailable. Choose an available alternative.")}</p>" : "";
-        return $"<input type=hidden name=installOptions value=true><fieldset><legend>Installation</legend>{unavailable}<p><label>Runtime <select name=runtime>{options}</select></label> <button name=decision value=runtime>Review runtime</button></p>"
+        return $"<input type=hidden name=installOptions value=true><fieldset><legend>Installation</legend>{unavailable}{backup}{RenderStorageMigration(plan.StorageMigration)}<p><label>Runtime <select name=runtime>{options}</select></label> <button name=decision value=runtime>Review runtime</button></p>"
             + $"<p><label><input type=checkbox name=autostart value=true{(autostart ? " checked" : "")}>Start automatically after installation and when Core starts</label></p></fieldset>";
     }
 
@@ -735,6 +738,30 @@ internal static class InstallationApprovalEndpoints
             + "</section>";
     }
 
+    private static string RenderStorageMigration(StorageMigrationPreview[]? preview)
+    {
+        if (preview is not { Length: > 0 }) return "";
+        static string E(string? value) => WebUtility.HtmlEncode(value ?? "");
+        var entries = preview.Select(item =>
+        {
+            var detail = item.State switch
+            {
+                "copy" => $"{item.LogicalBytes:N0} bytes to copy. Keep {item.TemporaryBytes:N0} bytes available for the temporary copy.",
+                "fresh" => "No previous data was found at this path.",
+                "adopted" => "The destination is already in use. Core leaves its contents in place.",
+                "blocked" when item.Reason == "storage_migration_conflict" => "Blocked by existing data or a destination conflict. Core preserves both locations.",
+                "blocked" when item.Reason == "storage_migration_writer_unknown" => "Blocked because Core cannot confirm that the previous installation stopped.",
+                _ => "Blocked because Core could not verify the storage paths or their access restrictions.",
+            };
+            var prominence = item.State == "blocked" ? " class=warning" : "";
+            return $"<li{prominence}><code>{E(item.From)}</code> → <code>{E(item.To)}</code>. {E(detail)}</li>";
+        });
+        return "<section><h2>Storage migration</h2><ul>" + string.Join("", entries) + "</ul>"
+            + (preview.Any(item => item.State == "copy")
+                ? "<p>Core keeps the previous files until the updated runtime passes its readiness checks. A stopped app keeps the previous files until its first successful start.</p>" : "")
+            + "</section>";
+    }
+
     private static string RenderUpdateMetadata(AppUpdatePlan plan)
     {
         static string E(string? value) => WebUtility.HtmlEncode(value ?? "");
@@ -742,7 +769,11 @@ internal static class InstallationApprovalEndpoints
             ? E(plan.TargetRuntime) : $"{E(plan.CurrentRuntime)} → {E(plan.TargetRuntime)}";
         if (plan.TargetRuntimeType is not null && plan.TargetRuntimeType != plan.TargetRuntime)
             runtime += " · " + E(plan.TargetRuntimeType);
-        var metadata = $"<dl><dt>Version</dt><dd>{E(plan.CurrentVersion)} → {E(plan.TargetVersion)}</dd><dt>Runtime</dt><dd>{runtime}</dd><dt>Backup</dt><dd>{(plan.WillCreatePreUpdateBackup ? "App data is backed up before updating" : "No app data backup is needed")}</dd></dl>";
+        var backup = !plan.WillCreatePreUpdateBackup ? "No app data backup is needed"
+            : plan.BackupCoverage is null ? "App data is backed up before updating"
+            : CoreLifecycleService.DescribeBackupCoverage(plan.BackupCoverage) + " backed up before updating";
+        var metadata = $"<dl><dt>Version</dt><dd>{E(plan.CurrentVersion)} → {E(plan.TargetVersion)}</dd><dt>Runtime</dt><dd>{runtime}</dd><dt>Backup</dt><dd>{E(backup)}</dd></dl>"
+            + RenderStorageMigration(plan.StorageMigration);
         if (plan.FeedsUrl is not null) metadata += $"<p class=source>Feed: {E(plan.FeedsUrl)}{(plan.FeedId is null ? "" : " · " + E(plan.FeedId))}</p>";
         if (!plan.SourceConfigured) metadata += "<p class=warning>No external update source is configured. This review uses the selected manifest.</p>";
         if (plan.Error is not null) metadata += $"<p class=warning>{E(plan.Error)}</p>";
@@ -757,6 +788,7 @@ internal static class InstallationApprovalEndpoints
             && !change.StartsWith("Core permission ", StringComparison.Ordinal)
             && !change.StartsWith("Optional permission ", StringComparison.Ordinal)
             && !change.StartsWith("Provider role ", StringComparison.Ordinal)
+            && !change.StartsWith("Storage migration ", StringComparison.Ordinal)
             && change != "configuration:required").Select(DescribeUpdateChange).OfType<string>().ToArray();
         if (other.Length > 0)
         {

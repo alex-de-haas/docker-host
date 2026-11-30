@@ -99,6 +99,26 @@ internal static class JsonStorage
     public static Task WriteOwnerFileAsync<T>(string path, T value, CancellationToken cancellationToken = default)
         => WriteCoreAsync(path, value, restrictFile: true, restrictDirectory: false, cancellationToken);
 
+    internal static async Task WriteDurablePrivateAsync<T>(string file, T journal, CancellationToken ct)
+    {
+        var directory = Path.GetDirectoryName(file)!;
+        SecureFileSystem.EnsurePrivateDirectory(directory);
+        var temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var publishing = false;
+        try
+        {
+            await using (var output = SecureFileSystem.CreatePrivateFile(temp, FileMode.CreateNew))
+            {
+                await JsonSerializer.SerializeAsync(output, journal, CoreJson.TypeInfo<T>(), ct);
+                output.Flush(flushToDisk: true);
+            }
+            publishing = true;
+            CoreLaunchFiles.PublishTemporaryFile(temp, file);
+            StorageFileSystem.FlushMigrationDirectory(directory);
+        }
+        finally { if (!publishing) File.Delete(temp); }
+    }
+
     public static Task WriteAsync<T>(string path, T value, bool restrictToOwner, CancellationToken cancellationToken = default)
         => WriteCoreAsync(path, value, restrictFile: restrictToOwner, restrictDirectory: restrictToOwner, cancellationToken);
 

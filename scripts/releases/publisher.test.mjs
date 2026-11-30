@@ -106,6 +106,7 @@ test('mixed-service releases retain original build revisions and ignore unrelate
   const app = { id: 'example.telemetry', profiles: ['docker'] }, manifest = { id: app.id, version: '1.0.0', source: { repository: 'https://example.test/repo' }, runtimeProfiles: [{ key: 'docker', type: 'docker' }], services: ['backend','ui'].map(key => ({ key, runtimes: { docker: { type: 'docker', image: { repository: `example/${key}`, tag: 'latest' } } } })) };
   const artifacts = ['backend','ui'].map((service, i) => ({ type: 'image', service, profile: 'docker', repository: `example/${service}`, digest: `sha256:${String(i).repeat(64)}`, platforms: ['linux/arm64'], buildSourceCommit: i ? commit : 'c'.repeat(40), inputFingerprint: hash }));
   const first = appRelease({ manifest, app, sourceCommit: commit, sourceFingerprint: hash, artifacts });
+  assert.equal(appRelease({ manifest: { ...manifest, schemaVersion: 'app.0.3' }, app, sourceCommit: commit, sourceFingerprint: hash, artifacts }).manifest.schemaVersion, 'app.0.3');
   assert.equal(first.manifest.schemaVersion, 'app.0.2'); assert.equal(first.manifest.services[0].runtimes.docker.image.tag, undefined);
   assert.equal(first.descriptor.releaseId, appRelease({ manifest, app, sourceCommit: 'd'.repeat(40), sourceFingerprint: hash, artifacts }).descriptor.releaseId);
   assert.throws(() => appRelease({ manifest, app, sourceCommit: commit, sourceFingerprint: hash, artifacts: artifacts.slice(1) }), /Missing verified/);

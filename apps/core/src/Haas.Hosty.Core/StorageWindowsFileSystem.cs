@@ -9,7 +9,7 @@ namespace Haas.Hosty.Core;
 // Enumerate directory handles rather than paths. Omitting FILE_SHARE_DELETE pins every open
 // ancestor against rename/removal; final handle paths also reject an ancestor changed into a
 // reparse point in place. All reparse points, including mounted folders, remain untraversed.
-internal sealed class StorageWindowsFileSystem : IStorageFileSystem
+internal sealed partial class StorageWindowsFileSystem : IStorageFileSystem
 {
     private const uint ReadAttributes = 0x80, ReadData = 1, ShareReadWrite = 3;
     private const uint OpenExisting = 3, OpenReparseAndBackup = 0x02200000;
@@ -34,6 +34,41 @@ internal sealed class StorageWindowsFileSystem : IStorageFileSystem
             yield return entry;
     }
 
+    internal static StorageFileEntry? ReadManagedEntry(string root, string relativePath, string path)
+    {
+        using var boundary = Open(Path.GetFullPath(root), ReadAttributes);
+        if (boundary.IsInvalid || Read(boundary) is not { Directory: true, Reparse: false } rootMetadata
+            || FinalPath(boundary) is not { } canonicalRoot || CoreDataPaths.ContainsSymbolicLink(root, path)) return null;
+        using var target = Open(path, ReadAttributes);
+        if (target.IsInvalid || Read(target) is not { Reparse: false } metadata || metadata.Volume != rootMetadata.Volume
+            || !SamePath(FinalPath(target), Path.Combine(canonicalRoot, relativePath.Replace('/', '\\')))) return null;
+        return Entry(relativePath, metadata) with { Version = ReadVersion(target, metadata) };
+    }
+
+    internal static FileStream? OpenManagedFile(string root, string relativePath, string path, StorageFileEntry expected)
+    {
+        using var boundary = Open(Path.GetFullPath(root), ReadAttributes);
+        if (boundary.IsInvalid || Read(boundary) is not { Directory: true, Reparse: false } rootMetadata
+            || FinalPath(boundary) is not { } canonicalRoot || CoreDataPaths.ContainsSymbolicLink(root, path)) return null;
+        var handle = Open(path, ReadAttributes | ReadData, 1); // FILE_SHARE_READ
+        try
+        {
+            if (handle.IsInvalid)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                if (error is 32 or 33) throw new IOException("The managed file is held open.", error);
+                return null;
+            }
+            if (Read(handle) is not { Reparse: false, Directory: false } metadata || metadata.Volume != rootMetadata.Volume
+                || Entry(relativePath, metadata) with { Version = ReadVersion(handle, metadata) } != expected
+                || !SamePath(FinalPath(handle), Path.Combine(canonicalRoot, relativePath.Replace('/', '\\')))) return null;
+            var stream = new FileStream(handle, FileAccess.Read);
+            handle = null;
+            return stream;
+        }
+        finally { handle?.Dispose(); }
+    }
+
     private static IEnumerable<StorageFileEntry> WalkDirectory(SafeFileHandle directory, string root,
         string relative, ulong volume, int depth, ScanContext context, CancellationToken ct)
     {
@@ -41,7 +76,7 @@ internal sealed class StorageWindowsFileSystem : IStorageFileSystem
         if (depth > 256) { yield return Error(relative, "depth_limit"); yield break; }
         var (names, error) = ReadNames(directory, context, ct);
         if (error is not null) yield return Error(relative, error);
-        foreach (var name in names)
+        foreach (var name in StorageFileSystem.WithAppStateFirst(relative, names))
         {
             ct.ThrowIfCancellationRequested();
             if (context.Timer.Elapsed > StorageUsageScanner.MaximumDuration)
@@ -150,9 +185,13 @@ internal sealed class StorageWindowsFileSystem : IStorageFileSystem
             allocated = compression.Allocated;
         }
         return new(identity.Volume, identity.IdLow, identity.IdHigh, allocated,
-            standard.Directory != 0 ? 0 : standard.Logical, standard.Directory != 0,
+            standard.Directory != 0 ? 0 : standard.Logical, standard.Links, standard.Directory != 0,
             (attributes.Attributes & ReparsePoint) != 0, attributes.Tag == MountPointTag);
     }
+
+    private static StorageFileVersion? ReadVersion(SafeFileHandle handle, Metadata metadata)
+        => GetBasicInformation(handle, 0, out var basic, 40)
+            ? new(metadata.Links, basic.LastWrite, 0, basic.Change, 0) : null;
 
     private static byte[]? ReadMetadata(string path, Metadata expected)
     {
@@ -180,15 +219,21 @@ internal sealed class StorageWindowsFileSystem : IStorageFileSystem
     private static bool SamePath(string? actual, string expected)
         => actual is not null && string.Equals(actual, Path.TrimEndingDirectorySeparator(expected), StringComparison.OrdinalIgnoreCase);
     private static bool SameIdentity(Metadata a, Metadata b) => a.Volume == b.Volume && a.IdLow == b.IdLow && a.IdHigh == b.IdHigh;
-    private static SafeFileHandle Open(string path, uint access)
-        => CreateFile(path, access, ShareReadWrite, IntPtr.Zero, OpenExisting, OpenReparseAndBackup, IntPtr.Zero);
+    private static SafeFileHandle Open(string path, uint access, uint share = ShareReadWrite)
+        => CreateFile(path, access, share, IntPtr.Zero, OpenExisting, OpenReparseAndBackup, IntPtr.Zero);
     private static StorageFileEntry Entry(string path, Metadata value, byte[]? bytes = null, string? error = null)
         => new(path, value.Volume, value.IdLow, value.Allocated, value.Logical, value.Directory,
             false, false, bytes, error, value.IdHigh);
     private static StorageFileEntry Error(string path, string code) => new(path, 0, 0, 0, 0, false, false, false, Error: code);
     private sealed class ScanContext { internal readonly Stopwatch Timer = Stopwatch.StartNew(); internal int NamesSeen; }
     private readonly record struct Metadata(ulong Volume, ulong IdLow, ulong IdHigh, long Allocated, long Logical,
-        bool Directory, bool Reparse, bool Mount);
+        uint Links, bool Directory, bool Reparse, bool Mount);
+
+    [StructLayout(LayoutKind.Explicit, Size = 40)] private struct BasicInfo
+    {
+        [FieldOffset(16)] public long LastWrite;
+        [FieldOffset(24)] public long Change;
+    }
 
     [StructLayout(LayoutKind.Explicit, Size = 24)] private struct StandardInfo
     {
@@ -224,6 +269,8 @@ internal sealed class StorageWindowsFileSystem : IStorageFileSystem
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetAttributeInformation(SafeFileHandle file, int information, out AttributeInfo buffer, uint length);
     [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetIdentityInformation(SafeFileHandle file, int information, out IdentityInfo buffer, uint length);
+    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetBasicInformation(SafeFileHandle file, int information, out BasicInfo buffer, uint length);
     [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetStandardInformation(SafeFileHandle file, int information, out StandardInfo buffer, uint length);
     [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]

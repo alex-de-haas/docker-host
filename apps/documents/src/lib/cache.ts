@@ -18,7 +18,18 @@ export class DocumentCache {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly validated = new Map<string, { document: ParsedDocument; bytes: number }>();
   private validatedBytes = 0;
-  constructor(private readonly directory: string, readonly maxBytes = 32 * 1024 * 1024) {}
+  constructor(readonly directory: string, readonly maxBytes = 32 * 1024 * 1024) {}
+  async withStorageLock<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.queue.catch(() => undefined).then(action);
+    this.queue = result;
+    return result;
+  }
+
+  clearValidated() {
+    this.validated.clear();
+    this.validatedBytes = 0;
+  }
+
   private file(sha: string) {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) throw new Error("Invalid blob SHA.");
     return path.join(this.directory, `${sha}.json`);
@@ -60,13 +71,18 @@ export class DocumentCache {
   }
   async read(sha: string, documentPath: string): Promise<{ content: string; document: ParsedDocument } | null> {
     const file = this.file(sha);
-    try {
-      const entry = JSON.parse(await readFile(file, "utf8")) as CacheEntry;
-      if (entry.version !== 3 || typeof entry.content !== "string" || blobSha(entry.content, sha.length) !== sha) { await rm(file, { force: true }); return null; }
-      const now = new Date();
-      await utimes(file, now, now);
-      return { content: entry.content, document: entry.documents[documentPath] ?? parseSourceDocument(documentPath, entry.content) };
-    } catch { return null; }
+    return this.withStorageLock(async () => {
+      try {
+        const entry = JSON.parse(await readFile(file, "utf8")) as CacheEntry;
+        if (entry.version !== 3 || typeof entry.content !== "string" || blobSha(entry.content, sha.length) !== sha) {
+          await rm(file, { force: true });
+          return null;
+        }
+        const now = new Date();
+        await utimes(file, now, now);
+        return { content: entry.content, document: entry.documents[documentPath] ?? parseSourceDocument(documentPath, entry.content) };
+      } catch { return null; }
+    });
   }
   async write(sha: string, documentPath: string, content: string): Promise<ParsedDocument> {
     if (blobSha(content, sha.length) !== sha) throw new Error("Core returned a SHA that does not match the document bytes.");
@@ -74,7 +90,7 @@ export class DocumentCache {
     const file = this.file(sha);
     const entry: CacheEntry = { version: 3, content, documents: { [documentPath]: document } };
     const bytes = JSON.stringify(entry);
-    const task = this.queue.catch(() => undefined).then(async () => {
+    const task = this.withStorageLock(async () => {
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
       if (Buffer.byteLength(bytes) > this.maxBytes) return;
       const temp = path.join(this.directory, `${sha}.${randomUUID()}.tmp`);
@@ -86,7 +102,6 @@ export class DocumentCache {
       let total = entries.reduce((sum, item) => sum + item.size, 0);
       for (const item of entries.sort((a, b) => a.at - b.at)) { if (total <= this.maxBytes) break; await rm(item.full, { force: true }); total -= item.size; }
     });
-    this.queue = task;
     // A read still succeeds if cache storage is unavailable; it has just been authorized by Core.
     await task.catch(() => undefined);
     return document;

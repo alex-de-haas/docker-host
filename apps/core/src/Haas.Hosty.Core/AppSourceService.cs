@@ -203,6 +203,71 @@ internal sealed partial class AppSourceService(CoreDataPaths paths, AppRegistryS
     internal static bool HasGitMetadata(string checkoutPath)
         => Directory.Exists(Path.Combine(checkoutPath, ".git")) || File.Exists(Path.Combine(checkoutPath, ".git"));
 
+    private const string StorageRollbackSourceRef = "refs/hosty/storage-rollback";
+
+    private string StorageRollbackCheckout(AppRecord app)
+    {
+        var checkout = ResolveManagedCheckoutPath(app);
+        if (!string.Equals(checkout, paths.ResolveManagedCheckoutPath(app.Id), StringComparison.Ordinal)
+            || CoreDataPaths.ContainsSymbolicLink(paths.AppsRoot, checkout)
+            || CoreDataPaths.ContainsSymbolicLink(checkout, Path.Combine(checkout, ".git"))
+            || !Directory.Exists(Path.Combine(checkout, ".git")))
+            throw new AppLifecycleException("storage_migration_rollback_artifact_unavailable",
+                "The previous managed Git checkout cannot be verified.");
+        return checkout;
+    }
+
+    internal async Task VerifyStorageRollbackCheckoutAsync(AppRecord app, CancellationToken ct, string? stableSourceDirectory = null)
+    {
+        var checkout = stableSourceDirectory ?? StorageRollbackCheckout(app);
+        if (!HasGitMetadata(checkout))
+            throw new AppLifecycleException("storage_migration_rollback_artifact_unavailable",
+                "The previous local source directory has no materialized Git identity.");
+        await EnsureCleanCheckoutAsync(checkout, ct);
+        var head = (await RunGitAsync(checkout, ["rev-parse", "--verify", "HEAD^{commit}"], ct)).Trim();
+        if (!Haas.Hosty.Releases.ArtifactIdentity.IsCommit(head)
+            || stableSourceDirectory is null && (app.SourceState?.Commit is not { } commit
+                || !head.Equals(commit, StringComparison.OrdinalIgnoreCase)))
+            throw new AppLifecycleException("storage_migration_rollback_artifact_unavailable",
+                "The previous checkout does not match its installed source commit.");
+    }
+
+    internal async Task RetainStorageRollbackCommitAsync(AppRecord app, CancellationToken ct)
+    {
+        var checkout = StorageRollbackCheckout(app);
+        if (app.SourceState?.Commit is not { } commit || !Haas.Hosty.Releases.ArtifactIdentity.IsCommit(commit)
+            || !await CommitExistsAsync(checkout, commit, ct))
+            throw new AppLifecycleException("storage_migration_rollback_artifact_unavailable",
+                "The previous installed commit is no longer available.");
+        // One private ref per managed checkout. The app operation lock serializes updates and
+        // retains this revision even after reflog expiry while the target remains unvalidated.
+        await RunGitAsync(checkout, ["update-ref", StorageRollbackSourceRef, commit], ct);
+    }
+
+    internal async Task ActivateStorageManagedCheckoutAsync(AppRecord app, CancellationToken ct, bool mayChangeHead = true)
+    {
+        var checkout = StorageRollbackCheckout(app);
+        if (app.SourceState?.Commit is not { } commit || !Haas.Hosty.Releases.ArtifactIdentity.IsCommit(commit)
+            || !await CommitExistsAsync(checkout, commit, ct))
+            throw new AppLifecycleException("storage_migration_rollback_artifact_unavailable",
+                "The exact storage transition source commit is unavailable.");
+        var head = (await RunGitAsync(checkout, ["rev-parse", "--verify", "HEAD^{commit}"], ct)).Trim();
+        await EnsureCleanCheckoutAsync(checkout, ct);
+        if (head.Equals(commit, StringComparison.OrdinalIgnoreCase)) return;
+        if (!mayChangeHead)
+            throw new AppLifecycleException("storage_migration_rollback_artifact_unavailable",
+                "Stop the application before switching its managed checkout.");
+        await RunGitAsync(checkout, ["checkout", "--detach", "--no-overwrite-ignore", commit], ct);
+    }
+
+    internal async Task ReleaseStorageRollbackCommitAsync(AppRecord app, CancellationToken ct)
+    {
+        var checkout = StorageRollbackCheckout(app);
+        var existing = (await RunGitAsync(checkout, ["for-each-ref", "--format=%(objectname)", StorageRollbackSourceRef], ct)).Trim();
+        if (app.SourceState?.Commit is { } commit && existing == commit)
+            await RunGitAsync(checkout, ["update-ref", "-d", StorageRollbackSourceRef, commit], ct);
+    }
+
     private static async Task EnsureCleanCheckoutAsync(string checkoutPath, CancellationToken cancellationToken)
     {
         var status = await RunGitAsync(checkoutPath, ["status", "--porcelain=v1", "--untracked-files=all"], cancellationToken);

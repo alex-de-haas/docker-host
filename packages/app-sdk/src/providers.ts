@@ -1,5 +1,5 @@
 /** Provider categories supported by Core. Task execution does not expose model/profile configuration. */
-export type ProviderKind = "agent" | "speech-to-text" | "text-to-speech" | "assistant" | "translation" | "tasks" | "task-executor" | "conversation-history" | "agent-sessions";
+export type ProviderKind = "agent" | "speech-to-text" | "text-to-speech" | "assistant" | "translation" | "tasks" | "task-executor" | "conversation-history" | "agent-sessions" | "storage-maintenance";
 export type ProviderDescriptor = {
   appId: string; displayName: string; kind: ProviderKind; key: string;
   version: number | null; capabilities: string[]; url: string | null; available: boolean;
@@ -70,3 +70,14 @@ export type TaskWorkflowRequest = Omit<TaskWorkflowBinding, "rootTaskRef"> & {
   requestId: string; operation: "create_child" | "edit" | "read" | "action" | "observe" | "bind_session" | "prepare_source" | "bind_source" | "observe_source";
   payload: Record<string, unknown>;
 };
+
+/** Core-mediated storage-maintenance v1 request and result shapes for an owning app. */
+export type StorageCleanupMode = "cache" | "recoverable" | "optional";
+export type StorageCleanupPreviewRequest = { installationId: string; groupId: string; mode: StorageCleanupMode };
+export type StorageCleanupApplyRequest = StorageCleanupPreviewRequest & { planDigest: string; requestId: string };
+export type StorageCleanupPreview = { groupId: string; planDigest: string; eligibleBytes: number; eligibleFiles: number };
+export type StorageCleanupResult = { groupId: string; requestId: string; removedBytes: number; removedFiles: number; skippedFiles: number };
+
+export type { StorageMaintenancePolicy, StorageMaintenanceTrigger, StoragePolicyCandidate, StoragePolicyObservation,
+  StoragePolicyApplyRequest, StoragePolicyPreviewRequest, StoragePolicyPreview } from "./storage-policy";
+export { isStorageMaintenancePolicy, selectStoragePolicyCandidates } from "./storage-policy";

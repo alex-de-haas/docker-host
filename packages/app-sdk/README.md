@@ -635,6 +635,13 @@ reporters get immediate submission confirmation but no processing inbox or notif
 See [App Feedback Inbox](../../docs/features/app-feedback-inbox/feature.md) for limits, access,
 manual chat dispatch, exact-prompt outcomes and workspace deletion retention.
 
+## Workspace review links
+
+Mark one manifest `ui.navigation` entry with `workspaceReview: true` to let Shell open a workspace
+from Storage. Read the opaque workspace ID from the page's `workspace` query parameter. The
+installed app needs the reviewed `apps.workspaces.read` permission and the user needs app access.
+Use the normal authenticated workspace API when loading the review.
+
 ## Child Core sandbox controls
 
 `@hosty-sdk/app/sandbox/react` exports `CoreEnvironmentPanel` for operator-facing child Core

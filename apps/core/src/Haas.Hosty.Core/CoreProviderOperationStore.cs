@@ -50,9 +50,11 @@ internal sealed class CoreProviderOperationStore(CoreDataPaths paths, IClock clo
         => await JsonStorage.ReadAsync<CoreProviderOperationReceipt>(PathFor(caller, requestId), ct)
             ?? throw new CoreProviderException("not_found", "Operation not found.", 404);
     internal async Task<JsonElement> ExecuteAsync(CoreCapabilityCaller caller, HostyProviderRef provider, CoreProviderPolicy policy,
-        string method, string route, byte[] body, string? requestId, Func<Task<JsonElement>> action, CancellationToken ct)
+        string method, string route, byte[] body, string? requestId, Func<Task<JsonElement>> action, CancellationToken ct,
+        string? binding = null)
     {
         var fingerprint = Fingerprint(provider, policy, method, route, body);
+        if (binding is not null) fingerprint = CoreProviderMediation.Hash(Encoding.UTF8.GetBytes(fingerprint + "|" + binding));
         return await ExecuteReceiptAsync(caller, requestId, provider, policy.Kind, policy.Operation, null, fingerprint, action, ct);
     }
     internal static string Fingerprint(HostyProviderRef provider, CoreProviderPolicy policy, string method, string route, byte[] body)

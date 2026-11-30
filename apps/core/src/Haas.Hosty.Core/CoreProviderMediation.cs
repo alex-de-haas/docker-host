@@ -12,13 +12,27 @@ internal sealed record CoreProviderPolicy(string Kind, string Operation, string 
     internal void Require(CoreCapabilityCaller caller)
     {
         if (Administrator && !AppAccessPolicy.IsAdmin(caller.User))
-            throw new AppIdentityException("admin_required", "Native execution requires a current administrator.");
+            throw new AppIdentityException("admin_required", "This operation requires a current administrator.");
+        if (Kind == PlatformCapabilities.StorageMaintenance)
+        {
+            if (Operation == AppStorageCleanupContract.PolicyApply && caller.Authority?.Kind != "storage-policy"
+                || caller.Authority?.Kind == "storage-policy" && !AppStorageCleanupContract.IsPolicyOperation(Operation)
+                || caller.Authority?.Kind is not ("operator" or "app" or "storage-policy"))
+                throw new AppIdentityException("permission_denied", "Use current authority for this reviewed storage operation.");
+        }
         if (caller.App is not null)
             foreach (var permission in Permissions) caller.Require("", permission);
         else foreach (var scope in Scopes) caller.Require(scope, "");
     }
     internal static CoreProviderPolicy For(string kind, string operation)
     {
+        if (kind == PlatformCapabilities.StorageMaintenance && (operation is "preview" or "apply" || AppStorageCleanupContract.IsPolicyOperation(operation)))
+        {
+            var apply = operation is "apply" or AppStorageCleanupContract.PolicyApply;
+            return new(kind, operation, "storage_cleanup_" + operation, [],
+                [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage, .. apply ? new[] { CoreAppPermissions.CleanupStorage } : []],
+                operation, Administrator: true, Mutation: apply);
+        }
         if (kind == "tasks" && operation is "options" or "list" or "get" or "create" or "edit" or "action" or "execute")
         {
             var write = operation is "create" or "edit" or "action" or "execute";
@@ -108,7 +122,7 @@ internal sealed class CoreProviderException(string code, string message, int sta
 }
 
 internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppIdentityService identity, CoreCapabilityAuthorization authorization,
-    DelegatedTokenSigningKey signing, IClock clock, IHttpClientFactory clients, CoreProviderOperationStore operations, CoreHistoryExportStore historyExports, IServiceProvider services)
+    DelegatedTokenSigningKey signing, IClock clock, IHttpClientFactory clients, CoreProviderOperationStore operations, CoreHistoryExportStore historyExports, IServiceProvider services, CoreDataPaths storagePaths)
 {
     internal const string Prefix = "hosty_provider.2.";
     internal const string ClientName = "core-provider";
@@ -162,8 +176,11 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         foreach (var id in resources) ValidateId(id);
         var app = (await apps.GetAppAsync(provider.AppId, ct))!;
         var export = await ExportScopeAsync(caller, provider, policy, ct);
+        var bodyHash = Hash(body);
+        if (policy.Kind == PlatformCapabilities.StorageMaintenance)
+            RequireStorageScope(app, provider, resources, policy.Operation, caller.Authority, method, path, bodyHash);
         var claims = new CoreProviderClaims(2, caller.User.Id, caller.PrincipalId, caller.Authority!, provider,
-            app.PermissionRevision, policy.Kind, policy.Operation, method, path, Hash(body), resources, clock.UtcNow.AddSeconds(120).ToUnixTimeSeconds(), export, taskDispatch, taskDelegation, ImplementationIncarnation: descriptor.Incarnation);
+            app.PermissionRevision, policy.Kind, policy.Operation, method, path, bodyHash, resources, clock.UtcNow.AddSeconds(120).ToUnixTimeSeconds(), export, taskDispatch, taskDelegation, ImplementationIncarnation: descriptor.Incarnation);
         var data = Prefix + Encode(JsonSerializer.SerializeToUtf8Bytes(claims, CoreJson.TypeInfo<CoreProviderClaims>()));
         return new(data + "." + Encode(signing.Sign(Encoding.UTF8.GetBytes(data))), descriptor);
     }
@@ -196,6 +213,9 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         var descriptor = await ResolveAsync(caller, claims.Provider, claims.Kind, ct);
         if (!descriptor.Available || descriptor.Incarnation != claims.ImplementationIncarnation || descriptor.Version != 1 || policy.Capability is { } capability && !descriptor.Capabilities.Contains(capability))
             throw new AppIdentityException("provider_unavailable", "The reviewed provider interface changed or is unavailable.");
+        if (policy.Kind == PlatformCapabilities.StorageMaintenance)
+            RequireStorageScope(await apps.GetAppAsync(provider.Id, ct), claims.Provider, claims.ResourceIds,
+                policy.Operation, caller.Authority, claims.Method, claims.Path, claims.BodyHash);
         var export = await ExportScopeAsync(caller, claims.Provider, policy, ct);
         if (CoreJson.Text(export) != CoreJson.Text(claims.Export)) throw new AppIdentityException("permission_denied", "The approved export corpus changed.");
         return new(2, caller.User.Id, caller.User.Role, caller.PrincipalId, caller.App?.Id,
@@ -203,7 +223,8 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
     }
     internal async Task<JsonElement> SendAsync<T>(CoreCapabilityCaller caller, HostyProviderRef provider, CoreProviderPolicy policy,
         string method, string path, T input, string[] resources, string? requestId, CancellationToken ct,
-        CoreTaskDispatchRef? taskDispatch = null, CoreTaskExecutorDelegation? taskDelegation = null)
+        CoreTaskDispatchRef? taskDispatch = null, CoreTaskExecutorDelegation? taskDelegation = null,
+        Func<JsonElement, JsonElement>? validateResponse = null)
     {
         ValidateReference(provider);
         var body = RequestBody(input, policy.Mutation ? requestId = CoreProviderOperationStore.Normalize(requestId) : null);
@@ -221,25 +242,47 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
                 using var document = JsonDocument.Parse(bytes);
                 if (!response.IsSuccessStatusCode)
                 {
-                    var error = document.RootElement.TryGetProperty("error", out var nested) && nested.ValueKind == JsonValueKind.Object ? nested : document.RootElement;
-                    throw new CoreProviderException(error.TryGetProperty("code", out var code) ? code.GetString() ?? "provider_failed" : "provider_failed",
-                        error.TryGetProperty("message", out var message) ? message.GetString() ?? "Provider request failed." : "Provider request failed.",
+                    var root = document.RootElement;
+                    var error = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var nested)
+                        && nested.ValueKind == JsonValueKind.Object ? nested : root;
+                    throw new CoreProviderException(ErrorText(error, "code") ?? "provider_failed",
+                        ErrorText(error, "message") ?? "Provider request failed.",
                         (int)response.StatusCode, (int)response.StatusCode >= 500, requestId);
                 }
                 // Recheck originating grants before delivering data after a slow provider call.
                 var fresh = await authorization.RevalidateAsync(caller.Authority!, caller.User.Id, caller.PrincipalId, policy.Kind, provider, policy.ToolName, ct);
                 policy.Require(fresh);
                 await ExportScopeAsync(fresh, provider, policy, ct);
-                return document.RootElement.Clone();
+                if (policy.Kind == PlatformCapabilities.StorageMaintenance)
+                    RequireStorageScope(await apps.GetAppAsync(provider.AppId, ct), provider, resources,
+                        policy.Operation, fresh.Authority, method, path, Hash(body));
+                return validateResponse?.Invoke(document.RootElement) ?? document.RootElement.Clone();
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
             { throw new CoreProviderException("provider_unavailable", policy.Mutation ? "The provider outcome is uncertain. Recover using the same request ID and unchanged input." : "The provider did not return a valid bounded response.", 503, true, requestId); }
         }
         policy.Require(caller);
-        return policy.Mutation
-            ? await operations.ExecuteAsync(caller, provider, policy, method, path, body, requestId, Dispatch, ct)
+        // Scheduled storage has its own bounded pending receipt and passes the same stable
+        // request to the owner. Hourly runs do not allocate unbounded generic operation receipts.
+        return policy.Mutation && caller.Authority?.Kind != "storage-policy"
+            ? await operations.ExecuteAsync(caller, provider, policy, method, path, body, requestId, Dispatch, ct,
+                policy.Kind == PlatformCapabilities.StorageMaintenance ? resources.LastOrDefault() : null)
             : await Dispatch();
     }
+    private static string? ErrorText(JsonElement error, string field)
+        => error.ValueKind == JsonValueKind.Object && error.TryGetProperty(field, out var value)
+            && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private void RequireStorageScope(AppRecord? app, HostyProviderRef provider, string[] resources,
+        string operation, CoreCallerAuthority? origin, string method, string path, string bodyHash)
+    {
+        if (origin?.StoragePolicy is { } grant && (resources.Length != 3 || grant.GroupId != resources[0]
+            || method != "POST" || path != "/" + operation
+            || operation == AppStorageCleanupContract.PolicyApply && grant.PendingBodyHash != bodyHash))
+            throw AppStorageMaintenance.Denied();
+        AppStorageCleanupContract.RequireCurrent(storagePaths, app, provider, resources, operation);
+    }
+
     internal static byte[] RequestBody<T>(T input, string? requestId = null)
     {
         var body = input is null ? [] : JsonSerializer.SerializeToUtf8Bytes(input, CoreJson.TypeInfo<T>());

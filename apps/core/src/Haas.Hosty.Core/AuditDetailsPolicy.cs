@@ -34,6 +34,9 @@ internal static class AuditDetailsPolicy
             "agent.policy.updated" => AgentFields,
             "history.export.approval" => HistoryFields,
             "skills.library.modified" => SkillFields,
+            "storage.cleanup.app" => Fields("requestId groupId mode removedBytes removedFiles skippedFiles"),
+            "storage.policy.update" or "storage.policy.run" => Fields("groupId revision requestId reason removedBytes removedFiles skippedFiles"),
+            "storage.cleanup.core" => Fields("requestId removed skipped"),
             // Reports cannot claim a Core action: their route permits only an unqualified action name.
             var action when record.Outcome == "reported" && action.StartsWith("app.", StringComparison.Ordinal) => AppReportFields,
             _ => null,

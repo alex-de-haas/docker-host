@@ -29,6 +29,9 @@ internal sealed partial class CoreLifecycleService
         string? source, treeId, head = null;
         var changes = new List<string>();
         var outside = new List<string> { "Shared/external directories, remote databases, provider state and external side effects are not included in the managed-data backup." };
+        var backupCoverage = input.Action == "enter" ? AppBackupScope.For(app.Backup, app.StorageGroups) : op?.BackupCoverage;
+        if (backupCoverage?.Mode == AppBackupScope.Grouped) outside.Add("Checkpoint covers " + DescribeBackupCoverage(backupCoverage) + ".");
+        if (backupCoverage?.Mode == SettingsBackupPolicy.SettingsOnly) outside.Add("Other primary app data is outside this settings-only checkpoint.");
         foreach (var mount in AppConfigurationFingerprint.ResolveMounts(app, await globalMounts.ReadAsync(ct)))
             outside.Add($"{mount.Key}: {mount.HostPath} ({(mount.ReadOnly ? "read-only" : "writable")})");
         var installed = input.Action == "return"
@@ -81,7 +84,7 @@ internal sealed partial class CoreLifecycleService
                 throw DevError("data_incompatible", "The development profile has no compatible primary data directory.");
             changes.AddRange(BuildRuntimeSwitchChanges(app, installed, selection));
             changes.Add($"Live source: {source}; HEAD {head}; {git.FileCount} changed files. Future edits execute against this application's ordinary data and users.");
-            changes.Add("Stop the current runtime, back up managed app data, then start the development profile. Autostart and app identity stay unchanged.");
+            changes.Add($"Stop the current runtime, back up {DescribeBackupCoverage(backupCoverage)}, then start the development profile. Autostart and app identity stay unchanged.");
         }
         else
         {
@@ -89,18 +92,22 @@ internal sealed partial class CoreLifecycleService
             await ValidateDevBindingAsync(app, op, ct);
             source = op.SourcePath; treeId = op.WorktreeId;
             target = input.Action == "return" ? installed.RuntimeProfile.Key : op.TargetRuntime;
-            changed = op.DataHash is not null && op.DataHash != await DevDataHashAsync(GetAppDataPath(appId), ct);
+            changed = input.Action == "return" && !op.PackageReturn && op.BackupCoverage is not null
+                || op.DataHash is not null && op.DataHash != await DevDataHashAsync(appId, op.BackupCoverage, ct);
             if (input.Action == "restart" && op.Phase != "active") throw DevError("recovery_required", "Recover the original request or return before restarting.");
             changes.Add(input.Action == "return" ? $"Restore runtime {target} and its prior source/artifact selection; leave it {(op.WasRunning ? "running" : "stopped")}." : "Restart the active development runtime with the same live source and ordinary data.");
             changes.Add("Keep current data, source edits, worktree, caches and backups. This does not undo writes or schema migrations.");
-            if (changed) changes.Add("Data changed since entry. Core cannot prove schema downgrade compatibility. Return stays stopped unless compatibility is explicitly accepted.");
+            if (changed) changes.Add(op.BackupCoverage is null
+                ? "Data changed since entry. Core cannot prove schema downgrade compatibility. Return stays stopped unless compatibility is explicitly accepted."
+                : "The checkpoint covers settings only. Core cannot verify the compatibility of other app data. Return stays stopped unless compatibility is explicitly accepted.");
         }
         var config = await DevConfigurationHashAsync(app, ct);
         var seed = string.Join("\n", appId, app.InstalledAt.ToString("O"), actor.UserId, actor.Via, input.Action,
             input.RequestId, app.SelectedRuntime, target, source, treeId, head, installed.ManifestDigest, config,
             op?.Id, op?.Phase, CoreJson.Text(app.SourceState), CoreJson.Text(app.ArtifactLocks), changed, input.AcceptDataChanges);
+        if (backupCoverage is not null) seed += "\n" + CoreJson.Text(backupCoverage);
         return new(appId, input.Action, DevelopmentWorkspaceService.Hash(seed), op?.Id, app.SelectedRuntime, target,
-            treeId, source, head, changes.ToArray(), changed, outside.ToArray());
+            treeId, source, head, changes.ToArray(), changed, outside.ToArray(), backupCoverage);
     }
 
     public Task<AppDevStatus> ApplyDevModeAsync(string appId, AppDevRequest input, AppDevActor actor, CancellationToken ct = default)
@@ -167,7 +174,7 @@ internal sealed partial class CoreLifecycleService
                     await File.WriteAllTextAsync(saved, previous.ManifestJson, ct);
                     op = new(input.RequestId, appId, app.InstalledAt, actor, plan.TargetRuntime!, plan.SourcePath!, plan.WorktreeId,
                         selection.ManifestDigest, saved, app.SelectedRuntime, app.SourceState, app.ArtifactLocks,
-                        AppRuntimeStates.IsUp(app.RuntimeState), await DevConfigurationHashAsync(app, ct), "prepared", SourceHead: plan.Head);
+                        AppRuntimeStates.IsUp(app.RuntimeState), await DevConfigurationHashAsync(app, ct), "prepared", SourceHead: plan.Head, BackupCoverage: plan.BackupCoverage);
                 }
                 op = op! with { Receipts = [.. (op!.Receipts ?? []).Select(r => input.Action == "return" && r.State == "pending" ? r with { State = "superseded" } : r),
                     new(input.RequestId, fingerprint, input.Action, "pending")], Error = null };
@@ -312,16 +319,19 @@ internal sealed partial class CoreLifecycleService
     private async Task<AppDevOperation> BackupStoppedDevDataAsync(AppDevOperation op, CancellationToken ct)
     {
         Directory.CreateDirectory(GetAppDataPath(op.AppId));
-        var dataHash = await DevDataHashAsync(GetAppDataPath(op.AppId), ct);
+        var dataHash = await DevDataHashAsync(op.AppId, op.BackupCoverage, ct);
         if (op.DataHash is not null && op.DataHash != dataHash)
             throw DevError("backup_data_changed", "Managed data changed since this backup attempt. Start a new workspace selection to take a fresh backup before running its code.");
         // Persist the data identity BEFORE creating the stable archive. A crash after archive
         // metadata but before backed-up cannot pair an old archive with a newer data baseline.
         op = op with { DataHash = dataHash };
         await AppDevStore.SaveAsync(paths, op, ct);
+        var installed = await RequireAppAsync(op.AppId, ct);
+        if (!AppBackupScope.Same(op.BackupCoverage, AppBackupScope.For(installed.Backup, installed.StorageGroups)))
+            throw DevError("backup_changed", "The installed backup coverage changed. Review a fresh development plan.");
         var backup = await backups.CreateBackupAsync(op.AppId, "pre-development-mode", "development:" + op.Id,
             ct, operationId: op.Id) ?? throw DevError("backup_required", "A verified managed-data backup is required before entry.");
-        if (dataHash != await DevDataHashAsync(GetAppDataPath(op.AppId), ct))
+        if (dataHash != await DevDataHashAsync(op.AppId, op.BackupCoverage, ct))
             throw DevError("backup_data_changed", "Managed data changed while creating its backup. Return and enter again; no development code was started.");
         op = op with { BackupId = backup.BackupId };
         return await DevPhaseAsync(op, "backed-up", ct);
@@ -366,8 +376,11 @@ internal sealed partial class CoreLifecycleService
             await StopDevRuntimeAsync(await RequireAppAsync(op.AppId, ct), ct);
             op = await DevPhaseAsync(op, "return-stopped", ct);
         }
-        if (!op.PackageReturn && op.DataHash is not null && op.DataHash != await DevDataHashAsync(GetAppDataPath(op.AppId), ct) && !acceptDataChanges)
-            throw DevError("data_compatibility_required", "Data changed and Core cannot prove compatibility with the previous version. The app is stopped. Review recovery or explicitly accept the current data; no data was restored.");
+        if (!op.PackageReturn && !acceptDataChanges && (op.BackupCoverage is not null
+            || op.DataHash is not null && op.DataHash != await DevDataHashAsync(op.AppId, op.BackupCoverage, ct)))
+            throw DevError("data_compatibility_required", op.BackupCoverage is null
+                ? "Data changed and Core cannot prove compatibility with the previous version. The app is stopped. Review recovery or explicitly accept the current data; no data was restored."
+                : "The settings-only checkpoint cannot verify the compatibility of other app data. The app is stopped. Review recovery or explicitly accept the current data.");
         if (op.Phase == "return-stopped")
         {
             var app = await RequireAppAsync(op.AppId, ct);
@@ -516,18 +529,24 @@ internal sealed partial class CoreLifecycleService
     private async Task<string> DevConfigurationHashAsync(AppRecord app, CancellationToken ct)
         => AppConfigurationFingerprint.Compute(app, AppConfigurationFingerprint.ResolveMounts(app, await globalMounts.ReadAsync(ct)));
 
-    private static async Task<string> DevDataHashAsync(string root, CancellationToken ct)
+    private async Task<string> DevDataHashAsync(string appId, AppBackupScope? settings, CancellationToken ct)
     {
+        if (settings?.Mode == AppBackupScope.Grouped) return await GroupedBackup.HashAsync(paths, appId, (await RequireAppAsync(appId, ct)).InstalledAt, settings, ct);
+        if (settings is not null)
+            return await SettingsBackup.HashAsync(paths.AppsRoot, appId, new(settings.Mode, settings.Files), ct);
+        var root = GetAppDataPath(appId);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         if (!Directory.Exists(root)) return "absent";
+        var coverage = new AppBackupCoverage(root);
         // Do not follow links into external storage while inspecting backup coverage.
         var pending = new Stack<string>(); pending.Push(root);
         while (pending.TryPop(out var dir))
             foreach (var path in Directory.EnumerateFileSystemEntries(dir).Order(StringComparer.Ordinal))
             {
                 ct.ThrowIfCancellationRequested();
-                hash.AppendData(Encoding.UTF8.GetBytes(Path.GetRelativePath(root, path) + "\\0"));
                 var attributes = File.GetAttributes(path);
+                if (coverage.Excludes(path, attributes)) continue;
+                hash.AppendData(Encoding.UTF8.GetBytes(Path.GetRelativePath(root, path) + "\\0"));
                 if ((attributes & FileAttributes.ReparsePoint) != 0) throw DevError("backup_external_link", "Managed data contains a symbolic link. Review external data coverage before entering dev mode.");
                 if ((attributes & FileAttributes.Directory) != 0) { pending.Push(path); continue; }
                 await AppSourceService.RequireRegularFileAsync(path, ct);

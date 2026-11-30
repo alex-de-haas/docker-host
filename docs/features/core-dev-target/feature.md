@@ -1,6 +1,6 @@
 ---
 created: 2026-09-18
-updated: 2026-11-18
+updated: 2026-11-26
 summary: Run Core from source in Debug, restart into isolated build generations and switch back to the installed release.
 components: [apps/core, apps/cli, apps/shell]
 ---
@@ -201,6 +201,12 @@ Lifecycle-triggered cleanup retains live process outputs, prepared output owned 
 the newest two successful builds, the latest diagnostic/preparation output, and generations
 referenced by surviving local runners. Installed/DLL-hosted Core copies its runner output closure
 into a managed generation so release replacement is not blocked by runner executable locks.
+
+For a published NativeAOT Core, that generation contains its selected executable only.
+A framework-dependent launch preserves its adjacent dependency closure. Runner generation
+ownership is recorded before copying. An interrupted unpublished copy is removed if available
+or remains identifiable for a later retention pass. Read-only generation evidence reports
+why a generation is protected, a cleanup candidate, or outside verified ownership.
 Uncertain ownership, unreadable metadata and locked files fail conservatively; cleanup cannot
 turn successful startup into failure. Source, operator output, app data and operation logs are
 outside this cleanup. There are no automatic Core-state snapshots.

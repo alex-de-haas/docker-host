@@ -116,7 +116,7 @@ export type AgentRunSnapshot = {
   decisions?: Array<{ decision: AgentPendingDecision; state: "pending" | "resolved" | "superseded" | "unknown"; response?: AgentApprovalResponse | AgentQuestionResponse }>;
   pendingContinuations?: Array<{ requestId: string; run: AgentRunRef; state: "pending" | "awaiting_authorization" | "admitted" | "superseded" }>;
 };
-export type AgentDiscardReceipt = { requestId: string; runId: string; state: "discarded" };
+export type AgentDiscardReceipt = { requestId: string; runId: string; state: "discarded"; nativeContextDeleted?: true };
 export type AgentRunClosure = Pick<AgentRunSnapshot, "ref" | "sessionId" | "generation" | "revision" | "state" | "phase" | "stopConfirmed" | "writerScopeClosed" | "pendingContinuations">;
 export type AgentApprovalResponse = { kind: "approval"; decision: "allow" | "deny"; message?: string };
 export type AgentQuestionResponse = { kind: "question"; answers: Record<string, string | string[]> };

@@ -15,6 +15,81 @@ import urllib.error
 import uuid
 
 
+def seed_storage_backups(context):
+    root, base = context['root'], context['base']
+    owners = ['test.archive.first', 'test.archive.second', 'test.archive.removed']
+    for index, app_id in enumerate(owners):
+        manifest = {
+            'schemaVersion': 'app.0.1', 'id': app_id, 'name': 'Archive fixture ' + str(index + 1),
+            'description': 'Stopped application for the Storage browser check.', 'version': '0.1.0',
+            'source': {'type': 'git', 'repository': context['repository'], 'branch': 'main'},
+            'runtimeProfiles': [{'key': 'local', 'type': 'localCommand', 'default': True}],
+            'defaultRuntime': 'local',
+            'services': [{'key': 'fixture', 'runtimes': {'local': {'type': 'localCommand', 'workingDirectory': '.', 'command': 'node --version'}}}],
+            'data': {'enabled': True, 'targets': [{'runtime': 'local', 'service': 'fixture', 'environment': 'HOSTY_APP_DATA_DIR'}]},
+        }
+        path = base/(app_id + '.json')
+        path.write_text(json.dumps(manifest))
+        cli = [context['cli'], '--data-root', root, 'apps']
+        context['run']([*cli, 'install', path, '--runtime', 'local', '--no-autostart'])
+        data = root/'apps'/app_id/'data'
+        data.mkdir(parents=True, exist_ok=True)
+        (data/'settings.json').write_text('{"fixture":true}')
+        for _ in range(2 if index == 0 else 1):
+            record = context['request']('/control/v1/apps/' + app_id + '/backups', {}, control=True)['backup']
+            assert pathlib.Path(record['archivePath']).is_file()
+        if app_id == owners[-1]:
+            context['run']([*cli, 'remove', app_id])
+            assert pathlib.Path(record['archivePath']).is_file(), 'Uninstall must retain the backup for this check'
+    return owners
+
+
+def seed_app_reset(context):
+    app_id = 'test.storage.reset'
+    base, root = context['base'], context['root']
+    port = context['free_port']()
+    health_url = 'http://127.0.0.1:' + str(port) + '/health'
+    def readiness():
+        with urllib.request.urlopen(health_url, timeout=5) as response:
+            return json.load(response)
+    manifest = {
+        'schemaVersion': 'app.0.3', 'id': app_id, 'name': 'Reset fixture',
+        'description': 'Running fixture that can initialize an empty private state.',
+        'version': '0.1.0',
+        'source': {'type': 'git', 'repository': context['repository'], 'branch': 'main',
+                   'commit': context['run'](['git', 'rev-parse', 'HEAD'], context['remote']).strip()},
+        'runtimeProfiles': [{'key': 'local', 'type': 'localCommand', 'default': True}],
+        'defaultRuntime': 'local',
+        'services': [{'key': 'fixture', 'runtimes': {'local': {
+            'type': 'localCommand', 'workingDirectory': '.',
+            'command': ('python3 -c \'import os, runpy; '
+                        'assert all(os.path.isdir(os.environ[key]) for key in ("HOSTY_APP_DATA_DIR", "MODELS")); '
+                        'runpy.run_path("scripts/fixtures/storage-layout-owner.py", run_name="__main__")\''),
+            'ports': [{'key': 'http', 'containerPort': 7075, 'localPort': port, 'protocol': 'http', 'public': True}],
+            'healthcheck': {'type': 'http', 'port': 7075, 'path': '/health', 'timeoutSeconds': 5},
+        }}}],
+        'endpoints': [{'key': 'http', 'service': 'fixture', 'port': 'http', 'protocol': 'http', 'public': True}],
+        'data': {'enabled': True, 'targets': [{'runtime': 'local', 'service': 'fixture', 'environment': 'HOSTY_APP_DATA_DIR'}]},
+        'cache': {'enabled': True, 'targets': [{'runtime': 'local', 'service': 'fixture', 'environment': 'MODELS'}]},
+        'storageGroups': {'version': 2, 'revision': 1, 'reset': 'private-state-v1', 'groups': [
+            {'id': 'private', 'label': 'Private app state', 'description': 'Private app settings and notes.',
+             'kind': 'essential', 'paths': ['data'], 'backup': 'include'},
+            {'id': 'derived', 'label': 'Derived cache', 'description': 'Rebuilt by the app from private state.',
+             'kind': 'cache', 'paths': ['cache'], 'backup': 'exclude'},
+        ]},
+    }
+    path = base/(app_id + '.json')
+    path.write_text(json.dumps(manifest))
+    context['run']([context['cli'], '--data-root', root, 'apps', 'install', path, '--runtime', 'local', '--no-autostart'])
+    app_root = root/'apps'/app_id
+    for tier, name in (('data', 'reset-history.txt'), ('cache', 'reset-derived.bin')):
+        (app_root/tier).mkdir(parents=True, exist_ok=True)
+        (app_root/tier/name).write_text('Disposal fixture')
+    context['run']([context['cli'], '--data-root', root, 'apps', 'start', app_id])
+    context['wait_for'](lambda: context['request']('/api/apps/'+app_id+'/health')['status'] == 'healthy', 90)
+    return app_id, health_url, readiness, readiness()['pid']
+
+
 def check(context):
     base, root, workspace = (context[key] for key in ('base', 'root', 'workspace'))
     run, request, say, wait_for = (context[key] for key in ('run', 'request', 'say', 'wait_for'))
@@ -115,7 +190,8 @@ def check(context):
     assert nonce and all(permission in html for permission in ['apps.workspaces.read', 'apps.sources.full']), 'Missing fixture source permission review'
     context['diagnostic_secrets'].add(nonce.group(1))
     decision = urllib.parse.urlencode([('nonce',nonce.group(1)), ('decision','approve'),
-        ('optionalPermission','apps.workspaces.read'), ('optionalPermission','apps.sources.full')]).encode()
+        ('optionalPermission','apps.workspaces.read'), ('optionalPermission','apps.sources.full'),
+        ('optionalPermission','core.storage.cleanup'), ('optionalPermission','apps.reset')]).encode()
     with context['browser'].open(urllib.request.Request(origin+review_path, data=decision,
         headers={'Content-Type':'application/x-www-form-urlencoded','Origin':origin}), timeout=30) as response: response.read()
     wait_for(lambda: request('/api/installations/'+review['id'])['status'] == 'succeeded')
@@ -125,6 +201,11 @@ def check(context):
 
     # Exercise storage through Shell's own authenticated management facade. Synthetic files
     # belong only to this managed child; Finish removes them with the rest of the fixture.
+    def storage_complete():
+        current = call(app_origin, '/api/core/api/storage')
+        assert not current.get('lastError'), 'Storage acquisition failed'
+        return current if current['snapshot'] is not None and not current['isScanning'] else None
+    startup_snapshot = wait_for(storage_complete, 90)['snapshot']['id']
     cache = root/'apps'/'hosty.shell'/'cache'
     cache.mkdir(parents=True, exist_ok=True)
     (cache/'storage-acceptance.bin').write_bytes(b's' * 8192)
@@ -135,18 +216,13 @@ def check(context):
     outside.mkdir()
     (outside/'excluded.bin').write_bytes(b'x' * 65536)
     (root/'storage-acceptance-link').symlink_to(outside, target_is_directory=True)
-    state = call(app_origin, '/api/core/api/storage')
-    assert state['snapshot'] is None and not state['isScanning'], 'Storage GET started acquisition'
     storage_csrf = call(app_origin, '/api/core/api/auth/csrf')['token']
     context['diagnostic_secrets'].add(storage_csrf)
     storage_request = {'requestId':str(uuid.uuid4())}
     call(app_origin, '/api/core/api/storage/refresh', storage_request, storage_csrf)
-    def storage_complete():
-        current = call(app_origin, '/api/core/api/storage')
-        assert not current.get('lastError'), 'Storage acquisition failed'
-        return current if current['snapshot'] is not None and not current['isScanning'] else None
     state = wait_for(storage_complete, 90)
     snapshot = state['snapshot']
+    assert snapshot['id'] != startup_snapshot, 'Manual storage recount reused the startup snapshot'
     assert snapshot['excludedSymlinkCount'] >= 1
     assert any(resource['category'] == 'apps' and resource['appId'] == 'hosty.shell'
         and resource['logicalBytes'] >= 8192 for resource in snapshot['resources'])
@@ -168,13 +244,32 @@ def check(context):
         # Its credentials travel only over stdin, never through argv, files or exported state.
         playwright_module = os.environ.get('HOSTY_PLAYWRIGHT_MODULE')
         assert playwright_module, 'HOSTY_PLAYWRIGHT_MODULE is required for storage browser acceptance'
-        browser_configuration = json.dumps({'coreOrigin':request('/control/v1/core/status', control=True)['corePublicOrigin'], 'appOrigin':app_origin, 'appUrl':link,
+        archive_owners = seed_storage_backups(context)
+        reset_app_id, reset_health_url, reset_readiness, before_reset_pid = seed_app_reset(context)
+        browser_configuration = json.dumps({'archiveOwners':archive_owners, 'resetAppId':reset_app_id, 'resetHealthUrl':reset_health_url, 'coreOrigin':request('/control/v1/core/status', control=True)['corePublicOrigin'], 'appOrigin':app_origin, 'appUrl':link,
                 'email':'activation-fixture@example.test', 'password':password,
                 'playwrightModule':playwright_module})
         browser_check = subprocess.run(['node', str(workspace/'apps/shell/test/storage-browser-acceptance.mjs')],
             input=browser_configuration, env=context['env'], capture_output=True, text=True, timeout=240)
         assert browser_check.returncode == 0, 'Storage browser acceptance failed: '+browser_check.stderr.strip()
         say(browser_check.stdout.strip())
+        for app_id in archive_owners:
+            directory = root/'backups'/app_id
+            assert not list(directory.glob('*.zip')) and not list(directory.glob('*.settings-zip')), app_id
+        for app_id in archive_owners[:2]:
+            assert (root/'apps'/app_id/'data/settings.json').read_text() == '{"fixture":true}'
+        reset_root = root/'apps'/reset_app_id
+        assert (reset_root/'data').is_dir() and (reset_root/'cache').is_dir()
+        assert not (reset_root/'data'/'reset-history.txt').exists()
+        assert not (reset_root/'cache'/'reset-derived.bin').exists()
+        assert not list(reset_root.glob('.hosty-reset-*')), 'The completed reset must retire its private staging seal'
+        reset_receipts = root/'core'/'app-resets'/reset_app_id
+        assert not (reset_receipts/'active.json').exists()
+        assert len(list(reset_receipts.glob('completed-*.json'))) == 1
+        assert (outside/'excluded.bin').read_bytes() == b'x' * 65536
+        assert request('/api/apps/'+reset_app_id+'/health')['status'] == 'healthy'
+        assert reset_readiness()['pid'] != before_reset_pid
+        say('PASS: Shell reset recreated both private roots, retired staging, kept one receipt and restored healthy running state with external files preserved')
 
     # This local fixture intentionally has no feed. The proxy must preserve the structured
     # absence code consumed by App Details, and migration reads must not alter the installation.

@@ -115,6 +115,24 @@ public sealed class InstallationApprovalRenderingTests
         Assert.DoesNotContain("<Dependent>", html);
     }
 
+    [Theory]
+    [InlineData("copy", "bytes available for the temporary copy", false)]
+    [InlineData("blocked", "Core preserves both locations", true)]
+    public void Render_StorageMigration_ShowsPhysicalReviewAndBlocksConflicts(string state, string message, bool blocked)
+    {
+        var html = Render(Plan(["Storage migration relocate: data/<old> → cache/new."]) with
+        {
+            StorageMigration = [new("relocate", "data/<old>", "cache/new", state, 32, 32,
+                blocked ? "storage_migration_conflict" : null)],
+        });
+
+        Assert.Contains("Storage migration", html);
+        Assert.Contains("<code>data/&lt;old&gt;</code> → <code>cache/new</code>", html);
+        Assert.Contains(message, html);
+        Assert.Equal(blocked, html.Contains("name=decision value=approve disabled", StringComparison.Ordinal));
+        Assert.DoesNotContain("Other changes", html);
+    }
+
     private static AppUpdatePlan Plan(IReadOnlyList<string> changes) => new("app", "0.3.0", "0.4.1", "docker", "docker",
         "https://example.test/manifest.json", "manifest-digest", "plan-digest", false, changes)
     {

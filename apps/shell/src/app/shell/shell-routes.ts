@@ -16,6 +16,7 @@ export const SIDEBAR_COMPACT_PREF_KEY = "hosty.shell.sidebar.compact";
 // The right rail's docked state, remembered like the left rail's: an operator who docked a tool
 // beside their work expects it still docked after a reload.
 export const RIGHT_PANEL_OPEN_PREF_KEY = "hosty.shell.panel.open";
+export const DASHBOARD_ENVIRONMENTS_ANCHOR = "test-environments";
 
 const SHELL_VIEW_HREFS: Record<ShellView, string> = {
   dashboard: "/dashboard",
