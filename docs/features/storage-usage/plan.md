@@ -127,7 +127,7 @@ Reuse existing retention schedules and locks. Group owners can propose time-to-l
 - [x] D12. Implement both cleanup modes in host and app scope, including eligible Core groups in host scope. Preserve running/stopped state, revalidate writer conditions, return per-owner outcomes and resume uncertain batches.
 - [x] D13. Schedule a bounded full recount hourly and when due after startup, persist the last usable snapshot per instance, render it immediately in both views and coalesce manual and post-operation refreshes.
 - [x] D14. On Linux and macOS implement a separately authorized and confirmed single-app reset to first-run state with explicit scope, checkpoint coverage, recovery and lifecycle/readiness verification.
-- [ ] D15. Implement versioned manifest adoption and generic path-only migration in Core, with secure runtime bindings, journaling, safe conflict handling and rollback. Verify an old and an already adopted layout on both target platforms and record the local-first rollout procedure.
+- [x] D15. Implement versioned manifest adoption and generic path-only migration in Core, with secure runtime bindings, journaling, safe conflict handling and rollback. Verify an old and an already adopted layout on both target platforms and record the local-first rollout procedure.
 
 ### Windows after the main release
 
@@ -136,7 +136,8 @@ Reuse existing retention schedules and locks. Group owners can propose time-to-l
 ## Rollout and verification
 
 For D10 and D15, the synthetic application went through a reviewed update both in a managed
-macOS ARM64 child Core and on Linux ARM64. A conflicting destination preserved both paths.
+macOS ARM64 child Core and on Linux ARM64. The Windows x64 CI fixture also completed
+the cycle on native volumes. A conflicting destination preserved both paths.
 A candidate then wrote different bytes to its bound weight, flushed and exited before readiness.
 Core restarted the previous version with the original 1 MiB intact and retained the changed
 candidate copy separately. The next reviewed update succeeded. Both pre-update archives
@@ -144,18 +145,19 @@ contained the complete old layout. The fixture exercised an owner-initiated grou
 busy and idle cleanup, exact request replay, ordinary restore, legacy ZIP adoption and three
 consecutive grouped restores with empty private directories on each platform.
 
-| Measurement | macOS ARM64 | Linux ARM64 |
-|---|---:|---:|
-| Logical backup input, legacy → grouped (bytes) | 1,048,673 → 96 | 1,048,673 → 96 |
-| Complete ZIP, legacy → grouped (bytes) | 1,049,554 → 1,849 | 1,049,554 → 1,828 |
-| Manual checkpoint request, legacy → grouped (ms) | 379.5 → 308.6 | 299.3 → 274.8 |
-| Owner-eligible bytes | 1,048,576 | 1,048,576 |
-| Observed group logical bytes before → after cleanup | 1,048,576 → 0 | 1,048,576 → 0 |
-| Observed group allocated bytes before → after cleanup | 1,048,576 → 0 | 1,052,672 → 4,096 |
+| Measurement | macOS ARM64 | Linux ARM64 | Windows x64 |
+|---|---:|---:| ---: |
+| Logical backup input, legacy → grouped (bytes) | 1,048,673 → 96 | 1,048,673 → 96 | 1,048,673 → 96 |
+| Complete ZIP, legacy → grouped (bytes) | 1,049,554 → 1,849 | 1,049,554 → 1,828 | 1,049,554 → 2,505 |
+| Manual checkpoint request, legacy → grouped (ms) | 379.5 → 308.6 | 299.3 → 274.8 | 579.2 → 378.0 |
+| Owner-eligible bytes | 1,048,576 | 1,048,576 | 1,048,576 |
+| Observed group logical bytes before → after cleanup | 1,048,576 → 0 | 1,048,576 → 0 | 1,048,576 → 0 |
+| Observed group allocated bytes before → after cleanup | 1,048,576 → 0 | 1,052,672 → 4,096 | 1,048,576 → 0 |
 
-The time is one end-to-end manual request per layout on synthetic data. Native Windows
-acceptance is configured in the Core workflow. The operator deferred native Windows checks until after the main release on 2026-11-30.
-D10 and D15 retain that acceptance step. Linux and macOS are the current release targets.
+The time is one end-to-end manual request per layout on synthetic data. The native
+Windows CI run verified old and adopted layouts, failed-candidate rollback and three
+cold restores. D10 retains the native Windows provider update and session restore.
+Linux and macOS are the current release targets.
 Production rollout requires its own instance selection and review.
 
 For D4–D6 the Core policy owner tests cover an empty registry, an independently named app,
