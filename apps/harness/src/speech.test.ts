@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { Readable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -10,8 +10,10 @@ import { SpeechPreferences } from "./speech-preferences.js";
 let temp: string, preferences: SpeechPreferences;
 beforeEach(async () => { temp = await mkdtemp(path.join(os.tmpdir(), "harness-speech-")); preferences = new SpeechPreferences(temp); });
 afterEach(async () => { await rm(temp, { recursive: true, force: true }); });
-function speechRoute(request: IncomingMessage, response: ServerResponse, url: URL, userId = "alice", body = {}) {
-  return handleSpeech(request, response, url, { preferences, userId, readJson: async () => body, ownsSession: async id => id === "owned" });
+function speechRoute(request: IncomingMessage, response: ServerResponse, url: URL, userId = "alice", body = {},
+  readLanguagePreferences: Parameters<typeof handleSpeech>[3]["readLanguagePreferences"] = async () => undefined) {
+  return handleSpeech(request, response, url, { preferences, userId, readJson: async () => body,
+    ownsSession: async id => id === "owned" || id === "another-owned", readLanguagePreferences });
 }
 
 const api = vi.hoisted(() => ({ permissions: vi.fn(), list: vi.fn(), textToSpeechCapabilities: vi.fn(), synthesize: vi.fn(), speechCapabilities: vi.fn(), transcribe: vi.fn() }));
@@ -131,4 +133,91 @@ it("never implicitly selects a sole named dictation provider or sends audio on a
   await preferences.save("alice", 0, "speech-to-text", named);
   await expect(speechRoute(upload([]) as IncomingMessage, response() as unknown as ServerResponse, speechUrl)).rejects.toMatchObject({ code: "provider_unavailable" });
   expect(api.transcribe).not.toHaveBeenCalled();
+});
+
+const readingProvider = { appId: "independent.voice", key: "local", installationId: "one", version: 1, displayName: "Independent voice", available: true };
+const readingCapabilities = { version: 1, ready: true, mediaTypes: ["audio/pcm"], maxCharacters: 20 };
+
+async function readingBinding(userId = "alice") {
+  await preferences.save(userId, 0, "text-to-speech", readingProvider);
+  api.list.mockResolvedValue([readingProvider]);
+  const result = response();
+  await speechRoute({ method: "GET" } as IncomingMessage, result as unknown as ServerResponse,
+    new URL("http://test/api/speech/providers?kind=text-to-speech"), userId);
+  return JSON.parse(result.end.mock.calls[0]![0]).binding as string;
+}
+
+function startPlayback(binding: string, readLanguagePreferences: Parameters<typeof speechRoute>[5],
+  body: { sessionId: string; targetLanguage?: string } = { sessionId: "owned" }, userId = "alice") {
+  const result = response();
+  return speechRoute({ method: "POST" } as IncomingMessage, result as unknown as ServerResponse,
+    new URL("http://test/api/speech/playback?binding=" + binding), userId, body, readLanguagePreferences)
+    .then(() => JSON.parse(result.end.mock.calls[0]![0]) as { maxCharacters: number; playback: string });
+}
+
+function readChunk(binding: string, body: { sessionId: string; text: string; playback?: unknown; targetLanguage?: unknown },
+  readLanguagePreferences: Parameters<typeof speechRoute>[5], userId = "alice") {
+  const result = Object.assign(new Writable({ write(_chunk, _encoding, callback) { callback(); } }),
+    { setHeader: vi.fn(), flushHeaders: vi.fn() });
+  api.synthesize.mockImplementation(async () => new Response(Buffer.alloc(2), { headers: { "content-type": "audio/pcm;rate=24000" } }));
+  return speechRoute({ method: "POST" } as IncomingMessage, result as unknown as ServerResponse,
+    new URL("http://test/api/speech/synthesis?binding=" + binding), userId, body, readLanguagePreferences);
+}
+
+it("pins one server-resolved target across chunks and reads the new profile on the next playback", async () => {
+  api.textToSpeechCapabilities.mockResolvedValue({ ...readingCapabilities, supportsTranslation: true, targetLanguages: ["nl", "de"] });
+  const readProfile = vi.fn().mockResolvedValue({ preferredLanguage: "nl-NL", autoTranslateReadAloud: true });
+  const binding = await readingBinding();
+  const { playback, maxCharacters } = await startPlayback(binding, readProfile);
+  expect(maxCharacters).toBe(20);
+  readProfile.mockResolvedValue({ preferredLanguage: "de-DE", autoTranslateReadAloud: true });
+  await readChunk(binding, { sessionId: "owned", text: "First chunk", playback }, readProfile);
+  await readChunk(binding, { sessionId: "owned", text: "Second chunk", playback }, readProfile);
+  expect(readProfile).toHaveBeenCalledOnce();
+  expect(api.synthesize).toHaveBeenNthCalledWith(1, expect.objectContaining({ appId: readingProvider.appId }),
+    { text: "First chunk", targetLanguage: "nl-NL" }, expect.any(AbortSignal));
+  expect(api.synthesize).toHaveBeenNthCalledWith(2, expect.anything(), { text: "Second chunk", targetLanguage: "nl-NL" }, expect.any(AbortSignal));
+
+  const next = await startPlayback(binding, readProfile);
+  await readChunk(binding, { sessionId: "owned", text: "New playback", playback: next.playback }, readProfile);
+  expect(readProfile).toHaveBeenCalledTimes(2);
+  expect(api.synthesize).toHaveBeenLastCalledWith(expect.anything(), { text: "New playback", targetLanguage: "de-DE" }, expect.any(AbortSignal));
+});
+
+it("keeps a prepared playback bound to its actor, provider and conversation", async () => {
+  api.textToSpeechCapabilities.mockResolvedValue({ ...readingCapabilities, supportsTranslation: true });
+  const readProfile = vi.fn().mockResolvedValue({ preferredLanguage: "nl", autoTranslateReadAloud: true });
+  const binding = await readingBinding();
+  const otherBinding = await readingBinding("bob");
+  const { playback } = await startPlayback(binding, readProfile);
+  const chunk = { sessionId: "owned", text: "Hello", playback };
+  await expect(readChunk(binding, { ...chunk, sessionId: "another-owned" }, readProfile)).rejects.toMatchObject({ code: "speech_playback_changed" });
+  await expect(readChunk(otherBinding, chunk, readProfile, "bob")).rejects.toMatchObject({ code: "speech_playback_changed" });
+  await expect(readChunk(binding, { ...chunk, playback: playback + "x" }, readProfile)).rejects.toMatchObject({ code: "speech_playback_changed" });
+  await expect(readChunk(binding, { ...chunk, targetLanguage: "de" }, readProfile)).rejects.toMatchObject({ code: "speech_target_language_invalid" });
+  expect(api.synthesize).not.toHaveBeenCalled();
+});
+
+it("prioritizes an explicit target and reports unsupported targets while preserving legacy read-aloud", async () => {
+  const binding = await readingBinding();
+  const readProfile = vi.fn().mockResolvedValue({ preferredLanguage: "nl", autoTranslateReadAloud: false });
+  api.textToSpeechCapabilities.mockResolvedValue({ ...readingCapabilities, supportsTranslation: true, targetLanguages: ["de"] });
+  const { playback } = await startPlayback(binding, readProfile, { sessionId: "owned", targetLanguage: "de" });
+  await readChunk(binding, { sessionId: "owned", text: "Bonjour", playback }, readProfile);
+  expect(readProfile).not.toHaveBeenCalled();
+  expect(api.synthesize).toHaveBeenLastCalledWith(expect.anything(), { text: "Bonjour", targetLanguage: "de" }, expect.any(AbortSignal));
+
+  readProfile.mockResolvedValue({ preferredLanguage: "nl", autoTranslateReadAloud: true });
+  const original = await startPlayback(binding, readProfile);
+  await readChunk(binding, { sessionId: "owned", text: "Bonjour", playback: original.playback }, readProfile);
+  expect(api.synthesize).toHaveBeenLastCalledWith(expect.anything(), { text: "Bonjour" }, expect.any(AbortSignal));
+
+  api.textToSpeechCapabilities.mockResolvedValue(readingCapabilities);
+  await expect(startPlayback(binding, readProfile, { sessionId: "owned", targetLanguage: "de" }))
+    .rejects.toMatchObject({ code: "speech_target_language_unsupported" });
+  await expect(readChunk(binding, { sessionId: "owned", text: "Bonjour", targetLanguage: "de" }, readProfile))
+    .rejects.toMatchObject({ code: "speech_target_language_unsupported" });
+  await readChunk(binding, { sessionId: "owned", text: "Bonjour" }, readProfile);
+  expect(api.synthesize).toHaveBeenLastCalledWith(expect.anything(), { text: "Bonjour" }, expect.any(AbortSignal));
+  expect(readProfile).toHaveBeenCalledOnce();
 });

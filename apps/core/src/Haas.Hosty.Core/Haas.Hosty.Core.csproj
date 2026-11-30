@@ -21,6 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../../../shared/*.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../../../../packages/app-sdk-dotnet/HostySdk.App/LanguageTag.cs" Link="LanguageTag.cs" />
     <EmbeddedResource Include="../../../../distribution-apps.json" LogicalName="Hosty.DistributionApps.json" />
     <EmbeddedResource Include="../../../../distribution/platform-release.json" LogicalName="Hosty.PlatformDistribution.json" />
     <EmbeddedResource Include="../../../../distribution/app-source-migrations.json" LogicalName="Hosty.AppSourceMigrations.json" />

@@ -25,13 +25,16 @@ export async function linkSkillDirectory(home: string, relativePath: string, sel
   await symlink(selected, target, process.platform === "win32" ? "junction" : "dir");
 }
 
-export type SkillAdapterOptions = {
-  selected: string;
-  relativePath: string;
+type NativeProfileOptions = Pick<HarnessStartOptions, "nativeConfigHome" | "nativeHistoryHome" | "nativeSkillRoot">;
+
+type SkillDiscoveryLink =
+  | { selected: string; relativePath: string }
+  | { selected?: never; relativePath?: never };
+export type SkillAdapterOptions = SkillDiscoveryLink & {
   /** An application-owned durable directory; omitted for a temporary discovery home. */
   directory?: string;
   canonicalize?: boolean;
-  prepare?: (root: string) => Promise<Pick<HarnessStartOptions, "nativeConfigHome" | "nativeHistoryHome">>;
+  prepare?: (root: string) => Promise<NativeProfileOptions>;
   beforeProbe?: (root: string) => Promise<void>;
   close?: (root: string) => Promise<void>;
 };
@@ -40,17 +43,21 @@ export type SkillAdapterOptions = {
 export async function skillAdapter(adapter: HarnessAdapter, options: SkillAdapterOptions): Promise<HarnessAdapter> {
   const durable = options.directory !== undefined;
   let root = options.directory ?? await mkdtemp(path.join(os.tmpdir(), "hosty-skills-"));
-  let nativeOptions: Pick<HarnessStartOptions, "nativeConfigHome" | "nativeHistoryHome"> = {};
+  let nativeOptions: NativeProfileOptions = {};
   try {
     await mkdir(root, { recursive: true, mode: 0o700 });
     if (options.canonicalize) root = await realpath(root);
-    const link = skillLink(root, options.relativePath);
-    if (durable) {
-      const existing = await lstat(link).catch(() => null);
-      if (existing && !existing.isSymbolicLink()) throw new Error("Unexpected native skill directory.");
-      if (existing) await rm(link);
+    // Registering the snapshot directly needs no link in the discovery home.
+    if (options.relativePath !== undefined) {
+      const { selected, relativePath } = options;
+      if (durable) {
+        const link = skillLink(root, relativePath);
+        const existing = await lstat(link).catch(() => null);
+        if (existing && !existing.isSymbolicLink()) throw new Error("Unexpected native skill directory.");
+        if (existing) await rm(link);
+      }
+      await linkSkillDirectory(root, relativePath, selected);
     }
-    await linkSkillDirectory(root, options.relativePath, options.selected);
     nativeOptions = await options.prepare?.(root) ?? {};
   } catch (error) { if (!durable) await rm(root, { recursive: true, force: true }); throw error; }
   let closing: Promise<void> | undefined;

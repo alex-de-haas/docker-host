@@ -408,9 +408,19 @@ public sealed partial class AppManagementHttpTests
         var body = await read.Content.ReadAsStringAsync();
         Assert.DoesNotContain("Personal", body); Assert.DoesNotContain("connections", body); Assert.DoesNotContain("gitIdentity", body); Assert.DoesNotContain("Other account", body);
         Assert.DoesNotContain("never-export", body); Assert.DoesNotContain("foreign-secret", body);
-        (await client.PutAsJsonAsync("/api/profile", new { displayName = "Changed", userId = "other", role = "host.user", updateGitIdentity = true, gitIdentity = new { name = "Forged", email = "forged@example.test" } })).EnsureSuccessStatusCode();
+        (await client.PutAsJsonAsync("/api/profile", new
+        {
+            displayName = "Changed", userId = "other", role = "host.user",
+            updateGitIdentity = true, gitIdentity = new { name = "Forged", email = "forged@example.test" },
+            preferredLanguage = "en-us", autoTranslateReadAloud = true
+        })).EnsureSuccessStatusCode();
+        var profile = await client.GetFromJsonAsync<JsonElement>("/api/profile");
+        Assert.Equal("en-US", profile.GetProperty("preferredLanguage").GetString());
+        Assert.True(profile.GetProperty("autoTranslateReadAloud").GetBoolean());
         var state = await users.ReadAsync();
         Assert.Equal("Other", state.Users.Single(u => u.Id == "other").DisplayName);
+        Assert.Null(state.Users.Single(u => u.Id == "other").PreferredLanguage);
+        Assert.False(state.Users.Single(u => u.Id == "other").AutoTranslateReadAloud);
         Assert.Equal("Changed", state.Users.Single(u => u.Id == "actor").DisplayName);
         Assert.Null(state.Users.Single(u => u.Id == "actor").GitIdentity);
         Assert.Equal("host.admin", state.Users.Single(u => u.Id == "actor").Role);

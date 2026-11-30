@@ -65,6 +65,12 @@ interface key and implementation ID. Use `TextToSpeechCapabilitiesAsync` before 
 `SynthesizeAsync(selected, text, cancellationToken)`. Dispose the streaming HTTP response after
 playback or cancellation. Providers publish each complete revision with `PublishImplementationsAsync`
 and obtain its authorized implementation ID from `ValidateAsync`.
+
+Use `HostyProviderClient.ResolveSpeechTargetLanguage(requested, preferences, capabilities)` to
+resolve the target once per playback. It gives an explicit request priority over the acting user's
+`HostySpeechLanguagePreferences`. An unsupported explicit language raises
+`speech_target_language_unsupported`. An unavailable automatic target resolves to `null`.
+Pass the result to `SynthesizeAsync(selected, text, targetLanguage, cancellationToken)`.
 See the [app manifest guide](../../../skills/hosty-app-skill/references/app-manifest.md#named-provider-implementations).
 
 ## Assistant MCP credentials

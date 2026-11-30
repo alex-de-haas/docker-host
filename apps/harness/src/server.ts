@@ -36,7 +36,7 @@ import { stat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isSameOriginRequest, resolveAdminActor } from "./auth.js";
-import { readAppCredential, resolveAppSession, exchangeLaunchCode, getAppRecoveryParams } from "./app-session.js";
+import { readAppCredential, resolveAppSession, exchangeLaunchCode, getAppRecoveryParams, readSpeechLanguagePreferences } from "./app-session.js";
 import { isValidCodeVerifier } from "@hosty-sdk/app/app-code";
 import { isSourceConnectionRoute, requestSourceConnection } from "./source-connections.js";
 import { isWorkspaceAccessReviewRoute, requestWorkspaceAccessReview } from "./workspace-access-reviews.js";
@@ -424,7 +424,10 @@ async function route(
 
   if (legacyFeedbackSpeech && actor.via !== "app-session") throw new ProviderError("app_session_required", "Open feedback through Hosty.", 403);
   if (await speechRoute(request, response, url, { userId: actor.userId, preferences: speechPreferences,
-    readJson: () => readJson(request, legacyFeedbackSpeech ? 6 * 1024 * 1024 : MAX_BODY_BYTES), ownsSession: async id => (await manager.getSession(id))?.createdBy === actor.userId })) return;
+    readJson: () => readJson(request, legacyFeedbackSpeech ? 6 * 1024 * 1024 : MAX_BODY_BYTES),
+    ownsSession: async id => (await manager.getSession(id))?.createdBy === actor.userId,
+    readLanguagePreferences: signal => readSpeechLanguagePreferences(actor.via === "app-session" ? readAppCredential(request) : null, actor.userId, signal),
+  })) return;
 
   if (url.pathname === "/api/assistant/v1/handoffs" && method === "POST") {
     const prepared = await handoffs.prepare(actor.userId, await readJson(request), consumer);

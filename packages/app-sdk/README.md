@@ -310,6 +310,14 @@ static and named entries. Keep the installation, key and implementation ID with 
 `displayName` is the current human-readable label. Pass the selection to `speechCapabilities`
 and `transcribe`, or to `textToSpeechCapabilities` and `synthesize(selected, { text }, signal)`.
 Synthesis returns a streaming fetch Response. Abort or cancel its body to stop the request.
+
+For translated read-aloud, call `resolveSpeechTargetLanguage(requested, preferences, capabilities)`
+from `@hosty-sdk/app/providers` before playback and pass the returned tag as `targetLanguage`
+to `synthesize`. The resolver checks an explicit target first, then the acting user's
+`{ preferredLanguage, autoTranslateReadAloud }` preferences. An unsupported explicit target raises
+`speech_target_language_unsupported`. An unavailable automatic target resolves to `undefined`,
+which retains the original-language request. Reuse the resolved target for all chunks of one
+playback.
 The provider backend publishes with `publishImplementations` and resolves the exact implementation
 from `validate` on each request. See the [app manifest guide](../../skills/hosty-app-skill/references/app-manifest.md#named-provider-implementations).
 

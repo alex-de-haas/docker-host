@@ -561,10 +561,9 @@ class CodexRun implements HarnessRun {
     });
     this.predictionRuntime = codexPredictionSupport.key(resolveCodexCommand(), (initialized as { userAgent?: unknown })?.userAgent);
     this.notify(CODEX_METHODS.initialized, {});
-    if (this.options.nativeHome && this.options.skillExportId) {
-      // Windows native discovery uses the OS profile directory rather than HOME. Register the
-      // selected export for this process without changing shared CODEX_HOME/auth/history.
-      const root = await realpath(path.join(this.options.nativeHome, ".agents", "skills"));
+    const root = this.options.nativeSkillRoot;
+    if (root) {
+      // Register the immutable export directly while retaining the native session home.
       await this.request("skills/extraRoots/set", { extraRoots: [root] });
       if (this.options.nativeConfigHome) {
         const list = () => this.request("skills/list", { cwds: [this.options.cwd], forceReload: true }) as Promise<{ data: Array<{ skills: Array<{ path: string; enabled: boolean }> }> }>;

@@ -1,6 +1,6 @@
 ---
 created: 2026-09-17
-updated: 2026-11-21
+updated: 2026-11-30
 summary: Harness discovers independent local agent providers and pins qualified accounts while provider applications own credentials, native execution and history.
 components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime]
 ---
@@ -87,12 +87,16 @@ the connection or disabling a switch withdraws the corresponding choice. Users o
 sign-in and existing host login retain their agent connection.
 
 Codex Provider sends completed recordings to OpenAI file transcription with `gpt-transcribe` and streams
-read-aloud audio from OpenAI Realtime using `gpt-realtime-2.1-mini`. Each call uses the credential of the selected connection.
+read-aloud audio from OpenAI Realtime using `gpt-realtime-2.1-mini`. Each call uses the credential of the
+selected connection. Codex Provider 0.10.0 advertises translation in its text-to-speech capabilities.
+When a consumer supplies `targetLanguage`, the adapter asks the model to translate and speak the passage
+once in a single `response.create`. A request with only `text` asks for verbatim speech in the original
+language. The audio response uses the same PCM stream in both modes.
 The Harness user selects dictation and read-aloud independently of the chat's agent.
 The shared provider runtime also retains the implementation identity in history and native execution references.
 Claude Code Provider 0.4.1 and Ollama Provider 0.3.1 include that change.
 See [provider consumption and speech](../provider-consumption/feature.md), [file transcription](https://developers.openai.com/api/docs/guides/speech-to-text)
-and [speech generation](https://developers.openai.com/api/docs/guides/text-to-speech).
+and [OpenAI Realtime](https://developers.openai.com/api/docs/guides/realtime-conversations).
 
 ## Chats And Capabilities
 
@@ -143,6 +147,19 @@ committed replay watermark. Provider applications store their own public session
 native session bindings, account metadata and native conversation history. An app restart or
 backup therefore operates on that app's state; a Harness backup does not include another
 application's native history or credentials.
+
+Codex registers the selected immutable skill snapshot directly with each native process. The
+provider retains the session directory for Codex configuration and history. Native skill discovery
+creates no generated symbolic link in the session directory.
+
+Older Codex Provider versions can leave a generated `native-sessions/<session-id>/.agents/skills`
+link in managed application data. Core refuses these links during workspace activation's backup
+preflight. A package-update ZIP can also follow a directory link or fail if its target is missing.
+For an affected installation, stop Codex Provider, confirm its native attempts have stopped, and
+review each link in that exact location. Remove only generated link entries whose targets match the
+provider's empty skill snapshot or the same Core's app-scoped immutable skill exports. Keep the
+session directories, ordinary files, and snapshot targets. Then use the regular Core update or
+workspace activation workflow.
 
 Each provider's `connections.json` contains account metadata and its secret cleanup journal.
 Managed credentials use that provider's namespace in the
@@ -364,6 +381,9 @@ or model quality.
 - Keep Ollama model fixtures deterministic. Cover catalogs beyond 128 tools, eight-schema search,
   aggregate budgets, completed text/tool/command persistence, decisions and revocation, literal
   patches, repository instructions, resource changes, cancellation, compaction and UTF-8 refusal.
+- Verify Codex registers the selected snapshot before starting or resuming a native thread,
+  retains its session home and finalizes shared authorization after native exit. Exercise selected
+  roots with the pinned Codex CLI without inference.
 - Run `node scripts/check-agent-provider-native.mjs` for disposable fake CLI/process/tool checks.
   Installed CLI metadata probes are the explicit `--installed-clis` variant and do not submit a
   model turn. Real account or model smoke checks require their own authorized fixture.

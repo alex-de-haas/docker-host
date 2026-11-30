@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { ProviderClient } from "@hosty-sdk/app/providers/server";
-import { ProviderError, type AppPermissionState, type ProviderDescriptor } from "@hosty-sdk/app/providers";
+import { ProviderError, resolveSpeechTargetLanguage, type AppPermissionState, type ProviderDescriptor,
+  type SpeechLanguagePreferences } from "@hosty-sdk/app/providers";
 import { CHAT_SPEECH_TIMEOUT_MS, chatSpeechLimits, speechDuration } from "../shared/speech.js";
 import { currentSpeechOption, sameSpeechChoice, speechKinds, type SpeechChoice, type SpeechKind, type SpeechRoster } from "../shared/speech-selection.js";
 import { accountScope, SpeechPreferences, type StoredSpeech } from "./speech-preferences.js";
@@ -11,8 +12,31 @@ import { accountScope, SpeechPreferences, type StoredSpeech } from "./speech-pre
 type Context = {
   userId: string; preferences: SpeechPreferences; readJson: () => Promise<Record<string, unknown>>;
   ownsSession: (id: string) => Promise<boolean>;
+  readLanguagePreferences: (signal: AbortSignal) => Promise<SpeechLanguagePreferences | undefined>;
 };
+const playbackKey = randomBytes(32);
+const playbackLifetimeMs = 6 * 60 * 60_000;
 const unavailable = () => new ProviderError("provider_unavailable", "Your speech selection is unavailable. Open Harness Settings → Speech.", 409);
+
+function playbackMac(scope: string, payload: string) {
+  return createHmac("sha256", playbackKey).update(scope).update(".").update(payload).digest();
+}
+
+function pinPlayback(scope: string, targetLanguage: string | undefined) {
+  const payload = Buffer.from(JSON.stringify([Date.now() + playbackLifetimeMs, targetLanguage ?? null])).toString("base64url");
+  return payload + "." + playbackMac(scope, payload).toString("base64url");
+}
+
+function pinnedLanguage(scope: string, token: unknown): string | undefined {
+  const invalid = () => new ProviderError("speech_playback_changed", "Start reading again to refresh your speech playback.", 409);
+  if (typeof token !== "string" || token.length > 512 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(token)) throw invalid();
+  const separator = token.indexOf(".");
+  const payload = token.slice(0, separator), mac = Buffer.from(token.slice(separator + 1), "base64url");
+  if (!timingSafeEqual(mac, playbackMac(scope, payload))) throw invalid();
+  const [expires, targetLanguage] = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as [number, string | null];
+  if (expires <= Date.now()) throw invalid();
+  return targetLanguage ?? undefined;
+}
 
 function publicChoice(p: ProviderDescriptor): SpeechChoice {
   return { appId: p.appId, installationId: p.installationId!, key: p.key, implementationId: p.implementationId ?? null, displayName: p.displayName };
@@ -73,13 +97,14 @@ export async function speechRoute(request: IncomingMessage, response: ServerResp
       const next = await preferences.save(userId, body.revision, kind, choice ?? null);
       json(response, { revision: next.revision }); return true;
     }
+    const playback = url.pathname === "/api/speech/playback" && request.method === "POST";
     const synth = url.pathname === "/api/speech/synthesis" && request.method === "POST";
     const capabilitiesRequest = url.pathname === "/api/speech/capabilities" && request.method === "GET";
     const feedback = (legacyFeedback || url.pathname === "/api/speech/feedback") && request.method === "POST";
     const transcription = url.pathname === "/api/speech/transcriptions" && request.method === "POST";
     const listing = (legacyFeedback || url.pathname === "/api/speech/providers") && request.method === "GET";
-    if (!synth && !capabilitiesRequest && !feedback && !transcription && !listing) return false;
-    const kind = synth || !legacyFeedback && (listing || capabilitiesRequest) && url.searchParams.get("kind") === "text-to-speech" ? "text-to-speech" : "speech-to-text";
+    if (!playback && !synth && !capabilitiesRequest && !feedback && !transcription && !listing) return false;
+    const kind = playback || synth || !legacyFeedback && (listing || capabilitiesRequest) && url.searchParams.get("kind") === "text-to-speech" ? "text-to-speech" : "speech-to-text";
     const roster = await fresh(kind);
     if (listing) {
       const selected = currentSpeechOption(roster);
@@ -117,12 +142,28 @@ export async function speechRoute(request: IncomingMessage, response: ServerResp
       const body = await context.readJson();
       if (typeof body.sessionId !== "string" || !await context.ownsSession(body.sessionId))
         throw new ProviderError("session_unavailable", "Reopen your conversation before reading aloud.", 403);
+      const scope = JSON.stringify([userId, roster.binding, body.sessionId]);
+      const requested = body.targetLanguage;
+      if (requested !== undefined && typeof requested !== "string")
+        throw new ProviderError("speech_target_language_invalid", "Choose a valid target language for speech.", 400);
+      const resolveTarget = async () => resolveSpeechTargetLanguage(requested,
+        requested === undefined && caps.supportsTranslation === true ? await context.readLanguagePreferences(signal) : undefined, caps);
+      if (playback) {
+        const targetLanguage = await resolveTarget();
+        assertTarget(await fresh(kind));
+        json(response, { maxCharacters: maximum, playback: pinPlayback(scope, targetLanguage) });
+        return true;
+      }
       if (typeof body.text !== "string" || !body.text.trim())
         throw new ProviderError("speech_text_required", "Select the response or a section to read.", 400);
       if (body.text.length > maximum)
         throw new ProviderError("speech_text_too_long", "This selection exceeds the provider limit. Choose a shorter section.", 413);
+      if (body.playback !== undefined && requested !== undefined)
+        throw new ProviderError("speech_target_language_invalid", "Choose the target language when starting playback.", 400);
+      const targetLanguage = body.playback === undefined ? await resolveTarget()
+        : resolveSpeechTargetLanguage(pinnedLanguage(scope, body.playback), undefined, caps);
       assertTarget(await fresh(kind));
-      const upstream = await client.synthesize(provider, { text: body.text }, signal);
+      const upstream = await client.synthesize(provider, { text: body.text, ...(targetLanguage === undefined ? {} : { targetLanguage }) }, signal);
       if (!upstream.body || upstream.headers.get("content-type")?.replaceAll(" ", "").toLowerCase() !== "audio/pcm;rate=24000") {
         await upstream.body?.cancel(); throw new ProviderError("speech_format_unsupported", "The provider returned an unsupported audio format.", 502);
       }

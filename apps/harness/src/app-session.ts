@@ -1,5 +1,6 @@
 import { readAppContinuity, type AppContinuity } from "@hosty-sdk/app/continuity";
 import type { IncomingMessage } from "node:http";
+import type { SpeechLanguagePreferences } from "@hosty-sdk/app/providers";
 import { isValidCodeVerifier, resolveAppAuthProtocol, appAuthProtocolMinimum } from "@hosty-sdk/app/app-code";
 
 // Validating this app's own Hosty session for its browser API.
@@ -109,6 +110,27 @@ export async function resolveAppSession(token: string | null, signal?: AbortSign
     status: "active",
     identity: { userId, hostRole: typeof payload.hostRole === "string" ? payload.hostRole : null, activeUntil: typeof payload.activeUntil === "string" ? payload.activeUntil : null, activityRequired: payload.activityRequired === true, continuity: readAppContinuity(payload.continuity) },
   };
+}
+
+/** Read the current actor's speech preferences with this app's validated own-app grant. */
+export async function readSpeechLanguagePreferences(token: string | null, userId: string, signal: AbortSignal): Promise<SpeechLanguagePreferences | undefined> {
+  const origin = process.env.HOSTY_CORE_ORIGIN?.trim();
+  const service = process.env.HOSTY_APP_SERVICE_TOKEN?.trim();
+  if (!token || !origin || !service) return undefined;
+  try {
+    const response = await fetch(new URL("/api/profile", origin), {
+      headers: { authorization: `Bearer ${service}`, "X-Hosty-App-Identity": token },
+      cache: "no-store", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+    });
+    if (!response.ok) { await response.body?.cancel(); return undefined; }
+    const profile = await response.json() as { id?: unknown; preferredLanguage?: unknown; autoTranslateReadAloud?: unknown } | null;
+    if (profile?.id !== userId) return undefined;
+    return { preferredLanguage: typeof profile.preferredLanguage === "string" ? profile.preferredLanguage : null,
+      autoTranslateReadAloud: profile.autoTranslateReadAloud === true };
+  } catch {
+    signal.throwIfAborted();
+    return undefined;
+  }
 }
 
 /** Core's normative table, by status code only. */

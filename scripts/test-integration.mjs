@@ -32,7 +32,7 @@ const usage = 'Usage: npm run test:integration -- <' + suites.join('|') + '> [--
   + 'opus: Node 24 and uv; builds the app and runs pinned native OPUS-MT Big inference\n'
   + '--dry-run prints prerequisites and commands without running them.';
 
-export function suitePlan(suite, { platform = process.platform, node = process.execPath } = {}) {
+export function suitePlan(suite, { platform = process.platform, node = process.execPath, env = process.env } = {}) {
   if (!suites.includes(suite)) throw new Error('Unknown integration suite: ' + suite);
   if (suite === 'windows' && platform !== 'win32') throw new Error('The windows suite requires Windows; it cannot be verified on ' + platform + '.');
   const python = platform === 'win32' ? 'python' : 'python3';
@@ -66,6 +66,7 @@ export function suitePlan(suite, { platform = process.platform, node = process.e
     case 'harness-local':
     case 'agent-providers': {
       const image = suite === 'agent-providers' ? `hosty-harness-api-acceptance:${randomUUID()}` : null;
+      const namedSpeech = suite === 'harness-local' && env.HOSTY_NAMED_SPEECH_ACCEPTANCE === '1';
       return { prerequisites: [dotnet, command('git', ['--version']), pythonCheck, docker,
         ...(image && ['linux', 'darwin'].includes(platform) ? [command('openssl', ['version'])] : []),
         command(node, ['--version']), command(node, ['-e', "require('node:child_process').execSync('npm --version', {stdio:'inherit'})"])], steps: [
@@ -74,6 +75,7 @@ export function suitePlan(suite, { platform = process.platform, node = process.e
           command(node, ['scripts/check-agent-provider-native.mjs']),
           command('docker', ['build', '-f', 'apps/harness/Dockerfile', '-t', image, '.']),
         ] : []),
+        ...(namedSpeech ? [command('docker', ['build', '-f', 'apps/shell/Dockerfile', '-t', 'hosty-shell-acceptance:local', '.'])] : []),
         command(python, ['scripts/check-workspace-activation.py', '.', suite, '--managed'], image ? { HOSTY_AGENT_PROVIDERS_API_IMAGE: image } : {}),
         ...(image ? [
           command(python, ['scripts/check-workspace-activation.py', '.', 'agent-cutover', '--managed'], { HOSTY_AGENT_PROVIDERS_API_IMAGE: image }),
@@ -158,7 +160,7 @@ export function main(args, { platform = process.platform, env = process.env, cwd
   if (!args.length || (args.length === 1 && ['--help', '-h'].includes(args[0]))) { log(usage); return 0; }
   if (args.length > 2 || (args[1] && args[1] !== '--dry-run')) { log(usage); return 2; }
   let plan;
-  try { plan = suitePlan(args[0], { platform }); }
+  try { plan = suitePlan(args[0], { platform, env }); }
   catch (error) { log(error.message); return 2; }
   const dryRun = args[1] === '--dry-run';
   if (!dryRun && env.GITHUB_ACTIONS === 'true') { log('Integration suites run locally, outside GitHub Actions.'); return 2; }

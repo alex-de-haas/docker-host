@@ -33,10 +33,16 @@ def check_named_speech(context, harness_id, harness_origin, harness_link, client
     evidence = base / 'speech-playback.jsonl'
     fixture['services'][0]['runtimes']['local']['environment'] = {'HOSTY_SPEECH_FIXTURE_RECEIPTS': str(evidence)}
     install(fixture, 'local')
+    translated = json.loads((source / 'scripts/fixtures/speech/manifest.json').read_text())
+    translated.update(id='example.fixture-translating-voice', name='Fixture Translating Voice')
+    translated['services'][0]['runtimes']['local']['environment'] = {
+        'HOSTY_SPEECH_FIXTURE_RECEIPTS': str(evidence), 'HOSTY_SPEECH_FIXTURE_TRANSLATION': '1'}
+    install(translated, 'local')
     shell = json.loads((source / 'apps/shell/manifest.json').read_text())
     shell['source']['manifestPath'] = 'apps/shell/manifest.json'
     shutil.copytree(source / 'apps/shell/assets', base / 'assets', dirs_exist_ok=True)
-    install(shell, 'dev')
+    shell['services'][0]['runtimes']['docker']['image'] = 'hosty-shell-acceptance:local'
+    install(shell, 'docker')
     shell_origin = wait_for(lambda: request('/control/v1/core/status', control=True)['shellPublicOrigin'])
     shell_link = json.loads(run([cli, '--data-root', root, 'apps', 'open', shell['id'],
                                  '--redirect-uri', shell_origin + '/dashboard', '--format', 'json']))['url']
@@ -89,7 +95,8 @@ def check_named_speech(context, harness_id, harness_origin, harness_link, client
     wait_for(lambda: any(p['implementationId'] == old_id and p['displayName'].endswith('Team fixture') for p in named(tts)), 30)
     bound = settings()['roles'][tts]['binding']
     with client.open(harness_origin + '/api/speech/capabilities?' + urllib.parse.urlencode({'kind': tts, 'binding': bound}), timeout=30) as response:
-        assert json.load(response)['ready']
+        capabilities = json.load(response)
+        assert capabilities['ready'] and capabilities['supportsTranslation'] is True
     work = roles(work, [stt], 'Team fixture')
     wait_for(lambda: len(named(stt)) == 2 and len(named(tts)) == 1, 30)
     stale = settings()['roles'][tts]
@@ -135,7 +142,8 @@ def check_named_speech(context, harness_id, harness_origin, harness_link, client
               'email': 'activation-fixture@example.test', 'password': context['password'],
               'harness': harness_origin, 'appId': harness_id, 'link': harness_link,
               'shellId': shell['id'], 'shellLink': shell_link, 'connection': connection['id'],
-              'localName': fixture['name'], 'wav': str(sound), 'evidence': str(evidence)}
+              'localName': fixture['name'], 'localId': fixture['id'], 'translatedName': translated['name'],
+              'translatedId': translated['id'], 'wav': str(sound), 'evidence': str(evidence)}
     subprocess.run(['node', str(source / 'apps/harness/test/named-speech-browser.mjs')],
         input=json.dumps(config), text=True, check=True, cwd=source)
-    context['say']('PASS: two named OpenAI accounts, stable rename, role withdrawal, exact selection, embedded dictation and bounded section playback')
+    context['say']('PASS: two named OpenAI accounts, stable rename, role withdrawal, exact selection, embedded dictation, bounded playback and profile-driven translation')

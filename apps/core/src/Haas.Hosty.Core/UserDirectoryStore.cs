@@ -115,7 +115,9 @@ internal sealed record HostUserRecord(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     PublicationIdentity? GitIdentity = null,
-    string? AuthRevision = null);
+    string? AuthRevision = null,
+    string? PreferredLanguage = null,
+    bool AutoTranslateReadAloud = false);
 
 internal sealed record HostInvitationRecord(
     string Id,

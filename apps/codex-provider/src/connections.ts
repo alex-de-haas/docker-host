@@ -728,8 +728,9 @@ export class CodexConnections extends AgentConnections {
     const use = await this.nativeCustody.acquireReader(sessionId);
     context.registerNativeHomeUse(use.finish);
     const directory = await this.nativeStorage.prepare(sessionId, true);
-    return skillAdapter(adapter, { selected: context.skillPath, relativePath: ".agents/skills", directory,
-      prepare: async root => ({ nativeConfigHome: root }),
+    const nativeSkillRoot = await realpath(context.skillPath);
+    return skillAdapter(adapter, { directory,
+      prepare: async root => ({ nativeConfigHome: root, nativeSkillRoot }),
       beforeProbe: root => copyAuthorization(path.join(home, "auth.json"), path.join(root, "auth.json")),
       close: root => copyAuthorization(path.join(root, "auth.json"), path.join(home, "auth.json")) });
   }

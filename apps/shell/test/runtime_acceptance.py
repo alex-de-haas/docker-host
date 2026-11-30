@@ -112,10 +112,11 @@ def check(context):
     parsed = urllib.parse.urlparse(link)
     app_origin = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, '', '', '', ''))
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    def call(host, route, body=None, csrf=None):
+    def call(host, route, body=None, csrf=None, method=None):
         headers = {'Content-Type':'application/json','Origin':host}
         if csrf: headers['X-Hosty-CSRF'] = csrf
-        with client.open(urllib.request.Request(host+route, data=json.dumps(body).encode() if body is not None else None, headers=headers), timeout=60) as response:
+        payload = json.dumps(body).encode() if body is not None else None
+        with client.open(urllib.request.Request(host+route, data=payload, headers=headers, method=method), timeout=60) as response:
             return json.load(response)
     form = urllib.parse.urlencode({'email':'activation-fixture@example.test','password':password,'returnTo':'/account/tokens'}).encode()
     with client.open(urllib.request.Request(origin+'/login', data=form,
@@ -179,6 +180,26 @@ def check(context):
         {'redirectUri':link,'codeChallenge':challenge,'codeChallengeMethod':'S256'}, csrf)['code']
     call(app_origin, '/api/auth/app-code', {'code':code,'codeVerifier':verifier})
     assert call(app_origin, '/api/core/api/auth/session')['authenticated']
+
+    profile_route = '/api/core/api/profile'
+    profile = call(app_origin, profile_route)
+    assert profile['id'] == admin_id and profile.get('preferredLanguage') is None
+    assert profile['autoTranslateReadAloud'] is False
+    profile_csrf = call(app_origin, '/api/core/api/auth/csrf')['token']
+    context['diagnostic_secrets'].add(profile_csrf)
+    update = {'displayName': profile['displayName'], 'preferredLanguage': 'nl-NL', 'autoTranslateReadAloud': True}
+    profile = call(app_origin, profile_route, update, profile_csrf, method='PUT')
+    assert profile['preferredLanguage'] == 'nl-NL' and profile['autoTranslateReadAloud'] is True
+    call(app_origin, profile_route, {'displayName': profile['displayName']}, profile_csrf, method='PUT')
+    assert call(app_origin, profile_route) == profile
+    with member.open(origin+'/api/profile', timeout=30) as response:
+        member_profile = json.load(response)
+    assert member_profile['id'] == created['id'] and member_profile.get('preferredLanguage') is None
+    assert member_profile['autoTranslateReadAloud'] is False
+    update['preferredLanguage'] = None
+    cleared = call(app_origin, profile_route, update, profile_csrf, method='PUT')
+    assert cleared.get('preferredLanguage') is None and cleared['autoTranslateReadAloud'] is True
+    say('PASS: authenticated Shell language preferences, legacy update, clearing and per-user isolation')
     # Review fixture workspace metadata and update-source access through the ordinary Core approval page.
     # No user data, provider permission or ordinary Core grant participates in this test.
     review = request('/api/installations', {'permissionsAppId':'hosty.shell'})

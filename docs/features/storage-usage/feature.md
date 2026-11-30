@@ -187,8 +187,8 @@ an `app.0.3` manifest declares a positive revision and a backup choice for each 
 group. Core adopts an existing location in place unless the manifest supplies a transition
 for the installed revision. Existing backups retain their recorded scope. A pre-update
 checkpoint of an installation that still stores catalogs in its primary data can therefore
-still be large. For a mixed-version upgrade, install Core 0.188.0 or later before Codex
-Provider 0.10.0. Core owns the ZIP writer that excludes links into the private app cache.
+still be large. For a mixed-version upgrade, install Core 0.190.0 or later before Codex
+Provider 0.11.0. Core owns the ZIP writer that excludes links into the private app cache.
 
 A path transition names its source revision, group, literal source and destination,
 service and managed environment binding. The update review reports present bytes,
