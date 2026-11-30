@@ -1,13 +1,13 @@
 import { realpathSync } from "node:fs";
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, writeFile, readdir, lstat, stat, rename, rm, rmdir, readlink } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, readdir, lstat, stat, rename, rm, readlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { projectNpm } from '../../../scripts/npm-workspace.mjs';
 import { applicationSlug, commonAssets, providerBuildConfig } from './build-config.mjs';
 
-import { initializeGeneration, useGeneration, generationBuildEnvironment, reclaimGenerations } from './generation-use.mjs';
+import { initializeGeneration, useGeneration, generationBuildEnvironment, lockGenerationStore as lock, reclaimGenerations } from './generation-use.mjs';
 
 export const repository = fileURLToPath(new URL('../../../', import.meta.url));
 const selected = applicationSlug;
@@ -86,37 +86,6 @@ export async function completeBundle(directory, key, slug) {
       'settings-browser.mjs', 'hosty-theme.css', 'settings-bootstrap.js', 'settings.css', ...fonts]
       .every(file => receipt.files.some(([entry]) => entry === `apps/${slug}/dist/${file}`));
   } catch { return false; }
-}
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function lock(store) {
-  const directory = path.join(store, 'prepare.lock'), id = randomUUID();
-  const candidate = path.join(store, '.lock-' + id), ownerFile = 'owner-' + id + '.json';
-  await mkdir(candidate); await writeFile(path.join(candidate, ownerFile), JSON.stringify({ pid: process.pid }));
-  const deadline = Date.now() + 300_000;
-  async function removeEmpty() { try { await rmdir(directory); } catch (error) { if (!['ENOENT','ENOTEMPTY','EEXIST'].includes(error.code)) throw error; } }
-  try {
-    while (true) {
-      try {
-        await rename(candidate, directory);
-        return async () => { await rm(path.join(directory, ownerFile), { force: true }); await removeEmpty(); };
-      } catch (error) {
-        if (!['EEXIST','ENOTEMPTY','EPERM'].includes(error.code)) throw error;
-        try {
-          const entries = await readdir(directory);
-          if (!entries.length) await removeEmpty();
-          else {
-            if (entries.length !== 1 || !/^owner-[a-f0-9-]{36}\.json$/.test(entries[0])) throw new Error('Invalid provider preparation lock.');
-            const ownerPath = path.join(directory, entries[0]), owner = JSON.parse(await readFile(ownerPath, 'utf8'));
-            if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw new Error('Invalid provider preparation owner.');
-            try { process.kill(owner.pid, 0); }
-            catch (probe) { if (probe.code === 'ESRCH') { await rm(ownerPath, { force: true }); await removeEmpty(); } else if (probe.code !== 'EPERM') throw probe; }
-          }
-        } catch (probe) { if (probe.code !== 'ENOENT') throw probe; }
-        if (Date.now() >= deadline) throw new Error('Timed out waiting for provider preparation.');
-        await wait(100);
-      }
-    }
-  } finally { await rm(candidate, { recursive: true, force: true }); }
 }
 export function buildEnvironment(input = process.env) {
   const env = {};

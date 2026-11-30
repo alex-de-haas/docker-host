@@ -290,7 +290,7 @@ internal sealed partial class CoreLifecycleService
                 WorkspaceStartAfterBinding: journal.Prepared is null,
                 PackageDataBaseline: active is not { Active: true } && packageRuntime is not null && app.SelectedRuntime == packageRuntime &&
                     (!previous.RuntimeProfile.Development || !HasManualPackageSourceOverride(app, active)),
-                SupersededDevModeId: active is { Active: true } ? active.Id : null);
+                SupersededDevModeId: active is { Active: true } ? active.Id : null, BackupCoverage: AppBackupScope.For(app.Backup, app.StorageGroups));
             retained = await SaveExecutionCandidateAsync(retained, candidate, ct);
             if (journal.PreparationLeaseId is { } abandoned && candidateTree.Leases.Contains(abandoned))
                 throw DevError("preparation_recovery_required", "A retained preparation may still use this workspace. Inspect its processes and recover that lease before retrying.");

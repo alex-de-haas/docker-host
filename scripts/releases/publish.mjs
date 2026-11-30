@@ -130,7 +130,7 @@ export async function publishApps({ root, plan, artifacts, store, verify = verif
       sourceCommit: plan.sourceCommit, sourceFingerprint: selected.sourceFingerprint, artifacts: artifactsForApp, previous });
     await validate({ root, app, release, files });
     release.descriptor.validation = { sourceCommit: plan.sourceCommit, runId: plan.validationRunId,
-      manifestSha256: release.descriptor.manifestSha256, profiles: app.profiles, contract: 'app.0.2' };
+      manifestSha256: release.descriptor.manifestSha256, profiles: app.profiles, contract: release.manifest.schemaVersion };
     await aliases({ store, app, version: release.manifest.version, artifacts: artifactsForApp.filter(a => a.buildSourceCommit), verify });
     const prefix = `apps/${app.id}`, releasePath = `${prefix}/releases/${release.descriptor.releaseId}`;
     // A retry retains the original completion record's validation/source evidence byte-for-byte.

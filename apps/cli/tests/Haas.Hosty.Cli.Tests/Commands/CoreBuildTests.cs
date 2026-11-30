@@ -66,6 +66,11 @@ public sealed class CoreBuildTests : IDisposable
         using var process = Process.GetCurrentProcess();
         var run = Path.Combine(root, "apps", "example", "run"); Directory.CreateDirectory(run);
         File.WriteAllText(Path.Combine(run, "web.json"), System.Text.Json.JsonSerializer.Serialize(new { pid = process.Id, startedAtUtc = process.StartTime.ToUniversalTime(), runnerGeneration = runner }));
+        var evidence = CoreBuildRetention.Inspect(root);
+        Assert.Contains(evidence, item => item.Path == stale && item.State == "candidate");
+        Assert.Contains(evidence, item => item.Path == runner && item.Reason == "live-app-runner");
+        Assert.Contains(evidence, item => item.Path == unknown && item.State == "unknown");
+
         CoreBuildRetention.Cleanup(root);
         Assert.False(Directory.Exists(stale));
         foreach (var path in new[] { runner, previous, active, failed, unknown, futureFormat }) Assert.True(Directory.Exists(path));

@@ -74,10 +74,21 @@ export class NativeExecution implements ExecutionDriver {
       cwd: async request => { const id = this.requests.get(request); if (!id) throw new Error("Missing admitted execution identity."); const { record } = await store.run(id); return record.workspaces?.[0]?.path ?? path.join(data, "workspaces", request.conversationId); },
       adapter: async request => { const { session, record } = await store.run(this.requests.get(request)!); const configuration = session.configurations[record.snapshot.configurationRevision]!;
         if (!configuration.skillPath) throw new Error("The immutable skill snapshot is unavailable.");
-        const isolated = await connections.prepareAdapter(configuration.binding!, { skillPath: configuration.skillPath, sessionDirectory: path.join(data, "native-sessions", session.id) });
-        const processes = await TrackedNativeProcesses.create(data, record.snapshot.ref.id, record.snapshot.generation, this.writerScope, request.options.restrictedHost); this.processes.set(record.snapshot.ref.id, processes);
-        if (this.writerScope) await this.journal.recordWriterScope(record.snapshot.ref.id, false);
-        return trackedAdapter(isolated, processes); },
+        let finishHomeUse: ((confirmedClosed: boolean) => Promise<void>) | undefined;
+        try {
+          const isolated = await connections.prepareAdapter(configuration.binding!, {
+            skillPath: configuration.skillPath, sessionDirectory: path.join(data, "native-sessions", session.id),
+            registerNativeHomeUse: finish => { finishHomeUse = finish; },
+          });
+          const processes = await TrackedNativeProcesses.create(data, record.snapshot.ref.id, record.snapshot.generation, this.writerScope, request.options.restrictedHost);
+          this.processes.set(record.snapshot.ref.id, processes);
+          if (this.writerScope) await this.journal.recordWriterScope(record.snapshot.ref.id, false);
+          return trackedAdapter(isolated, processes, finishHomeUse, request.options.restrictedHost);
+        } catch (error) {
+          // Adapter preparation can touch the home, but no tracked native turn has spawned.
+          await finishHomeUse?.(true);
+          throw error;
+        } },
     }, controller.capacity);
   }
   async initialize(): Promise<void> {

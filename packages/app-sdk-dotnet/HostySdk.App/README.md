@@ -95,3 +95,12 @@ replaying a possibly completed mutation. Provider/MCP clients can use `TokenAsyn
 existing user credential input. Keep these credentials on the server. See
 [Continuous App Access](../../../docs/features/continuous-app-access/feature.md) for scope creation,
 ordinary logout versus explicit revocation, and installation/permission checks.
+
+### Owner-managed storage
+
+The `storage-maintenance` provider kind supports exact operation-bound validation with
+`HostyProviderClient.ValidateMediatedAsync`. A reviewed disposable cache that opts into
+scheduled eviction can use `HostyStoragePolicyPreviewRequest` and
+`HostyStoragePolicyApplyRequest` for the `policy-preview` and `policy-apply` routes. Validate
+the raw request bytes under the owner lock, verify the group and the current installation,
+and return a durable, idempotent `HostyStorageCleanupResult` for the same request UUID.

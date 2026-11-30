@@ -50,11 +50,16 @@ internal static class AppDevelopmentManifest
             !AppManifestService.IsSupportedSchemaVersion(baseline.Manifest.SchemaVersion) ||
             !AppManifestService.IsSupportedSchemaVersion(candidate.Manifest.SchemaVersion))
             throw new AppLifecycleException("dev_manifest_identity_changed", "The workspace manifest must retain the installed app identity and supported schema.");
+        if ((baseline.Manifest.StorageGroups?.Version == 2 || candidate.Manifest.StorageGroups?.Version == 2)
+            && CoreJson.Text(baseline.Manifest.StorageGroups) != CoreJson.Text(candidate.Manifest.StorageGroups))
+            throw new AppLifecycleException("dev_storage_layout_changed", "Apply the reviewed storage layout update before entering this workspace.");
         var additional = new List<string>();
         foreach (var permission in candidate.Manifest.CorePermissions.Except(granted, StringComparer.Ordinal))
             additional.Add($"Core permission: {permission} — {CoreAppPermissions.Describe(permission)}");
         foreach (var role in PlatformCapabilities.RequestedRoles(candidate.Manifest.Provides).Except(confirmedRoles, StringComparer.Ordinal))
             additional.Add($"Provider role: {role} — {PlatformCapabilities.DescribeRole(role)}");
+        if (AppStorageCleanupContract.Changed(baseline.Manifest, candidate.Manifest))
+            additional.Add("Storage cleanup group or interface binding changed");
         if (!system && candidate.Manifest.Role == "system") additional.Add("System application access");
 
         static HashSet<string> RuntimeAccess(RuntimeAppManifestSelection selection)

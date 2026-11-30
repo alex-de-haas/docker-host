@@ -32,6 +32,7 @@ export type SessionRecord = {
   version: 1; id: string; hash: string; owner: Actor; session: AgentSession; configurations: Record<string, ConfigurationRecord>;
   configurationRequests: Record<string, { hash: string; revision: string }>;
   priorRunIds?: string[]; runs: Record<string, RunRecord>; nativeId?: string; deleted?: boolean; createdAt: string;
+  nativeRemoval?: { requestId: string; origins: string[]; erasing?: true };
   retirement?: { runId: string; requestId: string; nativeGeneration: string; nativeRevision: number };
 };
 export const bytesHash = (body: string | Uint8Array) => createHash("sha256").update(body).digest("hex");
@@ -139,6 +140,8 @@ export class ProviderStore {
         if (!row || actor && (row.owner !== this.ownerKey(actor) || row.installation !== this.providerKey()))
           throw new AgentApiError("session_not_found", "Session not found.", 404);
         const record = JSON.parse(String(row.body)) as SessionRecord;
+        if (actor && (record.deleted || record.nativeRemoval?.erasing) && (actor as Partial<VerifiedOperation>).operation !== "runs.discard")
+          throw new AgentApiError("session_removed", "The original session is being removed.", 410);
         record.runs = {};
         const runs = new Map<string, string>();
         // An operation needs its addressed run, active writers, gates and their source receipts.
@@ -164,22 +167,32 @@ export class ProviderStore {
     });
   }
 
+  hasActiveNativePeer(id: string): boolean {
+    return this.history.database(db => !!db.prepare(`SELECT 1 FROM execution_sessions WHERE id<>? AND occupied=1
+      UNION ALL SELECT 1 FROM execution_runs WHERE session<>? AND due=1 LIMIT 1`).get(id, id));
+  }
+  hasOtherNativeOwner(session: SessionRecord): boolean {
+    if (!session.nativeId) return false;
+    return this.history.database(db => !!db.prepare(`SELECT 1 FROM execution_sessions WHERE id<>? AND json_extract(body,'$.nativeId')=?
+      UNION ALL SELECT 1 FROM archived_sessions WHERE id<>? AND json_extract(body,'$.nativeId')=? LIMIT 1`)
+      .get(session.id, session.nativeId!, session.id, session.nativeId!));
+  }
   async archiveInstallation(record: SessionRecord): Promise<void> {
     this.history.database(db => {
       db.prepare("INSERT OR IGNORE INTO archived_sessions(installation,id,body) VALUES(?,?,?)")
         .run(this.providerKey(record.session.ref.provider), record.id, JSON.stringify(record));
     });
   }
-  async save(record: SessionRecord, discarded?: { run: string; admission: string; request: string }): Promise<void> {
+  async save(record: SessionRecord, discarded?: { run: string; admission: string; request: string }[]): Promise<void> {
     const baseline = this.versions.get(record);
     const revision = baseline?.version ?? 0;
     const digests = new Map<string, string>();
     const { runs, ...session } = record;
     try {
       this.history.commitSession(record, db => {
-        if (discarded) {
-          this.history.discardDelivery(db, record.owner, record.id, discarded.run, discarded.admission, discarded.request);
-          WorkerJournal.discardPayload(db, discarded.run);
+        for (const item of discarded ?? []) {
+          this.history.discardDelivery(db, record.owner, record.id, item.run, item.admission, item.request);
+          WorkerJournal.discardPayload(db, item.run);
         }
         const existing = db.prepare("SELECT revision FROM execution_sessions WHERE id=?").get(record.id);
         if (Number(existing?.revision ?? 0) !== revision)

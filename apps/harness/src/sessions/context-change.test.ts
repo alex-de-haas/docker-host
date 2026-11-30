@@ -68,3 +68,31 @@ it("allows explicit fresh start after a wiped installation and rejects the old r
   expect(next.selection!.provider.installationId).toBe("reinstalled");
   expect(next.providerExecution!.sessionId).not.toBe(f.first.sessionId);
 });
+
+it("confirms physical cleanup for the original and fresh execution contexts under one durable removal request", async () => {
+  const f = await started(), changed = await f.manager.changeContext(f.chat.id, f.owner, f.credential, f.choice);
+  await f.manager.postMessage(f.chat.id, "Only the fresh context", f.credential, [], { actorUserId: f.owner, clientRequestId: randomUUID(), selectionRevision: changed.selectionRevision });
+  const second = f.starts[1]!;
+  f.complete(second.runId);
+  await vi.waitFor(async () => expect((await f.store.readRecord(f.chat.id))?.providerStopProof?.runId).toBe(second.runId));
+  const request = randomUUID();
+  await f.manager.confirmSessionRemoval(f.chat.id, f.owner, request, f.credential);
+  await vi.waitFor(() => expect(f.manager.removalStatus(f.chat.id, f.owner)?.state).toBe("removed"));
+  expect(second.sessionId).not.toBe(f.first.sessionId);
+  for (const { runId } of [f.first, second]) {
+    const commands = f.requests.filter(row => row.path.endsWith("/runs/" + runId + "/discard"));
+    expect(commands.length).toBeGreaterThan(0);
+    expect(JSON.parse(commands[0]!.body)).toEqual({ requestId: request, deleteNativeContext: true });
+  }
+});
+
+it("retains the physical discard reason when an already retired context refuses a compensating stop", async () => {
+  const f = await started();
+  await f.manager.changeContext(f.chat.id, f.owner, f.credential, f.choice);
+  f.behavior.retiredPendingDiscard = f.first.runId;
+  await f.manager.confirmSessionRemoval(f.chat.id, f.owner, randomUUID(), f.credential);
+  await vi.waitFor(() => expect(f.manager.removalStatus(f.chat.id, f.owner)).toMatchObject({
+    state: "pending", localErased: true, reason: "discard_pending",
+  }));
+  expect(f.requests.some(row => row.path.endsWith("/runs/" + f.first.runId + "/stop"))).toBe(true);
+});

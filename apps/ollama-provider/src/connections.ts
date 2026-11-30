@@ -1,3 +1,5 @@
+import type { NativeContextRemoval } from "@hosty/agent-provider-runtime/connections/registry";
+import { eraseNativeFiles, nativeConflict, nativeDirectory, nativeSegment, nativeStat } from "@hosty/agent-provider-runtime/connections/native-context";
 import type { ProviderSettingsDefinition } from "@hosty/agent-provider-runtime/settings";
 import type { AgentCapabilities } from "@hosty-sdk/app/agent";
 import { skillAdapter } from "@hosty/agent-provider-runtime/worker/skills";
@@ -7,6 +9,7 @@ import type { ConnectionSecrets } from "@hosty/agent-provider-runtime/connection
 import type { HarnessAdapter } from "@hosty/agent-provider-runtime/harness/adapter";
 import { absentUsage } from "@hosty/agent-provider-runtime/harness/provider-usage";
 import { OllamaHarnessAdapter, OLLAMA_CAPABILITIES } from "./adapter/index.js";
+import { OllamaStore } from "./adapter/state.js";
 import { ollamaUrl } from "./adapter/client.js";
 
 export class OllamaConnections extends AgentConnections {
@@ -22,6 +25,28 @@ export class OllamaConnections extends AgentConnections {
   protected override async createAdapter(connection: AgentConnection, _binding: unknown, docker: boolean): Promise<HarnessAdapter> {
     return new OllamaHarnessAdapter({ url: ollamaUrl(connection.baseUrl, docker), directory: path.join(this.dataDir, "provider-sessions", connection.id, String(connection.revision), "ollama") });
   }
+  eraseNativeContext: NativeContextRemoval = async (target, mode, expected, checkpoint, resume) => {
+    const files: string[] = [];
+    nativeSegment(target.sessionId);
+    if (!target.nativeId && target.unidentifiedAttempt) throw nativeConflict();
+    if (target.nativeId) {
+      const id = nativeSegment(target.nativeId);
+      if (!target.bindings.length) throw nativeConflict();
+      for (const binding of target.bindings) {
+        if (binding.harnessKind !== "ollama" || !Number.isSafeInteger(binding.connectionRevision) || binding.connectionRevision < 1)
+          throw nativeConflict();
+        const root = await nativeDirectory(this.dataDir, ["provider-sessions", nativeSegment(binding.connectionId), String(binding.connectionRevision), "ollama"]);
+        if (!root) continue;
+        const file = path.join(root, id + ".json"), info = await nativeStat(file);
+        if (!info) continue;
+        if (!info.isFile() || info.nlink !== 1n || info.size > 8n * 1024n * 1024n) throw nativeConflict();
+        const state = await new OllamaStore(root, id).load();
+        if (state?.conversation !== target.sessionId) throw nativeConflict();
+        files.push(file);
+      }
+    }
+    return eraseNativeFiles(this.dataDir, files, mode, expected, checkpoint, resume);
+  };
   override async prepareAdapter(binding: ConnectionBinding, context: AdapterPreparation): Promise<HarnessAdapter> {
     const adapter = await this.adapter(binding); await this.executionHome(binding);
     return skillAdapter(adapter, { selected: context.skillPath, relativePath: ".agents/skills" });

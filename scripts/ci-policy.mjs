@@ -130,8 +130,8 @@ export function classifyPaths(paths, { versionOnlyPaths = [], nodeDependencyComp
       add(component, reason("component source or configuration"));
     } else if (["scripts/test-integration.mjs", "scripts/test-integration.test.mjs", "scripts/cleanup-legacy-harness-history.mjs", "scripts/cleanup-legacy-harness-history.test.mjs"].includes(path)) {
       add("ci-policy", reason("local integration and cutover command contracts"));
-    } else if (path === "scripts/check-workspace-activation.py") {
-      add(["core", "cli"], reason("native acceptance fixture"));
+    } else if (["scripts/check-workspace-activation.py", "scripts/storage_layout_acceptance.py", "scripts/fixtures/storage-layout-owner.py"].includes(path)) {
+      add(["core", "cli", "core-aot"], reason("native Windows storage lifecycle fixture"));
     } else if (path === "scripts/observability_acceptance.py") {
       add(["core", "cli", "shell", "telemetry-backend", "telemetry-ui"], reason("managed observability acceptance fixture"));
     } else if (["scripts/check-platform-native-update.py", "scripts/test-platform-native-update.py"].includes(path)) {

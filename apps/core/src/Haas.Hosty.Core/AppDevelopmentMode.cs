@@ -8,7 +8,7 @@ internal sealed record AppDevRequest(string RequestId, string Action, string? Ta
     string? WorktreeId = null, string? PlanDigest = null, bool AcceptDataChanges = false);
 internal sealed record AppDevPlan(string AppId, string Action, string PlanDigest, string? OperationId,
     string? CurrentRuntime, string? TargetRuntime, string? WorktreeId, string? SourcePath, string? Head,
-    string[] Changes, bool DataChanged, string[] OutsideBackup);
+    string[] Changes, bool DataChanged, string[] OutsideBackup, AppBackupScope? BackupCoverage = null);
 internal sealed record AppDevReceipt(string RequestId, string Fingerprint, string Action, string State, string? Error = null);
 internal sealed record AppDevOperation(string Id, string AppId, DateTimeOffset Installation, AppDevActor Actor,
     string TargetRuntime, string SourcePath, string? WorktreeId, string ManifestDigest, string PreviousManifest,
@@ -21,7 +21,8 @@ internal sealed record AppDevOperation(string Id, string AppId, DateTimeOffset I
     string? ExecutionConfigurationHash = null, string? PriorExecutionConfigurationHash = null,
     string? ReturnConfigurationHash = null, bool ExecutionProjectionPending = false,
     AppDevelopmentAccessPlan? ExecutionAccessPlan = null, string? ExecutionPermissionRevision = null,
-    bool WorkspaceStartAfterBinding = false, bool PackageDataBaseline = false, string? SupersededDevModeId = null)
+    bool WorkspaceStartAfterBinding = false, bool PackageDataBaseline = false, string? SupersededDevModeId = null,
+    AppBackupScope? BackupCoverage = null)
 {
     [JsonIgnore] public bool Active => Phase != "returned";
 }

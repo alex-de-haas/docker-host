@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Haas.Hosty.Core;
 
@@ -71,13 +72,19 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
     // Serializes operator browser-name changes across apps and Core.
     internal SemaphoreSlim BrowserOriginGate { get; } = new(1, 1);
 
-    public async Task<AppStateDocument> UpsertAppAsync(AppRecord app, CancellationToken cancellationToken = default)
+    public Task<AppStateDocument> UpsertAppAsync(AppRecord app, CancellationToken cancellationToken = default)
+        => UpsertAppAsync(app, cancellationToken, durable: false);
+
+    internal Task<AppStateDocument> UpsertDurableAppAsync(AppRecord app, CancellationToken cancellationToken)
+        => UpsertAppAsync(app, cancellationToken, durable: true);
+
+    private async Task<AppStateDocument> UpsertAppAsync(AppRecord app, CancellationToken cancellationToken, bool durable)
     {
         var mutex = GetAppLock(app.Id);
         await mutex.WaitAsync(cancellationToken);
         try
         {
-            return await UpsertAppCoreAsync(app, cancellationToken);
+            return await UpsertAppCoreAsync(app, cancellationToken, durable);
         }
         finally
         {
@@ -142,10 +149,16 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
         return record;
     }
 
-    public async Task<AppStateDocument> UpdateAppAsync(
-        string appId,
-        Func<AppRecord, AppRecord> update,
-        CancellationToken cancellationToken = default)
+    public Task<AppStateDocument> UpdateAppAsync(
+        string appId, Func<AppRecord, AppRecord> update, CancellationToken cancellationToken = default)
+        => UpdateAppAsync(appId, update, cancellationToken, durable: false);
+
+    internal Task<AppStateDocument> UpdateDurableAppAsync(
+        string appId, Func<AppRecord, AppRecord> update, CancellationToken cancellationToken)
+        => UpdateAppAsync(appId, update, cancellationToken, durable: true);
+
+    private async Task<AppStateDocument> UpdateAppAsync(
+        string appId, Func<AppRecord, AppRecord> update, CancellationToken cancellationToken, bool durable)
     {
         var mutex = GetAppLock(appId);
         await mutex.WaitAsync(cancellationToken);
@@ -153,7 +166,7 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
         {
             var current = await GetAppAsync(appId, cancellationToken) ??
                 throw new InvalidOperationException($"Runtime app '{appId}' was not found.");
-            return await UpsertAppCoreAsync(update(current), cancellationToken);
+            return await UpsertAppCoreAsync(update(current), cancellationToken, durable);
         }
         finally
         {
@@ -184,7 +197,7 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
         events?.PublishAppEvent(CoreEventHub.AppRemoved, appId);
     }
 
-    private async Task<AppStateDocument> UpsertAppCoreAsync(AppRecord app, CancellationToken cancellationToken)
+    private async Task<AppStateDocument> UpsertAppCoreAsync(AppRecord app, CancellationToken cancellationToken, bool durable = false)
     {
         app = RemoveUnsupportedGrants(NormalizeSourcePermissions(app));
         var now = DateTimeOffset.UtcNow;
@@ -196,7 +209,9 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
         };
         var document = new AppStateDocument(CurrentSchemaVersion, normalized);
         // Owner-only: this document carries setting values, including ones flagged secret.
-        await JsonStorage.WriteOwnerFileAsync(GetAppStatePath(app.Id), document, cancellationToken);
+        if (durable || app.StorageGroups is { Version: 2 })
+            await JsonStorage.WriteDurableOwnerFileAsync(GetAppStatePath(app.Id), document, cancellationToken);
+        else await JsonStorage.WriteOwnerFileAsync(GetAppStatePath(app.Id), document, cancellationToken);
         recordCache.TryRemove(app.Id, out _);
         // Both public writers (UpsertAppAsync, UpdateAppAsync) funnel through here, so every commit
         // — install, any lifecycle verb, a supervisor RuntimeState flip, a reconcile — emits exactly
@@ -386,7 +401,9 @@ internal sealed record RetainedAppConfig(
     IReadOnlyDictionary<string, AppSettingValue> Settings,
     IReadOnlyList<AppMountBinding> Mounts,
     bool? Autostart,
-    AppSourceState? LocalSource = null);
+    AppSourceState? LocalSource = null,
+    StorageGroupLayout? StorageLayout = null,
+    bool RuntimeRemoved = false);
 
 internal sealed record AppRecord(
     string Id,
@@ -503,7 +520,9 @@ internal sealed record AppRecord(
     DependencyStartIntent? DependencyStart = null,
     string? DependencyStopVersion = null,
     bool DependencyBorrowedStart = false,
-    string? UpdateSourceRevision = null)
+    string? UpdateSourceRevision = null,
+    StorageGroupLayout? StorageGroups = null,
+    SettingsBackupPolicy? Backup = null)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public string BrowserOriginScope { get; init; } = "";
@@ -773,7 +792,7 @@ internal sealed record AppUiContract(
                 var path = NormalizePath(string.IsNullOrWhiteSpace(item.Path) ? entry.Path : item.Path);
                 var label = string.IsNullOrWhiteSpace(item.Label) ? path : item.Label.Trim();
                 var endpointKey = FirstNonBlank(item.Endpoint, item.PortKey, entry.EndpointKey);
-                return new AppNavigationContract(label, path, endpointKey, NullIfBlank(item.IconAsset), item.FeedbackReview);
+                return new AppNavigationContract(label, path, endpointKey, NullIfBlank(item.IconAsset), item.FeedbackReview, item.WorkspaceReview);
             })
             .ToArray();
 
@@ -854,7 +873,8 @@ internal sealed record AppUiContract(
     private sealed record UiEntrypoint(string? EndpointKey, string Path);
 }
 
-internal sealed record AppNavigationContract(string Label, string Path, string? EndpointKey, string? IconAsset = null, bool FeedbackReview = false);
+internal sealed record AppNavigationContract(string Label, string Path, string? EndpointKey, string? IconAsset = null, bool FeedbackReview = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool WorkspaceReview = false);
 
 /// <summary>A settings or panel surface as declared, before its endpoint is resolved to a URL.</summary>
 internal sealed record AppSurfaceContract(string Path, string? EndpointKey, string? Label, string? Icon = null, string? Id = null, bool FeedbackComposer = false, string? AssistantKey = null);
@@ -1148,7 +1168,8 @@ internal sealed record AppSummary(
     UiFramePolicy? FramePolicy = null,
     AppLaunchProgress? LaunchProgress = null,
     AppDevelopmentStatus? Development = null,
-    AppDevSummary? DevMode = null)
+    AppDevSummary? DevMode = null,
+    AppBackupScope? BackupCoverage = null, bool SupportsAppReset = false)
 {
     public static AppSummary From(
         AppRecord app,
@@ -1172,14 +1193,27 @@ internal sealed record AppSummary(
         // app keeps the immutable version-busted URL.
         var assetVersion = live ? null : app.Version;
         var navigation = ui?.Navigation
-            .Select(item => new AppNavigationSummary(
-                Label: item.Label,
-                Path: item.Path,
-                EntryPath: item.Path,
-                EmbeddedUrl: BuildUiUrl(ResolveEndpointUrl(endpoints, item.EndpointKey ?? ui.EndpointKey), item.Path),
-                IconUrl: ResolveAssetUrl(item.IconAsset, app.Id, assetVersion),
-                Service: ResolveEndpoint(endpoints, item.EndpointKey ?? ui.EndpointKey)?.Service,
-                Endpoint: ResolveEndpoint(endpoints, item.EndpointKey ?? ui.EndpointKey)?.Key))
+            .Select(item =>
+            {
+                var key = item.EndpointKey ?? ui.EndpointKey;
+                var declared = item.WorkspaceReview ? ResolveDeclaredEndpoint(endpoints, key) : null;
+                var workspaceReview = item.WorkspaceReview && UiSurfaceRoutes.Valid(item.Path)
+                    && declared is { Public: true, Protocol: "http" or "https" };
+                var endpoint = workspaceReview ? declared : ResolveEndpoint(endpoints, key);
+                var origin = ResolveEndpointOpenUrl(endpoint);
+                var url = workspaceReview && Uri.TryCreate(origin, UriKind.Absolute, out var basis)
+                    ? new Uri(basis, item.Path).AbsoluteUri
+                    : BuildUiUrl(origin, item.Path);
+                return new AppNavigationSummary(
+                    Label: item.Label,
+                    Path: item.Path,
+                    EntryPath: item.Path,
+                    EmbeddedUrl: url,
+                    IconUrl: ResolveAssetUrl(item.IconAsset, app.Id, assetVersion),
+                    Service: endpoint?.Service,
+                    Endpoint: endpoint?.Key,
+                    WorkspaceReview: workspaceReview);
+            })
             .ToArray() ?? [];
 
         // A surface with no reachable endpoint yields no URL, which is how a stopped app's tab knows
@@ -1256,7 +1290,9 @@ internal sealed record AppSummary(
             RequiredCorePermissions: app.RequiredCorePermissions ?? app.GrantedCorePermissions ?? [],
             OptionalCorePermissions: app.OptionalCorePermissions ?? [],
             InstallationId: PanelIdentity.Installation(app),
-            FramePolicy: UiFramePolicy.From(app));
+            FramePolicy: UiFramePolicy.From(app),
+            BackupCoverage: AppBackupScope.For(app.Backup, app.StorageGroups),
+            SupportsAppReset: SingleAppReset.Enabled && app.StorageGroups?.Reset == "private-state-v1");
     }
 
     internal static IReadOnlyDictionary<string, IReadOnlyList<AppInterfaceSummary>>? BuildInterfaceSummaries(
@@ -1275,7 +1311,7 @@ internal sealed record AppSummary(
             result[name] = declarations
                 .Select(declaration =>
                 {
-                    var endpoint = declaration.Capabilities?.Contains(NamedProviderImplementations.Capability) == true
+                    var endpoint = name == PlatformCapabilities.StorageMaintenance || declaration.Capabilities?.Contains(NamedProviderImplementations.Capability) == true
                         ? ResolveDeclaredEndpoint(endpoints, declaration.EndpointKey) : ResolveEndpoint(endpoints, declaration.EndpointKey);
                     return new AppInterfaceSummary(
                         declaration.Key,
@@ -1498,7 +1534,8 @@ internal sealed record AppSettingSummary(string Key, string Type, string? Value,
 
 // `Service` names the service that serves this page — the one whose health decides whether the
 // page can be opened. Null when the endpoint the page resolves to names no service.
-internal sealed record AppNavigationSummary(string Label, string Path, string? EntryPath, string? EmbeddedUrl, string? IconUrl = null, string? Service = null, string? Endpoint = null);
+internal sealed record AppNavigationSummary(string Label, string Path, string? EntryPath, string? EmbeddedUrl, string? IconUrl = null, string? Service = null, string? Endpoint = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool WorkspaceReview = false);
 
 /// <summary>A placed surface as a client consumes it: what to call the tab, and what to embed.</summary>
 // `Service` as on AppNavigationSummary: which service's health gates embedding this surface.

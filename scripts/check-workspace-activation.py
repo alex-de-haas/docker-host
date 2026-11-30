@@ -123,6 +123,7 @@ def export_diagnostics(stage, error=None):
         logs = [base/'initial-core.log']
         logs.extend((root/'core/logs').glob('core.log*'))
         logs.extend((root/'core/logs').glob('workspace-*.log'))
+        logs.extend((root/'core/logs').glob('environment-*.log'))
         logs.extend((root/'core/builds').glob('*/build.log'))
         owned = []
         for path in set(logs):
@@ -226,7 +227,8 @@ def wait_for(fn, seconds=90):
     raise TimeoutError('Timed out waiting for fixture state') from last_error
 
 try:
-    files=run(['git','ls-files','-z','--cached','--others','--exclude-standard'],workspace).split('\0')
+    files = ['scripts/fixtures/storage-layout-owner.py'] if scenario == 'storage-layout' else run(
+        ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], workspace).split('\0')
     for name in files:
         if not name or any(part.startswith('.next') for part in pathlib.Path(name).parts): continue
         source=workspace/name
@@ -263,7 +265,11 @@ try:
                HOSTY_DISTRIBUTION_APPS_PATH=str(root/'core/distribution-apps.json'),
                HOSTY_CORE_LAUNCH_MODE='dev',HOSTY_CORE_PROJECT=str(workspace/project),HOSTY_CLI_PATH=str(cli))
     log=open(base/'initial-core.log','w')
-    process=subprocess.Popen([str(core)],env=env,stdout=log,stderr=subprocess.STDOUT)
+    launch = [str(core)]
+    if scenario == 'storage-layout' and not managed:
+        # A native-only test host can use a supported source generation without Docker.
+        launch = [str(cli), '--data-root', str(root), 'core', 'start', '--foreground', '--project', str(workspace/project), '--url', origin]
+    process=subprocess.Popen(launch,env=env,stdout=log,stderr=subprocess.STDOUT)
     owned_pids.add(process.pid)
     threading.Thread(target=process.wait,daemon=True).start()
     def initial_ready():
@@ -314,6 +320,19 @@ try:
         sys.dont_write_bytecode = True
         from workspace_permission_acceptance import check
         check(globals())
+    if scenario == 'storage-layout':
+        sys.dont_write_bytecode = True
+        from storage_layout_acceptance import check
+        check(globals())
+        success = True
+        sys.exit(0)
+    if scenario == 'codex-storage':
+        assert managed, 'Codex storage acceptance requires a managed child Core'
+        sys.dont_write_bytecode = True
+        from codex_storage_acceptance import check
+        check(globals())
+        success = True
+        sys.exit(0)
     if scenario == 'agent-cutover':
         assert managed, 'Execution cutover acceptance requires a managed child Core'
         sys.dont_write_bytecode = True
@@ -352,7 +371,7 @@ try:
         check(globals())
         success = True
         sys.exit(0)
-    if scenario in ('harness-local', 'feedback', 'agent-providers'):
+    if scenario in ('harness-local', 'feedback', 'agent-providers', 'native-storage'):
         assert managed, 'Harness local acceptance requires a managed child Core'
         import importlib.util
         sys.dont_write_bytecode = True

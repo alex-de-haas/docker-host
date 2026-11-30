@@ -11,7 +11,7 @@ export type AgentParsedRequest = AgentParsedBase & (
   | { operation: "sessions.configure"; input: AgentConfigurationCreate }
   | { operation: "runs.start"; input: AgentRunInput }
   | { operation: "runs.respond"; input: AgentResponseInput }
-  | { operation: "runs.discard"; input: { requestId: string } }
+  | { operation: "runs.discard"; input: { requestId: string; deleteNativeContext?: true } }
   | { operation: "runs.cancel"; input: AgentCancelInput }
   | { operation: "runs.control"; input: AgentRunControlInput }
   | { operation: "attachments.write"; input: AgentAttachmentChunk }
@@ -214,7 +214,8 @@ export function validateAgentRequest(method: string, path: string, body: string 
     else if (operation === "runs.start") validateAgentRunInput(input);
     else if (operation === "runs.respond") validateAgentResponseInput(input);
     else if (operation === "runs.discard") {
-      shape(input, ["requestId"], "delivery discard");
+      shape(input, ["requestId", "deleteNativeContext"], "delivery discard");
+      if (input.deleteNativeContext !== undefined && input.deleteNativeContext !== true) fail("Native context removal requires explicit confirmation.");
       if (!uuid(input.requestId)) fail("A discard request UUID is required.");
     }
     else if (operation === "runs.cancel") validateAgentCancelInput(input);

@@ -10,7 +10,7 @@ internal sealed record WorkspaceCoreLaunchReceipt(string Id, string ActivationId
 
 internal static class WorkspaceCoreLaunchContinuation
 {
-    private static string Root(string root) => Path.Combine(root, "core", "workspace-launches");
+    internal static string Root(string root) => Path.Combine(root, "core", "workspace-launches");
     private static string PathFor(string root, string id)
     {
         if (!Guid.TryParseExact(id, "N", out _)) throw new ArgumentException("Use the original launch request UUID without hyphens.");

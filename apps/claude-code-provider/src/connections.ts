@@ -1,3 +1,5 @@
+import type { NativeContextRemoval } from "@hosty/agent-provider-runtime/connections/registry";
+import { eraseNativeFiles, nativeConflict, nativeDirectory, nativeSegment } from "@hosty/agent-provider-runtime/connections/native-context";
 import type { ProviderSettingsDefinition } from "@hosty/agent-provider-runtime/settings";
 import type { AgentCapabilities } from "@hosty-sdk/app/agent";
 import { skillAdapter } from "@hosty/agent-provider-runtime/worker/skills";
@@ -37,6 +39,28 @@ export class ClaudeConnections extends AgentConnections {
       return { nativeHistoryHome: historyHome };
     } });
   }
+  eraseNativeContext: NativeContextRemoval = async (target, mode, expected, checkpoint, resume) => {
+    const files: string[] = [];
+    nativeSegment(target.sessionId);
+    if (!target.nativeId && target.unidentifiedAttempt) throw nativeConflict();
+    if (target.nativeId) {
+      const id = nativeSegment(target.nativeId);
+      if (!target.bindings.length) throw nativeConflict();
+      for (const binding of target.bindings) {
+        if (binding.harnessKind !== "claude" || !Number.isSafeInteger(binding.connectionRevision) || binding.connectionRevision < 1)
+          throw nativeConflict();
+        const root = await nativeDirectory(this.dataDir, ["provider-sessions", nativeSegment(binding.connectionId), String(binding.connectionRevision), "projects"]);
+        if (!root) continue;
+        for (const project of await readdir(root, { withFileTypes: true })) {
+          if (!project.isDirectory()) continue;
+          const directory = await nativeDirectory(root, [project.name]);
+          if (!directory) throw nativeConflict();
+          files.push(path.join(directory, id + ".jsonl"), path.join(directory, id));
+        }
+      }
+    }
+    return eraseNativeFiles(this.dataDir, files, mode, expected, checkpoint, resume);
+  };
   /** This descriptor comes only from the selected registry binding, never a run request path. */
   async executionHistoryHome(binding: ConnectionBinding): Promise<NativeHistoryHome | undefined> {
     const connection = await this.get(binding.connectionId);

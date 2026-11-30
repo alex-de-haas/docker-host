@@ -947,7 +947,7 @@ internal static class LifecycleEndpoints
                 "already_installed" => StatusCodes.Status409Conflict,
                 // Same shape: the write is well-formed, but another surface owns the value right now.
                 "public_origin_managed" => StatusCodes.Status409Conflict,
-                "app_mount_bindings_changed" => StatusCodes.Status409Conflict,
+                "app_mount_bindings_changed" or "backup_source_busy" => StatusCodes.Status409Conflict,
                 _ => StatusCodes.Status400BadRequest,
             };
             return CoreJson.Json(new ErrorResponse(ex.Code, ex.Message), statusCode: statusCode);

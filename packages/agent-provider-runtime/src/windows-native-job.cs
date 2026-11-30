@@ -28,6 +28,7 @@ public static class HostyNativeJob
             Console.WriteLine("hosty-windows-job/1");
             return 0;
         }
+        if (args.Length == 1 && args[0] == "--boot-id") return PrintBootId();
         const string prefix = "hosty-native-";
         if ((args.Length != 1 && args.Length != 2) || !args[0].StartsWith(prefix, StringComparison.Ordinal)) return 70;
         string nonce = args[0].Substring(prefix.Length);
@@ -39,6 +40,26 @@ public static class HostyNativeJob
             ReportFailure(args.Length == 2 ? "recover" : "connect", error);
             return 70;
         }
+    }
+
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    static extern int NtQuerySystemInformation(int informationClass, [Out] byte[] buffer, uint capacity, out uint returned);
+
+    static int PrintBootId() {
+        // SystemBootEnvironmentInformation identifies the kernel boot. Its first field is a GUID.
+        const int bootEnvironmentInformation = 0x5a;
+        try {
+            byte[] result = new byte[32];
+            uint returned;
+            if (NtQuerySystemInformation(bootEnvironmentInformation, result, (uint)result.Length, out returned) != 0
+                || returned < 16 || returned > result.Length) return 70;
+            byte[] identifierBytes = new byte[16];
+            Array.Copy(result, identifierBytes, identifierBytes.Length);
+            Guid identifier = new Guid(identifierBytes);
+            if (identifier == Guid.Empty) return 70;
+            Console.WriteLine(identifier.ToString("D"));
+            return 0;
+        } catch (Exception) { return 70; }
     }
 
     [DataContract] public sealed class Configuration {

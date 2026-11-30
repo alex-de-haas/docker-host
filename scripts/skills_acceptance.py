@@ -8,8 +8,7 @@ import threading
 import urllib.parse
 
 
-def start_skill_git_http(base, environment):
-    requests = []
+def skill_git_http_handler(base, environment, requests):
 
     class GitHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -43,7 +42,12 @@ def start_skill_git_http(base, environment):
 
         do_GET = do_POST = serve_git
 
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), GitHandler)
+    return GitHandler
+
+
+def start_skill_git_http(base, environment):
+    requests = []
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), skill_git_http_handler(base, environment, requests))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread, requests

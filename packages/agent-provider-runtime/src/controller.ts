@@ -1,3 +1,4 @@
+import { verifyClosedStorageAttempts, verifyDiscardedStorageAttempts, type StorageNativeGate } from "./storage-native-gate.js";
 import path from "node:path";
 import { sameProvider } from "./provider-ref.js";
 import { ConnectionError } from "./internal/connections/errors.js";
@@ -47,6 +48,7 @@ export class ProviderController {
   readonly capabilities: AgentCapabilities;
   readonly tasks = new Set<Promise<unknown>>();
   driver!: ExecutionDriver;
+  storageNativeGate?: StorageNativeGate;
   private closing = false;
   constructor(readonly store: ProviderStore, readonly authority: ProviderAuthority, readonly connections: ProviderConnections, capabilities: AgentCapabilities, readonly capacity = 4) { this.capabilities = structuredClone(capabilities); }
   requireCapabilities(required: string[] = []): void {
@@ -77,7 +79,7 @@ export class ProviderController {
   }
   private async continuityRecord(id: string, actor: VerifiedOperation) {
     const record = await this.store.load(id), original = record.session.ref.provider;
-    if (record.deleted || !sameActor(record.owner, actor) || !sameProvider(actor.provider, this.store.provider)
+    if (record.deleted || record.nativeRemoval?.erasing || !sameActor(record.owner, actor) || !sameProvider(actor.provider, this.store.provider)
       || !sameProvider({ ...original, installationId: this.store.provider.installationId }, this.store.provider))
       throw new AgentApiError("session_not_found", "Session not found.", 404);
     return record;
@@ -101,7 +103,7 @@ export class ProviderController {
     if (!account || account.revision !== current.connectionRevision)
       throw new AgentApiError("connection_fixed", "The original account binding has changed.", 409);
     if (!account.available) throw new AgentApiError("continuity_unavailable", "The current account is unavailable.", 503, true);
-    if (!record.nativeId) return "missing";
+    if (!record.nativeId || record.session.nativeState === "missing") return "missing";
     if (!this.connections.inspectNativeContext) throw new AgentApiError("unsupported_capability", "The provider cannot inspect the original context.", 422);
     try { return await this.connections.inspectNativeContext(record.id, record.nativeId); }
     catch (error) {
@@ -212,7 +214,7 @@ export class ProviderController {
       if (session.session.activeRun) conflict("The previous execution still owns this session.", "session_busy");
       if (session.session.revision !== input.expectedSessionRevision || session.session.configurationRevision !== input.configurationRevision) conflict("The session configuration changed.");
       if (actor.configurationDigest != null && actor.configurationDigest !== session.session.configurationDigest) conflict("Authorization names another configuration.", "configuration_mismatch");
-      if (input.continuation === "resume" && !session.nativeId) conflict("The original native session is unavailable; it was not reconstructed.", "native_session_missing");
+      if (input.continuation === "resume" && (!session.nativeId || session.session.nativeState === "missing")) conflict("The original native session is unavailable; it was not reconstructed.", "native_session_missing");
       if (input.continuation === "start" && (session.nativeId || session.session.nativeState !== "not_created")) conflict("This session already has a native continuation.", "continuation_required");
       if (input.mcp?.connections?.length) throw new AgentApiError("unsupported_capability", "This provider does not expose external MCP connections.", 422);
       if (input.limits?.maxDurationMs && input.limits.maxDurationMs > this.capabilities.limits.maxDurationMs!) throw new AgentApiError("unsupported_limit", "Requested duration exceeds the provider limit.", 422);
@@ -241,8 +243,12 @@ export class ProviderController {
       this.supersedeReservations(session, runId);
       if (input.limits?.maxDurationMs) run.deadline = new Date(Date.now() + input.limits.maxDurationMs).toISOString();
       session.runs[runId] = run; session.session.activeRun = run.snapshot.ref; session.session.revision = increment(session.session.revision);
-      this.store.lifecycle(run); await this.store.save(session);
-      return { snapshot: run.snapshot, fresh: true };
+      this.store.lifecycle(run);
+      const admit = async () => {
+        await this.store.save(session);
+        return { snapshot: run.snapshot, fresh: true };
+      };
+      return this.connections.withNativeAdmission ? this.connections.withNativeAdmission(sessionId, admit) : admit();
     });
     if (accepted.fresh) { onFresh?.(); this.background(this.driver.start(sessionId, runId, accepted.snapshot.generation)); }
     return accepted.snapshot;
@@ -272,10 +278,19 @@ export class ProviderController {
     session.runs[runId] = run;
     return run;
   }
-  async discardDelivery(runId: string, requestId: string, actor: VerifiedOperation) {
+  async discardDelivery(runId: string, requestId: string, actor: VerifiedOperation, deleteNativeContext = false) {
     if (!actor.cleanupOnly || !actor.sessionId || actor.runId !== runId || actor.operation !== "runs.discard")
       throw new AgentApiError("permission_denied", "Discard requires the original attempt cleanup authorization.", 403);
     const sessionId = actor.sessionId;
+    if (deleteNativeContext) {
+      if (!this.storageNativeGate || !this.connections.eraseNativeContext)
+        throw new AgentApiError("native_context_cleanup_unavailable", "The original provider cannot confirm physical context removal.", 503, true);
+      const proof = { runId, requestId, state: "discarded" as const, nativeContextDeleted: true as const };
+      if (await this.store.exclusive(() => this.registerNativeRemoval(sessionId, runId, requestId, actor))) return proof;
+      const result = await this.storageNativeGate(() => this.store.exclusive(() => this.discardNativeContext(sessionId, requestId, actor)));
+      if (!result.acquired) throw new AgentApiError("native_context_busy", "A provider generation can still use this context.", 409, true);
+      return proof;
+    }
     return this.store.exclusive(async () => {
       const old = this.store.history.discardedDelivery(actor, sessionId, runId);
       if (old) {
@@ -285,6 +300,7 @@ export class ProviderController {
         const { session, record } = await this.store.run(runId, actor);
         if (session.id !== sessionId || record.admissionRef !== actor.admissionRef)
           throw new AgentApiError("permission_denied", "The run belongs to another admission.", 403);
+        if (session.nativeRemoval) throw new AgentApiError("request_conflict", "A confirmed context removal owns these attempts.", 409);
         if (!record.snapshot.stopConfirmed || record.reservedFor || record.snapshot.pending.length ||
           record.snapshot.pendingContinuations?.some(item => item.state === "pending" || item.state === "awaiting_authorization") ||
           (record.input || record.startIntent || record.workspaces?.length) && record.workspaceRelease?.state !== "released" ||
@@ -293,11 +309,68 @@ export class ProviderController {
           throw new AgentApiError("discard_pending", "The attempt still has an open execution, decision or workspace claim.", 409, true);
         delete session.runs[runId];
         if (session.session.activeRun?.id === runId) session.session.activeRun = null;
-        await this.store.save(session, { run: runId, admission: actor.admissionRef, request: requestId });
+        await this.store.save(session, [{ run: runId, admission: actor.admissionRef, request: requestId }]);
       }
       return { runId, requestId, state: "discarded" as const };
     });
   }
+  private async registerNativeRemoval(sessionId: string, runId: string, requestId: string, actor: VerifiedOperation) {
+    const session = await this.store.load(sessionId, actor, runId);
+    const old = this.store.history.discardedDelivery(actor, sessionId, runId);
+    if (old && (old.admission !== actor.admissionRef || old.request !== requestId))
+      throw new AgentApiError("request_conflict", "Another removal owns this admission.", 409);
+    if (old && session.deleted && session.nativeRemoval?.requestId === requestId) return true;
+    const run = session.runs[runId];
+    if (!run && !old) throw new AgentApiError("run_not_found", "The original execution is unavailable.", 404);
+    if (run && run.admissionRef !== actor.admissionRef) throw new AgentApiError("permission_denied", "The original admission is required.", 403);
+    if (run && !run.snapshot.stopConfirmed) throw new AgentApiError("discard_pending", "The original attempt is still active.", 409, true);
+    if (this.store.history.hasOtherDiscard(actor, sessionId, requestId) || session.nativeRemoval && session.nativeRemoval.requestId !== requestId)
+      throw new AgentApiError("request_conflict", "A different removal owns an attempt in this context.", 409);
+    const fresh = !session.nativeRemoval, removal = session.nativeRemoval ??= { requestId, origins: [] };
+    if (run && !removal.origins.includes(runId)) {
+      removal.origins.push(runId);
+      await this.store.save(session);
+    } else if (fresh) await this.store.save(session);
+    const total = this.store.history.database(db => Number(db.prepare("SELECT COUNT(*) AS n FROM execution_runs WHERE session=?").get(sessionId)!.n));
+    if (removal.origins.length !== total)
+      throw new AgentApiError("native_context_pending", "Each original attempt must confirm the same context removal.", 409, true);
+    return false;
+  }
+
+  private async discardNativeContext(sessionId: string, requestId: string, actor: VerifiedOperation) {
+    const session = await this.store.load(sessionId, actor), removal = session.nativeRemoval;
+    if (!removal || removal.requestId !== requestId) throw new AgentApiError("request_conflict", "The removal changed.", 409);
+    if (session.deleted) return;
+    const ids = Object.keys(session.runs), confirmed = new Set(removal.origins);
+    const legacy = this.store.history.previousDiscards(actor, sessionId, requestId);
+    if (!ids.length && !legacy.length || ids.length !== confirmed.size || ids.some(id => !confirmed.has(id)))
+      throw new AgentApiError("native_context_pending", "The set of original attempts changed.", 409, true);
+    if (this.store.hasOtherNativeOwner(session))
+      throw new AgentApiError("native_context_shared", "Another retained session references this native context.", 409, true);
+    if (!this.connections.nativeContextHasReaderCustody && this.store.hasActiveNativePeer(sessionId))
+      throw new AgentApiError("native_context_busy", "Another execution can still use the shared provider profile.", 409, true);
+    const data = path.dirname(this.store.directory), custody = this.connections.nativeContextHasReaderCustody;
+    if (!await verifyClosedStorageAttempts(data, session, custody, true))
+      throw new AgentApiError("discard_pending", "Native writers, continuations or workspaces are still open.", 409, true);
+    if (!await verifyDiscardedStorageAttempts(data, legacy, custody))
+      throw new AgentApiError("native_legacy_exit_unconfirmed", "The original delivery was discarded before all native exit evidence could be verified.", 409, true);
+    const unidentifiable = !session.nativeId && (legacy.length > 0 || Object.values(session.runs).some(run => run.startIntent || run.nativeGeneration || run.nativeRevision >= 0));
+    // Commit the fence before the first unlink. After a crash the original request can
+    // continue under identical ownership; no new execution can enter this session.
+    if (!removal.erasing) { removal.erasing = true; await this.store.save(session); }
+    const bindings = Object.values(session.configurations).flatMap(config => config.binding ? [config.binding] : []);
+    await this.connections.eraseNativeContext!({ sessionId, nativeId: session.nativeId, bindings, ...(unidentifiable && { unidentifiedAttempt: true as const }) }, "apply");
+    const discarded = ids.map(id => ({ run: id, admission: session.runs[id]!.admissionRef, request: requestId }));
+    session.deleted = true;
+    session.nativeRemoval = { requestId, origins: [], erasing: true };
+    session.session.nativeState = "missing";
+    session.session.activeRun = null;
+    delete session.nativeId;
+    delete session.retirement;
+    session.runs = {};
+    await this.store.save(session, discarded);
+  }
+
   async cancel(runId: string, input: AgentCancelInput, body: string, actor: VerifiedOperation): Promise<AgentControlReceipt> {
     const result = await this.store.exclusive(async () => {
       let existing = await this.store.run(runId, actor).catch(error => { if (error instanceof AgentApiError && error.status === 404) return null; throw error; });

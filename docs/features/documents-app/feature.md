@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-10-27
+updated: 2026-11-30
 summary: Read current application documentation, source-defined plans and workspace progress from Git, with version-aware links, attention and assistant drafts.
 components: [apps/documents, apps/core, scripts]
 ---
@@ -137,6 +137,19 @@ its selected provider, cancellation and source fingerprint checks; it has no aut
 retry or source write. Extended Documents MCP and arbitrary workspace startRef are outside this
 release. Agents normally edit Markdown directly in registered worktrees. The existing optional
 read-only list_plans, get_plan and plan_workspaces tools retain their narrow plan contract.
+
+## Storage maintenance
+
+Documents declares its parsed cache group under `cache/documents`. The installation's
+`storage-maintenance` interface accepts an operation-bound Core credential for an administrator.
+A preview measures single-link regular cache entries with validated blob names. Apply rechecks
+the selected file identities through the cache writer queue. A request-bound staging directory
+and a private receipt let an interrupted apply resume independently of subsequent cache writes.
+Repository files remain in their source repositories and a later read rebuilds the cached parse.
+An administrator can enable bounded scheduled eviction for this group by last cache access,
+total parsed cache size, or free space. The operator controls the interval and work budget.
+The reader and writer queue gives scheduled eviction the same file identity checks and
+replay handling as manual cleanup.
 
 ## Distribution And Ownership
 

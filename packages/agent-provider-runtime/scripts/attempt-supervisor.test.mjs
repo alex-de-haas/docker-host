@@ -208,7 +208,11 @@ it('stops the original native attempt after an HTTP restart with a full delivery
       expect((await call('runs/' + activeRun)).stopConfirmed).toBe(true);
     }, { timeout: 10000 });
     await call('runs/' + siblingRun + '/stop', { requestId: siblingStop });
-    await vi.waitFor(() => { expect(stopped).toBe(3); expect(releases).toBe(3); });
+    await vi.waitFor(async () => {
+      expect(await call('runs/' + siblingRun)).toMatchObject({ state: 'cancelled', stopConfirmed: true });
+      expect(stopped).toBe(3);
+      expect(releases).toBe(3);
+    }, { timeout: 10000 });
     expect(chats).toBe(3);
   } finally {
     if (service?.exitCode === null && service.signalCode === null && chats > stopped) {

@@ -99,14 +99,93 @@ public sealed class PlatformUpdateTransactionTests : IDisposable
         Assert.Equal(observed, host.StartedFrom);
     }
 
+    [Fact]
+    public async Task ExactInstalledPairNeedsNoAssetsStagingOrRestart()
+    {
+        var selection = Selection();
+        foreach (var asset in selection.Release.Assets)
+        {
+            File.Copy(asset.Url, asset.Role == "cli" ? Cli : Core, overwrite: true);
+            File.Delete(asset.Url);
+        }
+        var host = new Host();
+        var requestId = Guid.NewGuid().ToString("N");
+        CoreLaunchFiles.Write(PlatformAcceptedUpdates.PathFor(root, requestId),
+            new PlatformUpdateAcceptance(requestId, "offer", root, selection, DateTimeOffset.UtcNow),
+            PlatformAcceptanceJson.Default.PlatformUpdateAcceptance);
+
+        var result = await Transaction(host).ExecuteAsync(root, Cli, Core, selection, requestId: requestId);
+
+        Assert.True(result.Unchanged);
+        Assert.Equal("completed", result.Phase);
+        Assert.Equal("completed", PlatformAcceptedUpdates.Read(root, requestId)!.Status);
+        Assert.Equal(0, host.Stops);
+        Assert.Equal(0, host.Starts);
+        var evidence = PlatformUpdateArtifacts.Inspect(root, Cli, Core);
+        Assert.Equal(2, evidence.Count);
+        Assert.All(evidence, item => Assert.Equal("installed-executable", item.Reason));
+        Assert.False(File.Exists(PlatformUpdateTransaction.JournalPath(root)));
+    }
+
+    [Fact]
+    public async Task CompletionRetainsOneVerifiedPairAndPreservesUnownedFiles()
+    {
+        var host = new Host { Live = null };
+        var first = await Transaction(host).ExecuteAsync(root, Cli, Core, Selection());
+        var firstCore = first.Replacements.Single(replacement => replacement.Role == "core");
+        var unowned = Core + "." + Guid.NewGuid().ToString("N") + ".previous";
+        File.WriteAllText(unowned, "unknown-origin");
+        // Simulate a completed transaction from before the separate artifact receipts.
+        File.Delete(Path.Combine(root, "core", "platform-update-artifacts", first.Id + ".json"));
+        File.WriteAllText(firstCore.Staged, "new-core");
+
+        var second = await Transaction(host).ExecuteAsync(root, Cli, Core, Selection("latest-"));
+        var third = await Transaction(host).ExecuteAsync(root, Cli, Core, Selection("latest-"));
+
+        Assert.False(second.Unchanged);
+        Assert.True(third.Unchanged);
+        Assert.Equal(second.Id, CoreLaunchFiles.Read(PlatformUpdateTransaction.JournalPath(root),
+            PlatformUpdateJson.Default.PlatformUpdateOperation)!.Id);
+        Assert.All(first.Replacements, replacement => Assert.False(File.Exists(replacement.Backup)));
+        Assert.False(File.Exists(firstCore.Staged));
+        Assert.All(second.Replacements, replacement => Assert.Equal("new-" + replacement.Role, File.ReadAllText(replacement.Backup)));
+        Assert.Equal("unknown-origin", File.ReadAllText(unowned));
+        var evidence = PlatformUpdateArtifacts.Inspect(root, Cli, Core);
+        Assert.Equal(2, evidence.Count(item => item.State == "protected" && item.Reason == "previous-release"));
+        Assert.Contains(evidence, item => item.Path == unowned && item.State == "unknown");
+    }
+
+    [Fact]
+    public async Task InFlightAndChangedSidecarsRemainUntouched()
+    {
+        var host = new Host { Live = null };
+        var first = await Transaction(host).ExecuteAsync(root, Cli, Core, Selection());
+        var oldCore = first.Replacements.Single(replacement => replacement.Role == "core");
+        File.WriteAllText(oldCore.Backup, "unexpected-bytes");
+        var second = await Transaction(host).ExecuteAsync(root, Cli, Core, Selection("latest-"));
+        host.Live = Observation("release", 42, "2.0.0");
+        host.CanStop = false;
+        await Assert.ThrowsAsync<PlatformReleaseException>(() => Transaction(host).ExecuteAsync(root, Cli, Core, Selection("pending-")));
+
+        var pending = PlatformUpdateTransaction.Pending(root)!;
+        Assert.All(pending.Replacements, replacement =>
+        {
+            Assert.True(File.Exists(replacement.Staged));
+            Assert.True(File.Exists(replacement.Backup));
+        });
+        Assert.Equal("unexpected-bytes", File.ReadAllText(oldCore.Backup));
+        Assert.All(second.Replacements, replacement => Assert.True(File.Exists(replacement.Backup)));
+        Assert.Contains(PlatformUpdateArtifacts.Inspect(root, Cli, Core), item => item.Reason == "update-in-progress");
+    }
+
     private PlatformUpdateTransaction Transaction(Host host) => new(new PlatformReleaseReader(client), host);
-    private PlatformReleaseSelection Selection()
+    private PlatformReleaseSelection Selection(string contents = "new-")
     {
         var assets = new List<PlatformReleaseAsset>();
         foreach (var role in new[] { "cli", "core" })
         {
             var path = Path.Combine(root, "published-" + role);
-            File.WriteAllText(path, "new-" + role);
+            File.WriteAllText(path, contents + role);
             var bytes = File.ReadAllBytes(path);
             assets.Add(new(role, PlatformFeedSource.CurrentRid, role, path, bytes.Length, PlatformReleaseReader.Hash(bytes), Hash, "build"));
         }

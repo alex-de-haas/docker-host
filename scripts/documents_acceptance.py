@@ -57,10 +57,10 @@ def check(context):
     form = urllib.parse.urlencode({'email':'activation-fixture@example.test','password':password,'returnTo':'/api/auth/session'}).encode()
     with client.open(urllib.request.Request(origin+'/login', data=form, headers={'Content-Type':'application/x-www-form-urlencoded','Origin':origin}), timeout=30) as response:
         response.read()
-    def call(host, path, body=None, csrf=None):
+    def call(host, path, body=None, csrf=None, method=None):
         headers={'Content-Type':'application/json','Origin':host}
         if csrf: headers['X-Hosty-CSRF']=csrf
-        with client.open(urllib.request.Request(host+path, data=json.dumps(body).encode() if body is not None else None, headers=headers), timeout=180) as response:
+        with client.open(urllib.request.Request(host+path, data=json.dumps(body).encode() if body is not None else None, headers=headers, method=method), timeout=180) as response:
             return json.load(response)
     assert call(origin, '/api/auth/session')['authenticated']
     csrf = call(origin, '/api/auth/csrf')['token']
@@ -87,6 +87,69 @@ def check(context):
     repository = next(row for row in repositories if row['repository'] == context['repository'])['id']
     detail_path = '/document?'+urllib.parse.urlencode({'repository':repository, 'path':relative})
     assert app_get(detail_path)['document']['progress'] == {'done':3, 'total':10}
+    # Exercise an actual application owner through the normal signed Core mediation flow.
+    installation = next(item['installationId'] for item in request('/api/apps')['apps'] if item['id'] == app)
+    owner_route = '/api/storage/apps/'+app+'/cleanup/'
+    selected = {'installationId': installation, 'groupId': 'parsed-documents', 'mode': 'cache'}
+    preview = call(origin, owner_route+'preview', selected, csrf)
+    assert preview['eligibleFiles'] > 0 and preview['eligibleBytes'] > 0, preview
+    apply = {**selected, 'requestId': str(uuid.uuid4()), 'planDigest': preview['planDigest']}
+    receipt = call(origin, owner_route+'apply', apply, csrf)
+    assert receipt['removedFiles'] == preview['eligibleFiles'] and receipt['skippedFiles'] == 0, receipt
+    assert app_get(detail_path)['document']['progress'] == {'done':3, 'total':10}
+    assert call(origin, owner_route+'apply', apply, csrf) == receipt
+    assert call(origin, owner_route+'preview', selected, csrf)['eligibleFiles'] > 0
+    say('PASS: signed storage preview, live parsed-cache cleanup, rebuild on read and replay preserve the source document')
+    batch_route = '/api/storage/cleanup/'
+    scope = {'appId': app, 'installationId': installation, 'mode': 'cache'}
+    scoped = call(origin, batch_route+'preview', scope, csrf)['groups']
+    assert scoped and all(group['ownerId'] == app for group in scoped), scoped
+    host = call(origin, batch_route+'preview', {'mode': 'recoverable'}, csrf)
+    assert any(group['ownerId'] == 'hosty:core' for group in host['groups'])
+    group = next(group for group in host['groups'] if group['ownerId'] == app and group['groupId'] == 'parsed-documents')
+    assert group['state'] == 'eligible', group
+    pick = {key:group[key] for key in ('ownerId', 'installationId', 'groupId', 'planDigest')}
+    batch = {'mode':'recoverable', 'requestId':str(uuid.uuid4()), 'groups':[pick]}
+    result = call(origin, batch_route+'apply', batch, csrf)
+    assert len(result['results']) == 1 and result['results'][0]['state'] == 'completed', result
+    assert result['results'][0]['removedBytes'] > 0, result
+    assert app_get(detail_path)['document']['progress'] == {'done':3, 'total':10}
+    assert call(origin, batch_route+'apply', batch, csrf) == result
+    assert call(origin, owner_route+'preview', selected, csrf)['eligibleFiles'] > 0
+    say('PASS: installation-scoped and host-wide review, selected Documents cleanup, source recovery and exact batch replay')
+
+    policy_route = '/api/storage/apps/'+app+'/policies/parsed-documents'
+    def policy_row():
+        return next(item for item in call(origin, '/api/storage/policies')['policies']
+                    if item['appId'] == app and item['installationId'] == installation)
+    initial_policy = policy_row()
+    assert initial_policy['policy'] is None and 'size' in initial_policy['triggers'], initial_policy
+    adjustment = {'installationId': installation, 'revision': initial_policy['revision'],
+                  'policy': {'intervalMinutes': 60, 'maxFiles': 1, 'maxBytes': 32*1024*1024,
+                             'highBytes': 1, 'lowBytes': 0}}
+    preview_policy = call(origin, policy_route+'/preview', adjustment, csrf)
+    assert preview_policy['state'] == 'eligible' and preview_policy['eligibleFiles'] == 1, preview_policy
+    saved = call(origin, policy_route, adjustment, csrf, method='PUT')
+    assert saved['policy']['highBytes'] == 1 and saved['revision'] != initial_policy['revision'], saved
+    # Advance the already approved policy's due date in the disposable child's state. This
+    # exercises the normal hosted scheduler without a test-only API or waiting a full hour.
+    state_path = root/'core'/'storage-policies.json'
+    state = json.loads(state_path.read_text())
+    assert len(state['entries']) == 1 and state['entries'][0]['revision'] == saved['revision']
+    state['entries'][0]['nextRunAt'] = '2000-01-01T00:00:00Z'
+    temporary = state_path.with_suffix('.acceptance')
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, 'w') as output:
+        json.dump(state, output)
+    temporary.replace(state_path)
+    wait_for(lambda: (policy_row().get('lastRun') or {}).get('state') == 'completed', 110)
+    applied = policy_row()['lastRun']
+    assert applied['removedFiles'] == 1 and applied['removedBytes'] == preview_policy['eligibleBytes'], applied
+    assert app_get(detail_path)['document']['progress'] == {'done':3, 'total':10}
+    disabled = call(origin, policy_route, {'installationId': installation, 'revision': saved['revision'],
+                    'policy': None}, csrf, method='PUT')
+    assert disabled['policy'] is None and disabled['revision'] != saved['revision'], disabled
+    say('PASS: scheduled parsed-cache cleanup through the normal Core and Docker owner preserves the source and supports disabling')
     development = request('/api/core/development')
     source = request('/api/core/source', {'revision':development['source']['revision'], 'overridePath':None,
         'repository':{'repositoryUrl':context['repository'], 'ref':'main', 'projectPath':context['project'], 'connectionId':None}}, method='PUT', confirm_settings=True)

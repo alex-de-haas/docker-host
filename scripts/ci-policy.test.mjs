@@ -63,7 +63,8 @@ test("local integration fixtures select their bounded component checks", () => {
   assertSelection(["scripts/check-core-aot.mjs"], ["core"], ["core-aot"]);
   assertSelection(["scripts/check-platform-native-update.py"], ["core", "cli"], ["core-aot"]);
   assertSelection(["scripts/test-platform-native-update.py"], ["core", "cli"], ["core-aot"]);
-  assertSelection(["scripts/check-workspace-activation.py"], ["core", "cli"], []);
+  for (const fixture of ["scripts/check-workspace-activation.py", "scripts/storage_layout_acceptance.py", "scripts/fixtures/storage-layout-owner.py"])
+    assertSelection([fixture], ["core", "cli"], ["core-aot"]);
 });
 
 test("provider and speech consumer inputs retain component tests without native acceptance", () => {

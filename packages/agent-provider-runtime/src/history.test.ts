@@ -1,10 +1,12 @@
+import { acquireAttemptScope } from "./attempt-supervisor.js";
+import { verifyClosedStorageAttempts } from "./storage-native-gate.js";
 import { WorkerJournal } from "./internal/worker/journal.js";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { watchLiveAgentHistory, readAgentHistoryStates, readAgentHistoryRange } from "@hosty-sdk/app/agent/client";
-import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { afterEach, expect, it, vi } from "vitest";
@@ -491,4 +493,143 @@ it("replays the exact near-limit final on its original ID after a different stre
   expect(result === original).toBe(true);
   expect(same.filter(event => event.type === "message.started" && event.data.text === "")).toHaveLength(1);
   expect(events.every(e => Buffer.byteLength(JSON.stringify(e)) <= limit)).toBe(true);
+});
+
+it("requires every original admission, closed writers and exclusive native ownership before erasing a context; retries across restart", async () => {
+  const store = await openStore(), first = await admitted(store), sibling = await admitted(store, bob);
+  const second = store.makeRun(first.session, randomUUID(), { ...alice, admissionRef: "second" }, "{}");
+  first.session.nativeId = sibling.session.nativeId = "shared-thread";
+  first.session.runs[second.snapshot.ref.id] = second;
+  for (const run of Object.values(first.session.runs)) {
+    run.snapshot.stopConfirmed = true; run.snapshot.phase = "terminal"; run.snapshot.state = "succeeded";
+  }
+  await store.save(first.session); await store.save(sibling.session);
+  const request = randomUUID(), actor = { ...alice, cleanupOnly: true, operation: "runs.discard", runId: first.runId, sessionId: first.session.id };
+  const otherActor = { ...actor, admissionRef: second.admissionRef, runId: second.snapshot.ref.id };
+  const erase = vi.fn().mockRejectedValueOnce(new Error("filesystem interruption")).mockResolvedValue({});
+  const controller = (s: ProviderStore) => {
+    const c = new ProviderController(s, {} as never, { eraseNativeContext: erase } as never, fixtureCapabilities);
+    c.storageNativeGate = async operation => ({ acquired: true, value: await operation() });
+    return c;
+  };
+  const firstController = controller(store);
+  await expect(firstController.discardDelivery(first.runId, request, { ...actor, userId: "other" }, true)).rejects.toMatchObject({ status: 404 });
+  await expect(firstController.discardDelivery(first.runId, request, { ...actor, admissionRef: "foreign" }, true)).rejects.toMatchObject({ status: 403 });
+  await expect(firstController.discardDelivery(first.runId, request, actor, true)).rejects.toMatchObject({ code: "native_context_pending" });
+  await expect(firstController.discardDelivery(otherActor.runId, request, otherActor, true)).rejects.toMatchObject({ code: "native_context_shared" });
+  expect(erase).not.toHaveBeenCalled();
+  sibling.session.nativeId = "another-thread"; await store.save(sibling.session);
+  const busy = await store.load(first.session.id); busy.session.activeRun = busy.runs[first.runId]!.snapshot.ref;
+  await store.save(busy);
+  await expect(firstController.discardDelivery(otherActor.runId, request, otherActor, true)).rejects.toMatchObject({ code: "discard_pending" });
+  busy.session.activeRun = null; await store.save(busy);
+  await expect(firstController.discardDelivery(otherActor.runId, request, otherActor, true)).rejects.toThrow("filesystem interruption");
+  const next = await openStore(store.directory);
+  await expect(next.load(first.session.id, alice)).rejects.toMatchObject({ code: "session_removed" });
+  const restarted = controller(next);
+  const receipt = await restarted.discardDelivery(first.runId, request, actor, true);
+  expect(receipt).toEqual({ requestId: request, runId: first.runId, state: "discarded", nativeContextDeleted: true });
+  expect(await restarted.discardDelivery(otherActor.runId, request, otherActor, true)).toEqual({ ...receipt, runId: otherActor.runId });
+  expect(erase).toHaveBeenCalledTimes(2);
+  await expect(next.run(first.runId)).rejects.toMatchObject({ code: "run_not_found" });
+  expect((await next.load(sibling.session.id)).nativeId).toBe("another-thread");
+});
+
+it.each([false, true])("recovers a matching delivery-only receipt after upgrade, with another current attempt: %s", async keepCurrent => {
+  const data = await mkdtemp(path.join(os.tmpdir(), "legacy-native-removal-")); directories.push(data);
+  await mkdir(path.join(data, "attempt-scopes-v2"));
+  const store = await openStore(path.join(data, "agent-sessions")), f = await admitted(store);
+  const current = keepCurrent ? store.makeRun(f.session, randomUUID(), { ...alice, admissionRef: "current" }, "{}") : undefined;
+  if (current) f.session.runs[current.snapshot.ref.id] = current;
+  for (const run of Object.values(f.session.runs)) {
+    run.snapshot.stopConfirmed = true; run.snapshot.phase = "terminal"; run.snapshot.state = "succeeded";
+  }
+  f.session.nativeId = "retained-context";
+  await store.save(f.session);
+  const actor = { ...alice, cleanupOnly: true, operation: "runs.discard", runId: f.runId, sessionId: f.session.id };
+  const request = randomUUID(), old = new ProviderController(store, {} as never, {} as never, fixtureCapabilities);
+  await expect(old.discardDelivery(f.runId, request, actor)).resolves.toEqual({ runId: f.runId, requestId: request, state: "discarded" });
+  expect((await store.load(f.session.id)).runs[f.runId]).toBeUndefined();
+
+  const next = await openStore(store.directory), erase = vi.fn().mockResolvedValue({});
+  const updated = new ProviderController(next, {} as never, { eraseNativeContext: erase } as never, fixtureCapabilities);
+  updated.storageNativeGate = async operation => ({ acquired: true, value: await operation() });
+  const origin = current ? { ...actor, runId: current.snapshot.ref.id, admissionRef: current.admissionRef } : actor;
+  await expect(updated.discardDelivery(f.runId, randomUUID(), actor, true)).rejects.toMatchObject({ code: "request_conflict" });
+  await expect(updated.discardDelivery(f.runId, request, { ...actor, admissionRef: "foreign" }, true)).rejects.toMatchObject({ code: "request_conflict" });
+  await expect(updated.discardDelivery(origin.runId, request, origin, true)).rejects.toMatchObject({ code: "native_legacy_exit_unconfirmed" });
+  const generation = f.run.snapshot.generation, root = path.join(data, "native-processes", f.runId);
+  await mkdir(path.join(root, generation), { recursive: true });
+  await writeFile(path.join(root, generation, "manifest.json"), JSON.stringify({ version: 1, runId: f.runId, generation,
+    producerPid: process.pid, producerNonce: randomUUID(), sealed: true, sdkStopConfirmed: true, spawns: [], targets: [] }));
+  const ambiguous = path.join(root, randomUUID()); await mkdir(ambiguous);
+  await expect(updated.discardDelivery(origin.runId, request, origin, true)).rejects.toMatchObject({ code: "native_legacy_exit_unconfirmed" });
+  await rm(ambiguous, { recursive: true });
+  const lock = acquireAttemptScope(path.join(data, "attempt-scopes-v2"), f.runId)!;
+  try {
+    await expect(updated.discardDelivery(origin.runId, request, origin, true)).rejects.toMatchObject({ code: "native_legacy_exit_unconfirmed" });
+    expect(erase).not.toHaveBeenCalled();
+  } finally { lock.close(); }
+  await expect(updated.discardDelivery(origin.runId, request, origin, true)).resolves.toMatchObject({ nativeContextDeleted: true });
+  await expect(updated.discardDelivery(f.runId, request, actor, true)).resolves.toMatchObject({ nativeContextDeleted: true });
+  expect(erase).toHaveBeenCalledExactlyOnceWith({ sessionId: f.session.id, nativeId: "retained-context", bindings: [] }, "apply");
+});
+
+it("physically cleans a 132-turn context after every original consent and the last supervisor closes", async () => {
+  const data = await mkdtemp(path.join(os.tmpdir(), "long-native-removal-")); directories.push(data);
+  const scopes = path.join(data, "attempt-scopes-v2"); await mkdir(scopes);
+  const store = await openStore(path.join(data, "agent-sessions")), f = await admitted(store);
+  const ids = [f.runId, ...Array.from({ length: 131 }, () => randomUUID())];
+  for (const id of ids) {
+    const run = f.session.runs[id] ??= store.makeRun(f.session, id, { ...alice, admissionRef: id }, "{}");
+    run.nativeRevision = 1; run.startIntent = true; run.nativeGeneration = randomUUID();
+    run.snapshot.state = "succeeded"; run.snapshot.phase = "terminal"; run.snapshot.stopConfirmed = true;
+    const directory = path.join(data, "native-processes", id, run.snapshot.generation);
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, "manifest.json"), JSON.stringify({ version: 1, runId: id, generation: run.snapshot.generation,
+      producerPid: process.pid, producerNonce: randomUUID(), sealed: true, sdkStopConfirmed: true, spawns: [], targets: [] }));
+  }
+  f.session.nativeId = "original"; await store.save(f.session);
+  const payload = path.join(data, "synthetic-native-resume"); await writeFile(payload, "resume");
+  const erase = vi.fn(async () => { await rm(payload); });
+  const controller = new ProviderController(store, {} as never, { eraseNativeContext: erase } as never, fixtureCapabilities);
+  controller.storageNativeGate = async operation => ({ acquired: true, value: await operation() });
+  const actor = (id: string) => ({ ...alice, operation: "runs.discard", cleanupOnly: true, runId: id, sessionId: f.session.id,
+    admissionRef: f.session.runs[id]!.admissionRef });
+  const request = randomUUID(), last = ids.at(-1)!;
+  for (const id of ids.slice(0, -1)) await expect(controller.discardDelivery(id, request, actor(id), true)).rejects.toMatchObject({ code: "native_context_pending" });
+  const lock = acquireAttemptScope(scopes, last)!;
+  try {
+    await expect(controller.discardDelivery(last, request, actor(last), true)).rejects.toMatchObject({ code: "discard_pending" });
+    expect(erase).not.toHaveBeenCalled();
+  } finally { lock.close(); }
+  await expect(controller.discardDelivery(last, request, actor(last), true)).resolves.toMatchObject({ nativeContextDeleted: true });
+  await expect(controller.discardDelivery(ids[0]!, request, actor(ids[0]!), true)).resolves.toMatchObject({ nativeContextDeleted: true });
+  expect(erase).toHaveBeenCalledOnce();
+  expect((await store.load(f.session.id)).runs).toEqual({});
+}, 30_000);
+
+it.skipIf(process.platform === "win32")("keeps a multi-turn shared Claude profile with only unqualified process-group receipts", async () => {
+  const data = await mkdtemp(path.join(os.tmpdir(), "claude-group-closure-")); directories.push(data);
+  await mkdir(path.join(data, "attempt-scopes-v2"));
+  const store = await openStore(path.join(data, "agent-sessions")), f = await admitted(store);
+  const second = randomUUID(); f.session.runs[second] = store.makeRun(f.session, second, alice, "{}");
+  for (const run of Object.values(f.session.runs)) {
+    run.nativeRevision = 1; run.startIntent = true; run.nativeGeneration = randomUUID();
+    run.snapshot.phase = "terminal"; run.snapshot.state = "succeeded"; run.snapshot.stopConfirmed = true;
+    const id = run.snapshot.ref.id, generation = run.snapshot.generation, nonce = randomUUID();
+    const directory = path.join(data, "native-processes", id, generation); await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, "manifest.json"), JSON.stringify({ version: 1, runId: id, generation, producerPid: process.pid,
+      producerNonce: randomUUID(), sealed: true, sdkStopConfirmed: true, spawns: [nonce], targets: [nonce] }));
+    await writeFile(path.join(directory, nonce + ".json"), JSON.stringify({ version: 1, runId: id, generation, nonce,
+      state: "stopped", treeStopped: true, mechanism: "posix-process-group" }));
+  }
+  // The exact same terminal receipts are eligible only when the adapter additionally
+  // fences every native home reader. Claude shares its account-level projects root.
+  expect(await store.exclusive(() => verifyClosedStorageAttempts(data, f.session))).toBe(false);
+  expect(await store.exclusive(() => verifyClosedStorageAttempts(data, f.session, true))).toBe(true);
+  f.run.snapshot.effects = { certainty: "unknown", unresolvedCallIds: ["historical-tool"] };
+  expect(await store.exclusive(() => verifyClosedStorageAttempts(data, f.session, true))).toBe(false);
+  expect(await store.exclusive(() => verifyClosedStorageAttempts(data, f.session, undefined, true))).toBe(false);
+  expect(await store.exclusive(() => verifyClosedStorageAttempts(data, f.session, true, true))).toBe(true);
 });

@@ -6,10 +6,37 @@ namespace Haas.Hosty.Core;
 // from an ordinary request body; only Core constructs it from an authenticated request.
 internal sealed record CoreCallerAuthority(string Kind, string? CredentialHash = null, string? AppId = null,
     DateTimeOffset? Installation = null, string? PermissionRevision = null, string? IdentityHash = null,
-    AssistantMcpClaims? Mcp = null, string? InvokedTool = null, string? ExportGrantId = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskWorkflowBinding? TaskWorkflow = null);
+    AssistantMcpClaims? Mcp = null, string? InvokedTool = null, string? ExportGrantId = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskWorkflowBinding? TaskWorkflow = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] StoragePolicyOrigin? StoragePolicy = null);
 
 internal sealed partial class CoreCapabilityAuthorization
 {
+    internal async Task<CoreCapabilityCaller> StoragePolicyCallerAsync(StoragePolicyEntry entry, CancellationToken ct)
+    {
+        var user = (await users.ReadAsync(ct)).Users.SingleOrDefault(user => user.Id == entry.Approval.UserId && !user.Disabled)
+            ?? throw AppStorageMaintenance.Denied();
+        return await StoragePolicyCallerAsync(entry, user, ct);
+    }
+
+    private async Task<CoreCapabilityCaller> StoragePolicyCallerAsync(StoragePolicyEntry entry, HostUserRecord user, CancellationToken ct)
+    {
+        if (entry.Policy is null || entry.Approval.UserId != user.Id || !AppAccessPolicy.IsAdmin(user))
+            throw AppStorageMaintenance.Denied();
+        if (entry.Approval.App is { } approvedApp)
+        {
+            var app = await registry.GetAppAsync(approvedApp.AppId, ct);
+            if (app is null || app.InstalledAt != approvedApp.Installation || app.PermissionRevision != entry.Approval.PermissionRevision
+                || AppStorageMaintenance.ManagePermissions.Any(permission => !AppManagementAuthorization.HasPermission(app, permission)))
+                throw AppStorageMaintenance.Denied();
+            await identity.RequireAccessibleUserAsync(app.Id, user.Id, ct);
+        }
+        var bodyHash = entry.Pending is { } pending ? CoreProviderMediation.Hash(
+            CoreProviderMediation.RequestBody(pending.Payload(entry.InstallationId, entry.GroupId), pending.RequestId)) : null;
+        var scope = new StoragePolicyOrigin(entry.AppId, entry.InstallationId, entry.GroupId, entry.Revision, bodyHash);
+        return new(user, "storage-policy:" + entry.Revision, null, null, true)
+        { Authority = new("storage-policy", StoragePolicy: scope) };
+    }
+
     internal async Task<CoreCapabilityCaller> RevalidateAsync(CoreCallerAuthority origin, string expectedUser,
         string expectedPrincipal, string kind, HostyProviderRef provider, string toolName, CancellationToken ct, bool retainedTask = false)
     {
@@ -17,7 +44,18 @@ internal sealed partial class CoreCapabilityAuthorization
         var user = state.Users.SingleOrDefault(u => u.Id == expectedUser && !u.Disabled)
             ?? throw new AppIdentityException("permission_denied", "The originating user is unavailable.");
         CoreCapabilityCaller caller;
-        if (origin.Kind == "task-source-read")
+        if (origin.Kind == "storage-policy")
+        {
+            if (kind != PlatformCapabilities.StorageMaintenance || toolName is not ("storage_cleanup_policy-preview" or "storage_cleanup_policy-apply")
+                || origin.StoragePolicy is not { } grant || grant.AppId != provider.AppId || grant.InstallationId != provider.InstallationId)
+                throw AppStorageMaintenance.Denied();
+            var entry = await storagePolicies.FindAsync(grant.AppId, grant.InstallationId, grant.GroupId, ct);
+            if (entry is null || entry.Revision != grant.Revision || entry.InterfaceKey != provider.Key
+                || toolName == "storage_cleanup_policy-apply" && entry.Pending is null)
+                throw AppStorageMaintenance.Denied();
+            caller = await StoragePolicyCallerAsync(entry, user, ct);
+        }
+        else if (origin.Kind == "task-source-read")
         {
             if (origin.TaskDispatch is null || kind != "tasks" || toolName != "task_get")
                 throw new AppIdentityException("permission_denied", "A retained task source check only authorizes its read operation.");

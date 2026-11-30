@@ -17,7 +17,9 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
     private const string LegacySchemaVersion = "app.0.1";
     private const string SupportedSchemaVersion = "app.0.2";
     internal static bool IsSupportedSchemaVersion(string? schemaVersion)
-        => schemaVersion is LegacySchemaVersion or SupportedSchemaVersion;
+        => schemaVersion is LegacySchemaVersion or SupportedSchemaVersion or "app.0.3";
+
+    internal static bool IsReleaseSchema(string? schemaVersion) => schemaVersion is SupportedSchemaVersion or "app.0.3";
 
     private const int MaxManifestBytes = 1024 * 1024;
     private static readonly Regex ContractKeyPattern = new("^[a-z][a-z0-9-]{0,62}$", RegexOptions.Compiled);
@@ -168,9 +170,15 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
             return;
         }
 
+        await RestoreInstalledManifestAsync(selection.ManifestJson, targetPath, cancellationToken);
+    }
+
+    internal async Task RestoreInstalledManifestAsync(string manifestJson, string targetPath, CancellationToken cancellationToken, bool durable = false)
+    {
         // Atomic temp+rename: a plain WriteAllText that crashes mid-write leaves a truncated manifest that
         // fails validation (manifest_json_invalid) on every later lifecycle verb with no self-heal.
-        await JsonStorage.WriteTextAsync(targetPath, selection.ManifestJson, cancellationToken);
+        if (durable) await JsonStorage.WriteDurableTextAsync(targetPath, manifestJson, cancellationToken);
+        else await JsonStorage.WriteTextAsync(targetPath, manifestJson, cancellationToken);
         // Same-size atomic replacements can retain the timestamp on fast filesystems.
         localManifestCache.TryRemove(Path.GetFullPath(targetPath), out _);
         InstalledManifestSaved?.Invoke(Path.GetFullPath(targetPath));
@@ -506,7 +514,7 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
 
         if (!IsSupportedSchemaVersion(manifest.SchemaVersion))
         {
-            errors.Add(new("unsupported_app_manifest_schema_version", "Only app.0.1 and app.0.2 runtime app manifests are supported by Hosty Core.", "$.schemaVersion"));
+            errors.Add(new("unsupported_app_manifest_schema_version", "Only app.0.1, app.0.2 and app.0.3 runtime app manifests are supported by Hosty Core.", "$.schemaVersion"));
         }
 
         ValidateWorkspaceSources(manifest, errors);
@@ -727,7 +735,7 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
             {
                 image = runtime.Build is not null
                     ? new RuntimeDockerImage("hosty-dev-environment", "local")
-                    : ParseDockerImage(runtime.Image, errors, "$.services[].runtimes[].image", manifest.SchemaVersion == SupportedSchemaVersion);
+                    : ParseDockerImage(runtime.Image, errors, "$.services[].runtimes[].image", IsReleaseSchema(manifest.SchemaVersion));
                 if (image is null)
                 {
                     continue;
@@ -739,7 +747,7 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
                 continue;
             }
 
-            if (manifest.SchemaVersion == SupportedSchemaVersion && !selectedProfile.Development
+            if (IsReleaseSchema(manifest.SchemaVersion) && !selectedProfile.Development
                 && runtimeType == "localCommand" && !Haas.Hosty.Releases.ArtifactIdentity.IsCommit(manifest.Source?.Commit)
                 && (manifest.Sources is null || manifest.PrimarySource is not null))
             {
@@ -874,6 +882,21 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
         }
 
         ValidateDependencies(manifest.Dependencies, errors);
+        if (manifest.StorageGroups is { } layout)
+        {
+            if (layout.Version == 2 && (manifest.SchemaVersion != "app.0.3" || manifest.Backup is not null))
+                errors.Add(new("app_manifest_storage_groups_invalid", "Version 2 storage layouts require app.0.3 and own the backup policy.", "$.storageGroups"));
+            if (layout.ValidationError() is { } message)
+                errors.Add(new("app_manifest_storage_groups_invalid", message, "$.storageGroups"));
+            else if (layout.Groups.SelectMany(group => group.Paths).Any(path =>
+                path.Split('/')[0] == "data" ? manifest.Data?.Enabled != true : manifest.Cache?.Enabled != true))
+                errors.Add(new("app_manifest_storage_groups_invalid", "Enable the storage root used by every group.", "$.storageGroups"));
+        }
+
+        AppStorageCleanupContract.ValidateManifest(manifest, errors);
+        if (manifest.Backup is { } backup && (!backup.IsValid() || manifest.Data?.Enabled != true))
+            errors.Add(new("app_manifest_backup_invalid",
+                "Settings-only backup requires enabled primary data and exactly one portable top-level JSON filename.", "$.backup"));
 
         RuntimeAppDataTarget? dataTarget = null;
         if (manifest.Data?.Enabled == true && selectedProfile is not null)
@@ -1091,7 +1114,7 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
         {
             if (value.Value.ValueKind != JsonValueKind.Object)
             {
-                errors.Add(new("app_manifest_image_digest_required", "app.0.2 images require an object with repository and digest.", path));
+                errors.Add(new("app_manifest_image_digest_required", "Release images require an object with repository and digest.", path));
                 return null;
             }
             var pinnedRepository = ReadString(value.Value, "repository");
@@ -1668,6 +1691,11 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var declaration in declarations)
             {
+                if (declaration is null)
+                {
+                    errors.Add(new("app_manifest_interface_contract_invalid", "Interface declarations must be objects.", path));
+                    continue;
+                }
                 if (name is "assistant" or "speech-to-text" or "text-to-speech" or "translation" or "tasks" or "task-executor" or "conversation-history" or "agent-sessions" or "agent" && (declaration.Version is null or < 1 || declaration.Capabilities is null))
                 {
                     var code = $"app_manifest_{name.Replace('-', '_')}_contract_required";
@@ -3685,6 +3713,8 @@ internal sealed class RuntimeAppManifest
     // across restarts/updates/runtime switches, but never part of a backup or restore. The app must
     // treat its content as absent-at-any-time. Additive under app.0.1.
     public RuntimeAppDataManifest? Cache { get; init; }
+    public StorageGroupLayout? StorageGroups { get; init; }
+    public SettingsBackupPolicy? Backup { get; init; }
     public RuntimeAppUiManifest? Ui { get; init; }
     // Optional marketplace/catalog display metadata (publisher, tags, screenshots, license, links, …).
     // Deliberately kept OUT of app.0.1 runtime validation (see runtime-app-marketplace.md, B5): a
@@ -4098,6 +4128,8 @@ internal sealed class RuntimeAppUiNavigationItemManifest
 {
     // Declares the standard ?feedback=<report-id> review intent; opening never dispatches work.
     public bool FeedbackReview { get; init; }
+    // Accepts a workspace ID in the standard ?workspace= review intent.
+    public bool WorkspaceReview { get; init; }
     public string? Label { get; init; }
     public string? Path { get; init; }
     public string? Endpoint { get; init; }

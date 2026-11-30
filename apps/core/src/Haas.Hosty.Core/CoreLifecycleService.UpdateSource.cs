@@ -128,10 +128,10 @@ internal sealed partial class CoreLifecycleService
         else PlatformReleaseReader.ValidateReference(manifestUrl, allowLocal: false);
         var selection = await manifests.LoadAsync(manifestUrl, app.SelectedRuntime, ct, validateAllProfiles: true, requirePanelIcons: true);
         if (selection.Manifest.Id != app.Id) throw new AppLifecycleException("update_source_identity_mismatch", "The destination manifest belongs to another app.");
-        if (requireReadyRelease && selection.Manifest.SchemaVersion != "app.0.2") throw new AppLifecycleException("update_source_release_required", "Source migration requires a ready release using app.0.2.");
+        if (requireReadyRelease && !AppManifestService.IsReleaseSchema(selection.Manifest.SchemaVersion)) throw new AppLifecycleException("update_source_release_required", "Source migration requires a ready release using a supported release schema.");
         var probes = await ProbeServiceArtifactsAsync(app, selection, ct);
         if (probes.Any(p => p.CandidateDigest is null)) throw new AppLifecycleException("update_source_not_ready", "A destination image is unavailable, invalid or incompatible with this host.");
-        if (selection.Manifest.SchemaVersion == "app.0.2" && selection.Services.Any(s => s.Runtime.Type == "localCommand") && !selection.RuntimeProfile.Development)
+        if (AppManifestService.IsReleaseSchema(selection.Manifest.SchemaVersion) && selection.Services.Any(s => s.Runtime.Type == "localCommand") && !selection.RuntimeProfile.Development)
         {
             var pin = selection.Manifest.Source?.Commit;
             if (!ArtifactIdentity.IsCommit(pin)) throw new AppLifecycleException("update_source_not_ready", "A destination source commit is missing.");

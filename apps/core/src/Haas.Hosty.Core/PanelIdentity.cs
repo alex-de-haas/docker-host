@@ -11,7 +11,8 @@ internal static class PanelIdentity
            && !id.StartsWith("legacy-", StringComparison.Ordinal)
            && id.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-');
 
-    public static string Installation(AppRecord app) => app.InstalledAt.ToString("O");
+    public static string Installation(AppRecord app) => Installation(app.InstalledAt);
+    internal static string Installation(DateTimeOffset installedAt) => installedAt.ToString("O");
 
     public static string Resolve(AppSurfaceContract panel, string? effectiveEndpoint)
     {

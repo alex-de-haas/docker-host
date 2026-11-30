@@ -111,7 +111,8 @@ internal sealed class AppSecretsStore(AppRegistryStore apps, CoreDataPaths paths
             // runs; under `--delete-data --keep-state` it survives, so the generation is what
             // catches a write already queued on this lock when the secrets were deleted. A request
             // that starts after the removal samples the new generation and proceeds normally.
-            if (!File.Exists(statePath) || apps.ReadDataRemovalGeneration(appId) != generation)
+            if (!File.Exists(statePath) || apps.ReadDataRemovalGeneration(appId) != generation ||
+                SingleAppReset.IsActive(paths, appId) && (await SingleAppReset.Read(paths, appId, true, cancellationToken))?.Review.Phase is "stopping" or "clearing" or "defaults")
             {
                 return AppSecretsStatus.AppNotFound;
             }

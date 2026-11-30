@@ -50,6 +50,8 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
         connection.Open();
         Initialize();
         InitializeCoreTraces();
+        InitializeIngress();
+        InitializeRetention();
     }
 
     private void Initialize()
@@ -157,7 +159,7 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
         }
     }
 
-    public void RecordLogs(IReadOnlyList<ParsedOtlpLog> logs)
+    public void RecordLogs(IReadOnlyList<ParsedOtlpLog> logs, SqliteTransaction? supportingTransaction = null)
     {
         if (logs.Count == 0)
         {
@@ -166,7 +168,8 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
 
         lock (gate)
         {
-            using var tx = connection.BeginTransaction();
+            using var ownedTransaction = supportingTransaction is null ? connection.BeginTransaction() : null;
+            var tx = supportingTransaction ?? ownedTransaction;
             using var cmd = connection.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText =
@@ -200,11 +203,11 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
                 cmd.ExecuteNonQuery();
             }
 
-            tx.Commit();
+            ownedTransaction?.Commit();
         }
     }
 
-    public void RecordSpans(IReadOnlyList<ParsedOtlpSpan> spans)
+    public void RecordSpans(IReadOnlyList<ParsedOtlpSpan> spans, SqliteTransaction? supportingTransaction = null)
     {
         if (spans.Count == 0)
         {
@@ -213,7 +216,8 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
 
         lock (gate)
         {
-            using var tx = connection.BeginTransaction();
+            using var ownedTransaction = supportingTransaction is null ? connection.BeginTransaction() : null;
+            var tx = supportingTransaction ?? ownedTransaction;
             using var cmd = connection.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText =
@@ -256,7 +260,7 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
                 cmd.ExecuteNonQuery();
             }
 
-            tx.Commit();
+            ownedTransaction?.Commit();
         }
     }
 
@@ -523,16 +527,11 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
         lock (gate)
         {
             var clock = Stopwatch.StartNew();
-            var nowMs = now.ToUnixTimeMilliseconds();
+            var limits = ReadRetention().Settings.Limits;
 
             // Age eviction, oldest first in bounded chunks. A short chunk (< PruneChunkRows deleted)
             // means the table is caught up; a full chunk means more may remain, so check the budget.
-            (SignalTable Signal, long Cutoff)[] ageCutoffs =
-            [
-                (MetricPointsTable, nowMs - (long)options.MetricsRetention.TotalMilliseconds),
-                (LogRecordsTable, nowMs - (long)options.LogsRetention.TotalMilliseconds),
-                (SpansTable, (nowMs - (long)options.TracesRetention.TotalMilliseconds) * 1_000_000L),
-            ];
+            var ageCutoffs = RetentionCutoffs(now, limits);
             foreach (var (signal, cutoff) in ageCutoffs)
             {
                 while (DeleteOldest(signal, cutoff, PruneChunkRows) == PruneChunkRows)
@@ -549,7 +548,7 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
             // flood evict the last few days of scarce log rows down to a minutes-wide window. Sizes are
             // estimated once per call and decremented as trims land (the lock makes them consistent).
             List<TableSizeEstimate>? estimates = null;
-            while (DatabaseBytes() > options.MaxDatabaseBytes)
+            while (DatabaseBytes() > limits.MaxBytes)
             {
                 estimates ??= SignalTables.Select(EstimateTableSize).ToList();
                 var targets = SelectTrimTargets(estimates);

@@ -1,6 +1,6 @@
 ---
 created: 2026-11-21
-updated: 2026-11-21
+updated: 2026-11-27
 summary: Harness restores a verified provider context after reinstallation or lets the owner explicitly start a fresh context in the same chat.
 components: [apps/harness, apps/codex-provider, packages/agent-provider-runtime]
 ---
@@ -23,10 +23,30 @@ Confirmation records a visible boundary in the transcript. The next **Send** sta
 
 Harness stores an execution outbox per context. Completed and uncertain runs retain their original identifiers and evidence. Pending local operations or an unconfirmed workspace claim can block the change. The dialog shows the reason from Harness. An installation change alone supplies no evidence of process exit, tool completion or claim release. Owner deletion continues to use the recorded stop evidence for the affected execution. [Workspace sessions](../workspace-sessions/feature.md)
 
+## Provider cleanup
+
+The default Storage cleanup preserves the native session. A chat can lose native continuity after the
+owner confirms **Include nonessential data** with native context selected, or after a disk loss
+followed by restoration of a provider settings-only backup. Harness still has the transcript.
+The chat owner can inspect it and explicitly start a fresh context.
+
+Deleting the chat also requests physical removal from each recorded provider installation,
+including contexts replaced by a fresh start. Harness can erase the local transcript while
+provider cleanup is pending. It retains and retries the removal job while an original owner
+is busy, unavailable or cannot prove that all native writers have closed. On macOS an
+unrestricted Codex process can spawn a detached child. The provider retains the home when
+termination of the observed process group leaves reader ownership uncertain. A provider confirms that all admissions for that context belong to the
+same request before removing its verified conversation files. Installed Codex plugins and files
+in the user's workspace remain available. A pending removal created by an older Harness can
+finish delivery-only receipts when their original admission, context and exit evidence
+survive. If that older installation already erased every reference to a context, Harness
+has no authorized target for retroactive physical removal. [Storage controls](../storage-usage/feature.md)
+
 ## Testing Expectations
 
 - Run `npm run test:integration -- agent-providers` to exercise both reinstallations in a managed child Core. Set `HOSTY_RECOVERY_BROWSER=1` to cover the confirmation and Cancel in Chromium. The browser helper accepts a Playwright installation through `HOSTY_RECOVERY_PLAYWRIGHT_MODULE`.
 - Preserve provider data and reinstall. Check that the installation changes, models resolve for the original account, and an authorized next turn sent through the composer queue resumes the same native thread. Reject foreign owners, changed account identity, missing threads and pending work.
 - Reinstall with empty provider data, configure a new account, select a model and cancel once before confirming. Compare the old and new native IDs. Check the first new turn's payload for its message and files and for the absence of earlier conversation, attachment and tool-result markers.
 - Exercise a stale settings revision, a second installation or credential change after review, a lost HTTP response, provider downtime and a browser reload. Exact replay produces one context boundary. Keep earlier messages readable and the composer draft intact.
+- Delete a chat with two admitted native contexts after a fresh start. Verify physical removal of both, preservation of a sibling chat and its files, and a pending receipt for an unavailable original provider. Exercise optional Storage removal independently and replay the retained transcript.
 - Check that unresolved workspace claims block the relevant change, ordinary accounts can inspect their current catalogs and accepted tasks keep immutable settings. Deleting an eligible chat preserves siblings and shared source.

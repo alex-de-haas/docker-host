@@ -3,17 +3,28 @@ import { withRunLifecycle, type HarnessAdapter, type HarnessRun } from "./intern
 import type { TrackedNativeProcesses } from "./tracked-process.js";
 
 /** An SDK stream ending is separate from proof that the known native process tree stopped. */
-export function trackedAdapter(adapter: HarnessAdapter, processes: TrackedNativeProcesses): HarnessAdapter {
+export function trackedAdapter(adapter: HarnessAdapter, processes: TrackedNativeProcesses,
+  finishHomeUse?: (confirmedClosed: boolean) => Promise<void>, restrictedHost?: true): HarnessAdapter {
+  const closeNativeHome = async (dispose?: () => Promise<void>) => {
+    let verified = false;
+    try {
+      const evidence = await processes.stop();
+      verified = evidence.writerScopeClosed === true || evidence.allClosed && (evidence.spawnCount === 0 || restrictedHost === true);
+      return evidence;
+    } finally {
+      try { await dispose?.(); } finally { await finishHomeUse?.(verified); }
+    }
+  };
   return {
     name: adapter.name, capabilities: adapter.capabilities, probe: () => adapter.probe(),
     // Disposing a probe that never returned a run cleans resources without inventing SDK proof.
-    dispose: async () => { try { await processes.stop(); } finally { await adapter.dispose?.(); } },
+    dispose: async () => { await closeNativeHome(async () => { await adapter.dispose?.(); }); },
     start: options => {
       let run: HarnessRun;
       try { run = adapter.start({ ...options, processTransport: processes.transport }); }
       catch (error) {
         const uncertainStop = async (): Promise<never> => {
-          try { await processes.stop(); }
+          try { await closeNativeHome(); }
           finally { throw new AgentApiError("exit_unconfirmed", "Native startup failed without a supported SDK stop handle. Owned process cleanup does not confirm SDK completion.", 503); }
         };
         // Let the engine retain an active handle before send reports startup failure. Otherwise
@@ -32,7 +43,7 @@ export function trackedAdapter(adapter: HarnessAdapter, processes: TrackedNative
         } finally {
           // The native runners own descendant cleanup independently of the SDK and root slot.
           // A terminal attempt still needs separate writer-scope proof before physical release.
-          void processes.stop().catch(() => {});
+          void closeNativeHome().catch(() => {});
         }
       };
       let stopping: ReturnType<NonNullable<HarnessRun["stopForCancellation"]>> | undefined;
@@ -40,9 +51,9 @@ export function trackedAdapter(adapter: HarnessAdapter, processes: TrackedNative
         try {
           const { drained } = await run.stopForCancellation!();
           await processes.confirmSdkStop(true);
-          return { drained: drained.catch(() => {}).then(() => processes.stop()).then(() => {}) };
+          return { drained: drained.catch(() => {}).then(() => closeNativeHome()).then(() => {}) };
         } catch (error) {
-          void processes.stop().catch(() => {});
+          void closeNativeHome().catch(() => {});
           throw error;
         }
       })());

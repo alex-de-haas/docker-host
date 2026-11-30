@@ -9,7 +9,7 @@ components: [apps/opus]
 
 ## Application And Integration
 
-OPUS Translate (`hosty.opus`, version 0.2.2) is a headless native runtime app in `apps/opus`, with
+OPUS Translate (`hosty.opus`, version 0.2.3) is a headless native runtime app in `apps/opus`, with
 independent version, manifest, main feed and icon. It is the repository’s sole supplied translation app;
 Harness, Codex Provider and Claude Code Provider do not provide translation. It has local and
 development profiles, app-owned cache storage, logs and HTTP health. It has no

@@ -26,12 +26,33 @@ public sealed class AppBackupServiceTests
     }
 
     [Fact]
+    public async Task PreResetCheckpoint_ReopensAndReusesTheFirstCompleteArchive()
+    {
+        const string appId = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        var file = Path.Combine(fixture.DataPath, "notes.txt");
+        await File.WriteAllTextAsync(file, "before reset");
+        var request = Guid.NewGuid().ToString("D");
+        var created = await fixture.Service.CreateBackupAsync(appId, "pre-reset", operationId: request);
+        Assert.NotNull(created);
+        await File.WriteAllTextAsync(file, "later state");
+
+        var reopened = new AppBackupService(fixture.Paths, fixture.Clock);
+        var replay = await reopened.CreateBackupAsync(appId, "pre-reset", operationId: request);
+        Assert.NotNull(replay);
+        Assert.Equal(created.BackupId, replay.BackupId);
+        Assert.Equal(created.ArchiveSha256, replay.ArchiveSha256);
+        Assert.Single(await reopened.ListBackupsAsync(appId));
+        await reopened.RestoreBackupAsync(appId, replay.BackupId, createPreRestoreBackup: false);
+        Assert.Equal("before reset", await File.ReadAllTextAsync(file));
+    }
+
+    [Fact]
     public async Task BackupAndRestore_IgnoreTheCacheSibling()
     {
         var fixture = BackupFixture.Create();
         await File.WriteAllTextAsync(Path.Combine(fixture.DataPath, "notes.txt"), "kept");
-        // The cache directory sits beside data/, which is the entire exclusion mechanism:
-        // this test pins the layout so a cache move into data/ cannot go unnoticed.
+        // The cache directory sits beside data/ and stays outside the archive.
         var cachePath = Path.Combine(Path.GetDirectoryName(fixture.DataPath)!, "cache");
         Directory.CreateDirectory(cachePath);
         await File.WriteAllTextAsync(Path.Combine(cachePath, "entry.idx"), "derived");
@@ -51,6 +72,75 @@ public sealed class AppBackupServiceTests
         Assert.NotNull(restored);
         Assert.Equal("kept", await File.ReadAllTextAsync(Path.Combine(fixture.DataPath, "notes.txt")));
         Assert.Equal("derived", await File.ReadAllTextAsync(Path.Combine(cachePath, "entry.idx")));
+    }
+
+    [Fact]
+    public async Task BusySource_PreservesPreviousBackupAndRemovesIncompleteZipBeforeRetry()
+    {
+        var fixture = BackupFixture.Create();
+        var file = Path.Combine(fixture.DataPath, "held.lock");
+        await File.WriteAllTextAsync(file, "original");
+        var good = await fixture.Service.CreateBackupAsync("com.example.notes", "manual");
+        Assert.NotNull(good);
+        using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var error = await Assert.ThrowsAsync<AppLifecycleException>(() =>
+                fixture.Service.CreateBackupAsync("com.example.notes", "pre-update"));
+            Assert.Equal("backup_source_busy", error.Code);
+            Assert.Equal([good.ArchivePath], Directory.GetFiles(fixture.BackupRoot, "*.zip"));
+        }
+        var retry = await fixture.Service.CreateBackupAsync("com.example.notes", "pre-update");
+        Assert.NotNull(retry);
+        Assert.Equal("original", await File.ReadAllTextAsync(file));
+        Assert.Equal(2, Directory.GetFiles(fixture.BackupRoot, "*.zip").Length);
+    }
+
+    [Fact]
+    public async Task BackupAndRestore_SkipDirectoryLinksIntoOwnCache()
+    {
+        var fixture = BackupFixture.Create();
+        var appRoot = Path.GetDirectoryName(fixture.DataPath)!;
+        var cachePath = Directory.CreateDirectory(Path.Combine(appRoot, "cache", "native")).FullName;
+        var durable = Directory.CreateDirectory(Path.Combine(fixture.DataPath, "native")).FullName;
+        var ordinary = Directory.CreateDirectory(Path.Combine(appRoot, "other")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(cachePath, "discovery.json"), "rebuildable");
+        await File.WriteAllTextAsync(Path.Combine(durable, "thread.jsonl"), "retained");
+        await File.WriteAllTextAsync(Path.Combine(ordinary, "included.txt"), "otherwise unchanged");
+        var link = Path.Combine(durable, "discovery");
+        var otherLink = Path.Combine(durable, "other");
+        await CreateDirectoryLinkAsync(link, cachePath);
+        await CreateDirectoryLinkAsync(otherLink, ordinary);
+
+        var backup = await fixture.Service.CreateBackupAsync("com.example.notes", "manual");
+
+        Assert.NotNull(backup);
+        Assert.Equal(2, backup.FileCount);
+        using (var archive = System.IO.Compression.ZipFile.OpenRead(backup.ArchivePath))
+        {
+            Assert.NotNull(archive.GetEntry("native/thread.jsonl"));
+            Assert.NotNull(archive.GetEntry("native/other/included.txt"));
+            Assert.DoesNotContain(archive.Entries, item => item.FullName.StartsWith("native/discovery", StringComparison.Ordinal));
+        }
+        Directory.Delete(link);
+        Directory.Delete(cachePath, recursive: true);
+        await fixture.Service.RestoreBackupAsync("com.example.notes", backup.BackupId, createPreRestoreBackup: false);
+
+        Assert.Equal("retained", await File.ReadAllTextAsync(Path.Combine(durable, "thread.jsonl")));
+        Assert.False(Directory.Exists(link));
+        Assert.False(Directory.Exists(cachePath));
+    }
+
+    private static async Task CreateDirectoryLinkAsync(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(link, target);
+            return;
+        }
+        var start = new System.Diagnostics.ProcessStartInfo("cmd.exe") { UseShellExecute = false };
+        foreach (var argument in new[] { "/d", "/c", "mklink", "/J", link, target }) start.ArgumentList.Add(argument);
+        var result = await ProcessRunner.RunAsync(start, TimeSpan.FromSeconds(10), default);
+        Assert.Equal(0, result.ExitCode);
     }
 
     [Fact]

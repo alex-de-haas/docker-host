@@ -344,7 +344,7 @@ public sealed partial class HostyProviderClient(HttpClient http, HostyAppOptions
     }
     private static void RequireKind(string kind)
     {
-        if (kind is not ("speech-to-text" or "text-to-speech" or "assistant" or "translation" or "tasks" or "task-executor" or "conversation-history" or "agent-sessions" or "agent")) throw new ArgumentException("Unknown provider category.", nameof(kind));
+        if (kind is not ("speech-to-text" or "text-to-speech" or "assistant" or "translation" or "tasks" or "task-executor" or "conversation-history" or "agent-sessions" or "agent" or "storage-maintenance")) throw new ArgumentException("Unknown provider category.", nameof(kind));
     }
 }
 

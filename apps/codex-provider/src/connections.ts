@@ -1,5 +1,8 @@
+import type { NativeContextRemoval } from "@hosty/agent-provider-runtime/connections/registry";
+import { eraseNativeFiles, nativeConflict, nativeDirectory, nativeSegment } from "@hosty/agent-provider-runtime/connections/native-context";
 import type { ProviderSettingsDefinition } from "@hosty/agent-provider-runtime/settings";
 import type { AgentCapabilities } from "@hosty-sdk/app/agent";
+import { TrackedNativeProcesses } from "@hosty/agent-provider-runtime/native";
 import { skillAdapter } from "@hosty/agent-provider-runtime/worker/skills";
 import { constants as fsConstants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -14,6 +17,8 @@ import { CodexChildren } from "./adapter/codex-children.js";
 import type { ProviderConnections } from "@hosty/agent-provider-runtime/connections/registry";
 import { CodexHarnessAdapter } from "./adapter/codex.js";
 import { CodexLogin, CodexLoginError, codexLoginFailure } from "./connections/codex-login.js";
+import { CodexNativeCustody } from "./connections/native-custody.js";
+import { CodexNativeStorage } from "./connections/native-storage.js";
 export const speechKinds = ["speech-to-text", "text-to-speech"] as const;
 export type SpeechKind = typeof speechKinds[number];
 
@@ -42,10 +47,14 @@ type LoginState = {
 export class CodexConnections extends AgentConnections {
   private logins = new Map<string, LoginState>();
   private syncedAuth = new Map<string, string>();
+  readonly nativeStorage: CodexNativeStorage;
+  readonly nativeCustody: CodexNativeCustody;
   constructor(data: string, cache: string | null, secrets: ConnectionSecrets, mode?: "native" | "docker") {
     super(data, cache, secrets, { kind: "codex", name: "codex-app-server", deferContainerProbe: true,
       capabilities: { promptSuggestions: true, usage: { snapshots: true, events: true, kinds: ["quota", "credits"] }, questions: true, appMcp: true, liveReconfigure: false, autoAllow: true, denyReason: false },
       authMethods: { "api-key": { credential: "required" }, chatgpt: { credential: "managed" }, "host-login": { credential: "external" } }, historyDirectories: ["sessions", "archived_sessions"] }, mode);
+    this.nativeStorage = new CodexNativeStorage(data, cache);
+    this.nativeCustody = new CodexNativeCustody(data);
   }
   speechChanged?: () => void;
 
@@ -87,8 +96,7 @@ export class CodexConnections extends AgentConnections {
     const hostDirectory = auth === "host-login" ? typeof input.hostDirectory === "string" ? input.hostDirectory.trim() : previous?.hostDirectory : undefined;
     if (auth === "host-login" && (!hostDirectory || !path.isAbsolute(hostDirectory)))
       throw new ConnectionError(400, "provider_home_invalid", "Enter the absolute Codex home directory used for the existing host login.");
-    if (hostDirectory && !path.relative(path.resolve(this.dataDir), path.resolve(hostDirectory)).startsWith(".."))
-      throw new ConnectionError(400, "provider_home_invalid", "The existing login directory must be outside the provider's backed-up data directory.");
+    if (hostDirectory) await this.externalHome(hostDirectory);
     const roles = input.publishedInterfaces !== undefined ? input.publishedInterfaces : previous?.publishedInterfaces ?? [];
     if (auth !== "api-key") {
       if (input.publishedInterfaces !== undefined)
@@ -109,7 +117,37 @@ export class CodexConnections extends AgentConnections {
   protected override async connectionIdentity(connection: AgentConnection): Promise<string | undefined> {
     return connection.auth === "host-login" ? this.hostIdentity(connection) : undefined;
   }
+  private async externalHome(configured: string): Promise<string> {
+    // Resolve the nearest existing parent so an absent home behind an alias cannot become a
+    // second uncontrolled entrance when a managed session directory is later created.
+    const canonicalize = async (absolute: string) => {
+      let parent = absolute;
+      for (;;) {
+        try { return path.resolve(await realpath(parent), path.relative(parent, absolute)); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          const next = path.dirname(parent);
+          if (parent === next) throw error;
+          parent = next;
+        }
+      }
+    };
+    const absolute = path.resolve(configured);
+    const [canonical, data, cache] = await Promise.all([
+      canonicalize(absolute), canonicalize(path.resolve(this.dataDir)),
+      this.cacheDir ? canonicalize(path.resolve(this.cacheDir)) : null,
+    ]);
+    const inside = (root: string, candidate: string) => {
+      const relative = path.relative(root, candidate);
+      return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+    };
+    if ([absolute, canonical].some(candidate => inside(data, candidate) || cache && inside(path.join(cache, "codex-native-sessions"), candidate)))
+      throw new ConnectionError(400, "provider_home_invalid", "The existing login directory must be outside the provider's managed session storage.");
+    return canonical;
+  }
+
   private async hostIdentity(connection: AgentConnection): Promise<string> {
+    const external = this.applicationMode !== "docker" ? await this.externalHome(connection.hostDirectory!) : undefined;
     const portable = this.applicationMode === "docker" ? await this.secretGet(connection.secretKey) : null;
     if (this.applicationMode === "docker" && (!connection.dockerImportIdentity || !portable))
       throw new ConnectionError(409, "provider_import_required", "This host login has no portable authorization. Import the selected login in Local or connect a managed account in Harness settings.");
@@ -117,7 +155,7 @@ export class CodexConnections extends AgentConnections {
     try {
       const auth = JSON.parse(
         portable ?? await readFile(
-          path.join(connection.hostDirectory!, "auth.json"),
+          path.join(external!, "auth.json"),
           "utf8",
         ),
       ) as {
@@ -144,7 +182,7 @@ export class CodexConnections extends AgentConnections {
       /* Keychain-backed homes may have no auth.json. */
     }
     if (!identity && this.applicationMode !== "docker") {
-      const worker = new CodexLogin(connection.hostDirectory!, false);
+      const worker = new CodexLogin(external!, false);
       try {
         await worker.initialize();
         const response = await worker.request("account/read", {
@@ -222,7 +260,7 @@ export class CodexConnections extends AgentConnections {
         }
         return new CodexHarnessAdapter({
           dataDir: this.dataDir,
-          codexHome: connection.hostDirectory,
+          codexHome: await this.externalHome(connection.hostDirectory!),
           isolated: true,
         });
       }
@@ -607,37 +645,75 @@ export class CodexConnections extends AgentConnections {
       await rm(legacy, { recursive: true });
     }
   }
+  withNativeAdmission<T>(sessionId: string, admit: () => Promise<T>): Promise<T> {
+    return this.nativeCustody.withAdmission(sessionId, admit);
+  }
+  private async probeNativeHome<T>(sessionId: string, action: (client: CodexLogin) => Promise<T>): Promise<T | null> {
+    const use = await this.nativeCustody.acquireReader(sessionId);
+    const probeId = randomUUID();
+    let scope: TrackedNativeProcesses | undefined;
+    let untracked = false;
+    try {
+      const home = await this.nativeStorage.prepare(sessionId, false);
+      if (!home) return null;
+      try { scope = await TrackedNativeProcesses.create(this.dataDir, probeId, randomUUID(), undefined, true); }
+      catch (error) {
+        // A Windows host may lack the Job Object helper toolchain. Keep its existing read path,
+        // and retain the durable reader marker when the native tree cannot be verified.
+        if (process.platform !== "win32") throw error;
+        untracked = true;
+      }
+      const client = new CodexLogin(home, true, scope?.transport);
+      try { await client.initialize(); return await action(client); }
+      finally { await client.closeAndWait(); }
+    } finally {
+      // The probe exposes no turn start or native tool call. Keep a crash receipt when the
+      // process tracker cannot confirm closure of its app-server and pipe-owning descendants.
+      const confirmed = scope ? await scope.stop().then(evidence => evidence.allClosed, () => false) : !untracked;
+      await use.finish(confirmed);
+      if (scope && confirmed) await rm(path.join(this.dataDir, "native-processes", probeId), { recursive: true, force: true }).catch(() => {});
+    }
+  }
   async recoverChildObservations({ sessionId, nativeId, attemptId, checkpoint, emit }: Parameters<NonNullable<ProviderConnections["recoverChildObservations"]>>[0]): Promise<void> {
     if (!/^[a-zA-Z0-9-]{1,100}$/.test(sessionId) || !/^[a-zA-Z0-9-]{1,100}$/.test(nativeId)) return;
-    const home = path.join(this.dataDir, "native-sessions", sessionId);
-    if (!(await lstat(home)).isDirectory()) return;
-    const client = new CodexLogin(home);
-    try {
-      await client.initialize();
+    await this.probeNativeHome(sessionId, async client => {
       const children = new CodexChildren(attemptId, new Map(),
         threadId => client.request("thread/read", { threadId, includeTurns: true }), emit, () => true, undefined, checkpoint);
       await children.recover(nativeId);
-    } finally { await client.closeAndWait(); }
+    });
   }
+  readonly nativeContextHasReaderCustody = true as const;
+  eraseNativeContext: NativeContextRemoval = async (target, mode, expected, checkpoint, resume) => {
+    const session = nativeSegment(target.sessionId);
+    const result = await this.nativeCustody.withExclusive(session, async () => {
+      const home = await nativeDirectory(this.dataDir, ["native-sessions", session]);
+      const files: string[] = [];
+      if (home) {
+        for (const name of await readdir(home)) {
+          if (["sessions", "archived_sessions", "history.jsonl", "session_index.jsonl"].includes(name) ||
+              /^(?:state|logs)_\d+\.sqlite(?:-shm|-wal|-journal)?$/.test(name)) files.push(path.join(home, name));
+        }
+      }
+      return eraseNativeFiles(this.dataDir, files, mode, expected, checkpoint, resume);
+    });
+    if (!result.acquired) throw nativeConflict();
+    return result.value;
+  };
   async inspectNativeContext(sessionId: string, nativeId: string): Promise<"available" | "missing"> {
     if (!/^[a-zA-Z0-9-]{1,100}$/.test(sessionId) || !/^[a-zA-Z0-9-]{1,100}$/.test(nativeId)) throw new Error("Invalid retained native identity.");
-    const home = path.join(this.dataDir, "native-sessions", sessionId);
-    const info = await lstat(home).catch(error => { if (error.code === "ENOENT") return null; throw error; });
-    if (!info) return "missing";
-    if (!info.isDirectory()) throw new Error("Unexpected native session directory.");
-    const client = new CodexLogin(home);
-    try {
-      await client.initialize();
-      const result = await client.request("thread/read", { threadId: nativeId, includeTurns: false });
-      if ((result.thread as { id?: string } | undefined)?.id !== nativeId) throw new Error("Codex did not return the requested thread.");
-      return "available";
-    } catch (error) {
-      if (error instanceof CodexLoginError && error.diagnostic.method === "thread/read") {
-        if (error.diagnostic.code === "thread_missing") return "missing";
-        if (error.diagnostic.code === "unsupported") throw new ConnectionError(422, "unsupported_capability", "This Codex version cannot inspect the original thread.");
+    return await this.probeNativeHome<"available" | "missing">(sessionId, async client => {
+      try {
+        const result = await client.request("thread/read", { threadId: nativeId, includeTurns: false });
+        if ((result.thread as { id?: string } | undefined)?.id !== nativeId) throw new Error("Codex did not return the requested thread.");
+        return "available";
+      } catch (error) {
+        if (error instanceof CodexLoginError && error.diagnostic.method === "thread/read") {
+          if (error.diagnostic.code === "thread_missing") return "missing";
+          if (error.diagnostic.code === "unsupported") throw new ConnectionError(422, "unsupported_capability", "This Codex version cannot inspect the original thread.");
+        }
+        throw error;
       }
-      throw error;
-    } finally { await client.closeAndWait(); }
+    }) ?? "missing";
   }
   override async prepareAdapter(binding: ConnectionBinding, context: AdapterPreparation): Promise<HarnessAdapter> {
     const adapter = await this.adapter(binding), home = await this.executionHome(binding);
@@ -647,8 +723,13 @@ export class CodexConnections extends AgentConnections {
       if (!info.isFile() || info.size > 64000) throw new Error("Invalid native authorization file.");
       JSON.parse(await readFile(source, "utf8")); await copyFile(source, target);
     };
+    const sessionId = path.basename(context.sessionDirectory);
+    if (!context.registerNativeHomeUse) throw new Error("Codex session custody is unavailable.");
+    const use = await this.nativeCustody.acquireReader(sessionId);
+    context.registerNativeHomeUse(use.finish);
+    const directory = await this.nativeStorage.prepare(sessionId, true);
     const nativeSkillRoot = await realpath(context.skillPath);
-    return skillAdapter(adapter, { directory: context.sessionDirectory,
+    return skillAdapter(adapter, { directory,
       prepare: async root => ({ nativeConfigHome: root, nativeSkillRoot }),
       beforeProbe: root => copyAuthorization(path.join(home, "auth.json"), path.join(root, "auth.json")),
       close: root => copyAuthorization(path.join(root, "auth.json"), path.join(home, "auth.json")) });

@@ -106,6 +106,15 @@ export class InstallationHistory {
       .get(this.scope(owner), session, run));
   }
 
+  previousDiscards(owner: HistoryOwner, session: string, request: string): string[] {
+    return this.database(db => db.prepare("SELECT run FROM discarded_deliveries WHERE scope=? AND session=? AND request=? ORDER BY run")
+      .all(this.scope(owner), session, request).map(row => String(row.run)));
+  }
+  hasOtherDiscard(owner: HistoryOwner, session: string, request: string): boolean {
+    return this.database(db => !!db.prepare("SELECT 1 FROM discarded_deliveries WHERE scope=? AND session=? AND request<>? LIMIT 1")
+      .get(this.scope(owner), session, request));
+  }
+
   /** Called inside the execution write transaction after the original scope has stopped. */
   discardDelivery(db: DatabaseSync, owner: HistoryOwner, session: string, run: string, admission: string, request: string): void {
     const scope = this.scope(owner);

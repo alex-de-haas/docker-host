@@ -67,6 +67,15 @@ internal static class PrebuiltArtifactStore
         return (materializedPath, lockRecord);
     }
 
+    internal static bool HasVerifiedRollbackCopy(string appRoot, string runtimeKey, ArtifactLock? prior, CancellationToken ct)
+    {
+        if (prior is not { Kind: "prebuilt", BundleHash: { Length: 64 } hash } || !hash.All(Uri.IsHexDigit)) return false;
+        var copy = Path.Combine(appRoot, "runtimes", SanitizeSegment(runtimeKey), "artifact", hash);
+        return Directory.Exists(copy) && !CoreDataPaths.ContainsSymbolicLink(appRoot, copy)
+            && new StorageFileSystem().Walk(copy, ct).All(entry => entry.Error is null && !entry.SymbolicLink && !entry.Mount)
+            && string.Equals(HashDirectory(copy), hash, StringComparison.OrdinalIgnoreCase);
+    }
+
     // v1 delivery: a folder. A relative path resolves against the app's source root (the operator's
     // checkout/override), so a build sitting next to the source is addressable; an absolute path is
     // used as-is.

@@ -25,6 +25,26 @@ afterEach(async () => { history.close(); await rm(root, { recursive: true, force
 const share = async (extra: Partial<HistoryShareCreate> = {}) => history.share(owner, { ref: ref(), requestId: randomUUID(), expectedRevision: (await history.conversation(owner, ref())).revision,
   selection: { entryIds: [entry(1).id] }, recipientUserIds: [recipient.userId], includeAttachments: false, ...extra });
 
+it("keeps legacy continuations usable and puts new pages only in cache", async () => {
+  const original = await history.read(owner, { conversation: ref(), limit: 1 });
+  history.close();
+  const cache = path.join(root, "cache");
+  sessions = new SessionStore(root, cache);
+  history = new HistoryService(sessions, provider, () => now);
+  const continued = await history.read(owner, { conversation: ref(), limit: 1, cursor: original.nextCursor! });
+  expect(continued.entries[0]!.ref.id).toBe("event-2");
+  const fresh = await history.read(owner, { conversation: ref(), limit: 1 });
+  expect(await readdir(history.storage.snapshotRoot)).toContain(`snapshot-${fresh.snapshotId}.json`);
+  expect(await readdir(history.storage.root)).not.toContain(`snapshot-${fresh.snapshotId}.json`);
+  await rm(cache, { recursive: true });
+  await expect(history.read(owner, { conversation: ref(), limit: 1, cursor: fresh.nextCursor! }))
+    .rejects.toMatchObject({ code: "cursor_expired" });
+  expect((await history.get(owner, { entry: entry(1) })).data.kind).toBe("message");
+  now += 900001;
+  await history.read(owner, { conversation: ref(), limit: 1 });
+  expect(await readdir(history.storage.root)).not.toContain(`snapshot-${original.snapshotId}.json`);
+});
+
 it("binds history reads to the exact implementation while preserving existing static references", async () => {
   await expect(history.conversation(owner, { ...ref(), provider: { ...provider, implementationId: "different" } }))
     .rejects.toMatchObject({ status: 404 });

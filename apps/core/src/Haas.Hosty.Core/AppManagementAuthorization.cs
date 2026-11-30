@@ -110,7 +110,20 @@ internal static class AppManagementAuthorization
     private static IReadOnlyDictionary<string, string[]> BuildPolicies()
     {
         var result = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        result["POST /api/storage/apps/{appId}/cleanup/preview"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage];
+        result["POST /api/storage/apps/{appId}/cleanup/apply"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage, CoreAppPermissions.CleanupStorage];
+        result["POST /api/storage/cleanup/preview"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage];
+        result["POST /api/storage/cleanup/apply"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage, CoreAppPermissions.CleanupStorage];
+        foreach (var route in new[] { "GET /api/storage/apps/{appId}/reset/", "GET /api/storage/apps/{appId}/reset", "POST /api/storage/apps/{appId}/reset/preview", "POST /api/storage/apps/{appId}/reset/apply" })
+            result[route] = SingleAppReset.Permissions;
         result["GET /api/storage"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage];
+        result["GET /api/storage/policies"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage];
+        result["POST /api/storage/apps/{appId}/policies/{groupId}/preview"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage];
+        result["PUT /api/storage/apps/{appId}/policies/{groupId}"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage,
+            CoreAppPermissions.CleanupStorage, CoreAppPermissions.ManageStoragePolicies];
+        result["GET /api/storage/core-artifacts"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage];
+        result["POST /api/storage/core-artifacts/cleanup/preview"] = [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage];
+        result["POST /api/storage/core-artifacts/cleanup/apply"] = [CoreAppPermissions.ReadStorage, CoreAppPermissions.CleanupStorage];
         result["POST /api/storage/refresh"] = [CoreAppPermissions.ConfigureCore, CoreAppPermissions.ReadStorage];
         void Add(string permission, params string[] routes)
         {

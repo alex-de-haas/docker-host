@@ -143,6 +143,76 @@ public sealed class StorageUsageTests
     }
 
     [Fact]
+    public async Task InstalledGroupsMeasureExistingDirectoriesAndKeepUnclaimedBytesSeparate()
+    {
+        using var root = new StorageTestRoot();
+        var app = Path.Combine(root.Path, "apps", "third.party");
+        Directory.CreateDirectory(Path.Combine(app, "cache", "models"));
+        Directory.CreateDirectory(Path.Combine(app, "cache", "models-old"));
+        await File.WriteAllTextAsync(Path.Combine(app, "cache", "models", "weights"), "abc");
+        await File.WriteAllTextAsync(Path.Combine(app, "cache", "models-old", "weights"), "other");
+        await File.WriteAllTextAsync(Path.Combine(app, "state.json"), """
+            {"app":{"id":"third.party","installedAt":"2026-11-26T12:00:00Z","backup":{"mode":"settings-only","files":["preferences.json"]},"storageGroups":{"version":1,
+            "groups":[{"id":"models","label":"Speech models","kind":"recoverable","description":"Model weights.",
+            "paths":["cache/models","cache/dictionaries"],"recovery":"Downloads on startup."},
+            {"id":"posters","label":"Posters","kind":"cache","description":"Artwork.","paths":["cache/posters"]},
+            {"id":"preferences","label":"Settings","kind":"essential","description":"Saved preferences.","paths":["data/preferences.json"]},
+            {"id":"context","label":"Context","kind":"optional","description":"Private engine state.","paths":["data/contexts"],"recovery":"Clearing this ends continuity."}]}}}
+            """);
+
+        var snapshot = await Scan(root.Path, new StorageFileSystem());
+        Assert.False(snapshot.Partial, string.Join(", ", snapshot.Issues));
+        Assert.True(snapshot.InstallationScoped);
+        var resource = Assert.Single(snapshot.Resources, r => r.AppId == "third.party");
+        Assert.Equal("2026-11-26T12:00:00.0000000+00:00", resource.InstallationId);
+        var models = Assert.Single(resource.Parts, p => p.Group?.Id == "models");
+        Assert.Equal("Speech models", models.Group!.Label);
+        Assert.Equal("excluded", models.BackupCoverage);
+        Assert.Equal("included", Assert.Single(resource.Parts, p => p.Group?.Id == "preferences").BackupCoverage);
+        Assert.Equal("excluded", Assert.Single(resource.Parts, p => p.Group?.Id == "context").BackupCoverage);
+        Assert.Equal(3, models.LogicalBytes);
+        Assert.Equal(0, Assert.Single(resource.Parts, p => p.Group?.Id == "posters").LogicalBytes);
+        Assert.Equal(5, Assert.Single(resource.Parts, p => p.Id == "cache").LogicalBytes);
+        Assert.Equal(resource.LogicalBytes, resource.Parts.Sum(p => p.LogicalBytes));
+        Assert.True(File.Exists(Path.Combine(app, "cache", "models", "weights")));
+    }
+
+    [Theory]
+    [InlineData("essential", false, false, false)]
+    [InlineData("cache", true, true, true)]
+    [InlineData("recoverable", false, true, true)]
+    [InlineData("optional", false, false, true)]
+    public void CleanupModesRespectExistingContractsAndRequireExplicitOptionalRemoval(
+        string kind, bool cache, bool recoverable, bool optional)
+    {
+        var group = new StorageGroupDeclaration("owned-files", "Files", kind, "Private files.", ["data/files"]);
+        Assert.Equal(cache, group.AllowsCleanup("cache"));
+        Assert.Equal(recoverable, group.AllowsCleanup("recoverable"));
+        Assert.Equal(optional, group.AllowsCleanup("optional"));
+        Assert.Equal(kind == "optional" ? "optional" : "recoverable", group.OwnerMode("optional"));
+        if (kind == "optional")
+        {
+            Assert.NotNull(new StorageGroupLayout(1, [group]).ValidationError());
+            Assert.Null(new StorageGroupLayout(1, [group with { Recovery = "Removal permanently clears this history." }]).ValidationError());
+        }
+    }
+
+    [Fact]
+    public void CleanupSubsetsMustStayWithinOneReviewedOwner()
+    {
+        var parent = new StorageGroupDeclaration("mixed", "Managed files", "optional", "Mixed native files.", ["data/homes"], "Removal ends continuity.", "service");
+        var subset = new StorageGroupDeclaration("index", "Index", "cache", "Downloadable index.", [], CleanupInterface: "service", WithinGroup: "mixed");
+        var layout = new StorageGroupLayout(1, [subset, parent]);
+        Assert.Null(layout.ValidationError());
+        Assert.Equal(parent.Paths, layout.ResolvePaths(subset).Paths);
+        Assert.NotNull(new StorageGroupLayout(1, [subset]).ValidationError());
+        Assert.NotNull(new StorageGroupLayout(1, [parent, subset with { CleanupInterface = "foreign" }]).ValidationError());
+        Assert.NotNull(new StorageGroupLayout(1, [parent, subset with { Paths = ["data/outside"] }]).ValidationError());
+        Assert.NotNull(new StorageGroupLayout(1, [parent, subset with { WithinGroup = subset.Id }]).ValidationError());
+        Assert.NotNull(new StorageGroupLayout(1, [parent with { Kind = "essential", CleanupInterface = null }, subset]).ValidationError());
+    }
+
+    [Fact]
     public async Task NativeEmptyRegistryAndUnknownFoldersWorkWithoutAnyInstalledApps()
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows()) return;
@@ -213,6 +283,34 @@ public sealed class StorageUsageTests
         Assert.False(snapshot.Partial, string.Join(", ", snapshot.Issues));
         Assert.Equal(16 * 1024 * 1024, snapshot.LogicalBytes);
         Assert.True(snapshot.AllocatedBytes < snapshot.LogicalBytes);
+    }
+
+    [Fact]
+    public async Task ManagedUnixPathReadsPhysicalEntriesAndRejectsLinkedRootsAndChildren()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()) return;
+        using var root = new StorageTestRoot();
+        const string relative = "managed/nested/payload";
+        var managed = Directory.CreateDirectory(System.IO.Path.Combine(root.Path, "managed")).FullName;
+        var nested = Directory.CreateDirectory(System.IO.Path.Combine(managed, "nested")).FullName;
+        var file = System.IO.Path.Combine(nested, "payload");
+        await File.WriteAllTextAsync(file, "reviewed payload");
+        Assert.True(StorageFileSystem.ReadManagedEntry(root.Path, "managed/nested")?.Directory);
+        var entry = Assert.IsType<StorageFileEntry>(StorageFileSystem.ReadManagedEntry(root.Path, relative));
+        Assert.Equal(16, entry.LogicalBytes);
+        await using (var stream = StorageFileSystem.OpenManagedFile(root.Path, relative, entry))
+        {
+            Assert.NotNull(stream);
+            using var reader = new StreamReader(stream);
+            Assert.Equal("reviewed payload", await reader.ReadToEndAsync());
+        }
+
+        var linkedRoot = System.IO.Path.Combine(root.Path, "linked");
+        Directory.CreateSymbolicLink(linkedRoot, managed);
+        File.CreateSymbolicLink(System.IO.Path.Combine(nested, "linked-payload"), file);
+        Assert.Null(StorageFileSystem.ReadManagedEntry(linkedRoot, "nested/payload"));
+        Assert.Null(StorageFileSystem.ReadManagedEntry(root.Path, "linked/nested/payload"));
+        Assert.Null(StorageFileSystem.ReadManagedEntry(root.Path, "managed/nested/linked-payload"));
     }
 
     [Fact]

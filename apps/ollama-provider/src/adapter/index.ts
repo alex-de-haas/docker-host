@@ -376,7 +376,7 @@ class OllamaRun implements HarnessRun {
               : String(this.details.defaultThinking)),
         },
       });
-      await this.context.initialize(this.signal());
+      await this.context.initialize(this.signal(), this.options.resource?.kind === "conversation");
       this.state.messages.push({ role: "user", content: text });
       await this.save();
       for (let step = 0; step < 32; step++) {

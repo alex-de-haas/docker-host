@@ -175,6 +175,8 @@ def main():
         publish('cli', target_cli_dir)
         publish('cli', cli_dir, previous=True)
         publish('core', core_dir, previous=True)
+        previous_core = base / ('original-core' + suffix)
+        shutil.copy2(core, previous_core)
         target_cli = target_cli_dir / ('hosty' + suffix)
         version = run([target_cli, '--version']).strip()
         assert version != '0.0.0', 'Target must be newer than the fixture'
@@ -263,19 +265,47 @@ def main():
         with browser.open(origin + '/api/auth/session', timeout=20) as response:
             assert json.load(response)['authenticated'], 'Replacement HTTP listener did not survive CLI cleanup'
         print('PASS: frozen recovery replaces the pair; replacement PID and listener survive updater cleanup', flush=True)
-        stage = 'feed selection and stopped-Core update'
+        stage = 'feed selection and verified stopped-Core no-op'
         index.write_text(json.dumps(feeds))
         descriptor.write_text(json.dumps(release))
         ready = control('/core/status')['launch']
         command('core', 'feed', 'Reviewed-QA')
         assert control('/core/status')['launch'] == ready
         command('core', 'stop', '--keep-apps')
-        stopped = True
+        discovery_path = root / 'core/run/control.json'
+        assert not discovery_path.exists()
+        previous_journal = journal.read_bytes()
+        # The descriptor remains available. A verified no-op must need neither target payload.
+        hidden_assets = []
+        for asset in records:
+            path = assets / asset['fileName']
+            hidden = path.with_name(path.name + '.held')
+            path.rename(hidden)
+            hidden_assets.append((hidden, path))
+        try:
+            assert 'already installed and verified' in command('update')
+        finally:
+            for hidden, path in hidden_assets:
+                hidden.rename(path)
+        assert journal.read_bytes() == previous_journal
+        assert digest(cli) == records[0]['sha256'] and digest(core) == records[1]['sha256']
+        assert not discovery_path.exists()
+        print('PASS: verified stopped-Core no-op preserves its previous journal without staging payloads', flush=True)
+
+        stage = 'feed selection and changed stopped-Core installation'
+        # The initially published apphost leaves the stopped Core different from the reviewed
+        # pair. Keep the verified current CLI to exercise exact same-version Core repair.
+        shutil.copy2(previous_core, core)
+        assert digest(core) == previous[str(core)] and digest(core) != records[1]['sha256']
         command('update')
-        assert json.loads(journal.read_text())['previousCore'] is None
-        assert not (root / 'core/run/control.json').exists()
+        repaired = json.loads(journal.read_text())
+        assert repaired['id'] != completed['id'] and repaired['phase'] == 'completed'
+        assert repaired['previousCore'] is None and repaired['readyCore'] is None
+        assert digest(cli) == records[0]['sha256'] and digest(core) == records[1]['sha256']
+        assert not discovery_path.exists()
         assert json.loads((root / 'core/update-source.json').read_text())['feedId'] == 'Reviewed-QA'
-        print('PASS: feed selection preserves the process; no-argument update keeps a stopped Core stopped', flush=True)
+        print('PASS: feed selection preserves the process; changed no-argument installation keeps a stopped Core stopped', flush=True)
+        stopped = True
         succeeded = True
     finally:
         if not succeeded:

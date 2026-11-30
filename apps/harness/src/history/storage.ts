@@ -76,7 +76,11 @@ export class HistoryStorage {
   readonly root: string;
   private pending: Promise<unknown> = Promise.resolve();
   private sealed = false;
-  constructor(dataDir: string) { this.root = path.join(dataDir, "conversation-history-v2"); }
+  readonly snapshotRoot: string;
+  constructor(dataDir: string, cacheRoot?: string | null) {
+    this.root = path.join(dataDir, "conversation-history-v2");
+    this.snapshotRoot = cacheRoot ? path.join(cacheRoot, "history-query-pages") : this.root;
+  }
   private partitionPath(partition: Partition): string { return path.join(this.root, "partitions", `${partition.hash}.json`); }
   private async loadManifest(): Promise<Manifest> {
     const file = path.join(this.root, "manifest.json");
@@ -144,7 +148,8 @@ export class HistoryStorage {
   }
   async writeFile(name: string, value: unknown): Promise<void> {
     if (!/^snapshot-[a-f0-9]{32}\.json$/.test(name)) throw new Error("Invalid history snapshot filename");
-    await durableWriteFile(path.join(this.root, name), JSON.stringify({ version: 1, checksum: hash(JSON.stringify(value)), data: value }));
+    await durableMkdir(this.snapshotRoot);
+    await durableWriteFile(path.join(this.snapshotRoot, name), JSON.stringify({ version: 1, checksum: hash(JSON.stringify(value)), data: value }));
   }
   async locked<T>(action: () => Promise<T>): Promise<T> {
     const result = this.pending.catch(() => undefined).then(action); this.pending = result;

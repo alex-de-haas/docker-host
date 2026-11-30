@@ -2960,6 +2960,63 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.Null(fixture.Service.TryGetRunningBackgroundUpdate("com.example.notes"));
     }
 
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task UpdateWithBusyPreUpdateBackup_RestoresThePreviousRuntimeWithoutApplyingTheUpdate(
+        bool background, bool startBeforeUpdate, bool failRestart)
+    {
+        const string appId = "com.example.notes";
+        var fixture = await LifecycleFixture.CreateAsync();
+        var manifest = await fixture.WriteManifestAsync("1.0.0");
+        await fixture.Service.InstallAsync(new AppInstallRequest(manifest));
+        if (startBeforeUpdate) await fixture.Service.StartAsync(appId);
+        var installed = (await fixture.Apps.GetAppAsync(appId))!;
+        var installedManifest = await File.ReadAllTextAsync(installed.ManifestPath!);
+        var data = Directory.CreateDirectory(Path.Combine(fixture.Paths.AppsRoot, appId, "data")).FullName;
+        var heldFile = Path.Combine(data, "held.lock");
+        await File.WriteAllTextAsync(heldFile, "old data");
+        var target = await fixture.WriteManifestAsync("1.1.0");
+        var plan = await fixture.Service.CreateUpdatePlanAsync(appId, new AppUpdatePlanRequest(target));
+        Assert.True(plan.WillCreatePreUpdateBackup);
+        if (failRestart) fixture.Adapter.FailOnStartCount = fixture.Adapter.StartCount + 1;
+
+        using (File.Open(heldFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var request = new AppUpdateApplyRequest(plan.PlanDigest);
+            if (background)
+            {
+                await fixture.Service.EnqueueUpdateAsync(appId, request);
+                if (fixture.Service.TryGetRunningBackgroundUpdate(appId) is { } run) await run;
+            }
+            else
+            {
+                var error = await Assert.ThrowsAsync<AppLifecycleException>(() => fixture.Service.ApplyUpdateAsync(appId, request));
+                Assert.Equal("backup_source_busy", error.Code);
+                Assert.Equal(failRestart, error.Message.Contains("could not be restarted", StringComparison.Ordinal));
+            }
+        }
+
+        var final = (await fixture.Apps.GetAppAsync(appId))!;
+        Assert.Equal("1.0.0", final.Version);
+        Assert.Equal(installed.PermissionRevision, final.PermissionRevision);
+        Assert.Equal(installed.ManifestPath, final.ManifestPath);
+        Assert.Equal(installedManifest, await File.ReadAllTextAsync(final.ManifestPath!));
+        Assert.Equal(startBeforeUpdate && !failRestart ? AppRuntimeStates.Running : AppRuntimeStates.Stopped, final.RuntimeState);
+        Assert.Equal("failed", final.OperationStatus);
+        Assert.Equal("update", final.LastOperation);
+        Assert.Equal("failed", final.UpdateProgress?.Stage);
+        Assert.Contains("held.lock", final.LastError);
+        Assert.Equal(failRestart, final.LastError!.Contains("Runtime failed to start.", StringComparison.Ordinal));
+        Assert.Equal(startBeforeUpdate ? 1 : 0, fixture.Adapter.StopCount);
+        Assert.Equal(startBeforeUpdate ? 2 : 0, fixture.Adapter.StartCount);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(fixture.Paths.BackupsRoot, appId)));
+        Assert.Equal("old data", await File.ReadAllTextAsync(heldFile));
+    }
+
     [Fact]
     public async Task EnqueueUpdateAsync_BackgroundFailureLandsOnTheRecord()
     {

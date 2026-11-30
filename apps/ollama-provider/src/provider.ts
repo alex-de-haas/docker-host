@@ -6,6 +6,7 @@ import { OllamaConnections, ollamaCapabilities, ollamaSettings } from "./connect
 
 export const ollamaEngine: ProviderEngine = {
   managedNativeScopes: true,
+  storageMaintenance: { runtimeName: "ollama-provider", nativeContext: true },
   capabilities: ollamaCapabilities,
   settings: ollamaSettings,
   createConnections: ({ data, cache, secrets }) => new OllamaConnections(data, cache, secrets, "native"),

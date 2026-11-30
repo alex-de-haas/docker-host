@@ -37,6 +37,7 @@ internal sealed record TelemetryBackendOptions
     // The collector's file sinks on the shared volume (logs/traces ingest), tailed continuously.
     public required string LogsFilePath { get; init; }
     public required string TracesFilePath { get; init; }
+    public string? ManagedIngressRoot { get; init; }
 
     // How often the ingest loop ticks. Logs/traces are tailed every tick (near-real-time), so this stays
     // short. Metrics are NOT scraped every tick — see MetricsScrapeInterval.
@@ -83,6 +84,7 @@ internal sealed record TelemetryBackendOptions
 
         return new TelemetryBackendOptions
         {
+            ManagedIngressRoot = FirstNonEmpty(Environment.GetEnvironmentVariable("HOSTY_APP_DATA_DIR")),
             DatabasePath = FirstNonEmpty(Environment.GetEnvironmentVariable("HOSTY_TELEMETRY_DB_PATH"))
                 ?? Path.Combine(appData, "store", "telemetry.db"),
             // The dependency explicitly selects the collector's metrics port. Core supplies a

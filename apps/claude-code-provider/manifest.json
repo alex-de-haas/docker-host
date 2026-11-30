@@ -3,7 +3,7 @@
   "id": "hosty.claude-code-provider",
   "name": "Claude Code Provider",
   "description": "Independent local Claude Code agent execution with app-owned connections, native sessions and Hosty-authorized HTTP/SSE.",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "source": {
     "type": "git",
     "repository": "https://github.com/alex-de-haas/docker-host.git",
@@ -95,6 +95,12 @@
       }
     ]
   },
+  "backup": {
+    "mode": "settings-only",
+    "files": [
+      "connections.json"
+    ]
+  },
   "cache": {
     "enabled": true,
     "targets": [
@@ -107,6 +113,72 @@
         "runtime": "dev",
         "service": "api",
         "environment": "HOSTY_APP_CACHE_DIR"
+      }
+    ]
+  },
+  "storageGroups": {
+    "version": 1,
+    "groups": [
+      {
+        "id": "provider-settings",
+        "label": "Connection settings",
+        "kind": "essential",
+        "description": "Provider accounts, connection preferences and selection. Storage cleanup preserves these settings.",
+        "paths": [
+          "data/connections.json"
+        ]
+      },
+      {
+        "id": "native-context",
+        "label": "Native session storage",
+        "kind": "optional",
+        "description": "These directories contain native session data. The provider offers only verified idle contexts for removal.",
+        "paths": [
+          "data/provider-sessions"
+        ],
+        "recovery": "Deleting a native context is permanent. The Harness transcript stays available. Continuing the chat requires starting a fresh context.",
+        "cleanupInterface": "default"
+      },
+      {
+        "id": "provider-execution",
+        "label": "Provider execution state",
+        "kind": "essential",
+        "description": "Session records, run history, process ownership evidence and receipts used to reconnect or recover an execution.",
+        "paths": [
+          "data/agent-sessions",
+          "data/attempt-scopes-v2",
+          "data/native-processes",
+          "data/execution-journal"
+        ]
+      },
+      {
+        "id": "provider-attachments",
+        "label": "Provider attachments",
+        "kind": "essential",
+        "description": "Accepted turn attachments and their upload receipts, including active transfers.",
+        "paths": [
+          "data/attachments"
+        ]
+      },
+      {
+        "id": "attachment-upload-staging",
+        "label": "Expired attachment transfers",
+        "kind": "cache",
+        "description": "Temporary chunks from transfers with no activity for 24 hours. Accepted attachments and exact retry receipts are protected.",
+        "paths": ["cache/attachment-upload-staging"],
+        "recovery": "Retrying the upload with its original ID and exact bytes refills missing chunks.",
+        "cleanupInterface": "default"
+      },
+      {
+        "id": "provider-runtime",
+        "label": "Local runtime build cache",
+        "kind": "cache",
+        "description": "Unused older builds can be cleared. The running build, live readers, two complete fallbacks and older builds without reader-lease evidence are protected.",
+        "paths": [
+          "cache/provider-runtime/claude-code-provider"
+        ],
+        "recovery": "Core-managed setup rebuilds this directory from provider source and pinned dependencies. The build can require access to the package registry.",
+        "cleanupInterface": "default"
       }
     ]
   },
@@ -130,7 +202,8 @@
     }
   },
   "provides": [
-    "agent"
+    "agent",
+    "storage-maintenance"
   ],
   "interfaces": {
     "agent": [
@@ -166,6 +239,18 @@
           "runs.reconcile",
           "runs.retire",
           "subagents.native"
+        ]
+      }
+    ],
+    "storage-maintenance": [
+      {
+        "key": "default",
+        "endpoint": "http",
+        "path": "/api/storage/v1",
+        "version": 1,
+        "capabilities": [
+          "preview",
+          "apply"
         ]
       }
     ]

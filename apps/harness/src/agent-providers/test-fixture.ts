@@ -55,7 +55,7 @@ export async function publicProviderFixture(installationHistory = false, impleme
     loseNextResponse?: boolean; revokeReplay?: boolean;
     sessionLookupGate?: Promise<void>; failSessionLookup?: boolean; failHistoryTokenOnce?: boolean; rejectHistoryStream?: boolean; legacyWorkflowCore?: boolean;
     legacyHistoryRoute?: boolean; capabilitiesTimeoutAfterStart?: boolean; snapshotIssue?: "denied" | "timeout";
-    loseStartAuthorizationResponse?: boolean; withholdStartAuthorization?: boolean; loseNextStartResponse?: boolean; refuseNextStart?: boolean; keepReservationAfterCancel?: boolean; deferPredictions?: boolean; beforeCancel?: (runId: string) => void;
+    loseStartAuthorizationResponse?: boolean; withholdStartAuthorization?: boolean; loseNextStartResponse?: boolean; refuseNextStart?: boolean; keepReservationAfterCancel?: boolean; retiredPendingDiscard?: string; deferPredictions?: boolean; beforeCancel?: (runId: string) => void;
     connectionRevision: string } = { cancel: "confirmed", reconcile: "confirmed", connectionRevision: "1" };
   const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
   const error = (code: string, message: string, status = 409) => json({ error: { code, message, retryable: false } }, status);
@@ -233,9 +233,9 @@ export async function publicProviderFixture(installationHistory = false, impleme
       const snapshot = runs.get(runId);
       if (!snapshot) return error("run_not_found", "Run not found.", 404);
       if (parts[2] === "discard") {
-        const requestId = (JSON.parse(body) as { requestId: string }).requestId;
-        if (!snapshot.stopConfirmed) return error("discard_pending", "The scope remains active.", 409);
-        return json({ runId, requestId, state: "discarded" });
+        const { requestId, deleteNativeContext } = JSON.parse(body) as { requestId: string; deleteNativeContext?: true };
+        if (!snapshot.stopConfirmed || behavior.retiredPendingDiscard === runId) return error("discard_pending", "The scope remains active.", 409);
+        return json({ runId, requestId, state: "discarded", ...(deleteNativeContext && { nativeContextDeleted: true }) });
       }
       if (parts[2] === "closure") return json({ ref: snapshot.ref, sessionId: snapshot.sessionId, generation: snapshot.generation,
         revision: snapshot.revision, stopConfirmed: snapshot.stopConfirmed, writerScopeClosed: snapshot.writerScopeClosed,
@@ -260,6 +260,7 @@ export async function publicProviderFixture(installationHistory = false, impleme
       if (receipts.has(requestId)) return json(receipts.get(requestId));
       controls.push({ runId, input: command, path: route });
       if (parts[2] === "stop") {
+        if (behavior.retiredPendingDiscard === runId) return error("session_retired", "This original context is retired.", 409);
         if (behavior.cancel === "unavailable") return error("exit_unconfirmed", "The fixture cannot confirm the original native exit.", 503);
         behavior.beforeCancel?.(runId);
         if (behavior.cancel === "unresolved") {

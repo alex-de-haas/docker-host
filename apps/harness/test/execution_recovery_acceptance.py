@@ -334,7 +334,6 @@ def check(context, app, app_origin, call, timed, link, client):
     with client.open(delete, timeout=60) as response:
         result = json.load(response)
         assert response.status in (200, 202) and result['deleted'] and result['requestId']
-    wait(lambda: call(app_origin, delete_route+'/deletion').get('state') == 'removed', 90)
     if writer:
         def writer_groups_closed():
             proof = native_process_receipts(data, writer)
@@ -342,10 +341,24 @@ def check(context, app, app_origin, call, timed, link, client):
             assert set(writer_scope['spawns']) <= set(proof['spawns'])
             return groups_closed(proof)
         wait(writer_groups_closed, 90)
+    if writer and sys.platform == 'darwin' and 'scope.workspace-writers' not in connection['capabilities']:
+        custody = data/'codex-native-custody'/writer['sessionId']
+        wait(lambda: list(custody.glob('reader-unconfirmed-*.json')), 90)
+        def original_cleanup_pending():
+            progress = call(app_origin, delete_route+'/deletion')
+            return progress if progress['localErased'] and progress['reason'] in ('native_context_conflict', 'discard_pending') else None
+        progress = wait(original_cleanup_pending, 90)
+        assert progress['state'] == 'pending' and progress['requestId'] == result['requestId']
+        with client.open(delete, timeout=60) as response:
+            replay = json.load(response)
+            assert replay['cleanup'] == 'pending' and replay['requestId'] == result['requestId']
+        assert (data/'native-sessions'/writer['sessionId']).is_dir()
+    else:
+        wait(lambda: call(app_origin, delete_route+'/deletion').get('state') == 'removed', 90)
     assert dirty_file.read_text() == 'Preserve this uncommitted work.'
     wait(lambda: set(call(app_origin, worktree_route)['leases']) == original_leases, 90)
     assert not any(item['sessionId'] == disposable['id'] and item['attached'] for item in call(app_origin, workspace_route+'/participants')['sessions'])
     assert call(app_origin, route)['id'] == session['id']
-    say('PASS: confirmed session deletion completes cleanup while preserving separately owned workspace files and the sibling conversation.')
+    say('PASS: confirmed deletion respects native exit evidence while preserving separately owned workspace files and the sibling conversation.')
     return {'before': before_crash, 'after': after_crash, 'quiescentStopped': closed, 'quiescentResumed': resumed,
         'completedChatId': fresh['id'], 'otherChatId': session['id'], 'retainedTree': tree}

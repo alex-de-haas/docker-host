@@ -49,7 +49,8 @@ export function releaseProfileKeys(manifest, app) {
 export function appRelease({ manifest, app, repository, sourceCommit, sourceFingerprint, artifacts, previous, files = [] }) {
   if (!fullCommit(sourceCommit)) throw new Error('A qualified full source commit is required.');
   if (manifest.id !== app.id) throw new Error('Manifest identity differs from its publication target.');
-  const emitted = structuredClone(manifest); emitted.schemaVersion = 'app.0.2';
+  const emitted = structuredClone(manifest);
+  emitted.schemaVersion = manifest.schemaVersion === 'app.0.3' ? 'app.0.3' : 'app.0.2';
   const namedPrimary = emitted.sources && typeof emitted.primarySource === 'string' && Object.hasOwn(emitted.sources, emitted.primarySource)
     ? emitted.sources[emitted.primarySource] : undefined;
   if (namedPrimary && repository) {

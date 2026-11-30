@@ -112,11 +112,11 @@ export class AgentClient {
       throw new AgentApiError("response_invalid", "The closure belongs to another attempt or provider.", 502);
     return value;
   }
-  async discardDelivery(runId: string, requestId: string, options?: AgentRequestOptions): Promise<import("./agent.js").AgentDiscardReceipt> {
+  async discardDelivery(runId: string, requestId: string, options?: AgentRequestOptions & { deleteNativeContext?: true }): Promise<import("./agent.js").AgentDiscardReceipt> {
     const command = prepareAgentRequest<import("./agent.js").AgentDiscardReceipt>("runs.discard", "PUT",
-      `/runs/${segment(runId)}/discard`, { requestId }, { runId });
+      `/runs/${segment(runId)}/discard`, { requestId, ...(options?.deleteNativeContext ? { deleteNativeContext: true } : {}) }, { runId });
     const value = await this.execute(command, options);
-    if (value?.requestId !== requestId || value.runId !== runId || value.state !== "discarded")
+    if (value?.requestId !== requestId || value.runId !== runId || value.state !== "discarded" || options?.deleteNativeContext && value.nativeContextDeleted !== true)
       throw new AgentApiError("response_invalid", "The provider returned a different discard receipt.", 502);
     return value;
   }

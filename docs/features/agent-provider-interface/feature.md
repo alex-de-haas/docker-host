@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-11-25
+updated: 2026-11-30
 summary: Independent Local agent apps expose installation-qualified HTTP/SSE execution with provider-owned native state and Core-scoped authority.
 components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -143,6 +143,18 @@ The unauthenticated `/healthz` endpoint reports service liveness only.
 | `POST /history/ack?sessionId=…&epoch=…&through=…` | Acknowledge a contiguous range committed by the transcript owner |
 | `POST /runs/{uuid}/controls` | Capability-gated barrier, configuration and other execution controls |
 | `GET /runs/{uuid}/controls/{requestId}` | Durable control receipt |
+
+The provider retains the completed attachment and its chunk receipts in its data root. New managed
+uploads stage partial bytes in `cache/attachment-upload-staging`. Before staging a chunk, the
+provider persists its owner, upload identity and exact hash. A reviewed cache cleanup can clear
+verified staging after 24 hours without recorded transfer activity. An upload with the same ID and exact
+bytes refills missing staging, including after a cache restore or replay. An in-flight chunk
+write retains exclusive ownership, and renewing it invalidates a pending cleanup review.
+The provider removes redundant staging after committing the verified object and receipt. A
+bounded maintenance pass also verifies accepted historical content before removing identical
+legacy chunk copies. Historical partial transfers without the new lifecycle evidence remain in
+data. Harness retains admitted source files, queued and draft attachments, and the receipts it
+needs to retry provider copies. An unclaimed draft stays available to its owner.
 
 A provider advertising `session.reconnect` can verify a retained native context after
 reinstallation. An authorized `GET /sessions/{uuid}` against the current installation checks
@@ -361,6 +373,44 @@ snapshot. Ollama persists Hosty's loop messages, summary and effect receipts and
 context on each inference request. Ordinary consumer reconnects do not resend UI history as a new
 native conversation.
 
+The Codex app keeps a separate native home under managed data for each session. Configuration,
+native thread history, SQLite state, installed plugin bundles and local-only content remain in
+that home. On managed startup the provider moves recognized discovery directories to the
+session's private cache after verifying their contents and obtaining exclusive custody.
+It retries when old native readers or busy generations release the home. The native paths
+link to the verified copies. Cache loss re-creates the bindings on use. An older full-data checkpoint can restore
+native rollouts to the installation’s original data location. The native database stores
+absolute rollout paths. Provider settings-only archives contain connection settings. See [existing installations](../storage-usage/feature.md#existing-installations)
+for the directory list, conflict handling and backup coverage.
+
+Codex coordinates native-home access through per-session SQLite locks and durable reader receipts
+in primary data. Native admission, retained-context inspection and detached recovery share the
+lock. An admitted attempt protects its home through preparation, native startup and the tracked
+closure of its users. A supervisor crash leaves a durable receipt protecting the home. Each
+receipt records a hash of the kernel boot identity when available. A verified change of boot
+from the same OS source can retire earlier receipts while maintenance holds the exclusive home
+lock. Receipts from the current boot, a different source, or an unavailable identity retain
+their protection until a managed startup can independently verify process closure.
+
+Core Storage offers ordinary cleanup of Codex discovery caches and the verified curated
+marketplace. The provider fingerprints session-local installations and configuration under
+exclusive native-home custody and the marketplace sync lock. A fresh native process loads
+an installed skill from its durable version directory while the catalog is absent.
+[Catalog cleanup and offline use](../storage-usage/feature.md#existing-installations)
+
+Core Storage separates these caches from native conversation state.
+Codex, Claude and Ollama declare a settings-only backup of `connections.json`. Core-managed
+credentials have a separate secret namespace. Neither Storage cleanup mode deletes connection
+settings. The broader action allows explicitly selected native context to be removed once
+the provider can establish ownership and safe closure. Harness retains the visible transcript.
+Runtime generations use build leases during provider setup.
+
+Harness chat deletion asks each original provider installation to discard both delivery and
+native context. Providers match the removal to the chat's recorded admissions and verify
+that writers have closed. The durable receipt distinguishes confirmed native removal from
+delivery-only discard. Unavailable original installations leave the removal job pending.
+[Chat deletion and recovery](../provider-reinstallation-recovery/feature.md#provider-cleanup)
+
 The provider stores sessions, runs, immutable admission identities, accepted controls and
 Stop-before-admission intents in its execution database. The HTTP process commits incoming
 commands there. A detached supervisor holds an exclusive OS-backed scope lock for each attempt,
@@ -571,7 +621,18 @@ reject publication rather than mixing revisions. Published generation directorie
 UUID name; the full input fingerprint stays in the pointer and bundle receipt. This avoids adding
 the 64-character fingerprint to native executable paths, which can exceed Windows process-launch
 limits even when npm successfully installs the same files in the shorter staging directory. Existing
-fingerprint-prefixed generations remain readable and are never renamed beneath active consumers.
+fingerprint-prefixed generations remain readable. Local build cleanup retains the running
+generation, the two most recent completed fallback builds and generations with reader leases.
+A candidate must have a physical, exclusively claimable generation database. On Linux and macOS,
+the owner holds that claim through detachment and removal and rechecks a still-live candidate
+after an interrupted operation. Builds and staging written before the lease protocol lack
+the evidence required for deletion. They remain visible in the runtime build group for inspection.
+
+Harness also measures legacy worker state and files separately. `data/worker-service` and
+`data/service-auth` can hold original execution and credential evidence. `cache/worker-service`
+can hold account material and `cache/worker-files` can hold working files. These groups are
+inspect-only because the earlier worker did not publish a complete retirement receipt.
+The Storage view shows their measured sizes without opening or disclosing payloads.
 
 The three provider applications publish independent stable 0.1.0 releases through the
 [repository release model](../repository-release-model/feature.md). Public feeds select stable

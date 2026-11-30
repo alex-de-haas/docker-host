@@ -171,3 +171,12 @@ it("keeps missing, unavailable, changed-account and still-claimed native context
   await expect(controller.readSession(sessionId, currentActor)).rejects.toMatchObject({ code: "session_busy" });
   await expect(f.store.load(sessionId, currentActor)).rejects.toMatchObject({ code: "session_not_found" });
 });
+
+it("does not probe or resume a context already removed by a confirmed Storage operation", async () => {
+  const f = await reinstall();
+  const old = await f.original.load(f.sessionId); old.session.nativeState = "missing"; await f.original.save(old);
+  await expect(f.controller.readSession(f.sessionId, f.currentActor)).resolves.toMatchObject({ nativeState: "missing" });
+  await expect(f.controller.configureSession(f.sessionId, f.configure, JSON.stringify(f.configure), f.currentActor))
+    .rejects.toMatchObject({ code: "native_session_missing" });
+  expect(f.inspectNativeContext).not.toHaveBeenCalled();
+});

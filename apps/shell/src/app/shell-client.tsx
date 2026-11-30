@@ -1,5 +1,6 @@
 "use client";
 
+import { backupRestoreDescription } from "./shell/backup-coverage";
 import { ToolActivityProvider } from "./shell/chrome/tool-activity";
 import { PanelPreferencesProvider } from "./shell/chrome/panel-preferences";
 
@@ -1500,7 +1501,7 @@ export function ShellClient({
 
   const restoreBackup = useCallback(
     async (app: CoreApp, backup: CoreBackup) => {
-      if (!await confirm({ title: "Restore backup?", description: `${app.displayName} · ${backup.backupId}. Restore this backup, creating a pre-restore backup first.`, action: "Restore backup", destructive: true })) {
+      if (!await confirm({ title: "Restore backup?", description: backupRestoreDescription(app, backup), action: "Restore backup", destructive: true })) {
         return;
       }
 

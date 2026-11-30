@@ -1,6 +1,6 @@
 ---
 created: 2026-11-03
-updated: 2026-11-18
+updated: 2026-11-26
 summary: Shared Core and CLI release feeds, paired bootstrap, reviewed source selection and recoverable native updates.
 components: [apps/core, apps/cli, apps/shell]
 ---
@@ -82,6 +82,19 @@ original launch identity and each replacement step. Recovery with `hosty update`
 bytes and never resolves a newer release from a moving feed. A source or installation change at
 the replacement boundary is refused.
 
+When both installed executables match the selected release's SHA-256 digests and lengths, the
+updater records the verified release and skips download, staging and restart. It retains the
+last actual transaction journal so a CLI shared with another Core root keeps its owner binding.
+
+Completed transactions preserve their executable sidecar identities and digests under
+`core/platform-update-artifacts/`. The updater keeps the latest complete, verified previous
+pair for operator recovery. It reclaims other verified terminal copies under the same
+installation locks and retries files still locked on Windows during later updates. A matching
+completed journal supplies evidence for an installation from before artifact receipts. Files
+with unknown ownership, unexpected bytes, or uncertain integrity remain outside automatic
+cleanup. The read-only evidence distinguishes installed or retained files, terminal candidates
+that require verification at apply, and files with unknown ownership.
+
 The restart preserves the factual listener, public origin and runtime host. A running release Core
 uses keep-apps stop and a prepared restart, then verifies a new process-start identity, release
 version and readiness. A stopped Core stays stopped. A source/dev Core keeps its factual project
@@ -114,4 +127,6 @@ process shutdown.
   completed/conflicting replay and preservation of helper progress during error reporting.
 - Check corrupt second assets, interrupted replacements, failed stop/start/readiness, frozen replay,
   shared CLI locks and stopped/dev modes. Verify the listener and a new ready process on native OSes.
+- Verify a matching executable pair avoids staging and restart, while successive updates retain
+  one complete previous pair, preserve in-flight recovery and leave unowned sidecars intact.
 - Verify all eight published artifacts and hashes; test interrupted upload and no-build promotion.
