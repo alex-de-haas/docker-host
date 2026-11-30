@@ -78,12 +78,14 @@ describe("codex harness adapter", () => {
   }
 
   it.each([undefined, "existing-native-thread"])("registers selected skill roots before opening native context (%s) and retains the connection home", async resumeHarnessSessionId => {
-    const nativeHome = path.join(authDir, "selected-skills"), connectionHome = path.join(authDir, "connection");
-    mkdirSync(path.join(nativeHome, ".agents", "skills"), { recursive: true });
-    const roots = [realpathSync(path.join(nativeHome, ".agents", "skills"))];
+    const nativeHome = path.join(authDir, "native-session"), connectionHome = path.join(authDir, "connection");
+    const nativeSkillRoot = path.join(authDir, "selected-snapshot");
+    mkdirSync(nativeHome, { recursive: true });
+    mkdirSync(nativeSkillRoot, { recursive: true });
+    const roots = [realpathSync(nativeSkillRoot)];
     process.env.HOSTY_TEST_SKILL_ROOTS = JSON.stringify(roots);
     run = new CodexHarnessAdapter({ dataDir: authDir, codexHome: connectionHome }).start({ sessionId: "skills", cwd: process.cwd(),
-      nativeHome, skillExportId: "a".repeat(64), resumeHarnessSessionId, onEvent: event => events.push(event) });
+      nativeHome, nativeSkillRoot: roots[0], resumeHarnessSessionId, onEvent: event => events.push(event) });
     run.send("native-skills");
     await waitFor(() => events.find(event => event.type === "result" || event.type === "error"), "selected skill registration");
     expect(events.filter(event => event.type === "error")).toEqual([]);
@@ -104,12 +106,13 @@ describe("codex harness adapter", () => {
   });
 
   it("reports refused selected skill roots before dispatching a native thread", async () => {
-    const nativeHome = path.join(authDir, "refused-skills");
-    mkdirSync(path.join(nativeHome, ".agents", "skills"), { recursive: true });
-    process.env.HOSTY_TEST_SKILL_ROOTS = JSON.stringify([realpathSync(path.join(nativeHome, ".agents", "skills"))]);
+    const nativeSkillRoot = path.join(authDir, "refused-skills");
+    mkdirSync(nativeSkillRoot);
+    const root = realpathSync(nativeSkillRoot);
+    process.env.HOSTY_TEST_SKILL_ROOTS = JSON.stringify([root]);
     process.env.HOSTY_TEST_REJECT_SKILL_ROOTS = "1";
     run = new CodexHarnessAdapter({ dataDir: authDir }).start({ sessionId: "refused-skills", cwd: process.cwd(),
-      nativeHome, skillExportId: "b".repeat(64), onEvent: event => events.push(event) });
+      nativeSkillRoot: root, onEvent: event => events.push(event) });
     run.send("native-skills");
     const error = await waitFor(() => events.find(event => event.type === "error"), "skill registration failure");
     expect(error).toMatchObject({ message: "fixture skill roots refused" });

@@ -10,9 +10,9 @@ internal static class UserProfileEndpoints
             return await next(context);
         });
         group.MapGet("", (HttpRequest request, UserDirectoryStore users, IClock clock, UserConnectionService service, CancellationToken ct)
-            => CoreSessionAuthorization.RequireSessionAsync(request, users, clock, u => Handle(async () => BasicProfile(await service.ProfileAsync(u.Id, ct))), cancellationToken: ct));
+            => CoreSessionAuthorization.RequireSessionAsync(request, users, clock, u => Handle(() => service.BasicProfileAsync(u.Id, ct)), cancellationToken: ct));
         group.MapPut("", (HttpRequest request, UserProfileUpdate input, UserDirectoryStore users, IClock clock, UserConnectionService service, CancellationToken ct)
-            => RequireProfileMutationAsync(request, users, clock, u => Handle(async () => BasicProfile(await service.UpdateProfileAsync(u.Id, input.DisplayName, ct))), ct));
+            => RequireProfileMutationAsync(request, users, clock, u => Handle(() => service.UpdateProfileAsync(u.Id, input, ct)), ct));
         var sources = app.MapGroup("/api/source-connections").AddEndpointFilter(async (context, next) =>
         {
             context.HttpContext.Response.Headers.CacheControl = "no-store";
@@ -53,7 +53,6 @@ internal static class UserProfileEndpoints
         return sessionId ?? throw new UserConnectionException("browser_session_required", "Sign in through Core before connecting a provider.", 403);
     }
 
-    private static BasicUserProfile BasicProfile(UserProfileResponse profile) => new(profile.Id, profile.Email, profile.DisplayName);
     private static SourceConnectionsResponse SourceProfile(UserProfileResponse profile) => new(profile.Connections, profile.Providers, profile.GitIdentity);
 
     private static Task<IResult> RequireSourceAsync(HttpRequest request, UserDirectoryStore users,

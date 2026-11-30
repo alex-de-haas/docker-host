@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ProviderClient } from "@hosty-sdk/app/providers/server";
-import { ProviderError } from "@hosty-sdk/app/providers";
+import { ProviderError, resolveSpeechTargetLanguage, type SpeechSynthesisRequest } from "@hosty-sdk/app/providers";
 import { ConnectionError } from "@hosty/agent-provider-runtime/connections/registry";
 import { json } from "@hosty/agent-provider-runtime/server";
 import { type CodexConnections, type SpeechKind } from "./connections.js";
@@ -9,6 +9,24 @@ import { SpeechCatalog } from "./speech-catalog.js";
 import * as openai from "./openai-speech.js";
 
 const inputError = (message: string) => new ProviderError("speech_input_invalid", message, 400);
+const speechTranslation = { supportsTranslation: true } as const;
+// Allow six JSON bytes per escaped UTF-16 code unit, including the target language and JSON framing.
+const maxSpeechBodyBytes = openai.maxCharacters * 6 + 512;
+
+function validateSynthesis(bytes: Buffer): SpeechSynthesisRequest {
+  let value: unknown;
+  try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { throw inputError("Send valid UTF-8 JSON."); }
+  if (!value || typeof value !== "object" || !("text" in value) ||
+      Object.keys(value).some(key => key !== "text" && key !== "targetLanguage") ||
+      typeof value.text !== "string" || !value.text.trim() || value.text.length > openai.maxCharacters)
+    throw inputError("Send a nonempty passage of up to 4000 UTF-16 code units.");
+  if (!("targetLanguage" in value)) return { text: value.text };
+  if (typeof value.targetLanguage !== "string")
+    throw new ProviderError("speech_target_language_invalid", "Provide a valid target language tag.", 400);
+  return { text: value.text, targetLanguage: resolveSpeechTargetLanguage(value.targetLanguage, undefined, speechTranslation) };
+}
+
 function validateRecording(bytes: Buffer) {
   const invalid = () => inputError("Send a complete 16 kHz mono PCM16 WAV recording.");
   if (bytes.length < 44 || bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.readUInt32LE(4) + 8 !== bytes.length ||
@@ -82,7 +100,7 @@ export function speechRoutes(accounts: Pick<CodexConnections, "speechCredential"
         catch (error) { if (!(error instanceof ConnectionError) || error.code !== "credential_unavailable") throw error; ready = false; }
         json(response, 200, { version: 1, ready, backend: "OpenAI", ...(isTranscription
           ? { mediaTypes: ["audio/wav"], maxBytes: openai.maxWavBytes, maxDurationSeconds: openai.maxDurationSeconds }
-          : { mediaTypes: ["audio/pcm"], maxCharacters: openai.maxCharacters }) });
+          : { mediaTypes: ["audio/pcm"], maxCharacters: openai.maxCharacters, ...speechTranslation }) });
         return true;
       }
       if (request.method !== "POST" || action !== (isTranscription ? "transcriptions" : "speech"))
@@ -91,26 +109,17 @@ export function speechRoutes(accounts: Pick<CodexConnections, "speechCredential"
       if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== expected)
         throw new ProviderError("speech_format_unsupported", "Unsupported speech input format.", 415);
       const language = isTranscription ? openai.transcriptionLanguage(url.searchParams.get("language")) : null;
-      const bytes = await body(request, isTranscription ? openai.maxWavBytes : openai.maxCharacters * 6 + 64, signal);
-      let text: string | undefined;
-      if (isTranscription) {
-        validateRecording(bytes);
-      } else {
-        let value: unknown;
-        try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { throw inputError("Send valid UTF-8 JSON."); }
-        if (!value || typeof value !== "object" || !("text" in value) || Object.keys(value).length !== 1 ||
-            typeof value.text !== "string" || !value.text.trim() || value.text.length > openai.maxCharacters)
-          throw inputError("Send a nonempty passage of up to 4000 UTF-16 code units.");
-        text = value.text;
-      }
+      const bytes = await body(request, isTranscription ? openai.maxWavBytes : maxSpeechBodyBytes, signal);
+      const synthesis = isTranscription ? undefined : validateSynthesis(bytes);
+      if (isTranscription) validateRecording(bytes);
       // Grants or the exact billing credential may have changed while the caller uploaded the body.
       if (await authorize() !== id) throw new ProviderError("implementation_changed", "The selected speech implementation changed.", 409);
       const key = await accounts.speechCredential(id, kind);
       signal.throwIfAborted();
-      if (text === undefined) {
+      if (synthesis === undefined) {
         json(response, 200, await adapter.transcribe(key, bytes, language, signal));
       } else {
-        const audio = adapter.synthesize(key, text, signal);
+        const audio = adapter.synthesize(key, synthesis, signal);
         for await (const chunk of audio) {
           if (!response.headersSent) response.writeHead(200, { "content-type": "audio/pcm;rate=24000", "cache-control": "no-store", "x-accel-buffering": "no" });
           if (!response.write(chunk)) await once(response, "drain", { signal });

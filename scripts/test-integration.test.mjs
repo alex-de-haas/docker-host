@@ -127,6 +127,13 @@ test('Harness local acceptance uses managed Core and the native runtime without 
   assert.ok(!plan.steps.some(step => step.file === 'docker'));
 });
 
+test('named speech runs against the built Shell image in the managed child', () => {
+  const plan = suitePlan('harness-local', { env: { HOSTY_NAMED_SPEECH_ACCEPTANCE: '1' } });
+  assert.deepEqual(plan.steps.filter(step => step.file === 'docker').map(step => step.args),
+    [['build', '-f', 'apps/shell/Dockerfile', '-t', 'hosty-shell-acceptance:local', '.']]);
+  assert.deepEqual(plan.steps.at(-1).args, ['scripts/check-workspace-activation.py', '.', 'harness-local', '--managed']);
+});
+
 test('tasks builds one isolated Harness consumer image and runs inside a managed child Core', () => {
   const plan = suitePlan('tasks');
   assert.deepEqual(plan.steps.slice(0, 2).map(step => step.args[0]), ['build', 'build']);

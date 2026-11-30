@@ -57,4 +57,68 @@ public sealed class UserProfileHttpTests
         await users.UpdateAsync(s => s with { Users = s.Users.Select(u => u.Id == "alice" ? u with { Disabled = true } : u).ToArray() });
         Assert.NotEqual(HttpStatusCode.OK, (await Save()).StatusCode);
     }
+
+    [Fact]
+    public async Task LanguagePreferencesDefaultValidatePreserveAndClearForEachProfile()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        var users = host.Services.GetRequiredService<UserDirectoryStore>();
+        var now = host.Services.GetRequiredService<IClock>().UtcNow;
+        await users.WriteAsync(new UserDirectoryState(1,
+            [new("alice", "alice@example.test", "Alice", "host.user", false, now, now),
+             new("bob", "bob@example.test", null, "host.user", false, now, now)], [], [],
+            [new("alice-session", "alice", now, now.AddHours(1), null, now, BrowserOrigin: "http://localhost"),
+             new("bob-session", "bob", now, now.AddHours(1), null, now, BrowserOrigin: "http://localhost")]));
+
+        using var alice = host.CreateClient();
+        alice.DefaultRequestHeaders.Add("Cookie", "hosty_session=alice-session; hosty_csrf=alice-csrf");
+        using var bob = host.CreateClient();
+        bob.DefaultRequestHeaders.Add("Cookie", "hosty_session=bob-session; hosty_csrf=bob-csrf");
+        bob.DefaultRequestHeaders.Add("X-Hosty-CSRF", "bob-csrf");
+
+        static async Task<JsonElement> ReadProfile(HttpClient client) => await client.GetFromJsonAsync<JsonElement>("/api/profile");
+
+        var initial = await ReadProfile(alice);
+        Assert.Equal(JsonValueKind.Null, initial.GetProperty("preferredLanguage").ValueKind);
+        Assert.False(initial.GetProperty("autoTranslateReadAloud").GetBoolean());
+        var preferences = new { displayName = "Alice", preferredLanguage = " NL-nl ", autoTranslateReadAloud = true, userId = "bob" };
+        Assert.Equal(HttpStatusCode.Forbidden, (await alice.PutAsJsonAsync("/api/profile", preferences)).StatusCode);
+
+        alice.DefaultRequestHeaders.Add("X-Hosty-CSRF", "alice-csrf");
+        using var saved = await alice.PutAsJsonAsync("/api/profile", preferences);
+        saved.EnsureSuccessStatusCode();
+        var aliceProfile = await saved.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("nl-NL", aliceProfile.GetProperty("preferredLanguage").GetString());
+        Assert.True(aliceProfile.GetProperty("autoTranslateReadAloud").GetBoolean());
+
+        Assert.Equal(JsonValueKind.Null, (await ReadProfile(bob)).GetProperty("preferredLanguage").ValueKind);
+        using var other = await bob.PutAsJsonAsync("/api/profile", new { preferredLanguage = "ZH-hANT-tw" });
+        other.EnsureSuccessStatusCode();
+
+        using var legacy = await alice.PutAsJsonAsync("/api/profile", new { displayName = "Alice Renamed" });
+        legacy.EnsureSuccessStatusCode();
+        aliceProfile = await ReadProfile(alice);
+        Assert.Equal("nl-NL", aliceProfile.GetProperty("preferredLanguage").GetString());
+        Assert.True(aliceProfile.GetProperty("autoTranslateReadAloud").GetBoolean());
+
+        using var invalidName = await alice.PutAsJsonAsync("/api/profile", new { displayName = "", preferredLanguage = "de" });
+        Assert.Equal(HttpStatusCode.BadRequest, invalidName.StatusCode);
+        Assert.Equal("nl-NL", (await ReadProfile(alice)).GetProperty("preferredLanguage").GetString());
+        using var invalidLanguage = await alice.PutAsJsonAsync("/api/profile", new { displayName = "Invalid", preferredLanguage = "en-u" });
+        Assert.Equal(HttpStatusCode.BadRequest, invalidLanguage.StatusCode);
+        using var invalidMode = await alice.PutAsJsonAsync("/api/profile", new { displayName = "Invalid", autoTranslateReadAloud = "true" });
+        Assert.Equal(HttpStatusCode.BadRequest, invalidMode.StatusCode);
+        Assert.Equal("Alice Renamed", (await ReadProfile(alice)).GetProperty("displayName").GetString());
+
+        using var clear = await alice.PutAsJsonAsync("/api/profile", new { preferredLanguage = (string?)null });
+        clear.EnsureSuccessStatusCode();
+        aliceProfile = await ReadProfile(alice);
+        Assert.Equal(JsonValueKind.Null, aliceProfile.GetProperty("preferredLanguage").ValueKind);
+        Assert.True(aliceProfile.GetProperty("autoTranslateReadAloud").GetBoolean());
+        Assert.Equal("Alice Renamed", aliceProfile.GetProperty("displayName").GetString());
+        var bobProfile = await ReadProfile(bob);
+        Assert.Equal(JsonValueKind.Null, bobProfile.GetProperty("displayName").ValueKind);
+        Assert.Equal("zh-Hant-TW", bobProfile.GetProperty("preferredLanguage").GetString());
+        Assert.False(bobProfile.GetProperty("autoTranslateReadAloud").GetBoolean());
+    }
 }

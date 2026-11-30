@@ -1,5 +1,6 @@
 import type { HistoryExportGrant, HistoryExportAcknowledge, HistoryExportQuery, HistoryExportSnapshot, HistoryChangePage } from "./history.js";
 import { createHash } from "node:crypto";
+import { normalizeLanguageTag } from "./language-tag.js";
 import { Agent, fetch as speechFetch } from "undici";
 import { AssistantClient } from "@hosty-sdk/app/assistant";
 import { ProviderError, type AppPermissionState, type ProviderDescriptor, type ProviderInvocation, type ProviderKind, type MediatedProviderInvocation, type MediatedProviderRequest, type SpeechCapabilities, type SpeechResult, type TranslationRequest, type TranslationResult, type TranslationCapabilities, type ProviderSelection, type ProviderImplementationSnapshot, type TextToSpeechCapabilities, type SpeechSynthesisRequest } from "@hosty-sdk/app/providers";
@@ -113,16 +114,19 @@ export class ProviderClient {
       headers: { authorization: `Bearer ${binding.token}` } }));
   }
 
-  /** Stream 24 kHz mono signed 16-bit little-endian PCM. Cancel the signal or response body to stop. */
+  /** Stream 24 kHz mono PCM using a target resolved against the selected implementation, when provided. Cancel the signal or response body to stop. */
   async synthesize(provider: ProviderSelection, input: SpeechSynthesisRequest, signal?: AbortSignal): Promise<Response> {
     if (typeof input.text !== "string" || !input.text.trim() || input.text.length > 4000)
       throw new ProviderError("speech_text_invalid", "Provide between 1 and 4000 UTF-16 code units of text.", 400);
+    const targetLanguage = normalizeLanguageTag(input.targetLanguage)?.tag;
+    if (input.targetLanguage !== undefined && targetLanguage === undefined)
+      throw new ProviderError("speech_target_language_invalid", "Provide a valid target language tag.", 400);
     const timeout = AbortSignal.timeout(300_000);
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const binding = await this.connect({ ...provider, kind: "text-to-speech" }, deadline);
     const response = await fetch(`${binding.url}/speech`, { method: "POST", redirect: "error", signal: deadline,
       headers: { authorization: `Bearer ${binding.token}`, "content-type": "application/json", accept: "audio/pcm" },
-      body: JSON.stringify({ text: input.text }) });
+      body: JSON.stringify({ text: input.text, targetLanguage }) });
     if (!response.ok) await read(response);
     if (!response.body || !/^audio\/pcm\s*;\s*rate=24000\s*$/i.test(response.headers.get("content-type") ?? "")) {
       await response.body?.cancel();

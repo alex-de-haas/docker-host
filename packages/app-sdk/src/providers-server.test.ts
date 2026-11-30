@@ -61,16 +61,17 @@ describe("named implementations", () => {
     expect(JSON.parse(fetch.mock.calls[0]![1].body)).toEqual({ key: "default", ...snapshot });
   });
 
-  it("streams only the selected text with authority for the selected installation and implementation", async () => {
+  it.each([undefined, "nl-nl"])("streams speech with authority for the selected implementation (target %s)", async targetLanguage => {
     const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(Uint8Array.of(1, 2)); } });
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({ token: "scoped", provider: named }))
       .mockResolvedValueOnce(new Response(stream, { headers: { "content-type": "audio/pcm;rate=24000" } }));
     vi.stubGlobal("fetch", fetch);
-    const speech = await client().synthesize(named, { text: "Привет" });
+    const speech = await client().synthesize(named, { text: "Привет", targetLanguage });
+    expect(fetch).toHaveBeenCalledTimes(2);
     expect(JSON.parse(fetch.mock.calls[0]![1].body)).toEqual({ providerAppId: named.appId, key: named.key, installationId: "install", implementationId: "work" });
     const call = fetch.mock.calls[1]![1];
     expect(call.headers.authorization).toBe("Bearer scoped");
-    expect(JSON.parse(call.body)).toEqual({ text: "Привет" });
+    expect(JSON.parse(call.body)).toEqual(targetLanguage === undefined ? { text: "Привет" } : { text: "Привет", targetLanguage: "nl-NL" });
     const reader = speech.body!.getReader();
     expect((await reader.read()).value).toEqual(Uint8Array.of(1, 2));
     await reader.cancel();

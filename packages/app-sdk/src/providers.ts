@@ -1,3 +1,5 @@
+import { normalizeLanguageTag } from "./language-tag.js";
+
 /** Provider categories supported by Core. Task execution does not expose model/profile configuration. */
 export type ProviderKind = "agent" | "speech-to-text" | "text-to-speech" | "assistant" | "translation" | "tasks" | "task-executor" | "conversation-history" | "agent-sessions";
 export type ProviderDescriptor = {
@@ -32,8 +34,14 @@ export type MediatedProviderInvocation = {
 export type MediatedProviderRequest = { operation: string; method: string; path: string; body: Uint8Array | string };
 export type SpeechResult = { text: string; language?: string | null };
 export type SpeechCapabilities = { version: 1; mediaTypes: string[]; maxBytes: number; maxDurationSeconds: number; backend: string; ready: boolean };
-export type TextToSpeechCapabilities = { version: 1; mediaTypes: string[]; maxCharacters: number; backend: string; ready: boolean };
-export type SpeechSynthesisRequest = { text: string };
+export type TextToSpeechCapabilities = {
+  version: 1; mediaTypes: string[]; maxCharacters: number; backend: string; ready: boolean;
+  supportsTranslation?: boolean;
+  /** When omitted by a translation-capable provider, there is no advertised language restriction. */
+  targetLanguages?: string[];
+};
+export type SpeechSynthesisRequest = { text: string; targetLanguage?: string };
+export type SpeechLanguagePreferences = { preferredLanguage?: string | null; autoTranslateReadAloud?: boolean };
 export type TranslationRequest = { text: string; targetLanguage: string; sourceLanguage?: string; format?: "text" | "markdown" };
 export type TranslationResult = { text: string; targetLanguage: string; sourceLanguage: string };
 export type TranslationCapabilities = { version: 1; formats: string[]; maxCharacters: number; maxSegmentCharacters: number; maxBytes: number; maxOutputBytes: number; timeoutSeconds: number; backend: string; ready: boolean; reason?: string };
@@ -41,6 +49,31 @@ export type TranslationCapabilities = { version: 1; formats: string[]; maxCharac
 /** Errors retain Core/provider codes so consumers can distinguish denial from unavailable service. */
 export class ProviderError extends Error {
   constructor(public readonly code: string, message: string, public readonly status: number) { super(message); }
+}
+
+/** Resolve the language once for playback using the selected implementation's capabilities. */
+export function resolveSpeechTargetLanguage(
+  requested: string | undefined,
+  preferences: SpeechLanguagePreferences | undefined,
+  capabilities: Pick<TextToSpeechCapabilities, "supportsTranslation" | "targetLanguages">,
+): string | undefined {
+  const explicit = requested !== undefined;
+  const preferred = preferences?.autoTranslateReadAloud === true ? preferences.preferredLanguage : undefined;
+  const language = normalizeLanguageTag(explicit ? requested : preferred);
+  if (!language) {
+    if (explicit) throw new ProviderError("speech_target_language_invalid", "Provide a valid target language tag.", 400);
+    return undefined;
+  }
+
+  const targets = capabilities.targetLanguages;
+  if (capabilities.supportsTranslation === true && (targets == null ||
+      Array.isArray(targets) && targets.some(target => {
+        const advertised = normalizeLanguageTag(target)?.tag;
+        return advertised === language.tag || advertised === language.withoutRegion;
+      }))) return language.tag;
+  if (explicit)
+    throw new ProviderError("speech_target_language_unsupported", "The selected speech provider does not support this target language.", 400);
+  return undefined;
 }
 
 /** Non-secret receipt reference. Only its reviewed source and executor installations can use it. */

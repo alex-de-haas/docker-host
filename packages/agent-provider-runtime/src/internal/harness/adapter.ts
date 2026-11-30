@@ -147,6 +147,8 @@ export interface HarnessStartOptions {
   skillExportId?: string;
   /** Worker-owned isolated discovery home; never supplied by an API caller. */
   nativeHome?: string;
+  /** Canonical skill snapshot root chosen by the provider, never by an API caller. */
+  nativeSkillRoot?: string;
   nativeHistoryHome?: NativeHistoryHome;
   workerRunId?: string;
   onWorkerUsage?: (runId: string, usage: NonNullable<import("../worker/contracts.js").WorkerReceipt["usage"]>) => void | Promise<void>;

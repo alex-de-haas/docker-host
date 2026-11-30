@@ -40,12 +40,14 @@ export function ReadableReply({ text, sessionId, ts, recovered, incomplete }: {
       if (!roster.binding || !currentSpeechOption(roster)?.available)
         throw new Error(roster.selected ? roster.selected.displayName + " is unavailable." : "Choose a read-aloud provider in Speech settings.");
       const query = "binding=" + encodeURIComponent(roster.binding);
-      const caps = await (await call("/speech/capabilities?kind=text-to-speech&" + query, { signal })).json();
-      for (const chunk of speechChunks(chosen, caps.maxCharacters)) {
+      const { maxCharacters, playback }: { maxCharacters: number; playback: string } = await (await call("/speech/playback?" + query, {
+        method: "POST", body: JSON.stringify({ sessionId }), signal,
+      })).json();
+      for (const chunk of speechChunks(chosen, maxCharacters)) {
         signal.throwIfAborted();
         if (!chunk.trim()) continue;
         const response = await call("/speech/synthesis?" + query, {
-          method: "POST", body: JSON.stringify({ text: chunk, sessionId }), signal,
+          method: "POST", body: JSON.stringify({ text: chunk, sessionId, playback }), signal,
         });
         await playPcm(response, op.audio, signal);
       }

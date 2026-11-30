@@ -39,6 +39,13 @@ code units. `POST /speech` accepts JSON `{"text":"..."}` and streams mono signed
 PCM16 at 24 kHz with media type `audio/pcm;rate=24000`. Cancel the request and stop generating
 when the listener stops. Keep section text and audio out of logs.
 
+A translating speech implementation advertises `supportsTranslation: true` and may limit the
+supported languages through `targetLanguages`. It accepts an additional `targetLanguage` BCP 47 tag
+on `POST /speech`. The consumer resolves the tag against the selected implementation before
+forwarding the full tag. A supported generic tag such as `en` also accepts the region-specific
+`en-GB`. The consumer uses the explicit target first, then the authenticated user's self-profile
+when automatic translation is enabled. For original-language speech, send only `text`.
+
 Plain Node must not import /server: it imports `server-only` and assumes a Next/React server.
 The packaged Node bootstrap's auth.ts shows direct HTTP exchange/revalidation with the pure
 /app-code and /continuity helpers; preserve its recovery behavior when replacing the framework.

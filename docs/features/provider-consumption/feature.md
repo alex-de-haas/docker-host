@@ -1,6 +1,6 @@
 ---
 created: 2026-09-29
-updated: 2026-11-21
+updated: 2026-11-30
 summary: Apps publish named interface implementations under scoped Core authority so Harness users can choose where to send dictation and text for read-aloud.
 components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet, apps/codex-provider, apps/harness]
 ---
@@ -199,6 +199,15 @@ Text-to-speech v1 uses `GET /capabilities` and `POST /speech`. A ready provider 
 `{"text":"…"}` and receives streaming little-endian signed 16-bit mono PCM at 24 kHz.
 Cancelling playback closes the upstream request.
 
+A translating implementation advertises `supportsTranslation: true` through `GET /capabilities`
+and can limit supported tags through `targetLanguages`. A supported generic language tag such
+as `en` covers regional requests such as `en-GB` and `en-US`. For translated synthesis the
+consumer forwards the full normalized BCP 47 tag as `targetLanguage` alongside `text`. The
+implementation can honor the regional variant or use its default pronunciation for that language.
+Both SDKs resolve an explicit target first, then the acting user's preferred language if automatic
+translation is enabled. An explicit unsupported target returns `speech_target_language_unsupported`.
+For an unsupported or absent automatic target, the provider receives `{text}` and reads the original.
+
 ## Harness Dictation
 
 Harness 0.105.0 requests separate optional speech grants. **Settings → Speech** stores
@@ -231,9 +240,12 @@ an unavailable provider and a message being sent. Discovery failures do not impl
 
 The speaker button in the reply footer reads the assistant's response aloud. A Markdown heading
 also offers playback of its section, including subsections up to the next sibling or higher
-heading. Harness sends the chosen plain text in its displayed language and streams the audio.
-The footer shows a Stop control during playback. Long selections use successive bounded requests.
-Stopping or switching chats cancels playback and synthesis.
+heading. Before playback, the Harness backend reads the signed-in user's
+[Core profile](../user-profile-connections/feature.md#authorization-and-storage) for compatible
+providers and resolves the target once. It pins that target to the user, conversation and selected
+implementation for all bounded requests that make up the playback. Harness sends the chosen
+plain text, streams the provider audio and shows a Stop control. Stopping or switching chats
+cancels playback and synthesis.
 
 ## Assistant Activity Authority
 
@@ -265,6 +277,14 @@ Dictation in a feedback annotation preserved the overall comment and the chat dr
 adapters use synthetic OpenAI responses in tests. The browser check uses controlled microphone
 input and a deterministic speech provider.
 
+On 2026-11-30 a temporary current-Core trial used the configured Codex API connection for a single
+French passage with the explicit target `nl-NL`. Harness sent one synthesis request and Codex
+Provider sent one `response.create` on one `gpt-realtime-2.1-mini` Realtime session. The completed
+response returned 3.9 seconds of mono 24 kHz PCM. The WAV played successfully. Its response
+transcript and independent offline Dutch recognition confirmed one spoken rendition with Maya,
+a train leaving at seven, and three passengers. The temporary chat was removed and both apps
+returned to their installed runtimes.
+
 The managed agent-provider suite also exercised independent providers, restart and native
 session recovery. The separate feedback suite passed browser capture, draft and submission
 checks. Its agent-processing scenario still expects the legacy `hosty-workspaces` MCP server.
@@ -287,10 +307,13 @@ checks. Its agent-processing scenario still expects the legacy `hosty-workspaces
 - Verify independent speech settings across users and sessions, single-microphone draft insertion,
   feedback destinations, selected-section text, streaming and upstream cancellation. Use synthetic
   credentials and provider receipts to distinguish billing destinations without spending API credit.
+  Verify that an explicit target takes priority, an older provider receives plain text, and a
+  regional profile target stays fixed across chunks when the profile changes during playback.
 - Run `HOSTY_NAMED_SPEECH_ACCEPTANCE=1 npm run test:integration -- harness-local` with
-  Playwright and Chrome to exercise the feature in a child Core. Set `HOSTY_SPEECH_PLAYWRIGHT_MODULE`
-  if Playwright is installed outside the workspace. The fixture uses synthetic Codex connections
-  and a deterministic PCM provider. It does not measure OpenAI latency or pronunciation.
+  Playwright and Chrome to exercise the feature in a child Core. This mode builds the Shell
+  acceptance image for the embedded browser flow. Set `HOSTY_SPEECH_PLAYWRIGHT_MODULE` if
+  Playwright is installed outside the workspace. The fixture uses synthetic Codex connections
+  and deterministic PCM providers.
 - SDKs: credential separation, denied access, compatibility, cancellation and assistant handoff ownership.
 - Harness/Shell: optional permission UI, iframe policy, editable insertion, cancelled/late results,
   conversation switching, existing composer actions and attachments.
