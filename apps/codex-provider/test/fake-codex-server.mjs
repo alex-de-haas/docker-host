@@ -24,6 +24,7 @@ import { randomUUID } from "node:crypto";
 // both must respect CODEX_HOME — the whole point of that mode is that it never writes into the
 // operator's personal Codex home. Model that here with a real auth file.
 const codexHome = process.env.CODEX_HOME;
+const threadFile = codexHome && path.join(codexHome, "sessions", "fixture-thread.jsonl");
 const authFile = codexHome ? path.join(codexHome, "auth.json") : null;
 const argv = process.argv.slice(2);
 
@@ -229,7 +230,10 @@ function handle(msg) {
       fail("thread/start sandbox must be a plain string");
     }
     if (uniqueThreads) activeThreadId = randomUUID();
-    if (uniqueThreads && codexHome && existsSync(codexHome)) writeFileSync(path.join(codexHome, "fixture-thread"), activeThreadId);
+    if (uniqueThreads && codexHome && existsSync(codexHome)) {
+      mkdirSync(path.dirname(threadFile), { recursive: true });
+      writeFileSync(threadFile, activeThreadId);
+    }
     send({ jsonrpc: "2.0", id: msg.id, result: { threadId: activeThreadId } });
     return;
   }
@@ -258,7 +262,7 @@ function handle(msg) {
   }
 
   if (msg.method === "thread/read") {
-    const file = codexHome && path.join(codexHome, "fixture-thread");
+    const file = threadFile;
     if (file && existsSync(file) && readFileSync(file, "utf8") === msg.params.threadId)
       send({ id: msg.id, result: { thread: { id: msg.params.threadId } } });
     else send({ id: msg.id, error: { code: -32600, message: `thread not loaded: ${msg.params.threadId}` } });
@@ -267,7 +271,7 @@ function handle(msg) {
   if (msg.method === "thread/resume") {
     if (process.env.HOSTY_FAKE_CODEX_REJECT_RESUME === "null") { send({ id: msg.id, result: null }); return; }
     if (process.env.HOSTY_FAKE_CODEX_REJECT_RESUME === "1") { send({ id: msg.id, error: { code: -32000, message: "fixture resume refused" } }); return; }
-    if (uniqueThreads && (!codexHome || !existsSync(path.join(codexHome, "fixture-thread")) || readFileSync(path.join(codexHome, "fixture-thread"), "utf8") !== msg.params?.threadId)) {
+    if (uniqueThreads && (!codexHome || !existsSync(threadFile) || readFileSync(threadFile, "utf8") !== msg.params?.threadId)) {
       send({ id: msg.id, error: { code: -32600, message: "No retained fixture thread." } });
       return;
     }

@@ -424,6 +424,29 @@ describe("provider connections", () => {
     expect((await registry.health(replacement)).available).toBe(true);
   });
 
+  it("fences both retained-context probes and native admission during maintenance", async () => {
+    await mkdir(data, { recursive: true });
+    const outcome = await registry.nativeCustody.withExclusive("retained", async () => {
+      await expect(registry.inspectNativeContext("retained", "native")).rejects.toMatchObject({ code: "native_home_busy" });
+      const admit = vi.fn(async () => "accepted");
+      await expect(registry.withNativeAdmission("retained", admit)).rejects.toMatchObject({ code: "native_home_busy" });
+      expect(admit).not.toHaveBeenCalled();
+    });
+    expect(outcome.acquired).toBe(true);
+    expect(await registry.inspectNativeContext("retained", "native")).toBe("missing");
+  });
+
+  it("rejects an external login alias into a native home before or after the session exists", async () => {
+    const sessions = path.join(data, "native-sessions");
+    await mkdir(sessions, { recursive: true });
+    const alias = path.join(root, "external-alias");
+    await symlink(sessions, alias, process.platform === "win32" ? "junction" : "dir");
+    const config = { name: "Alias", kind: "codex", auth: "host-login", hostDirectory: path.join(alias, "retained") };
+    await expect(registry.update(config)).rejects.toMatchObject({ code: "provider_home_invalid" });
+    await mkdir(path.join(data, "native-sessions", "retained"));
+    await expect(registry.update(config)).rejects.toMatchObject({ code: "provider_home_invalid" });
+  });
+
   it("imports only selected host authorization into a separate Docker home and preserves revocation", async () => {
     const host = path.join(root, "host-login"); await mkdir(host);
     const auth = { OPENAI_API_KEY: "selected-host-key", unrelated: "do-not-copy" };

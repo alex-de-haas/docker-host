@@ -1,6 +1,6 @@
 ---
 created: 2026-10-31
-updated: 2026-11-12
+updated: 2026-11-26
 summary: Provider-owned conversation history with Core API/MCP read, sharing, lexical search, attachment access and explicit consumer-bound exports.
 components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -26,6 +26,11 @@ tool calls/results, usage and supported events. A text-only provider needs no to
 Capabilities declare supported kinds, namespaced versioned extensions, page bounds, snapshot lifetime
 and change retention. Provider-specific execution state remains private. Unknown extensions are not
 implicitly interpreted or shared.
+
+With managed cache storage, Harness writes new query pages under `history-query-pages` in the
+session store's cache root. It reads active legacy pages in place and applies the same expiry,
+source deletion and current-access checks to both locations. A missing page expires only its
+continuation. Durable transcripts, grants and export change cursors stay in application data.
 
 Opaque cursors bind their query and source snapshot. Multi-provider enumeration retains each source
 page size across continuation requests and can return a shorter aggregate page to preserve that query

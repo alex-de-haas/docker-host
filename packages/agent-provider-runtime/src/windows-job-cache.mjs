@@ -111,3 +111,16 @@ export async function prepareWindowsJob(data, source = fileURLToPath(new URL('./
     if (staging) await rm(staging, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
   }
 }
+
+/** Query the native kernel's boot environment without logging its identifier. */
+export async function readWindowsBootId(data) {
+  const executable = await prepareWindowsJob(data);
+  const { stdout } = await run(executable, ['--boot-id'], {
+    windowsHide: true,
+    encoding: 'utf8',
+    cwd: path.dirname(executable),
+    timeout: probeTimeout,
+    maxBuffer: 256,
+  });
+  return stdout;
+}

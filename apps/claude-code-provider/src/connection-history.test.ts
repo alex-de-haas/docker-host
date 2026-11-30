@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdtemp, rm, symlink, realpath, readFile, writeFile } from "node:fs/promises";
+import { mkdir, lstat, mkdtemp, rm, symlink, realpath, readFile, writeFile } from "node:fs/promises";
 import os from "node:os"; import path from "node:path";
 import { ClaudeConnections as AgentConnections } from "./connections.js";
 vi.mock("node:fs/promises", async importOriginal => { const actual = await importOriginal<typeof import("node:fs/promises")>(); return { ...actual, symlink: vi.fn(actual.symlink) }; });
@@ -62,4 +62,19 @@ it("imports only its own legacy environment once and retries failed persistence 
   expect(result.connections[0]).toMatchObject({kind:"claude",auth:"api-key",importSource:"claude-env"});
   expect(result.defaultId).toBe(result.connections[0]!.id);
   expect(values.get(result.connections[0]!.secretKey)).toBe("synthetic-claude-environment");
+});
+
+it("removes only the original Claude transcript and its subagent files from the recorded binding", async () => {
+  const binding = { connectionId: "account", connectionRevision: 4, harnessKind: "claude" };
+  const project = path.join(data, "provider-sessions", "account", "4", "projects", "-source");
+  const child = path.join(project, "original", "subagents", "agent-local.jsonl");
+  await mkdir(path.dirname(child), { recursive: true });
+  for (const file of [child, path.join(project, "original.jsonl"), path.join(project, "sibling.jsonl")]) await writeFile(file, "present");
+  const target = { sessionId: "chat", nativeId: "original", bindings: [binding] };
+  const reviewed = await registry.eraseNativeContext(target, "preview");
+  expect(reviewed.files).toBe(2);
+  await registry.eraseNativeContext(target, "apply", reviewed.identity);
+  await expect(lstat(child)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(lstat(path.join(project, "original.jsonl"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readFile(path.join(project, "sibling.jsonl"), "utf8")).toBe("present");
 });

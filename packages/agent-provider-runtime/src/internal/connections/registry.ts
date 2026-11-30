@@ -21,7 +21,11 @@ export interface RegistryState {
   version: 1; connections: AgentConnection[]; defaultId: string | null; imported: boolean; retiredKeys?: string[];
 }
 export type ConnectionBinding = { connectionId: string; connectionRevision: number; harnessKind: string; connectionIdentity?: string };
-export type AdapterPreparation = { skillPath: string; sessionDirectory: string };
+export type AdapterPreparation = {
+  skillPath: string;
+  sessionDirectory: string;
+  registerNativeHomeUse?: (finish: (confirmedClosed: boolean) => Promise<void>) => void;
+};
 export type ConnectionLogin = { id: string; connectionId: string; status: "pending" | "complete" | "failed" | "cancelled"; verificationUrl?: string; userCode?: string; message?: string };
 export interface ConnectionProfile {
   kind: string; name: string; capabilities: HarnessAdapter["capabilities"];
@@ -583,7 +587,20 @@ export abstract class AgentConnections {
   }
 }
 /** The execution runtime depends only on this structural application-owned connection surface. */
+export type NativeContextTarget = {
+  sessionId: string;
+  nativeId?: string;
+  unidentifiedAttempt?: true;
+  bindings: ConnectionBinding[];
+};
+export type NativeContextSnapshot = { bytes: number; files: number; identity: string; members: Record<string, string> };
+export type NativeContextRemoval = (target: NativeContextTarget, mode: "preview" | "apply", expectedIdentity?: string,
+  beforeDelete?: (snapshot: NativeContextSnapshot) => Promise<void>, resume?: NativeContextSnapshot) => Promise<NativeContextSnapshot>;
+
 export type ProviderConnections = Pick<AgentConnections, "list" | "binding" | "reserve" | "adapter" | "prepareAdapter" | "models" | "usage" | "shutdown"> & {
+  nativeContextHasReaderCustody?: true;
+  eraseNativeContext?: NativeContextRemoval;
+  withNativeAdmission?<T>(sessionId: string, admit: () => Promise<T>): Promise<T>;
   recoverChildObservations?(input: { sessionId: string; nativeId: string; attemptId: string;
     checkpoint: import("../harness/adapter.js").NativeObservationCheckpoint;
     emit(event: import("../harness/adapter.js").HarnessEvent): void }): Promise<void>;

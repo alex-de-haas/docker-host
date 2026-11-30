@@ -52,7 +52,7 @@ export function agentRoutes(controller: ProviderController, attachments: Attachm
         result = await controller.readSession(parsed.sessionId!, actor); break;
       case "sessions.list": result = page(await controller.store.list(actor), parsed.query.cursor, parsed.query.limit, value => value.ref.id, "sessions"); break;
       case "runs.start": result = await controller.startRun(parsed.sessionId!, parsed.runId!, parsed.input, body, actor, () => { status = 202; }); break;
-      case "runs.discard": result = await controller.discardDelivery(parsed.runId!, parsed.input.requestId, actor); break;
+      case "runs.discard": result = await controller.discardDelivery(parsed.runId!, parsed.input.requestId, actor, parsed.input.deleteNativeContext); break;
       case "runs.closure": {
         const { record: { snapshot } } = await controller.store.run(parsed.runId!, actor);
         const { ref, sessionId, generation, revision, state, phase, stopConfirmed, writerScopeClosed, pendingContinuations } = snapshot;

@@ -13,6 +13,13 @@ export { prepareNativeInput } from "./engine.js";
 import { CoreConnectionSecrets } from "./internal/connections/secrets.js";
 import { ProviderStore } from "./store.js";
 import { AttachmentStore } from "./attachments.js";
+import { ProviderClient } from "@hosty-sdk/app/providers/server";
+import { ProviderStorageCleanup, providerStorageCleanupRoutes, type StorageCleanupGroup } from "./storage-cleanup.js";
+import { createStorageNativeGate } from "./storage-native-gate.js";
+import { providerRuntimeCleanup } from "./storage-runtime-generations.js";
+import { nativeContextCleanup } from "./storage-native-context.js";
+export { collectionLimit as storageCleanupCollectionLimit } from "./storage-cleanup.js";
+export type { StorageCleanupCandidate, StorageCleanupGroup, StorageCleanupMutation } from "./storage-cleanup.js";
 import { CoreAuthority } from "./core.js";
 import { ProviderController } from "./controller.js";
 import { NativeExecution } from "./native-driver.js";
@@ -33,7 +40,7 @@ export async function startAgentProvider<C extends EngineConnections>(options: {
   const provider = { appId, installationId, key: "default" }, authority = new CoreAuthority(origin, appId, serviceToken);
   const connections = options.engine.createConnections({ data, cache: env.HOSTY_APP_CACHE_DIR ?? null, secrets: new CoreConnectionSecrets(origin, appId, serviceToken) });
   const store = new ProviderStore(path.join(data, "agent-sessions"), provider); await store.initialize();
-  const attachments = new AttachmentStore(path.join(data, "attachments"), provider);
+  const attachments = new AttachmentStore(path.join(data, "attachments"), provider, env.HOSTY_APP_CACHE_DIR);
   const driver = new AttemptSupervisors(store, data);
   const scope = attemptId ? acquireAttemptScope(driver.directory, attemptId) : undefined;
   if (attemptId && !scope) process.exit(0);
@@ -107,13 +114,24 @@ export async function startAgentProvider<C extends EngineConnections>(options: {
   await driver.initialize(writerScope?.kind === "windows-job");
   const api = agentRoutes(controller, attachments);
   const interfaces = options.engine.openInterfaces?.(connections, data);
+  const maintenance = options.engine.storageMaintenance;
+  const cache = env.HOSTY_APP_CACHE_DIR ?? null;
+  const gate = maintenance && createStorageNativeGate(data, cache, maintenance.runtimeName, maintenance.legacyDrained);
+  const groups: Record<string, StorageCleanupGroup> = maintenance && gate ? maintenance.groups?.(connections, { data, cache, store, gate }) ?? {} : {};
+  controller.storageNativeGate = gate;
+  if (maintenance) groups["provider-runtime"] = providerRuntimeCleanup(cache, maintenance.runtimeName);
+  if (gate) groups["attachment-upload-staging"] = attachments.cleanup(gate);
+  if (maintenance?.nativeContext && gate && connections.eraseNativeContext)
+    groups["native-context"] = nativeContextCleanup(data, store, gate, connections.eraseNativeContext.bind(connections), connections.nativeContextHasReaderCustody);
+  const storageCleanup = maintenance && providerStorageCleanupRoutes(new ProviderStorageCleanup(data, groups),
+    new ProviderClient({ appId, coreOrigin: origin, serviceToken }), installationId);
   // Settings are an app-owned Hosty-authenticated surface; importing it does not start a native agent.
   const { createProviderSettings } = await import("./settings.js");
   const settings = createProviderSettings({ definition: options.engine.settings, connections, isConnectionInUse: async id => (await store.records()).some(session => session.session.activeRun && session.session.configuration?.connection.id === id) });
   const server = createServer((request, response) => { void (async () => {
     const url = new URL(request.url ?? "/", "http://provider.invalid");
     if (url.pathname === "/healthz") { json(response, 200, { status: "ready" }); return; }
-    if (await settings(request, response, url.pathname) || await interfaces?.route(request, response, url) || await api(request, response, url)) return;
+    if (await storageCleanup?.(request, response, url) || await settings(request, response, url.pathname) || await interfaces?.route(request, response, url) || await api(request, response, url)) return;
     json(response, 404, { error: { code: "not_found", message: "Unknown provider route.", retryable: false } });
   })().catch(error => {
     if (response.headersSent) { response.end(); return; }
@@ -121,10 +139,21 @@ export async function startAgentProvider<C extends EngineConnections>(options: {
     json(response, known ? error.status : 500, { error: { code: known ? error.code : "provider_unavailable", message: known ? error.message : "The provider could not complete the operation.", retryable: known ? error.retryable ?? error.status >= 500 : true } });
   }); });
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(port, "0.0.0.0", () => { server.off("error", reject); resolve(); }); });
-  server.once("close", () => store.history.close());
+  const stopAttachmentCollection = gate && attachments.startLegacyCollection(gate);
+  server.once("close", () => { stopAttachmentCollection?.(); store.history.close(); });
+  const stopStorageMaintenance = env.HOSTY_APP_CACHE_DIR && options.engine.startRetainedStorage
+    ? options.engine.startRetainedStorage(connections, data, env.HOSTY_APP_CACHE_DIR, async id => {
+      try {
+        const record = await store.load(id);
+        return !!record.session.activeRun || Object.values(record.runs).some(needsSupervisor);
+      } catch (error) {
+        if (error instanceof AgentApiError && error.code === "session_not_found") return false;
+        throw error;
+      }
+    }) : undefined;
   console.log(`[agent-provider] ${appId} ready on port ${port}.`);
   let stopping = false;
-  const close = async () => { if (stopping) return; stopping = true; interfaces?.close(); await controller.close(); await connections.shutdown(); server.close(); server.closeAllConnections(); };
+  const close = async () => { if (stopping) return; stopping = true; await stopStorageMaintenance?.(); interfaces?.close(); await controller.close(); await connections.shutdown(); server.close(); server.closeAllConnections(); };
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => { void close().catch(() => { process.exitCode = 1; }); });
   return { server, controller, close };
 }

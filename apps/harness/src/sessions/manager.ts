@@ -3850,14 +3850,18 @@ export class SessionManager {
             try {
               if (!this.agentBackend) throw new AppContextError(503, "provider_unavailable", "Waiting for the original provider.");
               const client = this.agentBackend.cleanupClient(origin.provider, origin.admissionRef);
-              const result = await client.discardDelivery(origin.runId, job.requestId, { signal: AbortSignal.timeout(8000) }).catch(async error => {
+              const result = await client.discardDelivery(origin.runId, job.requestId, { deleteNativeContext: true, signal: AbortSignal.timeout(8000) }).catch(async error => {
                 // A previous context can have lost its last close or admission reply. This
                 // installation may fence that precise attempt even after its chat was erased.
-                if (error instanceof AgentApiError && ["discard_pending", "run_not_found"].includes(error.code))
-                  await client.stop(origin.runId, origin.runId, { signal: AbortSignal.timeout(8000) });
+                if (error instanceof AgentApiError && ["discard_pending", "run_not_found"].includes(error.code)) {
+                  try { await client.stop(origin.runId, origin.runId, { signal: AbortSignal.timeout(8000) }); }
+                  catch (stopError) {
+                    if (!(stopError instanceof AgentApiError && stopError.code === "session_retired")) throw stopError;
+                  }
+                }
                 throw error;
               });
-              if (result.state !== "discarded" || result.runId !== origin.runId || result.requestId !== job.requestId)
+              if (result.state !== "discarded" || result.nativeContextDeleted !== true || result.runId !== origin.runId || result.requestId !== job.requestId)
                 throw new AppContextError(502, "discard_receipt_invalid", "The provider returned a different removal receipt.");
               this.removals.discarded(job.sessionId, origin.runId);
             } catch (error) { failure ??= error; }

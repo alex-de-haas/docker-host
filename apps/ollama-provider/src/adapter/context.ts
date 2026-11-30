@@ -1,4 +1,4 @@
-import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type { OllamaExecutor } from "./executor.js";
 export class OllamaContext {
@@ -10,10 +10,16 @@ export class OllamaContext {
     private readonly home?: string,
     private readonly cwd = process.cwd(),
   ) {}
-  async initialize(signal: AbortSignal): Promise<void> {
+  async initialize(signal: AbortSignal, conversationDirectory = false): Promise<void> {
     this.instructions.clear();
     this.skills.clear();
-    await this.forPath("AGENTS.md", signal);
+    signal.throwIfAborted();
+    // An empty conversation directory needs no file-tool process. Sample the exact root
+    // entry on every turn; existing entries (including links) keep the guarded tool read.
+    const readInstructions = !conversationDirectory || await lstat(path.join(this.cwd, "AGENTS.md")).then(
+      () => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
+    );
+    if (readInstructions) await this.forPath("AGENTS.md", signal);
     if (!this.home) return;
     this.skillsRoot = await realpath(
       path.join(this.home, ".agents", "skills"),

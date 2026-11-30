@@ -256,7 +256,7 @@ function utf8StringPosition(text: string): boolean {
 }
 
 export class SessionStore {
-  constructor(readonly dataDir: string, private readonly workspaceRoot: string | null = null, readonly preferencesDir = dataDir) {}
+  constructor(readonly dataDir: string, readonly workspaceRoot: string | null = null, readonly preferencesDir = dataDir) {}
   private isRemoving?: (id: string) => boolean;
   private readonly removalScope = new AsyncLocalStorage<string>();
   setRemovalFence(check: (id: string) => boolean): void { this.isRemoving = check; }

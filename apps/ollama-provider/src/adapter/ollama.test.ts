@@ -806,6 +806,20 @@ it("rejects invalid tool arguments and bounds the model loop", async () => {
   ).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it("avoids a tool process for an empty conversation directory and observes instructions created on the next turn", async () => {
+  const { OllamaContext } = await import("./context.js");
+  const root = await directory(), executor = new OllamaExecutor(root);
+  cleanup.push(() => executor.close());
+  const attempt = vi.spyOn(executor, "execute");
+  const context = new OllamaContext(executor, root, root), signal = new AbortController().signal;
+  await context.initialize(signal, true);
+  expect(attempt).not.toHaveBeenCalled();
+  await writeFile(path.join(root, "AGENTS.md"), "Read this on the next turn");
+  await context.initialize(signal, true);
+  expect(attempt).toHaveBeenCalledTimes(1);
+  expect(context.text()).toContain("Read this on the next turn");
+});
+
 it("loads only exported skills and keeps references inside their selected package", async () => {
   const { OllamaContext } = await import("./context.js");
   const root = await directory(),

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { AgentProcessTransport } from "@hosty/agent-provider-runtime/native";
 import { isNodeEntry, resolveCodexCommand } from "../adapter/codex-binary.js";
 
 const codes = ["launch_failed", "native_exit", "timeout", "network", "rejected", "unsupported", "rpc_failed", "invalid_response", "thread_missing", "output_limit", "closed", "failed"] as const;
@@ -115,13 +116,17 @@ export class CodexLogin {
   private resolveStopped!: () => void;
   private pending = new Map<number, { method: string; expectedThread?: string; resolve(value: Record<string, unknown>): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
   onComplete: (success: boolean) => void = () => {};
-  constructor(home: string, fileStorage = true) {
+  constructor(home: string, fileStorage = true, transport?: AgentProcessTransport) {
     this.stopped = new Promise(resolve => { this.resolveStopped = resolve; });
     try {
       const command = resolveCodexCommand(), args = ["app-server", ...(fileStorage ? ["-c", 'cli_auth_credentials_store="file"'] : [])];
-      this.child = isNodeEntry(command)
-        ? spawn(process.execPath, [command, ...args], { env: { ...cleanAgentEnvironment(), CODEX_HOME: home }, stdio: "pipe" })
-        : spawn(command, args, { env: { ...cleanAgentEnvironment(), CODEX_HOME: home }, stdio: "pipe" });
+      const nodeEntry = isNodeEntry(command);
+      const executable = nodeEntry ? process.execPath : command;
+      const arguments_ = nodeEntry ? [command, ...args] : args;
+      const env = { ...cleanAgentEnvironment(), CODEX_HOME: home };
+      this.child = transport
+        ? transport.spawn(executable, arguments_, { cwd: process.cwd(), env })
+        : spawn(executable, arguments_, { env, stdio: "pipe" });
     } catch (error) { this.failure = launchFailure(error); this.resolveStopped(); return; }
     this.child.stderr.resume(); // Native diagnostics can contain credentials; never forward or retain them.
     this.child.stdout.setEncoding("utf8");

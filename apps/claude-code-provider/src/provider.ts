@@ -3,6 +3,7 @@ import { ClaudeConnections, claudeCapabilities, claudeSettings } from "./connect
 
 export const claudeEngine: ProviderEngine = {
   managedNativeScopes: true,
+  storageMaintenance: { runtimeName: "claude-code-provider", nativeContext: true },
   capabilities: claudeCapabilities,
   settings: claudeSettings,
   createConnections: ({ data, cache, secrets }) => new ClaudeConnections(data, cache, secrets, "native"),

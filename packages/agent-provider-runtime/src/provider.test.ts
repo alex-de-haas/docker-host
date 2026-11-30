@@ -1,6 +1,6 @@
 import { fixtureCapabilities } from "./test-support/provider.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -280,6 +280,40 @@ describe("provider-owned assets and transport", () => {
     await expect(store.chunk(id, 0, { ...chunk, data: Buffer.from("B user-owned document").toString("base64") }, actor)).rejects.toMatchObject({ code: "request_conflict" });
     await expect(store.resolve(result.attachment!, { ...actor, userId: "another" })).rejects.toMatchObject({ status: 404 });
     const file = await store.resolve(result.attachment!, actor); await writeFile(file, "corrupted"); await expect(store.resolve(result.attachment!, actor)).rejects.toMatchObject({ code: "attachment_unavailable" });
+  });
+  it("keeps partial attachments and accepts exact chunk replay after finalized staging is reclaimed", async () => {
+    const f = await fixture(), directory = path.join(f.dir, "assets"), store = new AttachmentStore(directory, provider);
+    const id = randomUUID(), first = Buffer.alloc(512 * 1024, 1), last = Buffer.from([2]);
+    const bytes = Buffer.concat([first, last]);
+    const metadata = { digest: bytesHash(bytes), sizeBytes: bytes.length, mediaType: "application/octet-stream", count: 2 };
+    const one = { ...metadata, data: first.toString("base64") }, two = { ...metadata, data: last.toString("base64") };
+    const staged = path.join(directory, id);
+    expect(await store.chunk(id, 0, one, actor)).toEqual({ attachment: null, received: [0] });
+    expect(await readFile(path.join(staged, "0.chunk"))).toEqual(first);
+
+    const finalized = await store.chunk(id, 1, two, actor);
+    await expect(readFile(path.join(staged, "0.chunk"))).rejects.toHaveProperty("code", "ENOENT");
+    await expect(readFile(path.join(staged, "1.chunk"))).rejects.toHaveProperty("code", "ENOENT");
+    const restarted = new AttachmentStore(directory, provider);
+    expect(await restarted.chunk(id, 0, one, actor)).toEqual(finalized);
+    expect(await readFile(await restarted.resolve(finalized.attachment!, actor))).toEqual(bytes);
+    await expect(restarted.chunk(id, 1, { ...two, data: Buffer.from([3]).toString("base64") }, actor)).rejects.toMatchObject({ code: "request_conflict" });
+  });
+  it("reclaims retained legacy chunks only when their accepted content verifies", async () => {
+    const f = await fixture(), directory = path.join(f.dir, "assets"), store = new AttachmentStore(directory, provider);
+    const id = randomUUID(), bytes = Buffer.from("valid");
+    const chunk = { digest: bytesHash(bytes), sizeBytes: bytes.length, mediaType: "text/plain", count: 1, data: bytes.toString("base64") };
+    const finalized = await store.chunk(id, 0, chunk, actor);
+    const staged = path.join(directory, id, "0.chunk"), content = path.join(directory, id, "content");
+    await writeFile(staged, bytes);
+    await writeFile(content, "broke");
+    expect(await store.chunk(id, 0, chunk, actor)).toEqual(finalized);
+    expect(await readFile(staged)).toEqual(bytes);
+    await writeFile(content, bytes);
+
+    expect(await store.chunk(id, 0, chunk, actor)).toEqual(finalized);
+    await expect(readFile(staged)).rejects.toHaveProperty("code", "ENOENT");
+    expect(await readFile(await store.resolve(finalized.attachment!, actor))).toEqual(bytes);
   });
   it.each(["sessions", "connections"] as const)("paginates mixed-case %s identities through HTTP without omissions or duplicates", async kind => {
     const ids = kind === "sessions" ? [

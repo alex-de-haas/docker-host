@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
 import os from "node:os";
-import { prepareWindowsJob, resolveWindowsCompiler } from "./windows-job-cache.mjs";
+import { prepareWindowsJob, readWindowsBootId, resolveWindowsCompiler } from "./windows-job-cache.mjs";
 import { TrackedNativeProcesses } from "./tracked-process.js";
 
 let testCache: string, jobHelper: string, breakawayProbe: string;
@@ -34,6 +34,13 @@ public static void Main(string[] args){Console.WriteLine(Run(args[0]));}}`;
     await promisify(execFile)(await resolveWindowsCompiler(), ["/nologo", "/target:exe", "/out:" + breakawayProbe, input], { cwd: testCache });
   }, 120000);
   afterAll(async () => { if (testCache) await rm(testCache, { recursive: true, force: true }); });
+  it("reads the same nonzero kernel boot identifier from independent helper invocations", async () => {
+    const initial = (await readWindowsBootId(testCache)).trim(), current = (await readWindowsBootId(testCache)).trim();
+    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+    expect(uuid.test(initial) && initial !== "00000000-0000-0000-0000-000000000000").toBe(true);
+    expect(current === initial).toBe(true);
+  });
+
   it("forwards Unicode stdin and EOF unchanged, then requires the separate SDK marker", async () => {
     const f = await fixture(), input = "Native input with spaces — Привет\n", child = f.tracked.transport.spawnTool!(["-e", "let s='';process.stdin.setEncoding('utf8');process.stdin.on('data',b=>s+=b);process.stdin.on('end',()=>process.stdout.write(s));"], { cwd: f.data, env: f.env });
     let output = "", errors = ""; child.stdout.setEncoding("utf8"); child.stdout.on("data", value => { output += value; }); child.stderr.on("data", value => { errors += value; });

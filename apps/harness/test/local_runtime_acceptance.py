@@ -103,6 +103,7 @@ def check_self_switch(context, app, app_origin, call):
 
 def check_provider_reinstallation(context, app, app_origin, link, recovery):
     import sqlite3
+    import sys
     from contextlib import closing
     from workspace_sessions_acceptance import session_browser
     browser = session_browser(context, app, app_origin, link)
@@ -374,12 +375,49 @@ def check_provider_reinstallation(context, app, app_origin, link, recovery):
     assert [e['contextMode'] for e in events if e.get('contextChanged')] == ['resume', 'fresh']
     sibling = '/sessions/' + recovery['otherChatId']
     previous_sibling = owner.harness(sibling)['providerExecution']['run']
+    # Keep two distinct, genuinely admitted native contexts in the current installation.
+    options = owner.harness(route + '/context-options')
+    account, = [item for item in options['connections'] if item['id'] == second_account['id']]
+    newer = owner.harness(route + '/context', choice(options, account, 'fresh', fresh['model']))
+    later, later_store, _ = send(newer, 'one more fresh native context ' + token)
+    assert later['sessionId'] != last['sessionId']
+    protected_files = []
+    payloads = []
+    for run, stored in [(last, last_store), (later, later_store)]:
+        home = provider_data/'native-sessions'/run['sessionId']
+        payload = home/'sessions'/'fixture-thread.jsonl'
+        assert payload.read_text() == stored['nativeId']
+        payloads.append(payload)
+        protected = home/'plugins'/'cache'/'local-fixture-plugin'/'offline.txt'
+        protected.parent.mkdir(parents=True, exist_ok=True)
+        protected.write_text('Locally installed package')
+        protected_files.append(protected)
     owner.delete_session(route, original_provider_replaced=True)
     owner.harness(route, expected=404)
+    if sys.platform == 'darwin' and 'scope.workspace-writers' not in connection['capabilities']:
+        for run, payload in zip([last, later], payloads):
+            custody = provider_data/'codex-native-custody'/run['sessionId']
+            assert list(custody.glob('reader-unconfirmed-*.json')) and payload.exists()
+        assert owner.harness(route + '/deletion')['state'] == 'pending'
+    else:
+        context['wait_for'](lambda: all(not payload.exists() for payload in payloads), 90)
+        for run in [last, later]:
+            assert not rows(native_records, 'SELECT 1 FROM execution_runs WHERE session=?', (run['sessionId'],))
+            assert rows(native_records, "SELECT json_extract(body,'$.deleted') FROM execution_sessions WHERE id=?", (run['sessionId'],)) == [(1,)]
+    assert all(file.read_text() == 'Locally installed package' for file in protected_files)
     assert owner.harness(sibling)['providerExecution']['run']['ref'] == previous_sibling['ref']
     assert set(owner.harness(tree_route)['leases']) == original_leases
     assert sentinel.read_text() == 'Preserve this uncommitted work.'
-    context['say']('PASS: wiped provider data requires an explicit fresh account choice; the new native thread received only the new message and attachment. Owner Delete preserved the sibling and workspace.')
+    context['say']('PASS: a wiped Codex provider needs an explicit fresh selection. Delete respects native reader evidence and preserves offline plugins, the sibling and workspace.')
+    check_native_storage(context, owner, app_origin, protected_files)
+
+
+def check_native_storage(context, owner, app_origin, protected_files=()):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('native_storage_acceptance', context['workspace']/'apps/harness/test/native_storage_acceptance.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.check(context, owner, app_origin, protected_files)
 
 
 def check(context):
@@ -410,7 +448,7 @@ def check(context):
     # and runtime source observation at the real manifest inside the child's monorepo checkout.
     manifest['source']['manifestPath'] = 'apps/harness/manifest.json'
     assert [service['key'] for service in manifest['services']] == ['api']
-    docker_consumer = context.get('scenario') == 'agent-providers'
+    docker_consumer = context.get('scenario') in ('agent-providers', 'native-storage')
     runtime = 'docker' if docker_consumer else 'dev'
     assert not any(profile['key'] == 'local' for profile in manifest['runtimeProfiles'])
     if docker_consumer:
@@ -451,6 +489,12 @@ def check(context):
     call(app_origin, '/api/auth/app-code', {'code':code,'codeVerifier':verifier})
     assert call(app_origin, '/api/auth/identity')['status'] == 'active'
     call(app_origin, '/api/sessions')
+    if context.get('scenario') == 'native-storage':
+        from workspace_sessions_acceptance import session_browser
+        owner = session_browser(context, app, app_origin, link)('activation-fixture@example.test', 'Fixture operator')
+        check_native_storage(context, owner, app_origin)
+        run([cli, '--data-root', root, 'apps', 'stop', app])
+        return
     connection = providers.configure_for_harness(app_origin, call, 'claude', 'Usage fixture', secret='synthetic-usage-fixture')
     usage = call(app_origin, '/api/connections/'+connection['id']+'/usage?refresh=true')
     assert usage['state'] == 'unsupported' and usage['rows'] == [] and usage['connectionRevision'] == connection['revision']

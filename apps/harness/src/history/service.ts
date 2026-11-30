@@ -32,7 +32,7 @@ export class HistoryService {
       state: { enum: ["available", "selected-for-draft", "dismissed", "superseded"] }, resolvedAt: { type: "string" },
     } } }], maxPageSize: 200, snapshotLifetimeSeconds: 900, changeRetentionSeconds: 604800 };
   constructor(readonly sessions: SessionStore, readonly provider: ProviderRef, private readonly now: () => number = Date.now) {
-    this.storage = new HistoryStorage(sessions.dataDir);
+    this.storage = new HistoryStorage(sessions.dataDir, sessions.workspaceRoot);
     this.exportCursors = new ExportCursors(this.storage.root);
     this.unsubscribe = sessions.observeChanges(id => this.storage.locked(async () => { await this.sync(id); }));
   }
@@ -294,7 +294,10 @@ export class HistoryService {
     if (input.cursor) {
       const match = /^([a-f0-9]{32})\.([0-9]{1,9})$/.exec(input.cursor);
       if (!match) return fail("cursor_expired", "Start a new history query.", 410);
-      const saved = await this.loadSnapshot(`snapshot-${match[1]}.json`);
+      const name = `snapshot-${match[1]}.json`;
+      let saved = await this.loadSnapshot(path.join(this.storage.snapshotRoot, name));
+      if (!saved && this.storage.root !== this.storage.snapshotRoot)
+        saved = await this.loadSnapshot(path.join(this.storage.root, name));
       if (!saved) return fail("cursor_expired", "This snapshot is unavailable.", 410);
       snapshot = saved;
       if (snapshot.user !== actor.userId || snapshot.principal !== actor.principalId || snapshot.query !== query || snapshot.expires <= this.now()) fail("cursor_expired", "The caller, query or snapshot lifetime changed.", 410);
@@ -304,7 +307,7 @@ export class HistoryService {
       const files = await this.snapshots(); let count = 0;
       for (const file of files) {
         const old = await this.loadSnapshot(file);
-        if (!old || old.expires <= this.now()) await rm(path.join(this.storage.root, file), { force: true }); else if (old.user === actor.userId) count++;
+        if (!old || old.expires <= this.now()) await rm(file, { force: true }); else if (old.user === actor.userId) count++;
       }
       if (count >= 256 || byteSize(items) > 64 * 1024 * 1024) fail("budget_exceeded", "The history snapshot budget is exhausted.", 429);
       snapshot = { id: randomUUID().replaceAll("-", ""), user: actor.userId, principal: actor.principalId, query, expires: this.now() + 900000,
@@ -329,17 +332,24 @@ export class HistoryService {
     return { items: page, rest: { nextCursor: offset < snapshot.items.length ? `${snapshot.id}.${offset}` : null, snapshotId: snapshot.id, highWater: snapshot.highWater, coverage: coverage(changed, !!state.unavailable?.length) } };
   }
   private async snapshots(): Promise<string[]> {
-    try { return (await readdir(this.storage.root)).filter(n => /^snapshot-[a-f0-9]{32}\.json$/.test(n)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+    const files: string[] = [];
+    // Older pages drain in place using the same expiry and source-deletion rules as new pages.
+    for (const root of new Set([this.storage.snapshotRoot, this.storage.root])) {
+      try {
+        for (const file of await readdir(root, { withFileTypes: true }))
+          if (file.isFile() && /^snapshot-[a-f0-9]{32}\.json$/.test(file.name)) files.push(path.join(root, file.name));
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    return files;
   }
-  private async loadSnapshot(name: string): Promise<Snapshot | null> {
+  private async loadSnapshot(file: string): Promise<Snapshot | null> {
     try {
-      const raw = await readFile(path.join(this.storage.root, name));
+      const raw = await readFile(file);
       if (raw.length > 64 * 1024 * 1024) return null;
       const envelope = JSON.parse(raw.toString("utf8")) as { version?: number; checksum?: string; data?: Snapshot };
       if (envelope.version !== 1 || !envelope.data || envelope.checksum !== fingerprint(envelope.data)) return null;
       const value = envelope.data;
-      return value && typeof value.id === "string" && typeof value.user === "string" && typeof value.principal === "string"
+      return value && path.basename(file) === `snapshot-${value.id}.json` && typeof value.user === "string" && typeof value.principal === "string"
         && typeof value.query === "string" && Number.isFinite(value.expires) && typeof value.highWater === "string"
         && value.acls && typeof value.acls === "object" && Array.isArray(value.items)
         && value.items.every(item => item && typeof item.conversation === "string" && (!item.entry || item.entry.ref && typeof item.entry.ref.id === "string")) ? value : null;
@@ -348,9 +358,9 @@ export class HistoryService {
   private async purgeSnapshots(removed: Set<string>): Promise<void> {
     for (const name of await this.snapshots()) {
       const snapshot = await this.loadSnapshot(name);
-      if (!snapshot) { await rm(path.join(this.storage.root, name), { force: true }); continue; }
+      if (!snapshot) { await rm(name, { force: true }); continue; }
       // Preserve offsets without preserving deleted bytes: invalidate the affected snapshot entirely.
-      if (snapshot.expires <= this.now() || snapshot.items.some(i => removed.has(`${i.conversation}\0*`) || i.entry && removed.has(`${i.conversation}\0${i.entry.ref.id}`))) await rm(path.join(this.storage.root, name));
+      if (snapshot.expires <= this.now() || snapshot.items.some(i => removed.has(`${i.conversation}\0*`) || i.entry && removed.has(`${i.conversation}\0${i.entry.ref.id}`))) await rm(name, { force: true });
     }
   }
   async export(actor: ExportInvocation, input: { scope: NonNullable<ExportInvocation["export"]>; cursor?: string; limit?: number }, changes: boolean): Promise<HistoryExportSnapshot | HistoryChangePage> {
