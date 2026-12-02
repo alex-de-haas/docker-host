@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AssistantConversation } from "./assistant-conversation";
 import * as api from "@/lib/assistant-api";
 import { connectionModels } from "@/lib/profiles-api";
-import { clearEditDraft, listPreservedDrafts, preserveDraft, readEditDraft, saveEditDraft, type EditDraft, type OutboxEntry, type PreservedDraft } from "@/lib/message-outbox";
+import { clearEditDraft, listPreservedDrafts, preserveDraft, readEditDraft, removeComposerFiles, saveEditDraft, wasComposerAccepted, type EditDraft, type OutboxEntry, type OutboxFile, type PreservedDraft } from "@/lib/message-outbox";
 import type { MessageQueue, QueueCommand, QueueCommandReply, QueueEntry } from "@/lib/message-queue-api";
 
 const controls = vi.hoisted(() => ({ version: 0, listeners: new Set<() => void>(), hook: {} as Record<string, unknown>, stored: undefined as unknown, saved: [] as PreservedDraft[],
@@ -30,6 +30,8 @@ vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>()
   }),
   clearEditDraft: vi.fn(async (_scope, _entryId, reservationId) => { if ((controls.stored as EditDraft | undefined)?.reservationId === reservationId) controls.stored = undefined; }),
   listPreservedDrafts: vi.fn(async () => [...controls.saved]),
+  wasComposerAccepted: vi.fn(async () => false),
+  removeComposerFiles: vi.fn(async () => {}),
   preserveDraft: vi.fn(async (_scope, value: PreservedDraft) => { if (!controls.saved.some(draft => draft.id === value.id)) controls.saved.push(value); }),
   removePreservedDraft: vi.fn(async (_scope, id: string) => { controls.saved = controls.saved.filter(draft => draft.id !== id); }),
 }));
@@ -47,7 +49,7 @@ let emit: (event: api.AssistantEvent) => void;
 const session: api.AssistantSession = { id: "queue-chat", createdBy: "owner", title: "Queue chat", status: "running", createdAt: "" };
 const otherSession: api.AssistantSession = { ...session, id: "queue-chat-b", title: "Another queue chat" };
 const blank = (): MessageQueue => ({ version: 1, installationId: "install", ownerId: "owner", revision: 1, paused: true, entries: [], updatedAt: "" });
-const enqueue = vi.fn(), perform = vi.fn(), retryLocal = vi.fn(), recoverLocal = vi.fn();
+const enqueue = vi.fn(), perform = vi.fn(), retryLocal = vi.fn(), recoverLocal = vi.fn(), completeComposerDraft = vi.fn();
 const input = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
 const button = (name: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.getAttribute("aria-label") === name || button.textContent === name)!;
 const mount = () => act(async () => root.render(<AssistantConversation fullPage />));
@@ -83,7 +85,8 @@ beforeEach(() => {
   controls.suggestionHook = { cards: new Map(), receive: vi.fn(), interact: controls.interact,
     preference: { enabled: false, revision: 0 }, suggestion: null, select: vi.fn(), dismiss: vi.fn(), toggle: vi.fn(), retryInsertion: vi.fn() };
   controls.hook = { queue: blank(), scope: "scope", outbox: [], busy: false, operation: null, error: null, enqueue, perform, retryLocal, recoverLocal,
-    receive: vi.fn(), refresh: vi.fn() };
+    composerDraft: null, composerDraftReady: true, composerFiles: [], completeComposerDraft, receive: vi.fn(), refresh: vi.fn() };
+  completeComposerDraft.mockReset().mockResolvedValue(undefined);
   enqueue.mockReset().mockResolvedValue(undefined); perform.mockReset().mockImplementation(async command => {
     if (command?.type === "reserve_edit") return reserve(command);
     const queue = controls.hook.queue as MessageQueue;
@@ -161,14 +164,23 @@ it("keeps an old prompt suggestion in the transcript without inserting it into t
   expect(controls.suggestionHook.select).not.toHaveBeenCalled();
 });
 
-it("accepts another message during a run and preserves a new draft while local staging finishes", async () => {
-  let staged!: () => void; enqueue.mockImplementationOnce(() => new Promise<void>(resolve => { staged = resolve; }));
-  await mount(); await write("First message"); await send();
-  expect(input().disabled).toBe(false); expect(button("Stop")).toBeDefined();
-  await write("Next draft"); await act(async () => staged());
-  expect(input().value).toBe("Next draft"); expect(api.postMessage).not.toHaveBeenCalled();
+it("locks the submitted draft until Harness confirms the queue while the previous run stays stoppable", async () => {
+  let accepted!: () => void;
+  enqueue.mockImplementationOnce(() => new Promise<void>(resolve => { accepted = resolve; }));
+  await mount(); await write("First message"); await chooseFile(new File(["first bytes"], "first.txt")); await send();
+  expect(input().disabled).toBe(true); expect(input().value).toBe("First message");
+  expect(button("Stop").disabled).toBe(false); expect(button("Send").disabled).toBe(true);
+  expect(container.querySelector<HTMLInputElement>('input[type="file"]')?.disabled).toBe(true);
+  expect(container.querySelector('[aria-label="Attachments to send"]')?.textContent).toContain("first.txt");
+  expect(container.textContent).toContain("Adding to queue…");
+  expect(localStorage.getItem(`hosty.assistant.draft.${session.id}`)).toBe("First message");
+  expect(button("Recover draft")).toBeUndefined();
+  await act(async () => accepted());
+  expect(input().disabled).toBe(false); expect(input().value).toBe("");
+  expect(container.querySelector('[aria-label="Attachments to send"]')).toBeNull();
+  expect(container.textContent).not.toContain("Adding to queue…");
+  expect(api.postMessage).not.toHaveBeenCalled();
   expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ text: "First message", draftText: "First message" }));
-  await send(); expect(enqueue).toHaveBeenCalledTimes(2); expect(input().value).toBe("");
 });
 it("clears submitted uploaded references durably so reload cannot restore sent attachments", async () => {
   localStorage.setItem(`hosty.assistant.attachments.${session.id}`, JSON.stringify([{ name: "old-file.txt", size: 5 }]));
@@ -176,10 +188,139 @@ it("clears submitted uploaded references durably so reload cannot restore sent a
   expect(JSON.parse(localStorage.getItem(`hosty.assistant.attachments.${session.id}`)!)).toEqual([]);
   expect(container.querySelector('[aria-label="Attachments to send"]')).toBeNull();
 });
-it("retains the draft and file selection if durable staging fails", async () => {
-  enqueue.mockRejectedValueOnce(new Error("Cannot save this snapshot")); await mount(); await write("Keep this text"); await send();
+it("unlocks the unchanged draft, shows the submission error inline, and lets Send explicitly retry", async () => {
+  enqueue.mockRejectedValueOnce(new Error("Sign in to upload this attachment"));
+  await mount(); await write("Keep this text"); await chooseFile(new File(["keep bytes"], "keep.txt")); await send();
   expect(input().value).toBe("Keep this text"); expect(input().disabled).toBe(false);
-  expect(container.textContent).toContain("Cannot save this snapshot"); expect(api.postMessage).not.toHaveBeenCalled();
+  expect(container.querySelector('[aria-label="Attachments to send"]')?.textContent).toContain("keep.txt");
+  expect(container.querySelector('form[aria-label="Message composer"] [role="alert"]')?.textContent).toBe("Sign in to upload this attachment");
+  expect(button("Recover draft")).toBeUndefined();
+  expect(api.postMessage).not.toHaveBeenCalled();
+  await send(); expect(enqueue).toHaveBeenCalledTimes(2); expect(input().value).toBe("");
+});
+
+it("restores a saved submission to the composer with its file, and waits for an explicit Send", async () => {
+  const file = new File(["queued bytes"], "retained.txt");
+  controls.hook.composerDraft = { id: "retained-draft", sessionId: session.id, scope: "scope", sequence: 1,
+    text: "Retained message", draftText: "Retained message", files: [{ id: "upload", name: file.name, type: file.type, bytes: file }],
+    attachments: [], error: "The attachment upload failed." } satisfies OutboxEntry;
+  await mount();
+  expect(enqueue).not.toHaveBeenCalled(); expect(input().value).toBe("Retained message"); expect(input().disabled).toBe(false);
+  expect(container.querySelector('[aria-label="Attachments to send"]')?.textContent).toContain("retained.txt");
+  expect(container.querySelector('form[aria-label="Message composer"] [role="alert"]')?.textContent).toBe("The attachment upload failed.");
+  expect(button("Recover draft")).toBeUndefined();
+  await send();
+  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ composerDraftId: "retained-draft", text: "Retained message",
+    files: [expect.objectContaining({ name: "retained.txt" })] }));
+});
+
+function uncertainDraft(files: File[] = []): OutboxEntry {
+  const id = "unknown-draft", draftText = "Original message";
+  return { id, scope: "scope", sessionId: session.id, sequence: 1, composer: true, text: draftText, draftText, attachments: [],
+    files: files.map((file, index) => ({ id: `original-file-${index}`, name: file.name, type: file.type, bytes: file })), error: "The response was lost.",
+    command: { requestId: "original-request", expectedRevision: 1, command: { type: "enqueue", entryId: id, text: draftText, attachments: [] } } };
+}
+
+it("requires explicitly sending the original message when the edited draft is empty", async () => {
+  const row = uncertainDraft(); controls.hook.composerDraft = row;
+  await mount(); expect(button("Send")).toBeDefined();
+  await write("");
+  expect(button("Send original message").disabled).toBe(false);
+  expect(container.textContent).toContain("Harness may queue the original text and attachments");
+  await act(async () => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+  expect(enqueue).not.toHaveBeenCalled();
+  await click("Send original message");
+  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ composerDraftId: row.id, draftText: "" }));
+});
+
+it("recognizes a replacement file with the same name and size as an edit to an uncertain submission", async () => {
+  controls.hook.composerDraft = uncertainDraft([new File(["123"], "same.txt")]);
+  await mount(); expect(button("Send")).toBeDefined();
+  await click("Remove same.txt"); await chooseFile(new File(["456"], "same.txt"));
+  expect(button("Send original message").disabled).toBe(false);
+});
+
+it("transfers retained file bytes before retiring a replayed original, restores them on reload, and remembers removal", async () => {
+  const row = uncertainDraft([new File(["original bytes"], "carry.txt")]);
+  controls.hook.composerDraft = row;
+  enqueue.mockImplementationOnce(async () => {
+    controls.hook.composerDraft = { ...row, accepted: true, error: undefined };
+    update(blank());
+    throw new Error("The previous message is in the queue. Your edited draft is ready to send.");
+  });
+  completeComposerDraft.mockImplementationOnce(async (_id: string, files: OutboxFile[]) => {
+    controls.hook.composerDraft = null;
+    controls.hook.composerFiles = files;
+    update(blank());
+  });
+  vi.mocked(removeComposerFiles).mockImplementationOnce(async (_scope, removed) => {
+    controls.hook.composerFiles = (controls.hook.composerFiles as OutboxFile[]).filter(file => !removed.includes(file.id));
+    update(blank());
+  });
+  await mount(); await write("Edited message"); await click("Send original message");
+  expect(input().value).toBe("Edited message");
+  expect(completeComposerDraft).toHaveBeenCalledWith(row.id, [expect.objectContaining({ id: row.files[0]!.id, name: "carry.txt" })]);
+  await act(async () => root.unmount()); root = createRoot(container);
+  await mount();
+  expect(input().value).toBe("Edited message"); expect(button("Send").disabled).toBe(false);
+  expect(container.querySelector('[aria-label="Attachments to send"]')?.textContent).toContain("carry.txt");
+  await click("Remove carry.txt");
+  expect(removeComposerFiles).toHaveBeenCalledWith("scope", [row.files[0]!.id]);
+  await act(async () => root.unmount()); root = createRoot(container);
+  await mount();
+  expect(container.querySelector('[aria-label="Attachments to send"]')).toBeNull();
+  expect(input().value).toBe("Edited message"); expect(enqueue).toHaveBeenCalledTimes(1);
+});
+
+it.each([false, true])("keeps edited draft text and restores only files still selected after reload (removed one: %s)", async removed => {
+  const files = [new File(["first bytes"], "first-retained.txt"), new File(["second bytes"], "second-retained.txt")];
+  controls.hook.composerDraft = { id: "retained-draft", sessionId: session.id, scope: "scope", sequence: 1,
+    text: "Retained message", draftText: "Retained message", attachments: [], error: "The attachment upload failed.",
+    files: files.map((file, index) => ({ id: `upload-${index}`, name: file.name, type: file.type, bytes: file })) } satisfies OutboxEntry;
+  await mount(); await write("Edited message");
+  if (removed) await click("Remove first-retained.txt");
+  await act(async () => root.unmount()); root = createRoot(container);
+  await mount();
+  expect(input().value).toBe("Edited message");
+  const attachmentText = container.querySelector('[aria-label="Attachments to send"]')?.textContent;
+  expect(attachmentText).toContain("second-retained.txt");
+  expect(attachmentText?.includes("first-retained.txt")).toBe(!removed);
+  expect(enqueue).not.toHaveBeenCalled();
+});
+
+it.each(["receipt", "retired", "no receipt"] as const)("uses the %s to settle attachment chips after another tab clears text", async outcome => {
+  const file = new File(["queued bytes"], "retained.txt");
+  const row: OutboxEntry = { id: "retained-draft", sessionId: session.id, scope: "scope", sequence: 1,
+    text: "Retained message", draftText: "Retained message", files: [{ id: "upload", name: file.name, type: file.type, bytes: file }], attachments: [] };
+  controls.hook.composerDraft = row;
+  await mount();
+  const storageKey = `hosty.assistant.draft.${session.id}`;
+  await act(async () => {
+    localStorage.setItem(storageKey, "");
+    window.dispatchEvent(new StorageEvent("storage", { key: storageKey, oldValue: row.draftText, newValue: "" }));
+  });
+  expect(container.querySelector('[aria-label="Attachments to send"]')?.textContent).toContain("retained.txt");
+  await act(async () => {
+    if (outcome === "retired") vi.mocked(wasComposerAccepted).mockResolvedValueOnce(true);
+    controls.hook.composerDraft = outcome === "receipt" ? { ...row, accepted: true } : null;
+    update(blank());
+  });
+  expect(input().value).toBe("");
+  expect(!!container.querySelector('[aria-label="Attachments to send"]')).toBe(outcome === "no receipt");
+  expect(enqueue).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("retires an accepted browser draft on reload and preserves a newer draft (%s)", async newer => {
+  const accepted = "Accepted message", current = newer ? "My new draft" : accepted;
+  const draftKey = `hosty.assistant.draft.${session.id}`;
+  localStorage.setItem(draftKey, current);
+  controls.hook.composerDraft = { id: "accepted-draft", sessionId: session.id, scope: "scope", sequence: 1,
+    text: accepted, draftText: accepted, files: [], attachments: [], accepted: true } satisfies OutboxEntry;
+  await mount();
+  expect(input().value).toBe(newer ? current : "");
+  expect(localStorage.getItem(draftKey)).toBe(newer ? current : "");
+  expect(completeComposerDraft).toHaveBeenCalledWith("accepted-draft", []);
+  expect(enqueue).not.toHaveBeenCalled();
 });
 it("locks only the edit transition, restores queue text and keeps ordinary drafts out of its edit buffer", async () => {
   update({ ...blank(), entries: [entry()] }); await mount(); await write("My unsent draft");
@@ -263,16 +404,16 @@ it.each(["submitted", "newer"] as const)("keeps conversation B intact when conve
   if (draft === "newer") expect(container.querySelector('[aria-label="Attachments to send"]')?.textContent).toContain("a-newer-upload.txt");
 });
 
-it.each([false, true])("tracks draft changes per session when returning to A before staging finishes (A edited again: %s)", async editedAgain => {
+it("keeps the submitted composer locked when returning to the same conversation before acknowledgement", async () => {
   vi.mocked(api.listSessions).mockResolvedValue([session, otherSession]);
-  let staged!: () => void; enqueue.mockImplementationOnce(() => new Promise<void>(resolve => { staged = resolve; }));
+  let accepted!: () => void;
+  enqueue.mockImplementationOnce(() => new Promise<void>(resolve => { accepted = resolve; }));
   await mount(); await write("A's submitted draft"); await send();
-  await switchSession(otherSession.id); await write("B's untouched draft");
-  await switchSession(session.id); expect(input().value).toBe("A's submitted draft");
-  if (editedAgain) { await write("A's intentional replacement"); await write("A's submitted draft"); }
-  await act(async () => staged());
-  const expected = editedAgain ? "A's submitted draft" : "";
-  expect(input().value).toBe(expected); expect(localStorage.getItem(`hosty.assistant.draft.${session.id}`)).toBe(expected);
+  await switchSession(otherSession.id); expect(input().disabled).toBe(false); await write("B's untouched draft");
+  await switchSession(session.id); expect(input().value).toBe("A's submitted draft"); expect(input().disabled).toBe(true);
+  await act(async () => accepted());
+  expect(input().value).toBe(""); expect(input().disabled).toBe(false);
+  expect(localStorage.getItem(`hosty.assistant.draft.${session.id}`)).toBe("");
   await switchSession(otherSession.id); expect(input().value).toBe("B's untouched draft");
 });
 

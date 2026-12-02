@@ -19,9 +19,14 @@ const localQueue = vi.hoisted(() => ({ rows: [] as OutboxEntry[], sequence: 0 })
 vi.mock("@/lib/message-queue-api", async original => ({ ...await original<object>(), getMessageQueue: vi.fn(), commandMessageQueue: vi.fn(), uploadQueueAttachment: vi.fn() }));
 vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>(),
   listOutbox: async (scope: string) => localQueue.rows.filter(row => row.scope === scope),
+  readComposerStorage: async (scope: string) => ({ rows: localQueue.rows.filter(row => row.scope === scope), files: [] }),
   stageOutbox: async (entry: Omit<OutboxEntry, "sequence">) => { const row = { ...entry, sequence: ++localQueue.sequence }; localQueue.rows.push(row); return row; },
   saveOutbox: async (entry: OutboxEntry) => { localQueue.rows = localQueue.rows.map(row => row.id === entry.id && row.scope === entry.scope ? entry : row); },
   removeOutbox: async (scope: string, id: string) => { localQueue.rows = localQueue.rows.filter(row => row.scope !== scope || row.id !== id); },
+  retireComposerDraft: async (scope: string, id: string) => {
+    localQueue.rows = localQueue.rows.filter(row => row.scope !== scope || row.id !== id || !row.accepted);
+  },
+  listPreservedDrafts: async () => [],
   readEditDraft: async () => undefined,
   recordOutboxAttempt: async () => true,
 }));
@@ -63,6 +68,7 @@ const acceptQueueCommand = async (id: string, input: queueApi.QueueCommandInput)
 };
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("indexedDB", {});
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   localStorage.clear();
   queues = new Map(); localQueue.rows = []; localQueue.sequence = 0;
@@ -115,7 +121,7 @@ const submit = () => act(async () => {
   container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 });
 const expectQueued = (text: string, attachments: string[] = []) => {
-  expect(queueApi.commandMessageQueue).toHaveBeenCalledWith(record.id, expect.objectContaining({ requestId: expect.stringMatching(/^[0-9a-f-]{36}$/), command: expect.objectContaining({ type: "enqueue", text, attachments }) }));
+  expect(queueApi.commandMessageQueue).toHaveBeenCalledWith(record.id, expect.objectContaining({ requestId: expect.stringMatching(/^[0-9a-f-]{36}$/), command: expect.objectContaining({ type: "enqueue", text, attachments }) }), expect.any(AbortSignal));
   expect(api.postMessage).not.toHaveBeenCalled();
 };
 
@@ -191,6 +197,24 @@ it.each(["running", "awaiting_approval", "awaiting_question"])("queues new text 
   expectQueued("A later draft");
 });
 
+it("can stop the active turn while the next draft is awaiting queue acknowledgement", async () => {
+  record.status = "running";
+  let confirm!: () => Promise<void>;
+  vi.mocked(queueApi.commandMessageQueue).mockImplementationOnce((id, request) => new Promise(resolve => {
+    confirm = async () => { resolve(await acceptQueueCommand(id, request)); };
+  }));
+  await render(); await type("Prompt for the next turn");
+  await act(async () => button("Send")!.click());
+  expect(input().disabled).toBe(true);
+  expect(input().value).toBe("Prompt for the next turn");
+  await act(async () => button("Stop")!.click());
+  expect(api.stopSession).toHaveBeenCalledExactlyOnceWith(record.id);
+  expect(input().value).toBe("Prompt for the next turn");
+  await act(async () => confirm());
+  expect(input().disabled).toBe(false);
+  expect(input().value).toBe("");
+});
+
 it("keeps the composer available after queue acceptance before execution SSE arrives", async () => {
   await render();
   expect(button("Stop")).toBeNull();
@@ -220,16 +244,17 @@ it("preserves the draft after a failed stop and permits retry", async () => {
   expect(api.stopSession).toHaveBeenCalledTimes(2);
 });
 
-it("retains a failed enqueue on its own row and keeps the composer editable", async () => {
+it("retains a failed enqueue in the editable composer and retries through Send", async () => {
   vi.mocked(queueApi.commandMessageQueue).mockRejectedValueOnce(new Error("Queue acknowledgement lost"));
   await render(); await type("Try again");
   await act(async () => button("Send")!.click());
-  expect(button("Send")?.disabled).toBe(true);
+  expect(button("Send")?.disabled).toBe(false);
   expect(button("Stop")).toBeNull();
-  expect(input().value).toBe(""); expect(input().disabled).toBe(false);
-  expect(container.querySelector('[aria-label="Message saving to queue"]')?.textContent).toContain("Try again");
-  expect([...container.querySelectorAll("button")].some(item => item.textContent === "Retry")).toBe(true);
-  expectQueued("Try again");
+  expect(input().value).toBe("Try again"); expect(input().disabled).toBe(false);
+  expect(container.querySelector('[aria-label="Message composer"] [role="alert"]')?.textContent).toContain("Queue acknowledgement lost");
+  expect(container.querySelector('[aria-label="Message saved in this browser"]')).toBeNull();
+  await act(async () => button("Send")!.click());
+  expectQueued("Try again"); expect(input().value).toBe("");
 });
 
 it("accepts fast completion before enqueue acknowledgement without getting stuck on Stop", async () => {

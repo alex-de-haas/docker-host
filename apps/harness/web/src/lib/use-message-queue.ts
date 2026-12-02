@@ -3,9 +3,48 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
 import { AssistantApiError, type AssistantEvent, type AssistantSession, type StoredAttachment } from "./assistant-api";
 import { commandMessageQueue, getMessageQueue, uploadQueueAttachment, type MessageQueue, type QueueCommand, type QueueCommandInput } from "./message-queue-api";
-import { listOutbox, outboxFiles, outboxScope, OUTBOX_CHANGED, preserveDraft, recordOutboxAttempt, recoverOutbox, removeOutbox, saveOutbox, stageOutbox, withOutboxLock, type OutboxEntry } from "./message-outbox";
+import { listOutbox, outboxFiles, outboxScope, OUTBOX_CHANGED, readComposerStorage, recordOutboxAttempt, recoverOutbox, removeOutbox, retireComposerDraft, saveOutbox, stageOutbox, wasComposerAccepted, withOutboxLock, type OutboxEntry, type OutboxFile } from "./message-outbox";
 
-const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
+const message = (cause: unknown) => cause instanceof Error && cause.message ? cause.message : "The message queue could not complete this operation.";
+const SUBMISSION_TIMEOUT = 60_000;
+const EMPTY_COMPOSER_FILES: OutboxFile[] = [];
+function submissionDeadline() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SUBMISSION_TIMEOUT);
+  return { signal: controller.signal, finish: () => clearTimeout(timer) };
+}
+function checkSubmissionDeadline(signal: AbortSignal) {
+  if (signal.aborted) throw new DOMException("Message submission timed out.", "AbortError");
+}
+
+type ComposerInput = {
+  text: string; draftText: string; files: File[]; attachments: StoredAttachment[];
+  promptSuggestions?: boolean; withoutAppDetails?: boolean; composerDraftId?: string;
+};
+type DraftContent = Pick<OutboxEntry, "draftText" | "files" | "attachments">;
+function sameDraft(a: DraftContent, b: DraftContent): boolean {
+  return a.draftText === b.draftText
+    && a.files.length === b.files.length && a.files.every((file, index) => file.id === b.files[index]!.id)
+    && a.attachments.length === b.attachments.length && a.attachments.every((file, index) => file.name === b.attachments[index]!.name);
+}
+
+function confirmedLegacyEntry(row: OutboxEntry, queue: MessageQueue): boolean {
+  // Legacy outbox IDs were generated before submission and are stable through rebases.
+  return !row.composer && queue.entries.some(entry => entry.id === row.id);
+}
+function submissionError(cause: unknown, signal: AbortSignal): Error {
+  if (cause instanceof AssistantApiError && cause.status === 401)
+    return new Error("Sign in to Hosty before sending this message. Your draft is still here.");
+  if (signal.aborted)
+    return new Error("Harness did not confirm the message in time. Your draft is still here. Send again to check the original attempt.");
+  if (cause instanceof DOMException && cause.name === "QuotaExceededError")
+    return new Error("Browser storage is full. Your draft is still here. Free up space and try again.");
+  if (cause instanceof DOMException && cause.name === "SecurityError")
+    return new Error("Browser storage is blocked. Your draft is still here. Allow storage for Harness and try again.");
+  if (cause instanceof TypeError)
+    return new Error("Could not reach Harness to confirm the message. Your draft is still here.");
+  return cause instanceof Error && cause.message ? cause : new Error("Could not save this message in the queue. Your draft is still here.");
+}
 // These failures occur after receipt lookup and prove this exact enqueue was not admitted.
 const rejectedEnqueue = (cause: unknown) => cause instanceof AssistantApiError && [400, 409, 413].includes(cause.status ?? 0)
   && ["queue_capacity", "queue_text_invalid", "text_required", "queue_attachments_invalid", "queue_attachment_missing", "attachment_too_large", "queue_attachment_capacity"].includes(cause.code ?? "");
@@ -31,13 +70,15 @@ function forgetOperation(value: Operation) {
 export function useMessageQueue(session: AssistantSession | null, ready: boolean) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [outbox, setOutbox] = useState<OutboxEntry[]>([]);
+  const [composerFiles, setComposerFiles] = useState<OutboxFile[]>([]);
+  const localRead = useRef(0);
+  const [outboxLoaded, setOutboxLoaded] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [operation, setOperation] = useState<Operation | null>(null);
   const current = useRef(session);
   useLayoutEffect(() => { current.current = session; }, [session]);
   const latest = useRef<Snapshot | null>(null);
-  const memory = useRef<OutboxEntry[]>([]);
   const queue = snapshot && snapshot.sessionId === session?.id ? snapshot.queue : null;
   const scope = queue && session ? outboxScope(queue.installationId, queue.ownerId, session.id) : null;
   const activeScope = useRef(scope);
@@ -58,7 +99,7 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
       update(id, next); return next;
     } catch (cause) {
       if (!active()) return null;
-      if (cause instanceof AssistantApiError && [401, 403, 404].includes(cause.status ?? 0)) { latest.current = null; setSnapshot(null); setOutbox([]); }
+      if (cause instanceof AssistantApiError && [401, 403, 404].includes(cause.status ?? 0)) { latest.current = null; setSnapshot(null); setOutbox([]); setComposerFiles([]); setOutboxLoaded(null); }
       throw cause;
     }
   }, [update]);
@@ -68,7 +109,7 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
   }, [update]);
   const context = JSON.stringify([ready, session?.id, session?.createdBy]);
   const [previousContext, setPreviousContext] = useState(context);
-  if (previousContext !== context) { setPreviousContext(context); setSnapshot(null); setOutbox([]); setOperation(null); setError(null); setBusy(false); }
+  if (previousContext !== context) { setPreviousContext(context); setSnapshot(null); setOutbox([]); setComposerFiles([]); setOutboxLoaded(null); setOperation(null); setError(null); setBusy(false); }
   useLayoutEffect(() => { latest.current = null; }, [context]);
   useEffect(() => {
     const id = current.current?.id;
@@ -80,74 +121,74 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
   }, [ready, context, refresh]);
 
   const loadLocal = useCallback(async (key: string) => {
+    if (activeScope.current !== key) return;
+    const generation = ++localRead.current;
+    const active = () => activeScope.current === key && localRead.current === generation;
     try {
-      const rows = await listOutbox(key);
-      if (activeScope.current === key) setOutbox([...rows, ...memory.current.filter(row => row.scope === key)]);
+      const { rows, files } = await readComposerStorage(key);
+      if (active()) { setOutbox(rows); setComposerFiles(files); }
     } catch (cause) {
-      if (activeScope.current === key) {
-        setOutbox(previous => [...previous.filter(row => row.scope === key && row.durable !== false), ...memory.current.filter(row => row.scope === key)]);
-        if (typeof indexedDB !== "undefined") setError(`Could not read saved local messages: ${message(cause)}`);
-      }
-    }
+      if (active()) setError(`Could not read saved local messages: ${message(cause)}`);
+    } finally { if (active()) setOutboxLoaded(key); }
   }, []);
-  const flush = useCallback(async (key: string, sessionId: string) => {
-    await withOutboxLock(key, async () => {
-      let persisted: OutboxEntry[];
-      try { persisted = await listOutbox(key); }
-      catch (cause) { if (typeof indexedDB !== "undefined") throw cause; persisted = []; }
-      const rows = [...persisted, ...memory.current.filter(row => row.scope === key)].sort((a, b) => a.sequence - b.sequence);
-      for (const row of rows) {
-        if (row.error) break;
-        const persist = async () => {
-          if (memory.current.includes(row)) { await loadLocal(key); return; }
+  const submit = useCallback(async (row: OutboxEntry, signal: AbortSignal) => {
+    const { scope: key, sessionId } = row;
+    const observe = async () => {
+      const observed = await getMessageQueue(sessionId, signal);
+      checkSubmissionDeadline(signal);
+      if (outboxScope(observed.installationId, observed.ownerId, sessionId) !== key)
+        throw new Error("Sign in as the conversation owner before sending this message.");
+      if (activeScope.current === key) update(sessionId, observed);
+      return observed;
+    };
+    try {
+      let observed = await observe();
+      for (const file of row.files) {
+        if (!file.stored) {
+          file.stored = await uploadQueueAttachment(sessionId, file.id, file.name, file.bytes, signal);
           await saveOutbox(row);
-        };
-        try {
-          let observed = await getMessageQueue(sessionId);
-          if (outboxScope(observed.installationId, observed.ownerId, sessionId) !== key) throw new Error("Sign in as the queue owner before restoring this message.");
-          if (activeScope.current === key) update(sessionId, observed);
-          for (const file of row.files) {
-            if (!file.stored) { file.stored = await uploadQueueAttachment(sessionId, file.id, file.name, file.bytes); await persist(); }
-          }
-          // Save the exact command before POST. Unknown replies replay this identity and payload.
-          for (let conflict = 0; ; conflict++) {
-            row.command ??= { requestId: crypto.randomUUID(), expectedRevision: observed.revision, command: {
-              type: "enqueue", entryId: row.id, text: row.text,
-              attachments: [...row.attachments, ...row.files.flatMap(file => file.stored ? [file.stored] : [])].map(file => file.name),
-              ...(row.promptSuggestions ? { promptSuggestions: true } : {}), ...(row.withoutAppDetails ? { withoutAppDetails: true } : {}),
-            } };
-            row.recoverable = false;
-            await persist();
-            const transportAttemptId = crypto.randomUUID();
-            if (!memory.current.includes(row) && !await recordOutboxAttempt(key, row.id, transportAttemptId)) return;
-            try {
-              const reply = await commandMessageQueue(sessionId, row.command); if (activeScope.current === key) update(sessionId, reply.queue); break;
-            } catch (cause) {
-              if (cause instanceof AssistantApiError && cause.code === "queue_entry_exists") break;
-              if ((rejectedEnqueue(cause) || cause instanceof AssistantApiError && cause.code === "queue_revision_conflict") && !memory.current.includes(row))
-                await recordOutboxAttempt(key, row.id, transportAttemptId, true);
-              if (!(cause instanceof AssistantApiError) || cause.code !== "queue_revision_conflict") throw cause;
-              row.command = undefined; await persist();
-              if (conflict >= 2) throw cause;
-              observed = await getMessageQueue(sessionId);
-              if (outboxScope(observed.installationId, observed.ownerId, sessionId) !== key) throw new Error("Queue owner changed.");
-            }
-          }
-          if (memory.current.includes(row)) memory.current = memory.current.filter(value => value !== row);
-          else await removeOutbox(key, row.id);
-          await loadLocal(key);
-        } catch (cause) {
-          row.error = message(cause); row.recoverable = !row.command || rejectedEnqueue(cause); await persist();
-          if (activeScope.current === key) setError(null); // Error belongs to its own row.
-          break;
         }
       }
-    });
-  }, [loadLocal, update]);
+      // Store the exact request before POST. An unconfirmed reply can only replay that request.
+      for (let conflict = 0; ; conflict++) {
+        checkSubmissionDeadline(signal);
+        row.command ??= { requestId: crypto.randomUUID(), expectedRevision: observed.revision, command: {
+          type: "enqueue", entryId: row.id, text: row.text,
+          attachments: [...row.attachments, ...row.files.flatMap(file => file.stored ? [file.stored] : [])].map(file => file.name),
+          ...(row.promptSuggestions ? { promptSuggestions: true } : {}), ...(row.withoutAppDetails ? { withoutAppDetails: true } : {}),
+        } };
+        row.recoverable = false;
+        await saveOutbox(row);
+        checkSubmissionDeadline(signal);
+        const transportAttemptId = crypto.randomUUID();
+        if (!await recordOutboxAttempt(key, row.id, transportAttemptId))
+          throw new Error("This draft changed in another tab. Check the current draft before sending again.");
+        try {
+          const reply = await commandMessageQueue(sessionId, row.command, signal);
+          if (activeScope.current === key) update(sessionId, reply.queue);
+          break;
+        } catch (cause) {
+          if (cause instanceof AssistantApiError && cause.code === "queue_entry_exists") break;
+          const revisionConflict = cause instanceof AssistantApiError && cause.code === "queue_revision_conflict";
+          if (rejectedEnqueue(cause) || revisionConflict)
+            await recordOutboxAttempt(key, row.id, transportAttemptId, true);
+          if (!revisionConflict) throw cause;
+          row.command = undefined;
+          await saveOutbox(row);
+          if (conflict >= 2) throw cause;
+          observed = await observe();
+        }
+      }
+    } catch (cause) {
+      const failure = submissionError(cause, signal);
+      row.error = failure.message; row.recoverable = !row.command || rejectedEnqueue(cause);
+      await saveOutbox(row);
+      throw failure;
+    }
+  }, [update]);
   useEffect(() => {
-    const id = current.current?.id;
-    if (!scope || !id) return;
-    void loadLocal(scope); void flush(scope, id).catch(cause => { if (activeScope.current === scope) setError(message(cause)); });
+    if (!scope) return;
+    void Promise.resolve().then(() => loadLocal(scope));
     void Promise.resolve().then(() => readOperation(scope)).then(value => { if (activeScope.current === scope) setOperation(value); })
       .catch(cause => { if (activeScope.current === scope) setError(message(cause)); });
     const changed = (event: Event) => { if ((event as CustomEvent).detail === scope) void loadLocal(scope); };
@@ -157,23 +198,55 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
     const changedAcrossTabs = () => { channel?.postMessage(scope); };
     window.addEventListener(OUTBOX_CHANGED, changedAcrossTabs);
     return () => { window.removeEventListener(OUTBOX_CHANGED, changed); window.removeEventListener(OUTBOX_CHANGED, changedAcrossTabs); channel?.close(); };
-  }, [scope, loadLocal, flush, refresh]);
+  }, [scope, loadLocal, refresh]);
 
-  const enqueue = useCallback(async (input: { text: string; draftText: string; files: File[]; attachments: StoredAttachment[]; promptSuggestions?: boolean; withoutAppDetails?: boolean }) => {
+  useEffect(() => {
+    if (!scope || !queue) return;
+    const confirmed = outbox.filter(row => row.scope === scope && confirmedLegacyEntry(row, queue));
+    if (confirmed.length) void Promise.all(confirmed.map(row => removeOutbox(scope, row.id)))
+      .catch(cause => { if (activeScope.current === scope) setError(message(cause)); });
+  }, [scope, queue, outbox]);
+
+  const enqueue = useCallback(async (input: ComposerInput) => {
     if (!scope || !session || !queue) throw new Error("Wait for the message queue to connect.");
-    if (memory.current.some(row => row.scope === scope)) throw new Error("Retry the previous unsaved message first.");
-    const { files, ...rest } = input;
-    const value: Omit<OutboxEntry, "sequence"> = { ...rest, files: outboxFiles(files), id: crypto.randomUUID(), scope, sessionId: session.id };
-    try { await stageOutbox(value); }
-    catch {
-      // A storage-denied browser keeps its composer snapshot until server acceptance.
-      const row: OutboxEntry = { ...value, sequence: Date.now(), durable: false }; memory.current.push(row); await loadLocal(scope);
-      await flush(scope, session.id);
-      if (memory.current.includes(row)) throw new Error(row.error ?? "The message has not reached the server. Your draft is retained.");
-      return;
-    }
-    await loadLocal(scope); void flush(scope, session.id).catch(cause => { if (activeScope.current === scope) setError(message(cause)); });
-  }, [scope, session, queue, loadLocal, flush]);
+    const { composerDraftId, files, ...rest } = input;
+    const value = { ...rest, files: outboxFiles(files), id: crypto.randomUUID(), scope, sessionId: session.id, composer: true as const };
+    const { signal, finish } = submissionDeadline();
+    try {
+      await withOutboxLock(scope, async () => {
+        const rows = await listOutbox(scope);
+        if (rows.some(row => !row.composer && !confirmedLegacyEntry(row, queue)))
+          throw new Error("Resolve the earlier unsent message before sending this draft.");
+        const existing = rows.find(row => row.composer);
+        if (composerDraftId && existing?.id !== composerDraftId) {
+          if (await wasComposerAccepted(scope, composerDraftId))
+            throw new Error("The previous message was added to the queue from another tab. Check your draft before sending again.");
+          throw new Error("The draft changed in another tab. Check the conversation before sending again.");
+        }
+        if (existing && !composerDraftId && !sameDraft(existing, value))
+          throw new Error("The draft changed in another tab. Check the conversation before sending again.");
+        const changed = !!existing && !sameDraft(existing, value);
+        const row = existing && (!changed || existing.accepted || existing.command && !existing.recoverable)
+          ? existing : await stageOutbox(value, existing?.id);
+        await loadLocal(scope);
+        if (!row.accepted) {
+          await submit(row, signal);
+          row.accepted = true; row.error = undefined;
+          // Keep the receipt marker until the composer has retired its local snapshot.
+          await saveOutbox(row);
+          await loadLocal(scope);
+        }
+        if (row === existing && changed) throw new Error("The previous message was added to the queue. Send again to submit your edited draft.");
+      }, signal);
+    } catch (cause) { throw submissionError(cause, signal); }
+    finally { finish(); }
+  }, [scope, session, queue, loadLocal, submit]);
+
+  const completeComposerDraft = useCallback(async (id: string, retainedFiles?: OutboxFile[]) => {
+    if (!scope) return;
+    await retireComposerDraft(scope, id, retainedFiles);
+    await loadLocal(scope);
+  }, [scope, loadLocal]);
 
   const perform = useCallback(async (command?: QueueCommand) => {
     if (!scope || !session || !queue) throw new Error("Wait for the message queue to connect.");
@@ -204,30 +277,40 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
   }, [scope, session, queue, refresh, update]);
   const retryLocal = useCallback(async (id: string) => {
     if (!scope || !session) return;
-    const row = (await listOutbox(scope).catch(() => [])).find(row => row.id === id) ?? memory.current.find(row => row.scope === scope && row.id === id);
-    if (!row) return;
-    row.error = undefined;
-    if (!memory.current.includes(row)) await saveOutbox(row);
-    await flush(scope, session.id); await loadLocal(scope);
-    return row.durable === false && !memory.current.includes(row) ? row : undefined;
-  }, [scope, session, flush, loadLocal]);
+    const { signal, finish } = submissionDeadline();
+    let selected = false;
+    if (activeScope.current === scope) { setBusy(true); setError(null); }
+    try {
+      await withOutboxLock(scope, async () => {
+        const row = (await listOutbox(scope)).find(row => !row.composer && (!queue || !confirmedLegacyEntry(row, queue)));
+        if (!row || row.id !== id) return;
+        selected = true;
+        try { await submit(row, signal); await removeOutbox(scope, row.id); await loadLocal(scope); }
+        catch (cause) { await loadLocal(scope); throw cause; }
+      }, signal);
+    } catch (cause) {
+      const failure = submissionError(cause, signal);
+      if (!selected && activeScope.current === scope) setError(failure.message);
+      throw failure;
+    } finally { finish(); if (activeScope.current === scope) setBusy(false); }
+  }, [scope, session, queue, loadLocal, submit]);
+
   const recoverLocal = useCallback(async (id: string) => {
     if (!scope || !session) return;
     await withOutboxLock(scope, async () => {
-      const row = memory.current.find(row => row.scope === scope && row.id === id);
-      if (row) {
-        if (!row.error || row.command && !row.recoverable) throw new Error("Retry the original request before recovering this draft.");
-        await preserveDraft(scope, { id: `outbox:${id}`, draft: { text: row.draftText, attachments: row.attachments, files: row.files } });
-        memory.current = memory.current.filter(value => value !== row);
-      } else await recoverOutbox(scope, id);
+      await recoverOutbox(scope, id);
       await loadLocal(scope);
     });
-    await flush(scope, session.id);
-  }, [scope, session, loadLocal, flush]);
+  }, [scope, session, loadLocal]);
+
   const refreshAll = async () => {
     await refresh();
-    const key = activeScope.current, id = current.current?.id;
-    if (key && id) { await loadLocal(key); await flush(key, id); }
+    const key = activeScope.current;
+    if (key) await loadLocal(key);
   };
-  return { queue, scope, outbox: scope ? outbox.filter(row => row.scope === scope) : [], error, busy, operation, enqueue, perform, retryLocal, recoverLocal, receive, refresh: refreshAll, refreshStatus: refresh };
+  const scopedRows = scope ? outbox.filter(row => row.scope === scope) : [];
+  return { queue, scope, outbox: scopedRows.filter(row => !row.composer && (!queue || !confirmedLegacyEntry(row, queue))), composerDraft: scopedRows.find(row => row.composer) ?? null,
+    composerDraftReady: !!scope && outboxLoaded === scope,
+    composerFiles: scope && outboxLoaded === scope ? composerFiles : EMPTY_COMPOSER_FILES, completeComposerDraft, error, busy, operation, enqueue, perform,
+    retryLocal, recoverLocal, receive, refresh: refreshAll, refreshStatus: refresh };
 }
