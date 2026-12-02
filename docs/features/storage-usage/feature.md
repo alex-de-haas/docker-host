@@ -1,6 +1,6 @@
 ---
 created: 2026-11-06
-updated: 2026-11-30
+updated: 2026-12-02
 summary: Core measures storage hourly and supports reviewed cleanup, optional cache policies and installation-scoped reset on Linux and macOS.
 components: [apps/core, apps/shell]
 ---
@@ -148,7 +148,7 @@ own management flows.
 
 ### Playback indexes and speech models
 
-| Application and group | Default cache cleanup | Include nonessential data | Recovery |
+| Application and group | Default cache cleanup | Nonessential data selection | Recovery |
 | --- | --- | --- | --- |
 | Media Server 0.98.0 · `cache/remux-index` | Only indexes without a catalog source or external track owner are eligible. An offline mount retains ownership. | Referenced indexes are eligible when the original is available and the index has no active reader or builder. | The worker rebuilds from the original media, one index at a time. An idle worker checks again after five minutes. Indexed MP4 playback for that file becomes available when its build completes. |
 | Speech 0.2.0 · `cache/models` | Verified model weights are protected. | Speech can unload an idle selected model and delete verified weights. Active recognition, loading and downloads prevent the operation. | On startup Speech reuses verified local weights and fetches missing requested models from their pinned sources. It checks length and SHA-256 before loading the selected model. Explicit model uninstall removes its installation intent. |
@@ -166,7 +166,7 @@ Codex, Claude Code and Ollama declare `data/connections.json` as their settings 
 Both cleanup modes protect it. The providers also identify private engine context, execution
 records, accepted attachments and local runtime builds. A native-context group measures its
 declared paths. Its owner can offer a smaller set of verified idle conversation files for removal.
-Selecting these files under **Include nonessential data** permanently ends native continuity for the
+Selecting the nonessential native-context group permanently ends native continuity for the
 affected sessions. A busy or unverified context stays on disk. In particular, the end of an
 unrestricted macOS Codex process may leave a durable claim for a detached reader. Harness
 retains its own transcript and attachments during Storage cleanup. The chat owner can choose
@@ -267,20 +267,30 @@ candidates confirmed by an eligible owner.
 
 ## Cleanup review and batch receipts
 
-**Clean up** opens a review in host Storage or in an application's Storage tab. Eligible
-cache groups are selected on entry. Checking **Include nonessential data** also selects
-eligible recoverable and optional groups, including native provider sessions. The review
-explains permanent effects and lets the operator deselect individual data groups. **Delete all backups** independently selects the reviewed application archives.
-Both options start unchecked. Changing either refreshes the review. Cancel closes it without
-deleting files. **Delete selected items** confirms the displayed selection.
+**Clean up** lists groups eligible for deletion. In host Storage, each application and Core
+has a collapsed row showing its eligible size. Expanding the row shows the individual
+groups. Its checkbox selects or clears all eligible groups in that row and indicates a
+partial selection. An application's Storage tab shows its groups directly.
 
-Both views use `POST /api/storage/cleanup/preview`. The default mode is `cache` and the
-nonessential option requests `optional`. Older clients can request `recoverable` for
-disposable and rebuildable files. The app view supplies both `appId` and `installationId`.
-The backup option adds `includeBackups: true` to preview and apply. Omitting it preserves
-existing archives.
-Host review consults the installed registry and shows protected groups and unavailable owners
-alongside eligible groups. The review returns bounded eligible logical byte and file counts and
+Eligible cache is selected on entry. Recoverable and optional groups are marked
+**Nonessential data** and start unchecked, as do the reviewed backup archives for each
+application. Selecting optional data or backups shows the permanent effects before
+confirmation. Recovery instructions for selected nonessential data or backups remain visible
+when the owner row is collapsed. The displayed total follows the selection. Cancel closes the dialog
+without deleting files. **Delete selected items** confirms the displayed selection.
+
+When the cleanup finishes, Shell shows one notification with the result and the reported
+amount removed. If any groups were skipped or failed, **View details** opens the per-group
+results.
+
+Both views use `POST /api/storage/cleanup/preview`. Shell requests `optional` when supported
+and `recoverable` otherwise. Clients can request `cache` for disposable groups only.
+The app view supplies both `appId` and `installationId`. Shell includes
+`includeBackups: true` when supported. If the backup scope is refused, Shell can retry the
+preview for ordinary groups. A cleanup applies only the groups explicitly sent in the selection,
+including any selected application backup groups.
+Core's host preview includes protected groups and unavailable owners alongside eligible groups.
+The response returns bounded eligible logical byte and file counts and
 a signed plan digest for each eligible group. Backup rows show the archive count and compressed archive bytes for each owner. Host review also finds retained backup sets for uninstalled apps. Each digest binds the operator, scope, mode,
 owner, installation, group and owner plan. A bounded review reports when its result is partial.
 

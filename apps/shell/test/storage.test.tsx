@@ -2,8 +2,9 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppStoragePanel, StorageBreakdown, StoragePage } from "../src/app/shell/storage/storage-view";
-import { appStorage } from "../src/app/shell/storage/storage-data";
+import { appStorage, formatStorageBytes } from "../src/app/shell/storage/storage-data";
 import { findAppPageLink } from "../src/app/shell/app-helpers";
+import { CoreRequestError } from "../src/app/shell/core-api";
 import type { CoreApp } from "../src/app/shell/types";
 import type { StorageResource, StorageSnapshot, StorageState } from "../src/app/shell/storage/storage-data";
 
@@ -11,6 +12,8 @@ const api = vi.hoisted(() => ({
   read: vi.fn(), send: vi.fn(), origin: "https://core.test",
   apps: [] as CoreApp[], canManageApps: false,
 }));
+const notifications = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), dismiss: vi.fn() }));
+vi.mock("@/components/reui/operation-toast", () => ({ toast: notifications }));
 vi.mock("../src/app/shell/core-transport.js", () => ({ fetchCore: api.read }));
 vi.mock("../src/app/shell/shell-context", () => ({
   useShellState: () => ({ activeUser: { id: "operator" }, state: { apps: api.apps }, canManageApps: api.canManageApps }),
@@ -62,6 +65,8 @@ let root: Root, container: HTMLDivElement;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   sessionStorage.clear();
+  notifications.success.mockClear();
+  notifications.warning.mockClear();
   api.origin = "https://core.test";
   api.apps = [];
   api.canManageApps = false;
@@ -136,8 +141,11 @@ it("routes a test environment to the owning Dashboard section for host administr
 });
 
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
-const option = (name: string) => dialog().querySelector<HTMLInputElement>(`input[aria-label="${name}"]`)!;
-const reviewGroup = (label: string) => [...dialog().querySelectorAll("details label")].find(row => row.textContent?.includes(label))!.querySelector("input")!;
+const checkbox = (name: string) => dialog().querySelector<HTMLInputElement>(`input[aria-label="${name}"]`)!;
+function reviewGroup(label: string) {
+  return [...dialog().querySelectorAll<HTMLInputElement>('input[type="checkbox"][aria-labelledby]')].find(input =>
+    document.getElementById(input.getAttribute("aria-labelledby")!)?.textContent === label)!;
+}
 const confirm = () => button("Delete selected items", dialog());
 const openCleanup = () => click(button("Clean up…"));
 
@@ -145,80 +153,214 @@ const cache = { ownerId: "third.party", installationId: "instance", ownerLabel: 
   kind: "cache", state: "eligible", eligibleBytes: 1024, eligibleFiles: 2, planDigest: "cache-review" };
 const models = { ...cache, groupId: "models", label: "Models", kind: "recoverable", eligibleBytes: 120, planDigest: "models-review", recovery: "Downloads on startup." };
 const native = { ...cache, groupId: "context", label: "Native context", eligibleBytes: 12, kind: "optional", planDigest: "context-review", recovery: "The next turn needs a fresh context." };
-const backup = { ...cache, source: "backup", kind: "backup", groupId: "backups", label: "Backup archives", eligibleBytes: 4096, eligibleFiles: 3, planDigest: "backup-review" };
+const backup = { ...cache, source: "backup", kind: "backup", groupId: "backups", label: "Backup archives", eligibleBytes: 4096, eligibleFiles: 3, planDigest: "backup-review",
+  recovery: "Review can include manual backups, the last recovery copy and backups used by Return. Deletion is permanent." };
 
-it("opens one installation-scoped dialog with cache selected and uses recoverable mode on older Core", async () => {
+it("shows a flat installation-scoped review with cache selected and uses recoverable mode on older Core", async () => {
   api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1 }));
-  api.send.mockImplementation(async (url: string, body: { mode: string }) => Response.json(url.endsWith("/preview")
-    ? { groups: body.mode === "cache" ? [cache] : [cache, models] } : { results: [{ ...models, state: "completed", removedBytes: 120 }] }));
+  api.send.mockResolvedValueOnce(Response.json({ groups: [cache, models] }))
+    .mockResolvedValueOnce(Response.json({ results: [{ ...models, state: "completed", removedBytes: 120 }] }));
   await render(<AppStoragePanel appId="third.party" installationId="instance" />);
   expect(api.send).not.toHaveBeenCalled();
   await openCleanup();
-  expect(dialog().textContent).toContain("third.party");
-  expect(option("Include nonessential data").checked).toBe(false);
-  expect(option("Delete all backups")).toBeNull();
+  expect(checkbox("Include nonessential data")).toBeNull();
+  expect(checkbox("Delete all backups")).toBeNull();
+  expect(checkbox("Select all for Notes")).toBeNull();
   expect(reviewGroup(cache.label).checked).toBe(true);
-  expect(api.send.mock.calls[0][1]).toEqual({ appId: "third.party", installationId: "instance", mode: "cache" });
+  expect(reviewGroup(models.label).checked).toBe(false);
+  expect(api.send.mock.calls[0][1]).toEqual({ appId: "third.party", installationId: "instance", mode: "recoverable" });
   await click(reviewGroup(cache.label));
   expect(confirm().disabled).toBe(true);
-  await click(option("Include nonessential data"));
-  expect(api.send.mock.calls[1][1]).toEqual({ appId: "third.party", installationId: "instance", mode: "recoverable" });
+  await click(reviewGroup(models.label));
+  expect(api.send).toHaveBeenCalledTimes(1);
   expect(reviewGroup(cache.label).checked).toBe(false);
   expect(reviewGroup(models.label).checked).toBe(true);
-  expect(dialog().textContent).toContain("Downloads on startup.");
+  expect(dialog().textContent).toContain(models.recovery);
+  expect(dialog().textContent).toContain("Nonessential data");
   await click(confirm());
-  expect(api.send.mock.calls[2][1].groups).toEqual([{ ownerId: models.ownerId, installationId: "instance", groupId: "models", planDigest: models.planDigest }]);
+  expect(api.send.mock.calls[1][1]).toMatchObject({ appId: "third.party", installationId: "instance", mode: "recoverable",
+    groups: [{ ownerId: models.ownerId, installationId: "instance", groupId: "models", planDigest: models.planDigest }],
+  });
   expect(dialog()).toBeNull();
-  expect(container.textContent).toContain("120 B removed");
+  expect(notifications.success).toHaveBeenCalledExactlyOnceWith("Cleanup complete", expect.objectContaining({ description: "1 group cleaned · 120 B removed" }));
+  expect(notifications.warning).not.toHaveBeenCalled();
+  expect(container.querySelector('[aria-label="Cleanup results"]')).toBeNull();
 });
 
-it("reviews nonessential data and its recovery, allows group selection, and cancels without applying", async () => {
+it("requires opt-in to app-scoped optional data and backups, and resets selection after cancel", async () => {
   api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsOptionalCleanup: true, supportsBackupCleanup: true }));
-  api.send.mockImplementation(async (_url: string, body: { mode: string }) => Response.json({ groups: body.mode === "optional" ? [cache, native] : [cache] }));
-  await render(); await openCleanup();
-  expect(option("Delete all backups").checked).toBe(false);
-  await click(option("Include nonessential data"));
-  expect(api.send.mock.calls[1][1]).toMatchObject({ mode: "optional" });
+  api.send.mockResolvedValueOnce(Response.json({ groups: [cache, native, backup] }))
+    .mockResolvedValueOnce(Response.json({ groups: [cache, native, backup] }))
+    .mockResolvedValueOnce(Response.json({ results: [{ ...cache, state: "completed", removedBytes: 120 }] }));
+  await render(<AppStoragePanel appId="third.party" installationId="instance" />);
+  await openCleanup();
+  expect(api.send.mock.calls[0][1]).toEqual({ appId: "third.party", installationId: "instance", mode: "optional", includeBackups: true });
+  expect(reviewGroup(cache.label).checked).toBe(true);
+  expect(reviewGroup(native.label).checked).toBe(false);
+  expect(reviewGroup(backup.label).checked).toBe(false);
+  expect(dialog().textContent).not.toContain(backup.recovery);
+  expect(dialog().querySelector('[role="alert"]')).toBeNull();
+  await click(reviewGroup(native.label));
   expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("permanently deleted");
   expect(dialog().textContent).toContain(native.recovery);
   await click(reviewGroup(native.label));
   expect(dialog().querySelector('[role="alert"]')).toBeNull();
+  await click(reviewGroup(backup.label));
+  expect(reviewGroup(native.label).checked).toBe(false);
+  expect(dialog().textContent).toContain(backup.recovery);
+  expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("restore points");
+  expect(api.send).toHaveBeenCalledTimes(1);
   await click(button("Cancel", dialog()));
   expect(dialog()).toBeNull();
-  expect(api.send.mock.calls.every(([url]) => url.endsWith("/preview"))).toBe(true);
   expect(sessionStorage.length).toBe(0);
   await openCleanup();
-  expect(option("Include nonessential data").checked).toBe(false);
-  expect(option("Delete all backups").checked).toBe(false);
+  expect(api.send).toHaveBeenCalledTimes(2);
+  expect(api.send.mock.calls.every(([url]) => url.endsWith("/preview"))).toBe(true);
+  expect(reviewGroup(cache.label).checked).toBe(true);
+  expect(reviewGroup(native.label).checked).toBe(false);
+  expect(reviewGroup(backup.label).checked).toBe(false);
+  await click(confirm());
+  expect(api.send.mock.calls[2][1]).toMatchObject({
+    ...api.send.mock.calls[1][1],
+    groups: [{ ownerId: cache.ownerId, installationId: cache.installationId, groupId: cache.groupId, planDigest: cache.planDigest }],
+  });
 });
 
-it("reviews all eligible backup archives in scope and keeps their typed identity distinct from app groups", async () => {
+it("selects owner rows independently and keeps backup identity distinct from an app group with the same ID", async () => {
   const sameId = { ...cache, groupId: backup.groupId, label: "Derived files", planDigest: "app-review" };
+  const coreCache = { ...cache, ownerId: "hosty:core", ownerLabel: "Hosty Core", installationId: null,
+    groupId: "updater", label: "Updater files", planDigest: "core-review" };
   const orphan = { ...backup, ownerId: "removed.app", ownerLabel: "Removed app", installationId: null, eligibleFiles: 1, eligibleBytes: 0, planDigest: "orphan-review" };
   const protectedGroup = { ...backup, ownerId: "other.app", ownerLabel: "Other app", state: "protected", reason: "unknown-owner", planDigest: null };
+  const blocked = { ...cache, groupId: "blocked", label: "Blocked cache", state: "blocked", planDigest: null };
   api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsOptionalCleanup: true, supportsBackupCleanup: true }));
-  api.send.mockImplementation(async (url: string, body: { includeBackups?: boolean }) => Response.json(url.endsWith("/preview")
-    ? { partial: true, groups: body.includeBackups ? [sameId, backup, orphan, protectedGroup] : [sameId] }
-    : { results: [{ ...backup, state: "completed", removedBytes: 4096, removedFiles: 3 }] }));
+  api.send.mockResolvedValueOnce(Response.json({ partial: true, groups: [sameId, backup, orphan, protectedGroup, blocked, coreCache] }))
+    .mockResolvedValueOnce(Response.json({ results: [
+      { ...sameId, state: "completed", removedBytes: 512 },
+      { ...backup, state: "completed", removedBytes: 4096, removedFiles: 3 },
+      { ...orphan, state: "completed", removedBytes: 0, removedFiles: 1 },
+    ] }));
   await render(); await openCleanup();
-  await click(option("Delete all backups"));
-  expect(api.send.mock.calls[1][1]).toMatchObject({ mode: "cache", includeBackups: true });
-  const summary = dialog().querySelector('[aria-label="Cleanup summary"]')!;
-  for (const label of ["Notes", "Removed app", "3 archives", "1 archive", "5 KiB", "Derived files", "4 backup archives"]) expect(summary.textContent).toContain(label);
-  expect(summary.textContent).not.toContain(protectedGroup.ownerLabel);
-  expect(dialog().textContent).toContain("Other backup archives may remain.");
-  expect(reviewGroup(sameId.label).disabled).toBe(false);
-  expect(reviewGroup(backup.label).disabled).toBe(true);
+  expect(api.send.mock.calls[0][1]).toEqual({ mode: "optional", includeBackups: true });
+  expect(dialog().textContent).not.toContain(protectedGroup.ownerLabel);
+  expect(dialog().textContent).toContain("partial");
+  const notesExpand = button("Notes", dialog());
+  const notesSelect = checkbox("Select all for Notes");
+  const orphanSelect = checkbox("Select all for Removed app");
+  const coreSelect = checkbox("Select all for Hosty Core");
+  expect(notesExpand.getAttribute("aria-expanded")).toBe("false");
+  expect(notesSelect.indeterminate || notesSelect.getAttribute("aria-checked") === "mixed").toBe(true);
+  expect(orphanSelect.checked).toBe(false);
+  expect(coreSelect.checked).toBe(true);
+
+  await click(notesSelect);
+  expect(notesSelect.checked).toBe(true);
+  expect(notesExpand.getAttribute("aria-expanded")).toBe("false");
+  expect(orphanSelect.checked).toBe(false);
+  await click(notesExpand);
+  expect(notesExpand.getAttribute("aria-expanded")).toBe("true");
+  expect(reviewGroup(sameId.label).checked).toBe(true);
+  expect(reviewGroup(backup.label).checked).toBe(true);
+  expect(dialog().textContent).toContain("3 archives");
+  expect(dialog().textContent).not.toContain(blocked.label);
+  await click(reviewGroup(backup.label));
+  expect(notesSelect.indeterminate || notesSelect.getAttribute("aria-checked") === "mixed").toBe(true);
+  expect(reviewGroup(sameId.label).checked).toBe(true);
+  await click(notesSelect);
+  await click(coreSelect);
+  await click(orphanSelect);
+
+  expect(coreSelect.checked).toBe(false);
+  expect(orphanSelect.checked).toBe(true);
+  expect(dialog().querySelector('[aria-label="Cleanup summary"]')?.textContent).toContain("5 KiB");
+  expect(api.send).toHaveBeenCalledTimes(1);
   await click(confirm());
-  expect(api.send.mock.calls[2][1]).toMatchObject({ mode: "cache", includeBackups: true, groups: [
+  expect(api.send.mock.calls[1][1]).toMatchObject({ mode: "optional", includeBackups: true });
+  expect(api.send.mock.calls[1][1].groups).toHaveLength(3);
+  expect(api.send.mock.calls[1][1].groups).toEqual(expect.arrayContaining([
     { ownerId: sameId.ownerId, installationId: "instance", groupId: "backups", planDigest: "app-review" },
     { ownerId: backup.ownerId, installationId: "instance", groupId: "backups", source: "backup", planDigest: "backup-review" },
     { ownerId: orphan.ownerId, installationId: null, groupId: "backups", source: "backup", planDigest: "orphan-review" },
-  ] });
-  expect(container.textContent).toContain("3 archives");
+  ]));
+  expect(notifications.success).toHaveBeenCalledExactlyOnceWith("Cleanup complete",
+    expect.objectContaining({ description: `3 groups cleaned · ${formatStorageBytes(4608)} removed` }));
+  expect(container.querySelector('[aria-label="Cleanup results"]')).toBeNull();
 });
 
-it("ignores stale previews when options change or a review is dismissed", async () => {
+it("shows selected recovery details in the owner row with its groups collapsed or expanded", async () => {
+  const riskGroups = [models, native, backup];
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsOptionalCleanup: true, supportsBackupCleanup: true }));
+  api.send.mockResolvedValueOnce(Response.json({ groups: [cache, ...riskGroups] }));
+  await render(); await openCleanup();
+  const expand = button("Notes", dialog());
+  const owner = expand.closest("li")!;
+  expect(expand.getAttribute("aria-expanded")).toBe("false");
+  for (const group of riskGroups) expect(owner.textContent).not.toContain(group.recovery);
+
+  await click(checkbox("Select all for Notes"));
+  expect(expand.getAttribute("aria-expanded")).toBe("false");
+  for (const group of riskGroups) {
+    expect(reviewGroup(group.label)).toBeUndefined();
+    expect(owner.textContent).toContain(group.recovery);
+  }
+  expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("restore points");
+
+  await click(expand);
+  for (const group of riskGroups) {
+    expect(reviewGroup(group.label).checked).toBe(true);
+    expect(owner.textContent!.split(group.recovery)).toHaveLength(2);
+  }
+
+  await click(reviewGroup(backup.label));
+  await click(expand);
+  expect(expand.getAttribute("aria-expanded")).toBe("false");
+  expect(owner.textContent).not.toContain(backup.recovery);
+  expect(owner.textContent).toContain(models.recovery);
+  expect(owner.textContent).toContain(native.recovery);
+});
+
+it("keeps app cleanup available when Core refuses backup scope", async () => {
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsOptionalCleanup: true, supportsBackupCleanup: true }));
+  api.send.mockRejectedValueOnce(new CoreRequestError("Core returned 403.", null, 403, { error: {
+    code: "storage_backup_authority_required", message: "Backup cleanup requires a Host administrator session or approved app.", retryable: false,
+  } }))
+    .mockResolvedValueOnce(Response.json({ groups: [cache] }))
+    .mockResolvedValueOnce(Response.json({ results: [{ ...cache, state: "completed", removedBytes: 120 }] }));
+  await render(); await openCleanup();
+  expect(api.send.mock.calls[0][1]).toEqual({ mode: "optional", includeBackups: true });
+  expect(api.send.mock.calls[1][1]).toEqual({ mode: "optional" });
+  expect(dialog().textContent).toContain("Backup cleanup is unavailable for this session.");
+  expect(confirm().disabled).toBe(false);
+  await click(confirm());
+  expect(api.send.mock.calls[2][1]).toMatchObject({ mode: "optional", groups: [
+    { ownerId: cache.ownerId, installationId: cache.installationId, groupId: cache.groupId, planDigest: cache.planDigest },
+  ] });
+  expect(api.send.mock.calls[2][1]).not.toHaveProperty("includeBackups");
+  expect(notifications.success).toHaveBeenCalledTimes(1);
+});
+
+it("surfaces broader cleanup permission refusals without retrying without backups", async () => {
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsBackupCleanup: true }));
+  api.send.mockRejectedValueOnce(new CoreRequestError("Core returned 403.", null, 403, { error: {
+    code: "permission_denied", message: "Cleanup is unavailable.", retryable: false,
+  } }));
+  await render(); await openCleanup();
+  expect(dialog().textContent).toContain("Cleanup is unavailable.");
+  expect(api.send).toHaveBeenCalledTimes(1);
+});
+
+it.each([false, true])("shows the empty cleanup review when partial is %s", async partial => {
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1 }));
+  api.send.mockImplementation(async () => Response.json({ partial, groups: [
+    { ...cache, state: "protected", eligibleBytes: 0, eligibleFiles: 0, planDigest: null },
+  ] }));
+  await render(); await openCleanup();
+  expect(dialog().textContent).toContain(partial ? "No removable groups were found in this partial review." : "Nothing to clean up right now.");
+  expect(dialog().textContent).not.toContain(cache.label);
+  expect(confirm().disabled).toBe(true);
+});
+
+it("ignores stale previews after closing and reopening a review", async () => {
   let finish!: (response: Response) => void, finishClosed!: (response: Response) => void;
   api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsBackupCleanup: true }));
   api.send.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
@@ -226,11 +368,15 @@ it("ignores stale previews when options change or a review is dismissed", async 
     .mockImplementationOnce(() => new Promise<Response>(resolve => { finishClosed = resolve; }));
   await render(); await openCleanup();
   expect(confirm().disabled).toBe(true);
-  await click(option("Delete all backups"));
+  await click(button("Cancel", dialog()));
   expect((api.send.mock.calls[0][3] as AbortSignal).aborted).toBe(true);
+  await openCleanup();
   await act(async () => finish(Response.json({ groups: [models] })));
-  expect(dialog().querySelector('[aria-label="Cleanup summary"]')?.textContent).toContain("3 archives");
-  await click(option("Delete all backups"));
+  await click(button("Notes", dialog()));
+  expect(reviewGroup(backup.label).checked).toBe(false);
+  expect(reviewGroup(models.label)).toBeUndefined();
+  await click(button("Cancel", dialog()));
+  await openCleanup();
   await click(button("Cancel", dialog()));
   expect((api.send.mock.calls[2][3] as AbortSignal).aborted).toBe(true);
   await act(async () => finishClosed(Response.json({ groups: [cache] })));
@@ -240,30 +386,64 @@ it("ignores stale previews when options change or a review is dismissed", async 
 
 it("resumes the exact confirmed batch after reloading, including backup selection and an uncertain retry", async () => {
   api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsBackupCleanup: true }));
-  api.send.mockResolvedValueOnce(Response.json({ groups: [cache] })).mockResolvedValueOnce(Response.json({ groups: [backup] }))
+  api.send.mockResolvedValueOnce(Response.json({ groups: [backup] }))
     .mockRejectedValueOnce(new Error("Connection closed"))
-    .mockResolvedValueOnce(Response.json({ error: { message: "Receipt busy", retryable: true } }, { status: 409 }))
+    .mockRejectedValueOnce(new CoreRequestError("Core returned 409.", null, 409, { error: {
+      code: "storage_cleanup_busy", message: "Receipt busy", retryable: true,
+    } }))
     .mockResolvedValueOnce(Response.json({ results: [{ ...backup, state: "completed", removedBytes: 4096 }] }));
-  await render(); await openCleanup(); await click(option("Delete all backups")); await click(confirm());
-  const original = api.send.mock.calls[2][1];
+  await render(); await openCleanup();
+  await click(checkbox("Select all for Notes"));
+  await click(confirm());
+  const original = api.send.mock.calls[1][1];
   expect(sessionStorage.length).toBe(1);
   await render(<div />); await render();
   expect(container.textContent).toContain("A confirmed cleanup is waiting to finish");
   await openCleanup();
-  expect(option("Delete all backups")).toBeNull();
-  await click(button("Resume cleanup", dialog())); await click(button("Resume cleanup", dialog()));
+  expect(checkbox("Select all for Notes")).toBeNull();
+  await click(button("Resume cleanup", dialog()));
+  expect(dialog().textContent).toContain("Receipt busy");
+  expect(sessionStorage.length).toBe(1);
+  expect(notifications.success).not.toHaveBeenCalled();
+  expect(notifications.warning).not.toHaveBeenCalled();
+  await click(button("Resume cleanup", dialog()));
+  expect(notifications.success).toHaveBeenCalledExactlyOnceWith("Cleanup complete", expect.objectContaining({ description: "1 group cleaned · 4 KiB removed" }));
+  expect(api.send.mock.calls[2][1]).toEqual(original);
   expect(api.send.mock.calls[3][1]).toEqual(original);
-  expect(api.send.mock.calls[4][1]).toEqual(original);
   expect(original.includeBackups).toBe(true);
   expect(sessionStorage.length).toBe(0);
   expect(dialog()).toBeNull();
+});
+
+it("requires a fresh review after Core definitively refuses a stale cleanup selection", async () => {
+  const refreshed = { ...cache, planDigest: "refreshed-review" };
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1 }));
+  api.send.mockResolvedValueOnce(Response.json({ groups: [cache] }))
+    .mockRejectedValueOnce(new CoreRequestError("Core returned 409.", null, 409, { error: {
+      code: "storage_cleanup_preview_stale", message: "A selected group has no valid preview for this caller and scope. Preview again.", retryable: false,
+    } }))
+    .mockResolvedValueOnce(Response.json({ groups: [refreshed] }))
+    .mockResolvedValueOnce(Response.json({ results: [{ ...refreshed, state: "completed", removedBytes: 120 }] }));
+  await render(); await openCleanup(); await click(confirm());
+  const rejected = api.send.mock.calls[1][1];
+  expect(dialog().textContent).toContain("Preview again.");
+  expect(sessionStorage.length).toBe(0);
+  expect(notifications.success).not.toHaveBeenCalled();
+  expect(notifications.warning).not.toHaveBeenCalled();
+
+  await click(button("Retry review", dialog()));
+  await click(confirm());
+  const applied = api.send.mock.calls[3][1];
+  expect(applied.requestId).not.toBe(rejected.requestId);
+  expect(applied.groups[0].planDigest).toBe(refreshed.planDigest);
+  expect(notifications.success).toHaveBeenCalledTimes(1);
 });
 
 it("continues mixed groups with the same request while an owner finishes or reports more files or bytes", async () => {
   const app = { ...cache, groupId: backup.groupId };
   api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsBackupCleanup: true }));
   const pendingApp = { ...app, state: "pending", removedBytes: 0 };
-  const stoppedApp = { ...pendingApp, state: "skipped" };
+  const stoppedApp = { ...pendingApp, state: "skipped", removedBytes: 40 };
   const pendingBackup = { ...backup, state: "pending", removedFiles: 0, removedBytes: 0 };
   const replies = [
     [pendingApp, { ...pendingBackup, removedFiles: 1 }],
@@ -280,20 +460,61 @@ it("continues mixed groups with the same request while an owner finishes or repo
     applyBodies.push(body);
     return Response.json({ results: replies.shift() });
   });
-  await render(); await openCleanup(); await click(option("Delete all backups")); await click(confirm());
+  await render(); await openCleanup();
+  await click(checkbox("Select all for Notes"));
+  await click(confirm());
   expect(applyBodies).toHaveLength(4);
+  expect(notifications.success).not.toHaveBeenCalled();
+  expect(notifications.warning).not.toHaveBeenCalled();
   expect(button("Resume cleanup", dialog()).disabled).toBe(false);
   expect(dialog().querySelector('[aria-label="Cleanup results"]')?.textContent).toContain("busy");
   await render(<div />); await render(); await openCleanup();
   await click(button("Resume cleanup", dialog()));
   // A replay after reload already includes these same 120 bytes. It makes no further requests.
   expect(applyBodies).toHaveLength(5);
+  expect(notifications.warning).not.toHaveBeenCalled();
   await click(button("Resume cleanup", dialog()));
   expect(replies).toHaveLength(0);
   expect(applyBodies).toHaveLength(7);
   expect(applyBodies.every(body => JSON.stringify(body) === JSON.stringify(applyBodies[0]))).toBe(true);
   expect(dialog()).toBeNull();
   expect(sessionStorage.length).toBe(0);
+  expect(notifications.success).not.toHaveBeenCalled();
+  expect(notifications.warning).toHaveBeenCalledExactlyOnceWith("Cleanup incomplete", expect.objectContaining({
+    description: "1 group cleaned · 220 B removed · 1 group skipped",
+    action: expect.objectContaining({ label: "View details", onClick: expect.any(Function) }),
+  }));
+  expect(container.querySelector('[aria-label="Cleanup results"]')).toBeNull();
+
+  const { action } = notifications.warning.mock.calls[0][1];
+  await act(async () => { action.onClick(new MouseEvent("click")); });
+  expect(dialog().querySelector("h2")?.textContent).toBe("Cleanup results");
+  const results = dialog().querySelector('[aria-label="Cleanup results"]')!;
+  expect(results.textContent).toContain("skipped");
+  expect(results.textContent).toContain("3 archives");
+  expect(results.textContent).toContain("180 B removed");
+  await click(button("Close", dialog()));
+  expect(dialog()).toBeNull();
+});
+
+it("shows a failed group's reviewed name and reason from the cleanup warning", async () => {
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1 }));
+  api.send.mockResolvedValueOnce(Response.json({ groups: [cache] }))
+    .mockResolvedValueOnce(Response.json({ results: [
+      { ownerId: cache.ownerId, groupId: cache.groupId, state: "failed", removedBytes: null, reason: "storage_owner_denied" },
+    ] }));
+  await render(); await openCleanup(); await click(confirm());
+  expect(dialog()).toBeNull();
+  expect(notifications.success).not.toHaveBeenCalled();
+  expect(notifications.warning).toHaveBeenCalledExactlyOnceWith("Cleanup incomplete", expect.objectContaining({
+    action: expect.objectContaining({ label: "View details", onClick: expect.any(Function) }),
+  }));
+  const { action } = notifications.warning.mock.calls[0][1];
+  await act(async () => { action.onClick(new MouseEvent("click")); });
+  const result = dialog().querySelector('[aria-label="Cleanup results"] li')!;
+  expect(result.textContent).toContain(cache.ownerLabel);
+  expect(result.textContent).toContain(cache.label);
+  expect(result.textContent).toContain("storage owner denied");
 });
 
 it("leaves a first pending response with no progress for manual resume", async () => {
@@ -322,7 +543,9 @@ it.each(["close", "pagehide", "unmount"])("pauses automatic continuation on %s a
   else if (leave === "pagehide") await act(async () => { window.dispatchEvent(new Event("pagehide")); });
   else await render(<div />);
   expect(signal.aborted).toBe(true);
-  await act(async () => finishOld(Response.json({ results: [{ ...advanced, removedBytes: 90 }] })));
+  await act(async () => finishOld(Response.json({ results: [{ ...completed, removedBytes: 90 }] })));
+  expect(notifications.success).not.toHaveBeenCalled();
+  expect(notifications.warning).not.toHaveBeenCalled();
   expect(api.send).toHaveBeenCalledTimes(3);
   expect(sessionStorage.length).toBe(1);
   if (leave === "unmount") await render();
@@ -330,6 +553,7 @@ it.each(["close", "pagehide", "unmount"])("pauses automatic continuation on %s a
   await click(button("Resume cleanup", dialog()));
   expect(api.send.mock.calls[3][1]).toEqual(confirmed);
   expect(sessionStorage.length).toBe(0);
+  expect(notifications.success).toHaveBeenCalledExactlyOnceWith("Cleanup complete", expect.objectContaining({ description: "1 group cleaned · 96 B removed" }));
 });
 
 it("resumes receipts saved by an earlier Shell without changing the confirmed request body", async () => {
@@ -346,8 +570,8 @@ it("resumes receipts saved by an earlier Shell without changing the confirmed re
 
 it("uses Hosty usage as the bar denominator, with capacity separate, and lets the legend open sorted categories", async () => {
   await render();
-  expect(container.textContent).toContain("1,000 B");
-  expect(container.textContent).toContain("4.9 KiB available on the volume");
+  expect(container.textContent).toContain(formatStorageBytes(1000));
+  expect(container.textContent).toContain(`${formatStorageBytes(5000)} available on the volume`);
   expect(container.textContent).toContain("/isolated/hosty");
   const categories = container.querySelector('[aria-label="Storage categories"]')!;
   expect([...categories.querySelectorAll("button")].map(item => item.textContent)).toEqual(["Applications600 B · 60%", "Sources & workspaces400 B · 40%"]);
@@ -492,15 +716,15 @@ it("discards a late recount response from a previous Core without overwriting th
   api.read.mockImplementation(async () => Response.json(status(snapshot({ id: "other-core", allocatedBytes: 4000 }))));
   await render();
   expect(oldSignal.aborted).toBe(true);
-  expect(container.querySelector(".text-3xl")?.textContent).toBe("3.9 KiB");
+  expect(container.querySelector(".text-3xl")?.textContent).toBe(formatStorageBytes(4000));
   expect(button("Recount now").disabled).toBe(false);
   api.send.mockImplementationOnce(() => new Promise<Response>(resolve => { finishCurrent = resolve; }));
   await click(button("Recount now"));
   await act(async () => { finishOld(Response.json(status(snapshot({ id: "old-recount", allocatedBytes: 8000 })))); });
-  expect(container.querySelector(".text-3xl")?.textContent).toBe("3.9 KiB");
+  expect(container.querySelector(".text-3xl")?.textContent).toBe(formatStorageBytes(4000));
   expect(button("Starting recount").disabled).toBe(true);
   await act(async () => { finishCurrent(Response.json(status(snapshot({ id: "current-recount", allocatedBytes: 5000 })))); });
-  expect(container.querySelector(".text-3xl")?.textContent).toBe("4.9 KiB");
+  expect(container.querySelector(".text-3xl")?.textContent).toBe(formatStorageBytes(5000));
   expect(button("Recount now").disabled).toBe(false);
 });
 
@@ -544,6 +768,9 @@ it.each(["host", "app"] as const)("keeps measured bytes separate from owner elig
   expect(api.send).not.toHaveBeenCalled();
 
   await openCleanup();
+  if (scope === "host") await click(button("Notes", dialog()));
+  expect(reviewGroup(cache.label).checked).toBe(true);
+  expect(dialog().textContent).not.toContain("Other cache");
   expect(group("Compiled files")?.textContent).toContain("400 B");
   expect(group("Compiled files")?.textContent).toContain("Last cleanup review · eligible · 96 B eligible");
   expect(group("Other cache")?.textContent).toContain("190 B");
