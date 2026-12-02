@@ -40,6 +40,14 @@ function eligible(group: Group, scope: CleanupScope) {
 function totalBytes(groups: Group[]) {
   return groups.some(group => group.eligibleBytes == null) ? null : groups.reduce((sum, group) => sum + (group.eligibleBytes ?? 0), 0);
 }
+
+function nonessential(group: Group) {
+  return group.kind === "recoverable" || group.kind === "optional";
+}
+
+function recoveryNotice(group: Group) {
+  return (nonessential(group) || group.source === "backup") ? group.recovery : undefined;
+}
 // A busy owner may return zero counts while another group advances. Compare each group
 // with its highest confirmed counts so repeating an earlier receipt never triggers polling.
 function recordProgress(previous: Progress, outcomes: Outcome[]): Progress {
@@ -331,12 +339,14 @@ function CleanupOwner({ groups, selection, selectGroups }: GroupListProps) {
   const id = useId();
   const label = groups[0].ownerLabel;
   const bytes = totalBytes(groups);
-  const selectedCount = groups.filter(group => selection.has(keyOf(group))).length;
-  const allSelected = selectedCount === groups.length;
-  const partlySelected = selectedCount > 0 && !allSelected;
+  const selected = groups.filter(group => selection.has(keyOf(group)));
+  const allSelected = selected.length === groups.length;
+  const partlySelected = selected.length > 0 && !allSelected;
+  const recoveryGroups = expanded ? [] : selected.filter(recoveryNotice);
   return <li>
     <div className="flex items-center gap-2 py-1">
       <input type="checkbox" aria-label={`Select all for ${label}`} className="size-4 shrink-0"
+        aria-describedby={recoveryGroups.length ? `${id}-recovery` : undefined}
         ref={node => { if (node) node.indeterminate = partlySelected; }}
         checked={allSelected} onChange={event => selectGroups(groups, event.target.checked)} />
       <button type="button" aria-label={label} aria-describedby={`${id}-size`} aria-expanded={expanded} aria-controls={id}
@@ -352,6 +362,11 @@ function CleanupOwner({ groups, selection, selectGroups }: GroupListProps) {
     <div id={id} hidden={!expanded} className="pl-6">
       {expanded && <CleanupGroupList groups={groups} selection={selection} selectGroups={selectGroups} />}
     </div>
+    {recoveryGroups.length > 0 && <div id={`${id}-recovery`} className="space-y-1 pb-2 pl-6 text-xs text-muted-foreground">
+      {recoveryGroups.map(group => <p key={keyOf(group)}>
+        <span className="font-medium">{group.label}. </span>{recoveryNotice(group)}
+      </p>)}
+    </div>}
   </li>;
 }
 
@@ -365,9 +380,10 @@ function CleanupGroupList({ groups, selection, selectGroups }: GroupListProps) {
 function CleanupGroupRow({ group, checked, onChange }: { group: Group; checked: boolean; onChange: (checked: boolean) => void }) {
   const id = useId();
   const backup = group.source === "backup";
-  const nonessential = group.kind === "recoverable" || group.kind === "optional";
-  const details = [`${id}-size`, nonessential && `${id}-kind`, backup && group.eligibleFiles != null && `${id}-archives`,
-    checked && nonessential && group.recovery && `${id}-recovery`].filter(Boolean).join(" ");
+  const marked = nonessential(group);
+  const recovery = checked && recoveryNotice(group);
+  const details = [`${id}-size`, marked && `${id}-kind`, backup && group.eligibleFiles != null && `${id}-archives`,
+    recovery && `${id}-recovery`].filter(Boolean).join(" ");
   return <li className="py-2">
     <label className="flex cursor-pointer items-start gap-2">
       <input type="checkbox" aria-labelledby={id} aria-describedby={details}
@@ -376,9 +392,9 @@ function CleanupGroupRow({ group, checked, onChange }: { group: Group; checked: 
         <span className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
           <span id={id} className="break-words">{group.label}</span>
           {backup && group.eligibleFiles != null && <span id={`${id}-archives`} className="text-xs text-muted-foreground">{count(group.eligibleFiles, "archive")}</span>}
-          {nonessential && <Badge id={`${id}-kind`} variant="outline">Nonessential data</Badge>}
+          {marked && <Badge id={`${id}-kind`} variant="outline">Nonessential data</Badge>}
         </span>
-        {checked && nonessential && group.recovery && <span id={`${id}-recovery`} className="mt-1 block text-xs text-muted-foreground">{group.recovery}</span>}
+        {recovery && <span id={`${id}-recovery`} className="mt-1 block text-xs text-muted-foreground">{recovery}</span>}
       </span>
       <span id={`${id}-size`} className="shrink-0 tabular-nums">
         {formatStorageBytes(group.eligibleBytes)}{group.eligibleBytes == null && <span className="sr-only"> Size unavailable</span>}

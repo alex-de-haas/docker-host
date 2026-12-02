@@ -275,7 +275,8 @@ partial selection. An application's Storage tab shows its groups directly.
 Eligible cache is selected on entry. Recoverable and optional groups are marked
 **Nonessential data** and start unchecked, as do the reviewed backup archives for each
 application. Selecting optional data or backups shows the permanent effects before
-confirmation. The displayed total follows the selection. Cancel closes the dialog
+confirmation. Recovery instructions for selected nonessential data or backups remain visible
+when the owner row is collapsed. The displayed total follows the selection. Cancel closes the dialog
 without deleting files. **Delete selected items** confirms the displayed selection.
 
 When the cleanup finishes, Shell shows one notification with the result and the reported

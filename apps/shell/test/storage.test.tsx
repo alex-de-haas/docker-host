@@ -153,7 +153,8 @@ const cache = { ownerId: "third.party", installationId: "instance", ownerLabel: 
   kind: "cache", state: "eligible", eligibleBytes: 1024, eligibleFiles: 2, planDigest: "cache-review" };
 const models = { ...cache, groupId: "models", label: "Models", kind: "recoverable", eligibleBytes: 120, planDigest: "models-review", recovery: "Downloads on startup." };
 const native = { ...cache, groupId: "context", label: "Native context", eligibleBytes: 12, kind: "optional", planDigest: "context-review", recovery: "The next turn needs a fresh context." };
-const backup = { ...cache, source: "backup", kind: "backup", groupId: "backups", label: "Backup archives", eligibleBytes: 4096, eligibleFiles: 3, planDigest: "backup-review" };
+const backup = { ...cache, source: "backup", kind: "backup", groupId: "backups", label: "Backup archives", eligibleBytes: 4096, eligibleFiles: 3, planDigest: "backup-review",
+  recovery: "Review can include manual backups, the last recovery copy and backups used by Return. Deletion is permanent." };
 
 it("shows a flat installation-scoped review with cache selected and uses recoverable mode on older Core", async () => {
   api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1 }));
@@ -197,6 +198,7 @@ it("requires opt-in to app-scoped optional data and backups, and resets selectio
   expect(reviewGroup(cache.label).checked).toBe(true);
   expect(reviewGroup(native.label).checked).toBe(false);
   expect(reviewGroup(backup.label).checked).toBe(false);
+  expect(dialog().textContent).not.toContain(backup.recovery);
   expect(dialog().querySelector('[role="alert"]')).toBeNull();
   await click(reviewGroup(native.label));
   expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("permanently deleted");
@@ -205,6 +207,7 @@ it("requires opt-in to app-scoped optional data and backups, and resets selectio
   expect(dialog().querySelector('[role="alert"]')).toBeNull();
   await click(reviewGroup(backup.label));
   expect(reviewGroup(native.label).checked).toBe(false);
+  expect(dialog().textContent).toContain(backup.recovery);
   expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("restore points");
   expect(api.send).toHaveBeenCalledTimes(1);
   await click(button("Cancel", dialog()));
@@ -282,6 +285,38 @@ it("selects owner rows independently and keeps backup identity distinct from an 
   expect(notifications.success).toHaveBeenCalledExactlyOnceWith("Cleanup complete",
     expect.objectContaining({ description: `3 groups cleaned · ${formatStorageBytes(4608)} removed` }));
   expect(container.querySelector('[aria-label="Cleanup results"]')).toBeNull();
+});
+
+it("shows selected recovery details in the owner row with its groups collapsed or expanded", async () => {
+  const riskGroups = [models, native, backup];
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsOptionalCleanup: true, supportsBackupCleanup: true }));
+  api.send.mockResolvedValueOnce(Response.json({ groups: [cache, ...riskGroups] }));
+  await render(); await openCleanup();
+  const expand = button("Notes", dialog());
+  const owner = expand.closest("li")!;
+  expect(expand.getAttribute("aria-expanded")).toBe("false");
+  for (const group of riskGroups) expect(owner.textContent).not.toContain(group.recovery);
+
+  await click(checkbox("Select all for Notes"));
+  expect(expand.getAttribute("aria-expanded")).toBe("false");
+  for (const group of riskGroups) {
+    expect(reviewGroup(group.label)).toBeUndefined();
+    expect(owner.textContent).toContain(group.recovery);
+  }
+  expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("restore points");
+
+  await click(expand);
+  for (const group of riskGroups) {
+    expect(reviewGroup(group.label).checked).toBe(true);
+    expect(owner.textContent!.split(group.recovery)).toHaveLength(2);
+  }
+
+  await click(reviewGroup(backup.label));
+  await click(expand);
+  expect(expand.getAttribute("aria-expanded")).toBe("false");
+  expect(owner.textContent).not.toContain(backup.recovery);
+  expect(owner.textContent).toContain(models.recovery);
+  expect(owner.textContent).toContain(native.recovery);
 });
 
 it("keeps app cleanup available when Core refuses backup scope", async () => {
