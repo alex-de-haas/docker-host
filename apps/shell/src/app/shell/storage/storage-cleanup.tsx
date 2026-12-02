@@ -1,36 +1,44 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { ChevronRight } from "lucide-react";
+import { toast } from "@/components/reui/operation-toast";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { CoreRequestError } from "../core-api";
 import { useShellActions, useShellState } from "../shell-context";
 import { InlineError } from "../ui";
 import { formatStorageBytes } from "./storage-data";
 
 type Mode = "cache" | "recoverable" | "optional";
-type Options = { nonessential: boolean; backups: boolean };
 export type ReviewedGroup = { ownerId: string; installationId?: string | null; ownerLabel: string; groupId: string; label: string;
   source?: "backup" | null; kind: string; state: string; eligibleBytes: number | null; eligibleFiles: number | null;
   planDigest?: string | null; reason?: string | null; recovery?: string | null };
 type Group = ReviewedGroup;
 type Selection = Pick<Group, "ownerId" | "installationId" | "groupId" | "source" | "planDigest">;
-type Apply = { requestId: string; appId?: string; installationId?: string; mode: Mode; includeBackups?: boolean; groups: Selection[] };
+type CleanupScope = { appId?: string; installationId?: string; mode: Mode; includeBackups?: boolean };
+type Apply = CleanupScope & { requestId: string; groups: Selection[] };
 type Outcome = { ownerId: string; installationId?: string | null; groupId: string; source?: "backup" | null; state: string;
   removedBytes: number | null; removedFiles?: number | null; reason?: string | null };
 type Progress = Record<string, { finished: boolean; files: number; bytes: number }>;
 type SavedCleanup = { request: Apply; progress: Progress };
 type Review = { groups: Group[]; partial?: boolean };
+type ReviewedCleanup = Review & { scope: CleanupScope; backupsUnavailable: boolean };
 type ControlsProps = { appId?: string; installationId?: string; supportsOptionalCleanup?: boolean; supportsBackupCleanup?: boolean;
   onReview?: (groups: ReviewedGroup[]) => void;
   afterApply: () => Promise<void> };
-const cacheOnly: Options = { nonessential: false, backups: false };
 const keyOf = (g: Selection) => JSON.stringify([g.source ?? null, g.ownerId, g.installationId ?? null, g.groupId]);
 const words = (value: string) => value.replaceAll("_", " ").replaceAll("-", " ");
 const count = (n: number, singular: string) => `${n.toLocaleString()} ${singular}${n === 1 ? "" : "s"}`;
-function eligible(group: Group, mode: Mode, backups: boolean) {
+function eligible(group: Group, scope: CleanupScope) {
   if (group.state !== "eligible" || !group.planDigest) return false;
-  if (group.source === "backup" || group.kind === "backup") return backups && group.source === "backup" && group.kind === "backup";
-  return group.kind === "cache" || group.kind === "recoverable" && mode !== "cache" || group.kind === "optional" && mode === "optional";
+  if (group.source === "backup" || group.kind === "backup") return scope.includeBackups === true && group.source === "backup" && group.kind === "backup";
+  return group.kind === "cache" || group.kind === "recoverable" && scope.mode !== "cache" || group.kind === "optional" && scope.mode === "optional";
+}
+
+function totalBytes(groups: Group[]) {
+  return groups.some(group => group.eligibleBytes == null) ? null : groups.reduce((sum, group) => sum + (group.eligibleBytes ?? 0), 0);
 }
 // A busy owner may return zero counts while another group advances. Compare each group
 // with its highest confirmed counts so repeating an earlier receipt never triggers polling.
@@ -48,8 +56,16 @@ function recordProgress(previous: Progress, outcomes: Outcome[]): Progress {
   }
   return next;
 }
+type CleanupErrorBody = { message?: string; code?: string; error?: { message?: string; code?: string; retryable?: boolean } };
+
 class CleanupError extends Error {
-  constructor(message: string, readonly status: number, readonly retryable: boolean) { super(message); }
+  constructor(message: string, readonly status: number, readonly retryable: boolean, readonly code?: string) { super(message); }
+
+  static from(body: CleanupErrorBody | null, status: number, fallback?: CoreRequestError) {
+    const code = body?.error?.code ?? body?.code ?? fallback?.code ?? undefined;
+    return new CleanupError(body?.error?.message ?? body?.message ?? code ?? fallback?.message ?? `Core returned ${status}.`,
+      status, body?.error?.retryable === true, code);
+  }
 }
 
 export function CleanupControls(props: ControlsProps) {
@@ -62,13 +78,13 @@ export function CleanupControls(props: ControlsProps) {
 function ScopedCleanupControls({ appId, installationId, supportsOptionalCleanup, supportsBackupCleanup, afterApply, onReview, storageKey }: ControlsProps & { storageKey: string }) {
   const { coreOrigin, sendCsrfJson } = useShellActions();
   const [open, setOpen] = useState(false);
-  const [options, setOptions] = useState(cacheOnly);
-  const [review, setReview] = useState<Review | null>(null);
-  const [excluded, setExcluded] = useState(new Set<string>());
+  const [review, setReview] = useState<ReviewedCleanup | null>(null);
+  const [selection, setSelection] = useState(new Set<string>());
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [outcomes, setOutcomes] = useState<Outcome[]>([]);
+  const [resultDetails, setResultDetails] = useState<{ summary: string; outcomes: Outcome[]; review: Review | null } | null>(null);
   const [saved, setSaved] = useState<SavedCleanup | null>(() => {
     try {
       const stored = JSON.parse(sessionStorage.getItem(storageKey) ?? "null") as SavedCleanup | Apply | null;
@@ -83,7 +99,8 @@ function ScopedCleanupControls({ appId, installationId, supportsOptionalCleanup,
   });
   const pending = saved?.request;
 
-  const hintId = useId();
+  const resultToast = useRef<string | number | undefined>(undefined);
+  const cleanupTrigger = useRef<HTMLButtonElement>(null);
   const previewRequest = useRef<AbortController | null>(null);
   const applyRequest = useRef<AbortController | null>(null);
   const pauseApply = useCallback(() => {
@@ -97,21 +114,36 @@ function ScopedCleanupControls({ appId, installationId, supportsOptionalCleanup,
       window.removeEventListener("pagehide", pauseApply);
       document.removeEventListener("visibilitychange", hidden);
       previewRequest.current?.abort(); applyRequest.current?.abort();
+      if (resultToast.current !== undefined) toast.dismiss(resultToast.current);
     };
   }, [pauseApply]);
-  const modeFor = (next: Options): Mode => next.nonessential ? supportsOptionalCleanup ? "optional" : "recoverable" : "cache";
-  const mode = modeFor(options);
-  const selected = (review?.groups ?? []).filter(group => eligible(group, mode, options.backups) && !excluded.has(keyOf(group)));
+  const available = review?.groups.filter(group => eligible(group, review.scope)) ?? [];
+  const selected = available.filter(group => selection.has(keyOf(group)));
   const byOwner = new Map<string, Group[]>();
-  for (const group of selected) {
+  for (const group of available) {
     const id = JSON.stringify([group.ownerId, group.installationId ?? null]);
     const previous = byOwner.get(id);
     if (previous) previous.push(group);
     else byOwner.set(id, [group]);
   }
-  const backups = selected.filter(group => group.source === "backup");
-  const archiveCount = backups.some(group => group.eligibleFiles == null) ? null : backups.reduce((sum, group) => sum + group.eligibleFiles!, 0);
-  const total = selected.some(group => group.eligibleBytes == null) ? null : selected.reduce((sum, group) => sum + group.eligibleBytes!, 0);
+  const selectingBackups = selected.some(group => group.source === "backup");
+  const selectingOptional = selected.some(group => group.kind === "optional");
+  const cleanupWarning = [
+    selectingBackups && "Selected backup restore points will be permanently deleted.",
+    selectingOptional && "Selected optional data will be permanently deleted.",
+  ].filter(Boolean).join(" ");
+
+  function selectGroups(groups: Group[], checked: boolean) {
+    setSelection(previous => {
+      const next = new Set(previous);
+      for (const group of groups) {
+        const key = keyOf(group);
+        if (checked) next.add(key);
+        else next.delete(key);
+      }
+      return next;
+    });
+  }
 
   function remember(value: SavedCleanup | null) {
     setSaved(value);
@@ -121,21 +153,34 @@ function ScopedCleanupControls({ appId, installationId, supportsOptionalCleanup,
     } catch { /* Retain the same request ID for the active view. */ }
   }
   async function post<T>(action: string, body: object, signal: AbortSignal): Promise<T> {
-    const response = await sendCsrfJson(`${coreOrigin}/api/storage/cleanup/${action}`, body, "POST", signal);
+    const response = await sendCsrfJson(`${coreOrigin}/api/storage/cleanup/${action}`, body, "POST", signal).catch(error => {
+      signal.throwIfAborted();
+      if (error instanceof CoreRequestError) throw CleanupError.from(error.body as CleanupErrorBody | null, error.status, error);
+      throw error;
+    });
     const result = await response.json();
     signal.throwIfAborted();
-    if (!response.ok) throw new CleanupError(result.error?.message ?? result.message ?? result.code ?? `Core returned ${response.status}.`,
-      response.status, result.error?.retryable === true);
+    if (!response.ok) throw CleanupError.from(result, response.status);
     return result;
   }
-  async function preview(next: Options) {
+  async function preview() {
     previewRequest.current?.abort();
     const request = new AbortController();
     previewRequest.current = request;
-    setOptions(next); setReview(null); setError(null); setLoading(true);
+    setReview(null); setError(null); setLoading(true);
     try {
-      const result = await post<Review>("preview", { appId, installationId, mode: modeFor(next), ...(next.backups && { includeBackups: true }) }, request.signal);
-      setReview(result);
+      const baseScope: CleanupScope = { appId, installationId, mode: supportsOptionalCleanup ? "optional" : "recoverable" };
+      let scope = supportsBackupCleanup ? { ...baseScope, includeBackups: true } : baseScope;
+      const result = await post<Review>("preview", scope, request.signal).catch(error => {
+        if (!scope.includeBackups || !(error instanceof CleanupError) || error.status !== 403 ||
+          !["storage_backup_authority_required", "app_permission_required"].includes(error.code ?? "")) throw error;
+        scope = baseScope;
+        return post<Review>("preview", scope, request.signal);
+      });
+      request.signal.throwIfAborted();
+      setSelection(new Set(result.groups
+        .filter(group => group.kind === "cache" && group.source !== "backup" && eligible(group, scope)).map(keyOf)));
+      setReview({ ...result, scope, backupsUnavailable: supportsBackupCleanup === true && !scope.includeBackups });
       onReview?.(result.groups);
     } catch (ex) {
       if (!request.signal.aborted) setError(ex instanceof Error ? ex.message : "Could not review storage.");
@@ -146,18 +191,38 @@ function ScopedCleanupControls({ appId, installationId, supportsOptionalCleanup,
   function changeOpen(next: boolean) {
     if (next) {
       setError(null);
-      if (!pending) { setExcluded(new Set()); setOutcomes([]); void preview(cacheOnly); }
+      if (!pending) { setOutcomes([]); void preview(); }
     } else {
       pauseApply(); previewRequest.current?.abort(); setReview(null); setLoading(false); setError(null);
     }
     setOpen(next);
   }
+  function showResult(results: Outcome[]) {
+    const completed = results.filter(item => item.state === "completed").length;
+    const skipped = results.filter(item => item.state === "skipped").length;
+    const failed = results.filter(item => item.state === "failed").length;
+    const removed = results.reduce<number | null>((sum, item) =>
+      item.removedBytes == null ? sum : (sum ?? 0) + item.removedBytes, null);
+    const summary = [
+      completed > 0 && `${count(completed, "group")} cleaned`,
+      removed != null && `${formatStorageBytes(removed)} removed`,
+      skipped > 0 && `${count(skipped, "group")} skipped`,
+      failed > 0 && `${count(failed, "group")} failed`,
+    ].filter(Boolean).join(" · ");
+    if (resultToast.current !== undefined) toast.dismiss(resultToast.current);
+    if (completed === results.length) {
+      resultToast.current = toast.success("Cleanup complete", { description: summary });
+      return;
+    }
+    resultToast.current = toast.warning("Cleanup incomplete", { description: summary, duration: 20_000, closeButton: true,
+      action: { label: "View details", onClick: () => setResultDetails({ summary, outcomes: results, review }) } });
+  }
   async function apply() {
     if (applyRequest.current) return;
-    const request: Apply = pending ?? { appId, installationId, mode, ...(options.backups && { includeBackups: true }), requestId: crypto.randomUUID(),
+    const request: Apply | null = pending ?? (review && { ...review.scope, requestId: crypto.randomUUID(),
       groups: selected.map(({ ownerId, installationId, groupId, planDigest, source }) =>
-        ({ ownerId, installationId, groupId, planDigest, ...(source && { source }) })) };
-    if (!request.groups.length) return;
+        ({ ownerId, installationId, groupId, planDigest, ...(source && { source }) })) });
+    if (!request?.groups.length) return;
     const controller = new AbortController();
     applyRequest.current = controller;
     let progress = saved?.progress ?? {};
@@ -167,12 +232,13 @@ function ScopedCleanupControls({ appId, installationId, supportsOptionalCleanup,
       while (!controller.signal.aborted) {
         const response = await post<{ results: Outcome[] }>("apply", request, controller.signal);
         received = true;
-        setOutcomes(response.results);
         onReview?.([]);
         if (!response.results.some(item => item.state === "pending")) {
-          remember(null); setOpen(false);
+          remember(null); setOutcomes([]); setOpen(false);
+          showResult(response.results);
           break;
         }
+        setOutcomes(response.results);
         const next = recordProgress(progress, response.results);
         if (next === progress) break;
         progress = next;
@@ -195,10 +261,10 @@ function ScopedCleanupControls({ appId, installationId, supportsOptionalCleanup,
 
   return <div className="space-y-2">
     <Dialog open={open} onOpenChange={changeOpen}>
-      <DialogTrigger asChild><Button variant="outline">Clean up…</Button></DialogTrigger>
+      <DialogTrigger asChild><Button ref={cleanupTrigger} variant="outline">Clean up…</Button></DialogTrigger>
       <DialogContent className="sm:max-w-xl" showCloseButton={false}>
         <DialogHeader><DialogTitle>Clean up storage</DialogTitle>
-          <DialogDescription>{appId ? `Review data to delete for ${appId}.` : "Review data to delete across applications and Core."}</DialogDescription>
+          <DialogDescription className="sr-only">Select the data to delete.</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4">
           {pending ? <>
@@ -208,53 +274,30 @@ function ScopedCleanupControls({ appId, installationId, supportsOptionalCleanup,
             </details>}
             {!!outcomes.length && <CleanupResults outcomes={outcomes} review={review} />}
           </> : <>
-            <fieldset className="space-y-3">
-              <legend className="mb-2 text-sm font-medium">Eligible cache is selected by default.</legend>
-              <label className="flex items-start gap-2 text-sm"><input className="mt-1" type="checkbox" aria-label="Include nonessential data" aria-describedby={hintId + "-data"} checked={options.nonessential}
-                onChange={event => void preview({ ...options, nonessential: event.target.checked })} /><span>Include nonessential data
-                <span id={hintId + "-data"} className="block text-xs text-muted-foreground">{supportsOptionalCleanup ? "Include recoverable files and optional data that may be permanently lost." : "Include files the application can rebuild or download."}</span></span></label>
-              {supportsBackupCleanup && <label className="flex items-start gap-2 text-sm"><input className="mt-1" type="checkbox" aria-label="Delete all backups" aria-describedby={hintId + "-backups"} checked={options.backups}
-                onChange={event => void preview({ ...options, backups: event.target.checked })} /><span>Delete all backups
-                <span id={hintId + "-backups"} className="block text-xs text-muted-foreground">{appId ? "Include every eligible backup archive for this application." : "Include every eligible backup archive on this host."}</span></span></label>}
-            </fieldset>
             {loading && <p role="status" className="text-sm text-muted-foreground">Checking storage groups…</p>}
             {review && <>
-              {review.partial && <p role="status" className="text-sm">This review is partial. Cleanup covers only the items listed here.{options.backups && " Other backup archives may remain."}</p>}
-              <section aria-label="Cleanup summary" className="space-y-2 border-t pt-3" aria-live="polite">
-                <p className="flex items-baseline justify-between gap-2 text-sm"><strong>{selected.length ? "Selected for deletion" : "No items selected"}</strong>
-                  <span className="font-semibold tabular-nums">{formatStorageBytes(total)}</span></p>
-                {!!backups.length && archiveCount != null && <p className="text-xs text-muted-foreground">Includes {count(archiveCount, "backup archive")}.</p>}
-                {!!selected.length && <ul className="space-y-2 text-sm">{Array.from(byOwner, ([id, groups]) => <li key={id}>
-                  <p className="font-medium">{groups[0].ownerLabel}</p>
-                  <ul className="pl-3">{groups.map(group => <li key={keyOf(group)}>
-                    <div className="flex items-baseline justify-between gap-2"><span>{group.label}{group.source === "backup" && group.eligibleFiles != null && ` · ${count(group.eligibleFiles, "archive")}`}</span>
-                      <span className="shrink-0 tabular-nums">{formatStorageBytes(group.eligibleBytes)}</span></div>
-                    {group.recovery && <p className="text-xs text-muted-foreground">{group.recovery}</p>}
-                  </li>)}</ul>
-                </li>)}</ul>}
-              </section>
-              {options.backups && !selected.some(group => group.source === "backup") && <p className="text-sm text-muted-foreground">No eligible backup archives were found in this review.</p>}
-              {selected.some(group => group.kind === "optional") && <p role="alert" className="text-sm font-medium">Optional data is permanently deleted. For provider native context, the transcript stays available and the chat needs a fresh context to continue.</p>}
-              {selected.some(group => group.source === "backup") && <p role="alert" className="text-sm font-medium">Deleting backup archives permanently removes these restore points.</p>}
-              {!!review.groups.length && <details className="border-t pt-2 text-sm"><summary className="cursor-pointer font-medium">Review individual groups</summary>
-                <ul className="mt-2 divide-y">{review.groups.map(group => {
-                  const id = keyOf(group), allowed = eligible(group, mode, options.backups);
-                  return <li key={id} className="py-2">
-                    <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" checked={allowed && !excluded.has(id)}
-                      disabled={!allowed || group.source === "backup"} onChange={() => setExcluded(current => {
-                        const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next;
-                      })} /><span className="min-w-0 flex-1 break-words">{!appId && group.ownerLabel + " · "}{group.label}</span>
-                      {group.eligibleBytes != null && <span className="shrink-0 tabular-nums">{formatStorageBytes(group.eligibleBytes)}</span>}
-                    </label>
-                    {(group.reason || group.recovery && (!allowed || excluded.has(id))) && <p className="ml-5 text-xs text-muted-foreground">{[group.reason && words(group.reason), (!allowed || excluded.has(id)) && group.recovery].filter(Boolean).join(" · ")}</p>}
-                  </li>;
-                })}</ul>
-              </details>}
+              {review.backupsUnavailable && <p role="status" className="text-sm">Backup cleanup is unavailable for this session.</p>}
+              {!available.length ? <p role="status" className="text-sm text-muted-foreground">
+                {review.partial ? "No removable groups were found in this partial review." : "Nothing to clean up right now."}
+              </p> : <>
+                {review.partial && <p role="status" className="text-sm text-muted-foreground">This review is partial.</p>}
+                {appId ? <CleanupGroupList groups={available} selection={selection} selectGroups={selectGroups} /> :
+                  <ul className="divide-y border-y">
+                    {Array.from(byOwner, ([id, groups]) => <CleanupOwner key={id} groups={groups} selection={selection} selectGroups={selectGroups} />)}
+                  </ul>}
+              </>}
             </>}
           </>}
           {error && <InlineError message={error} />}
-          {error && !review && !pending && !loading && <Button variant="outline" onClick={() => void preview(options)}>Retry review</Button>}
+          {error && !review && !pending && !loading && <Button variant="outline" onClick={() => void preview()}>Retry review</Button>}
         </DialogBody>
+        {!pending && available.length > 0 && <section aria-label="Cleanup summary" className="shrink-0 space-y-2 border-t pt-3 text-sm">
+          <p aria-live="polite" className="flex items-baseline justify-between gap-2 font-semibold">
+            <span>{selected.length ? "Selected for deletion" : "No items selected"}</span>
+            <span className="shrink-0 tabular-nums">{formatStorageBytes(totalBytes(selected))}</span>
+          </p>
+          {cleanupWarning && <p role="alert" className="text-muted-foreground">{cleanupWarning}</p>}
+        </section>}
         <DialogFooter>
           <Button variant="outline" onClick={() => changeOpen(false)}>{pending ? "Close" : "Cancel"}</Button>
           {pending ? <Button disabled={applying} onClick={() => void apply()}>Resume cleanup</Button> :
@@ -263,15 +306,94 @@ function ScopedCleanupControls({ appId, installationId, supportsOptionalCleanup,
       </DialogContent>
     </Dialog>
     {pending && !open && <p role="status" className="text-sm">A confirmed cleanup is waiting to finish.</p>}
-    {!open && !!outcomes.length && <CleanupResults outcomes={outcomes} review={review} />}
+    <Dialog open={resultDetails !== null} onOpenChange={next => { if (!next) setResultDetails(null); }}>
+      <DialogContent className="sm:max-w-xl" showCloseButton={false}
+        onCloseAutoFocus={event => { event.preventDefault(); cleanupTrigger.current?.focus(); }}>
+        <DialogHeader>
+          <DialogTitle>Cleanup results</DialogTitle>
+          <DialogDescription>{resultDetails?.summary}</DialogDescription>
+        </DialogHeader>
+        <DialogBody>{resultDetails && <CleanupResults outcomes={resultDetails.outcomes} review={resultDetails.review} />}</DialogBody>
+        <DialogFooter><Button variant="outline" onClick={() => setResultDetails(null)}>Close</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
   </div>;
+}
+
+type GroupListProps = {
+  groups: Group[];
+  selection: ReadonlySet<string>;
+  selectGroups: (groups: Group[], checked: boolean) => void;
+};
+
+function CleanupOwner({ groups, selection, selectGroups }: GroupListProps) {
+  const [expanded, setExpanded] = useState(false);
+  const id = useId();
+  const label = groups[0].ownerLabel;
+  const bytes = totalBytes(groups);
+  const selectedCount = groups.filter(group => selection.has(keyOf(group))).length;
+  const allSelected = selectedCount === groups.length;
+  const partlySelected = selectedCount > 0 && !allSelected;
+  return <li>
+    <div className="flex items-center gap-2 py-1">
+      <input type="checkbox" aria-label={`Select all for ${label}`} className="size-4 shrink-0"
+        ref={node => { if (node) node.indeterminate = partlySelected; }}
+        checked={allSelected} onChange={event => selectGroups(groups, event.target.checked)} />
+      <button type="button" aria-label={label} aria-describedby={`${id}-size`} aria-expanded={expanded} aria-controls={id}
+        className="flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-sm text-left text-sm focus-visible:outline-2 focus-visible:outline-brand"
+        onClick={() => setExpanded(!expanded)}>
+        <ChevronRight className={expanded ? "size-4 shrink-0 rotate-90" : "size-4 shrink-0"} aria-hidden />
+        <span className="min-w-0 flex-1 break-words font-medium">{label}</span>
+        <span id={`${id}-size`} className="shrink-0 tabular-nums">
+          {formatStorageBytes(bytes)}<span className="sr-only">{bytes == null ? " Size unavailable" : " available for deletion"}</span>
+        </span>
+      </button>
+    </div>
+    <div id={id} hidden={!expanded} className="pl-6">
+      {expanded && <CleanupGroupList groups={groups} selection={selection} selectGroups={selectGroups} />}
+    </div>
+  </li>;
+}
+
+function CleanupGroupList({ groups, selection, selectGroups }: GroupListProps) {
+  return <ul className="divide-y text-sm">
+    {groups.map(group => <CleanupGroupRow key={keyOf(group)} group={group} checked={selection.has(keyOf(group))}
+      onChange={checked => selectGroups([group], checked)} />)}
+  </ul>;
+}
+
+function CleanupGroupRow({ group, checked, onChange }: { group: Group; checked: boolean; onChange: (checked: boolean) => void }) {
+  const id = useId();
+  const backup = group.source === "backup";
+  const nonessential = group.kind === "recoverable" || group.kind === "optional";
+  const details = [`${id}-size`, nonessential && `${id}-kind`, backup && group.eligibleFiles != null && `${id}-archives`,
+    checked && nonessential && group.recovery && `${id}-recovery`].filter(Boolean).join(" ");
+  return <li className="py-2">
+    <label className="flex cursor-pointer items-start gap-2">
+      <input type="checkbox" aria-labelledby={id} aria-describedby={details}
+        className="mt-0.5 size-4 shrink-0" checked={checked} onChange={event => onChange(event.target.checked)} />
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+          <span id={id} className="break-words">{group.label}</span>
+          {backup && group.eligibleFiles != null && <span id={`${id}-archives`} className="text-xs text-muted-foreground">{count(group.eligibleFiles, "archive")}</span>}
+          {nonessential && <Badge id={`${id}-kind`} variant="outline">Nonessential data</Badge>}
+        </span>
+        {checked && nonessential && group.recovery && <span id={`${id}-recovery`} className="mt-1 block text-xs text-muted-foreground">{group.recovery}</span>}
+      </span>
+      <span id={`${id}-size`} className="shrink-0 tabular-nums">
+        {formatStorageBytes(group.eligibleBytes)}{group.eligibleBytes == null && <span className="sr-only"> Size unavailable</span>}
+      </span>
+    </label>
+  </li>;
 }
 
 function CleanupResults({ outcomes, review }: { outcomes: Outcome[]; review: Review | null }) {
   return <ul aria-label="Cleanup results" className="divide-y" aria-live="polite">
       {outcomes.map(item => {
-        const group = review?.groups.find(g => g.ownerId === item.ownerId && g.groupId === item.groupId && (g.source ?? null) === (item.source ?? null));
-        return <li key={keyOf(item)} className="py-1 text-sm">
+        const key = keyOf(item);
+        const group = review?.groups.find(g => g.ownerId === item.ownerId && g.groupId === item.groupId &&
+          (g.source ?? null) === (item.source ?? null) && (item.installationId == null || g.installationId === item.installationId));
+        return <li key={key} className="py-1 text-sm">
           {group?.ownerLabel ?? item.ownerId} · {group?.label ?? item.groupId} · {words(item.state)}{item.removedFiles != null && item.source === "backup" && ` · ${count(item.removedFiles, "archive")}`}{item.removedBytes != null && ` · ${formatStorageBytes(item.removedBytes)} removed`}{item.reason && ` · ${words(item.reason)}`}
         </li>;
       })}

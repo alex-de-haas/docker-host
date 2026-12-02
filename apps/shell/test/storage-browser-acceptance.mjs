@@ -27,25 +27,37 @@ try {
   }
 
   const dialog = page.getByRole("dialog", { name: "Clean up storage" });
-  const backups = dialog.getByRole("checkbox", { name: "Delete all backups", exact: true });
-  const nonessential = dialog.getByRole("checkbox", { name: "Include nonessential data", exact: true });
-  async function review(action, mode, includeBackups) {
+  const ownerButton = group => dialog.getByRole("button", { name: group.ownerLabel, exact: true });
+  const checkboxFor = (group, scope = dialog) => scope.getByRole("checkbox", { name: group.label, exact: true });
+  async function openCleanup(appId) {
     const reply = page.waitForResponse(response => {
       if (response.url() !== config.appOrigin + "/api/core/api/storage/cleanup/preview" || response.request().method() !== "POST") return false;
       const scope = response.request().postDataJSON();
-      return scope.mode === mode && Boolean(scope.includeBackups) === includeBackups;
+      return scope.mode === "optional" && scope.includeBackups === true && scope.appId === appId;
     });
-    await action();
+    await page.getByRole("button", { name: /^Clean up[… .]*$/ }).click();
     const response = await reply;
     assert.equal(response.status(), 200);
     return response.json();
   }
-  const openCleanup = () => review(() => page.getByRole("button", { name: /^Clean up[… .]*$/ }).click(), "cache", false);
+  async function openOwner(group) {
+    const button = ownerButton(group);
+    await button.waitFor();
+    assert.equal(await button.getAttribute("aria-expanded"), "false");
+    const sectionId = await button.getAttribute("aria-controls");
+    assert(sectionId);
+    await button.click();
+    assert.equal(await button.getAttribute("aria-expanded"), "true");
+    return dialog.locator(`[id=${JSON.stringify(sectionId)}]`);
+  }
   async function applyCleanup() {
     const reply = page.waitForResponse(response => response.url() === config.appOrigin + "/api/core/api/storage/cleanup/apply" && response.request().method() === "POST");
     await dialog.getByRole("button", { name: "Delete selected items", exact: true }).click();
     const response = await reply;
     assert.equal(response.status(), 200);
+    const scope = response.request().postDataJSON();
+    assert.equal(scope.mode, "optional");
+    assert.equal(scope.includeBackups, true);
     return (await response.json()).results.filter(row => row.source === "backup");
   }
   async function backupIds(appId) {
@@ -84,18 +96,23 @@ try {
   assert.equal(await page.locator('button[title^="Applications:"]').count(), 1);
 
   stage = "host cleanup review";
-  const ordinary = await openCleanup();
-  assert(ordinary.groups.some(group => group.ownerId === "hosty:core"));
-  assert(!ordinary.groups.some(group => group.kind === "backup"));
-  assert.equal(await nonessential.isChecked(), false);
-  assert.equal(await backups.isChecked(), false);
+  const hostPreview = await openCleanup();
+  assert(hostPreview.groups.some(group => group.ownerId === "hosty:core"));
   const [first, second, removed] = config.archiveOwners;
   const initialIds = await backupIds(first);
   assert.equal(initialIds.length, 2);
-  await review(() => nonessential.check(), "optional", false);
-  const combined = await review(() => backups.check(), "optional", true);
-  assert(combined.groups.some(group => group.ownerId === first && group.kind === "backup" && group.eligibleFiles === 2));
-  await dialog.getByRole("region", { name: "Cleanup summary" }).getByText("Includes 4 backup archives.").waitFor();
+  const firstGroup = hostPreview.groups.find(group => group.ownerId === first && group.source === "backup");
+  assert.equal(firstGroup.eligibleFiles, 2);
+  await ownerButton(firstGroup).waitFor();
+  for (const name of ["Include nonessential data", "Delete all backups"]) {
+    assert.equal(await dialog.getByRole("checkbox", { name, exact: true }).count(), 0);
+  }
+  assert.equal(await checkboxFor(firstGroup).count(), 0);
+  const firstOwner = await openOwner(firstGroup);
+  const firstGroupCheckbox = checkboxFor(firstGroup, firstOwner);
+  assert.equal(await firstGroupCheckbox.isChecked(), false);
+  await firstGroupCheckbox.check();
+  await dialog.getByRole("region", { name: "Cleanup summary" }).getByText("Selected for deletion", { exact: true }).waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await dialog.evaluate(element => element.scrollWidth > element.clientWidth), false);
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -134,7 +151,7 @@ try {
   await page.getByRole("heading", { name: "Application storage", exact: true }).waitFor({ timeout: 60000 });
   await page.getByRole("heading", { name: "Related resources", exact: true }).waitFor();
   stage = "application cleanup review";
-  const appReview = await openCleanup();
+  const appReview = await openCleanup("hosty.shell");
   assert(appReview.groups.every(group => group.ownerId === "hosty.shell"));
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   const contents = page.getByRole("list", { name: "Application contents", exact: true });
@@ -145,11 +162,14 @@ try {
   assert.equal(new URL(page.url()).search, "?tab=host&section=storage");
   stage = "per-app backup removal";
   await page.goto(config.appOrigin + "/apps/" + first + "?section=storage", { waitUntil: "domcontentloaded" });
-  await openCleanup();
-  const firstPreview = await review(() => backups.check(), "cache", true);
-  const archive = firstPreview.groups.find(group => group.kind === "backup" && group.ownerId === first);
+  const firstPreview = await openCleanup(first);
+  const archive = firstPreview.groups.find(group => group.source === "backup" && group.ownerId === first);
   assert.equal(archive.eligibleFiles, 2);
   assert(archive.eligibleBytes > 0 && firstPreview.groups.every(group => group.ownerId === first));
+  const archiveCheckbox = checkboxFor(archive);
+  await archiveCheckbox.waitFor();
+  assert.equal(await archiveCheckbox.isChecked(), false);
+  await archiveCheckbox.check();
   const lateId = await page.evaluate(async appId => {
     const csrf = await (await fetch("/api/core/api/auth/csrf")).json();
     const reply = await fetch("/api/core/api/apps/" + appId + "/backups", { method: "POST",
@@ -165,16 +185,37 @@ try {
 
   stage = "host-wide backup removal";
   await page.goto(config.appOrigin + "/settings?tab=host&section=storage", { waitUntil: "domcontentloaded" });
-  await openCleanup();
-  assert.equal(await nonessential.isChecked(), false);
-  assert.equal(await backups.isChecked(), false);
-  const hostReview = await review(() => backups.check(), "cache", true);
-  const reviewed = hostReview.groups.filter(group => group.kind === "backup" && group.state === "eligible");
+  const hostReview = await openCleanup();
+  const reviewed = hostReview.groups.filter(group => group.source === "backup" && group.state === "eligible");
   assert.deepEqual(reviewed.map(group => group.ownerId).sort(), [first, second, removed].sort());
   assert(reviewed.every(group => group.eligibleFiles === 1 && group.eligibleBytes > 0));
+  const firstHostGroup = reviewed.find(group => group.ownerId === first);
+  const firstOwnerSelection = dialog.getByRole("checkbox", { name: "Select all for " + firstHostGroup.ownerLabel, exact: true });
+  await firstOwnerSelection.waitFor();
+  assert.equal(await firstOwnerSelection.isChecked(), false);
+  await firstOwnerSelection.check();
+  const firstHostOwner = await openOwner(firstHostGroup);
+  assert.equal(await checkboxFor(firstHostGroup, firstHostOwner).isChecked(), true);
+  const removedGroup = reviewed.find(group => group.ownerId === removed);
+  const removedOwner = await openOwner(removedGroup);
+  const removedCheckbox = checkboxFor(removedGroup, removedOwner);
+  assert.equal(await removedCheckbox.isChecked(), false);
+  await removedCheckbox.check();
+  const secondGroup = reviewed.find(group => group.ownerId === second);
+  const secondOwner = await openOwner(secondGroup);
+  assert.equal(await checkboxFor(secondGroup, secondOwner).isChecked(), false);
   const hostResults = await applyCleanup();
-  assert.deepEqual(hostResults.filter(row => row.state === "completed").map(row => row.ownerId).sort(), [first, second, removed].sort());
+  assert.deepEqual(hostResults.map(row => [row.ownerId, row.state]).sort(), [[first, "completed"], [removed, "completed"]].sort());
   assert.deepEqual(await backupIds(first), []);
+  assert.equal((await backupIds(second)).length, 1);
+  await dialog.waitFor({ state: "hidden" });
+  const remaining = await openCleanup();
+  const remainingGroup = remaining.groups.find(group => group.ownerId === second && group.source === "backup" && group.state === "eligible");
+  assert(remainingGroup);
+  const remainingOwner = await openOwner(remainingGroup);
+  await checkboxFor(remainingGroup, remainingOwner).check();
+  const remainingResults = await applyCleanup();
+  assert.deepEqual(remainingResults.map(row => [row.ownerId, row.state]), [[second, "completed"]]);
   assert.deepEqual(await backupIds(second), []);
   stage = "single application reset";
   assert.equal(await page.getByRole("button", { name: "Reset app…", exact: true }).count(), 0);
@@ -244,7 +285,7 @@ try {
   console.log("PASS: running app reset, healthy replacement, and exact receipt on retry after the response was lost");
   assert.deepEqual(pageErrors, []);
   await context.close();
-  console.log("PASS: real Chrome password login, Core launch, host and installation cleanup, independent options, cancel, exact archive deletion including retained uninstalled backups, recount and mobile layout");
+  console.log("PASS: real Chrome password login, Core launch, grouped host and flat installation cleanup, cancel, per-app archive selection including retained uninstalled backups, recount and mobile layout");
 } catch (error) {
   const route = page ? new URL(page.url()) : null;
   const safePath = route && ["/login", "/account/tokens", "/api/auth/session", "/settings", "/dashboard"].includes(route.pathname) ? route.pathname : "other";
