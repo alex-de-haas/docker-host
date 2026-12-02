@@ -23,8 +23,8 @@ import { usePromptSuggestions } from "@/lib/prompt-suggestions";
 import { MessageQueue, queueFileLabel } from "@/components/message-queue";
 import { useMessageQueue } from "@/lib/use-message-queue";
 import { uploadQueueAttachment, type QueueEntry } from "@/lib/message-queue-api";
-import { clearEditDraft, composerFileId, listPreservedDrafts, outboxFiles, preserveDraft, readEditDraft, removeComposerFiles,
-  removePreservedDraft, restoredFiles, saveEditDraft, wasComposerAccepted, type EditDraft, type OutboxEntry, type OutboxFile, type PreservedDraft } from "@/lib/message-outbox";
+import { clearEditDraft, composerFileId, listPreservedDrafts, outboxFiles, preserveDraft, readComposerAcceptance, readEditDraft, removeComposerFiles,
+  removePreservedDraft, restoredFiles, saveEditDraft, type EditDraft, type OutboxEntry, type OutboxFile, type PreservedDraft } from "@/lib/message-outbox";
 import { AppMentionInput, type AppMentionInputHandle } from "@/components/app-mention-input";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuCheckboxItem } from "@/components/ui/dropdown-menu";
 import { AppContextPicker, type AppContextPickerHandle } from "@/components/app-context-picker";
@@ -69,7 +69,7 @@ import { deleteAndReconcileSession } from "@/lib/session-deletion";
 import { useWorkspaceDeletion } from "@/lib/workspace-deletion";
 import { composeAskDraft } from "@/lib/ask-draft";
 import { clearDraft, clearDraftFileSelection, draftStorageText, pruneDrafts, readDraft, readDraftAttachments, readDraftFileSelection,
-  writeDraft, writeDraftAttachments, writeDraftFileSelection } from "@/lib/draft-store";
+  writeDraft, writeDraftAttachments } from "@/lib/draft-store";
 import { forgetPendingSend, readPendingSend, PENDING_SEND_PREFIX, PENDING_SEND_CHANGED, withPendingSendLock, retryPendingSend, type PendingSend } from "@/lib/pending-send";
 import { useSessionListRefresh } from "@/lib/use-session-list-refresh";
 import { activityTime, lastSeenStatus, lastSeenText, latestUserPromptAt, orderSessions, publishAttention, waitingCount } from "@/lib/attention";
@@ -185,6 +185,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const queueingDraft = useRef<{ sessionId: string; generation: number } | null>(null);
   const displayedDrafts = useRef(new Map<string, { entry: OutboxEntry; generation: number; externallyClearedAt?: number }>());
   const displayedComposerFiles = useRef(new Map<string, Set<string>>());
+  const draftFileWrites = useRef(new Map<string, { id: string; selected: OutboxFile[]; saved: Promise<void> }>());
   const [draftSendFailure, setDraftSendFailure] = useState<{ sessionId: string; message: string } | null>(null);
   const [pendingSend, setPendingSend] = useState<PendingSend | null>(null);
   const [sendRecoveryBlocked, setSendRecoveryBlocked] = useState(false);
@@ -347,7 +348,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const messageQueue = useMessageQueue(session, ready);
   const { queue: queueSnapshot, scope: queueScope, perform: performQueue, operation: queueOperation,
-    composerDraft, composerDraftReady, composerFiles = EMPTY_COMPOSER_FILES, completeComposerDraft } = messageQueue;
+    composerDraft, composerDraftReady, composerFiles = EMPTY_COMPOSER_FILES, editedComposerFiles, saveComposerFileEdits, completeComposerDraft } = messageQueue;
   const addingToQueue = !!session && queueingDraftFor === session.id;
   const submissionError = draftSendFailure?.sessionId === session?.id ? draftSendFailure?.message : composerDraft?.error;
   const editedUnconfirmedDraft = !!composerDraft?.command && !composerDraft.accepted && !composerDraft.recoverable
@@ -396,6 +397,21 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     if (!stored) { stored = outboxFiles([file])[0]!; editFiles.current.set(file, stored); }
     return stored;
   }), []);
+  const applyComposerFiles = useCallback((selected: OutboxFile[]) => {
+    const visible = currentDraft.current.pending;
+    const byId = new Map(visible.map(file => [composerFileId(file), file]));
+    const restored = selected.map(file => {
+      const current = byId.get(file.id);
+      if (current) return current;
+      const reconstructed = restoredFiles([file])[0]!;
+      editFiles.current.set(reconstructed, file);
+      return reconstructed;
+    });
+    if (restored.length !== visible.length || restored.some((file, index) => file !== visible[index])) {
+      currentDraft.current = { ...currentDraft.current, pending: restored };
+      setPending(restored);
+    }
+  }, []);
   const restoreComposer = useCallback((draft: { text: string; attachments: StoredAttachment[]; files: OutboxFile[] }, persist = true) => {
     draftInteracted();
     const files = restoredFiles(draft.files);
@@ -416,8 +432,15 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           displayedDrafts.current.set(queueScope, { entry: row, generation: queueingDraft.current.generation });
         return;
       }
-      const accepted = row.accepted || (!composerDraft && await wasComposerAccepted(queueScope, row.id).catch(() => false));
+      const retired = !composerDraft ? await readComposerAcceptance(queueScope, row.id).catch(() => undefined) : undefined;
+      const accepted = row.accepted || !!retired;
       if (!active || activeSessionId.current !== id || (!composerDraft && !accepted)) return;
+      const localWrite = draftFileWrites.current.get(queueScope);
+      if (localWrite?.id === row.id) {
+        if (!accepted) return;
+        await localWrite.saved.catch(() => {});
+        if (!active || activeSessionId.current !== id) return;
+      }
       const draft = currentDraft.current;
       const savedText = draftStorageText(row.draftText);
       const storedTextMatches = readDraft(id, savedText) === savedText;
@@ -427,13 +450,15 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       const generation = draftGeneration.current.get(id) ?? 0;
       const selection = readDraftFileSelection(id, queueScope, row.id);
       if (accepted) {
-        const editedReplayFiles = row.acceptedDraftFiles;
+        const sharedEditedFiles = localWrite?.id === row.id ? localWrite.selected : editedComposerFiles;
+        const editedReplayFiles = sharedEditedFiles ?? row.acceptedDraftFiles;
         const filesMatch = (!shown && draft.pending.length === 0) || (draft.pending.length === row.files.length
           && fileSnapshots(draft.pending).every((file, index) => file.id === row.files[index]?.id));
         const originalFileSelection = !selection || row.files.every(file => selection.includes(file.id));
         const externallyCleared = shown?.externallyClearedAt === generation && !draft.input && readDraft(id) === ""
           && (!draft.uploaded.length || sameAttachments(draft.uploaded));
-        const unchanged = editedReplayFiles === undefined && originalFileSelection && (!shown || shown.generation === generation || externallyCleared);
+        const unchanged = editedReplayFiles === undefined && !retired?.preserveComposerDraft && originalFileSelection
+          && (!shown || shown.generation === generation || externallyCleared);
         const matchingDraft = unchanged && filesMatch && (visibleMatches || externallyCleared);
         const emptyComposer = !draft.input && !draft.pending.length && !draft.uploaded.length;
         const clearStoredDraft = unchanged && storedTextMatches && sameAttachments(readDraftAttachments(id) ?? draft.uploaded)
@@ -458,17 +483,15 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
             const selected = selection ? row.files.filter(file => selection.includes(file.id)) : row.files;
             const restoredEdit = !shown && (!originalFileSelection || !storedTextMatches && !!readDraft(id)) ? selected : [];
             let retainedFiles = cleared ? [] : draft.pending.length ? fileSnapshots(draft.pending) : restoredEdit;
-            if (editedReplayFiles !== undefined) {
-              // Only the edited selection is eligible for the original file IDs. Keep independent files added since then.
-              const visible = new Map(draft.pending.map(file => [composerFileId(file), file]));
+            if (sharedEditedFiles !== undefined) {
+              retainedFiles = sharedEditedFiles;
+              applyComposerFiles(retainedFiles);
+            } else if (editedReplayFiles !== undefined) {
+              // Older acknowledgements carry only the replaying view's files. Keep independent local additions.
               const originalIds = new Set(row.files.map(file => file.id));
               const replayIds = new Set(editedReplayFiles.map(file => file.id));
               retainedFiles = [...editedReplayFiles, ...fileSnapshots(draft.pending).filter(file => !originalIds.has(file.id) && !replayIds.has(file.id))];
-              const restored = retainedFiles.map(file => visible.get(file.id) ?? restoredFiles([file])[0]!);
-              if (restored.length !== draft.pending.length || restored.some((file, index) => file !== draft.pending[index])) {
-                pendingBySession.current.set(id, restored);
-                setPending(restored);
-              }
+              applyComposerFiles(retainedFiles);
             }
             await completeComposerDraft(row.id, retainedFiles);
           }
@@ -476,16 +499,20 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         } catch {
           if (active && activeSessionId.current === id) setDraftSendFailure({ sessionId: id, message: "The message was queued, but its local draft could not be cleared." });
         }
+        if (!composerDraft && retired?.preserveComposerDraft) {
+          const originalIds = new Set(row.files.map(file => file.id));
+          const retainedIds = new Set(composerFiles.map(file => file.id));
+          const newerFiles = fileSnapshots(draft.pending).filter(file => !originalIds.has(file.id) && !retainedIds.has(file.id));
+          applyComposerFiles([...composerFiles, ...newerFiles]);
+        }
         return;
       }
+      if (editedComposerFiles !== undefined) applyComposerFiles(editedComposerFiles);
       if (shown?.entry.id === row.id) return;
       displayedDrafts.current.set(queueScope, { entry: row, generation });
-      // The original submission retains the bytes. Restore the selected files while keeping any later text edits.
-      if (!draft.pending.length) {
-        const selected = selection ? row.files.filter(file => selection.includes(file.id)) : row.files;
-        const files = restoredFiles(selected);
-        files.forEach((file, index) => editFiles.current.set(file, selected[index]!));
-        if (files.length) setPending(files);
+      // Restore the original selection only for a draft that has no separately saved file edits.
+      if (editedComposerFiles === undefined && !draft.pending.length) {
+        applyComposerFiles(selection ? row.files.filter(file => selection.includes(file.id)) : row.files);
       }
       if (storedTextMatches && (visibleMatches || !draft.input && !draft.uploaded.length)) {
         setInput(row.draftText);
@@ -493,7 +520,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       }
     });
     return () => { active = false; };
-  }, [queueScope, composerDraft, composerDraftReady, session?.id, editing, editLocked, addingToQueue, fileSnapshots, completeComposerDraft]);
+  }, [queueScope, composerDraft, composerDraftReady, composerFiles, editedComposerFiles, session?.id, editing, editLocked,
+    addingToQueue, applyComposerFiles, fileSnapshots, completeComposerDraft]);
   useEffect(() => {
     const id = session?.id;
     if (!queueScope || !id || !composerDraftReady || composerDraft || editing || editLocked) return;
@@ -627,11 +655,37 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     } catch { /* The exact operation remains in its recovery row. */ }
     finally { setEditSaving(false); }
   };
-  const rememberDraftFiles = (selected: OutboxFile[]) => {
-    if (!session || !queueScope || !composerDraft?.files.length || composerDraft.accepted || editing) return;
-    const retained = composerDraft.files.filter(file => selected.some(item => item.id === file.id)).map(file => file.id);
-    if (!writeDraftFileSelection(session.id, queueScope, composerDraft.id, retained))
-      setDraftSendFailure({ sessionId: session.id, message: "Could not save this attachment change in this browser." });
+  const rememberDraftFiles = (selection?: OutboxFile[]) => {
+    if (!session || !queueScope || !composerDraft || editing) return;
+    const id = session.id;
+    const draftId = composerDraft.id;
+    const visible = currentDraft.current.pending;
+    const shown = displayedDrafts.current.get(queueScope)?.entry.id === draftId;
+    const selected = selection ?? (shown || visible.length ? fileSnapshots(visible) : editedComposerFiles ?? composerDraft.files);
+    const pending = draftFileWrites.current.get(queueScope);
+    const last = pending?.id === draftId ? pending.selected : editedComposerFiles;
+    if (last && last.length === selected.length && last.every((file, index) => file.id === selected[index]?.id)) return;
+    const saved = saveComposerFileEdits(draftId, selected);
+    const write = { id: draftId, selected, saved };
+    draftFileWrites.current.set(queueScope, write);
+    void saved.catch(() => {
+      if (activeSessionId.current === id) setDraftSendFailure({ sessionId: id, message: "Could not save this draft change in this browser." });
+    }).finally(() => {
+      if (draftFileWrites.current.get(queueScope) === write) draftFileWrites.current.delete(queueScope);
+    });
+  };
+  const changeComposerText = (text: string) => {
+    draftInteracted();
+    if (text === currentDraft.current.input) return;
+    currentDraft.current = { ...currentDraft.current, input: text };
+    setInput(text);
+    if (session && !editing) writeDraft(session.id, text);
+    rememberDraftFiles();
+  };
+  const changeComposerFiles = (files: File[]) => {
+    currentDraft.current = { ...currentDraft.current, pending: files };
+    setPending(files);
+    rememberDraftFiles(fileSnapshots(files));
   };
   const forgetComposerFiles = (files: OutboxFile[]) => {
     if (!session || !queueScope || editing || !files.length) return;
@@ -1391,8 +1445,11 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     queueingDraft.current = { sessionId: id, generation: snapshot.generation };
     sendingRef.current = true; setSending(true); setQueueingDraftFor(id); setError(null); setDraftSendFailure(null);
     try {
-      await messageQueue.enqueue({ text, draftText: input, files: pending, attachments: uploaded, composerDraftId,
+      const fileEdit = draftFileWrites.current.get(queueScope);
+      if (fileEdit && fileEdit.id === composerDraftId) await fileEdit.saved;
+      const accepted = await messageQueue.enqueue({ text, draftText: input, files: pending, attachments: uploaded, composerDraftId,
         promptSuggestions: suggestions.preference?.enabled === true, withoutAppDetails });
+      if (accepted?.preserveComposerDraft) return;
       // Retire this session's persisted snapshot even if the operator switched away before acknowledgement.
       // Compare before clearing so a newer draft from another view survives the acknowledgement.
       if (readDraft(id) === draftStorageText(snapshot.input)
@@ -1854,7 +1911,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                 onContextChange={onSessionChange}
                 onBusyChange={onMentionSaving}
                 value={input}
-                onChange={text => { draftInteracted(); setInput(text); }}
+                onChange={changeComposerText}
                 onCompositionStart={draftInteracted}
                 onPaste={(event) => {
                   if (queueingDraft.current?.sessionId === activeSessionId.current) { event.preventDefault(); return; }
@@ -1862,7 +1919,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                   // Leave native paste intact for every text flavor, including HTML-only clipboards.
                   const images = takePastedImages(event.clipboardData);
                   if (images.length === 0) return;
-                  setPending((current) => [...current, ...images]);
+                  changeComposerFiles([...currentDraft.current.pending, ...images]);
                 }}
                 onKeyDown={(event) => {
                   if (visibleSuggestion && !event.nativeEvent.isComposing && event.keyCode !== 229) {
@@ -1895,8 +1952,10 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                   // has already emptied `files`. Written that way first, every selection appended
                   // nothing: no chip, no upload, a message sent without the file the operator chose.
                   const chosen = takeChosenFiles(event.target);
-                  draftInteracted();
-                  setPending((current) => [...current, ...chosen]);
+                  if (chosen.length) {
+                    draftInteracted();
+                    changeComposerFiles([...currentDraft.current.pending, ...chosen]);
+                  }
                 }}
               />
               <InputGroupAddon align="block-end" className="flex-col items-stretch gap-2 px-2">
@@ -1909,6 +1968,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                           const remaining = uploaded.filter(item => item.name !== attachment.name);
                           setUploaded(remaining);
                           if (session && !editing) writeDraftAttachments(session.id, remaining);
+                          rememberDraftFiles();
                         }} />
                     ))}
                     {pending.map((file, index) => (
@@ -1916,10 +1976,9 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                         state="idle" description="Ready to upload" disabled={editLocked || storageBlocked || addingToQueue}
                         onRemove={() => {
                           draftInteracted();
-                          const remaining = pending.filter((_, candidate) => candidate !== index);
-                          rememberDraftFiles(fileSnapshots(remaining));
+                          const remaining = currentDraft.current.pending.filter(candidate => candidate !== file);
+                          changeComposerFiles(remaining);
                           forgetComposerFiles(fileSnapshots([file]));
-                          setPending(remaining);
                         }} />
                     ))}
                   </div>
@@ -1976,7 +2035,11 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                     {session?.connectionId && <ProviderUsageIndicator key={session.connectionId + ":" + session.connectionRevision} connectionId={session.connectionId} revision={session.connectionRevision} model={session.executionSelection?.model} />}
                     {session && <ContextUsageIndicator key={`context:${session.id}`} usage={contextUsage.sessionId === session.id ? contextUsage.usage : null} connected={connection === "connected"} mcpActivity={mcpActivity} onDetailOpenChange={setContextDetailsOpen} />}
                   </div>
-                  {session && <SpeechInput key={`${session.id}:${editing?.reservationId ?? "draft"}:${composerEpoch}`} onStart={draftInteracted} disabled={editLocked || storageBlocked || addingToQueue} onText={text => { if (queueingDraft.current?.sessionId === activeSessionId.current) return; draftInteracted(); setInput(current => current ? `${current}${/\s$/.test(current) ? "" : " "}${text}` : text); }} />}
+                  {session && <SpeechInput key={`${session.id}:${editing?.reservationId ?? "draft"}:${composerEpoch}`} onStart={draftInteracted} disabled={editLocked || storageBlocked || addingToQueue} onText={text => {
+                    if (queueingDraft.current?.sessionId === activeSessionId.current) return;
+                    const current = currentDraft.current.input;
+                    changeComposerText(current ? `${current}${/\s$/.test(current) ? "" : " "}${text}` : text);
+                  }} />}
                   {(running || stopping) && <Button type="button" size="icon" variant="ghost" className="shrink-0 @max-[640px]/composer:size-8" disabled={stopping} onClick={() => void stop()} aria-label="Stop" title="Stop response">
                     {stopping ? <Loader2 className="motion-safe:animate-spin" /> : <Square className="fill-current" />}
                   </Button>}
@@ -2009,8 +2072,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         }}
         onBack={closeReview} onAsk={!composerBlocked && !addingToQueue && review.sessionId && review.sessionId === session?.id ? reference => {
           if (activeSessionId.current !== review.sessionId || composerBlockedRef.current || queueingDraft.current?.sessionId === activeSessionId.current) return;
-          draftInteracted();
-          setInput(current => activeSessionId.current !== review.sessionId ? current : current ? `${current}\n\n${reference}` : reference);
+          const current = currentDraft.current.input;
+          changeComposerText(current ? `${current}\n\n${reference}` : reference);
           closeReview();
           requestAnimationFrame(() => { if (activeSessionId.current === review.sessionId) composerRef.current?.focus(); });
         } : undefined} />}

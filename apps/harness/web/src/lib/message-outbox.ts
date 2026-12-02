@@ -93,7 +93,7 @@ export async function stageOutbox(entry: Omit<OutboxEntry, "sequence">, replaceI
     if (composer.accepted || composer.command && !composer.recoverable || attempts && Object.values(attempts).some(state => state !== "rejected")) {
       await done; throw new Error("The original message must be checked before sending an edited draft.");
     }
-    rows.delete([entry.scope, composer.id]); metadata.delete(key);
+    rows.delete([entry.scope, composer.id]); metadata.delete(key); metadata.delete(editedComposerFilesKey(entry.scope, composer.id));
   }
   if (pending.length - Number(!!composer) >= 100) { tx.abort(); await done.catch(() => {}); throw new Error("The local queue has 100 pending messages. Send or remove one first."); }
   const sequence = ((await result(metadata.get(`sequence:${entry.scope}`))) as number | undefined ?? 0) + 1;
@@ -112,25 +112,59 @@ export async function removeOutbox(scope: string, id: string): Promise<void> {
   const db = await database(); const tx = db.transaction(["entries", "metadata"], "readwrite"); const done = committed(tx);
   tx.objectStore("entries").delete([scope, id]); tx.objectStore("metadata").delete(attemptKey(scope, id)); await done; changed(scope);
 }
-const acceptedComposerKey = (scope: string) => `accepted-composer:${scope}`;
-export async function wasComposerAccepted(scope: string, id: string): Promise<boolean> {
-  const db = await database();
-  return await result(db.transaction("metadata", "readonly").objectStore("metadata").get(acceptedComposerKey(scope))) === id;
-}
+type ComposerReceipt = { edited: boolean; fileIds: string[] };
+const latestAcceptedComposerKey = (scope: string) => `accepted-composer:${scope}`;
+const acceptedComposerKey = (scope: string, id: string) => `accepted-composer-id:${JSON.stringify([scope, id])}`;
 const composerFilesKey = (scope: string) => `composer-files:${scope}`;
+const editedComposerFilesKey = (scope: string, id: string) => `edited-composer-files:${JSON.stringify([scope, id])}`;
+
+async function composerReceipt(metadata: IDBObjectStore, scope: string, id: string): Promise<ComposerReceipt | undefined> {
+  const receipt = await result(metadata.get(acceptedComposerKey(scope, id))) as ComposerReceipt | undefined;
+  if (receipt) return receipt;
+  // Older browser data retained just the most recently accepted ID.
+  if (await result(metadata.get(latestAcceptedComposerKey(scope))) === id) return { edited: false, fileIds: [] };
+}
+
+export async function readComposerAcceptance(scope: string, id: string): Promise<{ preserveComposerDraft: boolean } | undefined> {
+  const db = await database();
+  const receipt = await composerReceipt(db.transaction("metadata", "readonly").objectStore("metadata"), scope, id);
+  return receipt && { preserveComposerDraft: receipt.edited };
+}
+
+export async function wasComposerAccepted(scope: string, id: string): Promise<boolean> {
+  return !!await readComposerAcceptance(scope, id);
+}
+
 async function composerFiles(metadata: IDBObjectStore, scope: string): Promise<OutboxFile[]> {
   return (await result(metadata.get(composerFilesKey(scope))) as OutboxFile[] | undefined) ?? [];
 }
+
+function editedComposerFiles(metadata: IDBObjectStore, scope: string, id: string): Promise<OutboxFile[] | undefined> {
+  return result(metadata.get(editedComposerFilesKey(scope, id)));
+}
+
 function updateComposerFiles(metadata: IDBObjectStore, scope: string, files: OutboxFile[]): void {
   const key = composerFilesKey(scope);
   if (files.length) metadata.put(files, key);
   else metadata.delete(key);
 }
-export async function readComposerStorage(scope: string): Promise<{ rows: OutboxEntry[]; files: OutboxFile[] }> {
-  const db = await database(), tx = db.transaction(["entries", "metadata"], "readonly");
-  const [rows, files] = await Promise.all([outboxRows(tx.objectStore("entries"), scope), composerFiles(tx.objectStore("metadata"), scope)]);
-  return { rows, files };
+
+async function retainComposerFiles(metadata: IDBObjectStore, scope: string, consumed: readonly string[], files: OutboxFile[]): Promise<void> {
+  const existing = (await composerFiles(metadata, scope)).filter(file => !consumed.includes(file.id));
+  const combined = new Map(existing.map(file => [file.id, file]));
+  for (const file of files) combined.set(file.id, file);
+  updateComposerFiles(metadata, scope, [...combined.values()]);
 }
+
+export async function readComposerStorage(scope: string): Promise<{ rows: OutboxEntry[]; files: OutboxFile[]; editedFiles?: OutboxFile[] }> {
+  const db = await database(), tx = db.transaction(["entries", "metadata"], "readonly");
+  const metadata = tx.objectStore("metadata");
+  const [rows, files] = await Promise.all([outboxRows(tx.objectStore("entries"), scope), composerFiles(metadata, scope)]);
+  const composer = rows.find(row => row.composer);
+  const editedFiles = composer && await editedComposerFiles(metadata, scope, composer.id);
+  return { rows, files, editedFiles };
+}
+
 export async function removeComposerFiles(scope: string, fileIds: readonly string[]): Promise<void> {
   const db = await database(), tx = db.transaction("metadata", "readwrite"), done = committed(tx);
   const metadata = tx.objectStore("metadata");
@@ -138,21 +172,71 @@ export async function removeComposerFiles(scope: string, fileIds: readonly strin
   updateComposerFiles(metadata, scope, files.filter(file => !fileIds.includes(file.id)));
   await done; changed(scope);
 }
+
+async function lastComposerReceipt(entries: IDBObjectStore, metadata: IDBObjectStore, scope: string, id: string): Promise<ComposerReceipt | undefined> {
+  if (await result(metadata.get(latestAcceptedComposerKey(scope))) !== id) return;
+  if ((await outboxRows(entries, scope)).some(row => row.composer)) return;
+  return composerReceipt(metadata, scope, id);
+}
+
+export async function saveEditedComposerFiles(scope: string, id: string, files: OutboxFile[]): Promise<void> {
+  const db = await database(), tx = db.transaction(["entries", "metadata"], "readwrite"), done = committed(tx);
+  const entries = tx.objectStore("entries"), metadata = tx.objectStore("metadata");
+  const current = await result(entries.get([scope, id])) as OutboxEntry | undefined;
+  if (current?.composer) {
+    metadata.put(files, editedComposerFilesKey(scope, id));
+  } else {
+    // Another view may retire this exact row before an already-started edit reaches storage.
+    const receipt = await lastComposerReceipt(entries, metadata, scope, id);
+    if (!receipt) {
+      await done;
+      throw new Error("The composer changed in another tab. The selected files are still in this view.");
+    }
+    await retainComposerFiles(metadata, scope, receipt.fileIds, files);
+    metadata.put({ edited: true, fileIds: files.map(file => file.id) } satisfies ComposerReceipt, acceptedComposerKey(scope, id));
+  }
+  await done; changed(scope);
+}
+
+export async function confirmComposerDraft(entry: OutboxEntry): Promise<boolean> {
+  const { scope, id } = entry;
+  const db = await database(), tx = db.transaction(["entries", "metadata"], "readwrite"), done = committed(tx);
+  const entries = tx.objectStore("entries"), metadata = tx.objectStore("metadata");
+  const current = await result(entries.get([scope, id])) as OutboxEntry | undefined;
+  if (current?.composer && !current.accepted) entries.put({ ...entry, accepted: true });
+  const preserve = current?.composer
+    ? (current.acceptedDraftFiles ?? entry.acceptedDraftFiles ?? await editedComposerFiles(metadata, scope, id)) !== undefined
+    : !!(await composerReceipt(metadata, scope, id))?.edited;
+  await done; changed(scope);
+  return preserve;
+}
+
 export async function retireComposerDraft(scope: string, id: string, retainedFiles?: OutboxFile[]): Promise<void> {
   const db = await database(), tx = db.transaction(["entries", "metadata"], "readwrite"), done = committed(tx);
   const entries = tx.objectStore("entries"), metadata = tx.objectStore("metadata");
   const current = await result(entries.get([scope, id])) as OutboxEntry | undefined;
   if (current?.composer && current.accepted) {
-    // Transfer any bytes the active draft still uses at the same commit boundary as the old receipt.
-    if (retainedFiles) {
-      const consumed = new Set(current.files.map(file => file.id));
-      const existing = (await composerFiles(metadata, scope)).filter(file => !consumed.has(file.id));
-      const combined = new Map(existing.map(file => [file.id, file]));
-      for (const file of retainedFiles) combined.set(file.id, file);
-      updateComposerFiles(metadata, scope, [...combined.values()]);
+    // Prefer the shared edit even if the submitting view completed an unchanged retry.
+    const edited = await editedComposerFiles(metadata, scope, id) ?? current.acceptedDraftFiles;
+    const retained = edited ?? retainedFiles;
+    const consumed = current.files.map(file => file.id);
+    if (retained) await retainComposerFiles(metadata, scope, consumed, retained);
+    const fileIds = [...new Set([...consumed, ...(retained ?? []).map(file => file.id)])];
+    // Materialize the old last marker once so accepting another row cannot erase existing evidence.
+    const previousId = await result(metadata.get(latestAcceptedComposerKey(scope))) as string | undefined;
+    if (previousId && previousId !== id && !await result(metadata.get(acceptedComposerKey(scope, previousId))))
+      metadata.put({ edited: false, fileIds: [] } satisfies ComposerReceipt, acceptedComposerKey(scope, previousId));
+    metadata.put({ edited: edited !== undefined, fileIds } satisfies ComposerReceipt, acceptedComposerKey(scope, id));
+    metadata.put(id, latestAcceptedComposerKey(scope));
+    entries.delete([scope, id]); metadata.delete(attemptKey(scope, id)); metadata.delete(editedComposerFilesKey(scope, id));
+  } else if (retainedFiles?.length) {
+    const receipt = await lastComposerReceipt(entries, metadata, scope, id);
+    if (receipt && !receipt.edited) {
+      // A late local preservation can fill a receipt gap but cannot overwrite an authoritative selection.
+      await retainComposerFiles(metadata, scope, receipt.fileIds, retainedFiles);
+      metadata.put({ edited: true, fileIds: [...new Set([...receipt.fileIds, ...retainedFiles.map(file => file.id)])] } satisfies ComposerReceipt,
+        acceptedComposerKey(scope, id));
     }
-    metadata.put(id, acceptedComposerKey(scope));
-    entries.delete([scope, id]); metadata.delete(attemptKey(scope, id));
   }
   await done; changed(scope);
 }

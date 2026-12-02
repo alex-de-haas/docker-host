@@ -260,28 +260,46 @@ try {
 
   const originalText = `Original before editing ${token}`, editedText = `Edited after the lost reply ${token}`;
   const keptAttachment = 'bytes retained for the edited draft';
+  const addedAttachment = 'bytes first attached after the lost acknowledgement';
+  const loseEditedConfirmation = async route => {
+    if (attempts.length !== 1) return loseConfirmation(route);
+    attempts.push(route.request().postDataJSON());
+    await route.abort();
+  };
   attempts.length = 0;
-  await page.route(recoveryCommands, loseConfirmation);
+  await page.route(recoveryCommands, loseEditedConfirmation);
   try {
     await fill(page, originalText); await file(page, 'kept-original.txt', keptAttachment);
     await send.click();
     await wait(() => queue(recovery), value => value.entries.length === 2, 'server accepted the second original');
     await wait(() => message(page).isEditable(), Boolean, 'second lost reply returned to the composer');
-    await fill(page, editedText);
+    await fill(page, editedText); await file(page, 'added-after-failure.txt', addedAttachment);
+    const attachmentRegion = page.getByLabel('Attachments to send', { exact: true });
+    const retainedFiles = async () => {
+      await attachmentRegion.getByLabel('kept-original.txt', { exact: true }).waitFor();
+      await attachmentRegion.getByLabel('added-after-failure.txt', { exact: true }).waitFor();
+    };
+    await retainedFiles();
+    await open(page, recovery); await expectText(page, editedText); await retainedFiles();
+    assert.equal(attempts.length, 1, 'Reloading an edited draft must leave retry to the user.');
     const sendOriginal = page.getByRole('button', { name: 'Send original message', exact: true });
+    await sendOriginal.click();
+    await wait(() => message(page).isEditable(), Boolean, 'editable draft after a failed original replay');
+    await expectText(page, editedText);
+    await open(page, recovery); await expectText(page, editedText); await retainedFiles();
+    assert.equal(attempts.length, 2, 'A failed original replay must stay manual across reload.');
     await sendOriginal.click();
     await wait(() => send.isEnabled(), Boolean, 'edited draft available after original replay');
     await expectText(page, editedText);
-    assert.deepEqual(attempts[1], attempts[0], 'Only the explicitly selected original is replayed.');
+    assert.deepEqual(attempts.slice(1, 3), [attempts[0], attempts[0]], 'Only the explicitly selected original is replayed.');
     assert.equal((await queue(recovery)).entries.length, 2);
-    await open(page, recovery); await expectText(page, editedText);
-    await page.getByLabel('Attachments to send', { exact: true }).getByLabel('kept-original.txt', { exact: true }).waitFor();
-    assert.equal(attempts.length, 2, 'Reloading the edited draft must leave Send to the user.');
+    await open(page, recovery); await expectText(page, editedText); await retainedFiles();
+    assert.equal(attempts.length, 3, 'Reloading the edited draft must leave Send to the user.');
     await send.click(); await expectText(page, '');
     const committed = await wait(() => queue(recovery), value => value.entries.length === 3, 'edited draft admitted separately');
     assert.equal(committed.entries[2].text, editedText);
-    await checkFiles(recovery, committed.entries[2], { 'kept-original.txt': keptAttachment });
-  } finally { await page.unroute(recoveryCommands, loseConfirmation); }
+    await checkFiles(recovery, committed.entries[2], { 'kept-original.txt': keptAttachment, 'added-after-failure.txt': addedAttachment });
+  } finally { await page.unroute(recoveryCommands, loseEditedConfirmation); }
 
   const background = await createSession('Queue background dispatch acceptance');
   await open(page, background);

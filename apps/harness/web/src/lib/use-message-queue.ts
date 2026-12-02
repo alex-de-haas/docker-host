@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
 import { AssistantApiError, type AssistantEvent, type AssistantSession, type StoredAttachment } from "./assistant-api";
 import { commandMessageQueue, getMessageQueue, uploadQueueAttachment, type MessageQueue, type QueueCommand, type QueueCommandInput } from "./message-queue-api";
-import { listOutbox, outboxFiles, outboxScope, OUTBOX_CHANGED, readComposerStorage, recordOutboxAttempt, recoverOutbox, removeOutbox, retireComposerDraft, saveOutbox, stageOutbox, wasComposerAccepted, withOutboxLock, type OutboxEntry, type OutboxFile } from "./message-outbox";
+import { confirmComposerDraft, listOutbox, outboxFiles, outboxScope, OUTBOX_CHANGED, readComposerStorage, recordOutboxAttempt, recoverOutbox, removeOutbox, retireComposerDraft, saveEditedComposerFiles, saveOutbox, stageOutbox, wasComposerAccepted, withOutboxLock, type OutboxEntry, type OutboxFile } from "./message-outbox";
 
 const message = (cause: unknown) => cause instanceof Error && cause.message ? cause.message : "The message queue could not complete this operation.";
 const SUBMISSION_TIMEOUT = 60_000;
@@ -71,6 +71,7 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [outbox, setOutbox] = useState<OutboxEntry[]>([]);
   const [composerFiles, setComposerFiles] = useState<OutboxFile[]>([]);
+  const [editedComposerFiles, setEditedComposerFiles] = useState<OutboxFile[]>();
   const localRead = useRef(0);
   const [outboxLoaded, setOutboxLoaded] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -99,7 +100,7 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
       update(id, next); return next;
     } catch (cause) {
       if (!active()) return null;
-      if (cause instanceof AssistantApiError && [401, 403, 404].includes(cause.status ?? 0)) { latest.current = null; setSnapshot(null); setOutbox([]); setComposerFiles([]); setOutboxLoaded(null); }
+      if (cause instanceof AssistantApiError && [401, 403, 404].includes(cause.status ?? 0)) { latest.current = null; setSnapshot(null); setOutbox([]); setComposerFiles([]); setEditedComposerFiles(undefined); setOutboxLoaded(null); }
       throw cause;
     }
   }, [update]);
@@ -109,7 +110,7 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
   }, [update]);
   const context = JSON.stringify([ready, session?.id, session?.createdBy]);
   const [previousContext, setPreviousContext] = useState(context);
-  if (previousContext !== context) { setPreviousContext(context); setSnapshot(null); setOutbox([]); setComposerFiles([]); setOutboxLoaded(null); setOperation(null); setError(null); setBusy(false); }
+  if (previousContext !== context) { setPreviousContext(context); setSnapshot(null); setOutbox([]); setComposerFiles([]); setEditedComposerFiles(undefined); setOutboxLoaded(null); setOperation(null); setError(null); setBusy(false); }
   useLayoutEffect(() => { latest.current = null; }, [context]);
   useEffect(() => {
     const id = current.current?.id;
@@ -125,8 +126,8 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
     const generation = ++localRead.current;
     const active = () => activeScope.current === key && localRead.current === generation;
     try {
-      const { rows, files } = await readComposerStorage(key);
-      if (active()) { setOutbox(rows); setComposerFiles(files); }
+      const { rows, files, editedFiles } = await readComposerStorage(key);
+      if (active()) { setOutbox(rows); setComposerFiles(files); setEditedComposerFiles(editedFiles); }
     } catch (cause) {
       if (active()) setError(`Could not read saved local messages: ${message(cause)}`);
     } finally { if (active()) setOutboxLoaded(key); }
@@ -213,7 +214,7 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
     const value = { ...rest, files: outboxFiles(files), id: crypto.randomUUID(), scope, sessionId: session.id, composer: true as const };
     const { signal, finish } = submissionDeadline();
     try {
-      await withOutboxLock(scope, async () => {
+      return await withOutboxLock(scope, async () => {
         const rows = await listOutbox(scope);
         if (rows.some(row => !row.composer && !confirmedLegacyEntry(row, queue)))
           throw new Error("Resolve the earlier unsent message before sending this draft.");
@@ -234,15 +235,22 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
           row.accepted = true; row.error = undefined;
           // Persist the edited selection with the receipt so a reload cannot restore the original files.
           if (row === existing && changed) row.acceptedDraftFiles = value.files;
-          // Keep the receipt marker until the composer has retired its local snapshot.
-          await saveOutbox(row);
-          await loadLocal(scope);
         }
+        // Keep the receipt marker until the composer has retired its local snapshot.
+        const preserveComposerDraft = await confirmComposerDraft(row);
+        await loadLocal(scope);
         if (row === existing && changed) throw new Error("The previous message was added to the queue. Send again to submit your edited draft.");
+        return { preserveComposerDraft };
       }, signal);
     } catch (cause) { throw submissionError(cause, signal); }
     finally { finish(); }
   }, [scope, session, queue, loadLocal, submit]);
+
+  const saveComposerFileEdits = useCallback(async (id: string, files: OutboxFile[]) => {
+    if (!scope) return;
+    await saveEditedComposerFiles(scope, id, files);
+    await loadLocal(scope);
+  }, [scope, loadLocal]);
 
   const completeComposerDraft = useCallback(async (id: string, retainedFiles?: OutboxFile[]) => {
     if (!scope) return;
@@ -313,6 +321,7 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
   const scopedRows = scope ? outbox.filter(row => row.scope === scope) : [];
   return { queue, scope, outbox: scopedRows.filter(row => !row.composer && (!queue || !confirmedLegacyEntry(row, queue))), composerDraft: scopedRows.find(row => row.composer) ?? null,
     composerDraftReady: !!scope && outboxLoaded === scope,
-    composerFiles: scope && outboxLoaded === scope ? composerFiles : EMPTY_COMPOSER_FILES, completeComposerDraft, error, busy, operation, enqueue, perform,
+    editedComposerFiles: scope && outboxLoaded === scope ? editedComposerFiles : undefined,
+    composerFiles: scope && outboxLoaded === scope ? composerFiles : EMPTY_COMPOSER_FILES, completeComposerDraft, saveComposerFileEdits, error, busy, operation, enqueue, perform,
     retryLocal, recoverLocal, receive, refresh: refreshAll, refreshStatus: refresh };
 }

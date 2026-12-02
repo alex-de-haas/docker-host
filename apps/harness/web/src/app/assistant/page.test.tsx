@@ -20,6 +20,11 @@ vi.mock("@/lib/message-queue-api", async original => ({ ...await original<object
 vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>(),
   listOutbox: async (scope: string) => localQueue.rows.filter(row => row.scope === scope),
   readComposerStorage: async (scope: string) => ({ rows: localQueue.rows.filter(row => row.scope === scope), files: [] }),
+  confirmComposerDraft: async (entry: OutboxEntry) => {
+    localQueue.rows = localQueue.rows.map(row => row.id === entry.id && row.scope === entry.scope ? { ...entry, accepted: true } : row);
+    return false;
+  },
+  saveEditedComposerFiles: async () => {},
   stageOutbox: async (entry: Omit<OutboxEntry, "sequence">) => { const row = { ...entry, sequence: ++localQueue.sequence }; localQueue.rows.push(row); return row; },
   saveOutbox: async (entry: OutboxEntry) => { localQueue.rows = localQueue.rows.map(row => row.id === entry.id && row.scope === entry.scope ? entry : row); },
   removeOutbox: async (scope: string, id: string) => { localQueue.rows = localQueue.rows.filter(row => row.scope !== scope || row.id !== id); },

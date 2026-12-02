@@ -40,8 +40,9 @@ it explicitly. Browser reload and renewed access leave the draft available for t
 When a request may already have reached the server, repeat submission uses the original command
 and looks up its receipt through the existing queue contract. If the user edits a message with an
 uncertain outcome, Send original message explicitly retries the original text and attachments first.
-The edited draft and its retained attachments survive that confirmation and reload, and a separate
-Send submits the edited draft under a new identity. Earlier browser outbox records keep their
+The edited draft and its selected attachments are saved separately while the original is pending.
+They survive reload before, during or after the retry. A separate Send submits the edited draft under
+a new identity. Earlier browser outbox records keep their
 file bytes and request identities in a compatibility list. Retry reconciles the earliest saved
 request. Recover draft can move a definitively unadmitted record into Saved drafts.
 

@@ -95,18 +95,13 @@ export function writeDraftAttachments(sessionId: string, attachments: { name: st
   catch { return false; }
 }
 
-// File bytes remain with the original submission. Persist which of those files still belong to the editable draft.
+// Earlier browser snapshots stored only the file IDs selected for the editable draft.
 export function readDraftFileSelection(sessionId: string, scope: string, draftId: string): string[] | null {
   try {
     const value = JSON.parse(localStorage.getItem(DRAFT_FILE_SELECTION_PREFIX + sessionId) ?? "null");
     return value?.scope === scope && value.draftId === draftId && Array.isArray(value.fileIds)
       && value.fileIds.every((id: unknown) => typeof id === "string") ? value.fileIds : null;
   } catch { return null; }
-}
-
-export function writeDraftFileSelection(sessionId: string, scope: string, draftId: string, fileIds: string[]): boolean {
-  try { localStorage.setItem(DRAFT_FILE_SELECTION_PREFIX + sessionId, JSON.stringify({ scope, draftId, fileIds })); return true; }
-  catch { return false; }
 }
 
 export function clearDraftFileSelection(sessionId: string, scope: string, draftId: string): void {

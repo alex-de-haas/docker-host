@@ -12,7 +12,7 @@ import { readPendingSend, rememberPendingSend, type PendingSend } from "@/lib/pe
 const controls = vi.hoisted(() => ({ ui: { reportSurfaceState: vi.fn(), getNavigation: () => ({ entries: [] }), navigate: vi.fn() } }));
 vi.mock("@hosty-sdk/app/ui/react", () => ({ useHostyUi: () => controls.ui }));
 vi.mock("@/lib/message-queue-api", async original => ({ ...await original<object>(), getMessageQueue: vi.fn(), commandMessageQueue: vi.fn(), uploadQueueAttachment: vi.fn() }));
-vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>(), listOutbox: vi.fn(), readComposerStorage: vi.fn(), stageOutbox: vi.fn(), saveOutbox: vi.fn(), removeOutbox: vi.fn(), retireComposerDraft: vi.fn(), listPreservedDrafts: vi.fn(), readEditDraft: vi.fn(), recordOutboxAttempt: vi.fn() }));
+vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>(), listOutbox: vi.fn(), readComposerStorage: vi.fn(), confirmComposerDraft: vi.fn(), saveEditedComposerFiles: vi.fn(), stageOutbox: vi.fn(), saveOutbox: vi.fn(), removeOutbox: vi.fn(), retireComposerDraft: vi.fn(), listPreservedDrafts: vi.fn(), readEditDraft: vi.fn(), recordOutboxAttempt: vi.fn() }));
 vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(), getHealth: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(),
   listAppNames: vi.fn(), listAgentConnections: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn(), getMessageReceipt: vi.fn(), uploadAttachment: vi.fn(),
   getStorageRecovery: vi.fn(), stopSession: vi.fn() }));
@@ -67,6 +67,11 @@ beforeEach(() => {
   vi.mocked(queueApi.uploadQueueAttachment).mockResolvedValue({ name: "stored-file.txt", displayName: "local-file.txt", size: 13 });
   vi.mocked(outboxApi.listOutbox).mockImplementation(async scope => localRows.filter(row => row.scope === scope));
   vi.mocked(outboxApi.readComposerStorage).mockImplementation(async scope => ({ rows: localRows.filter(row => row.scope === scope), files: [] }));
+  vi.mocked(outboxApi.confirmComposerDraft).mockImplementation(async entry => {
+    localRows = localRows.map(row => row.scope === entry.scope && row.id === entry.id ? { ...entry, accepted: true } : row);
+    return false;
+  });
+  vi.mocked(outboxApi.saveEditedComposerFiles).mockResolvedValue(undefined);
   vi.mocked(outboxApi.stageOutbox).mockImplementation(async value => { const row = { ...value, sequence: localRows.length + 1 }; localRows.push(row); return row; });
   vi.mocked(outboxApi.saveOutbox).mockImplementation(async value => { localRows = localRows.map(row => row.scope === value.scope && row.id === value.id ? value : row); });
   vi.mocked(outboxApi.removeOutbox).mockImplementation(async (scope, id) => { localRows = localRows.filter(row => row.scope !== scope || row.id !== id); });
