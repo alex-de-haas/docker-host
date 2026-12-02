@@ -113,3 +113,16 @@ it("retains Retry and Recover edit while exposing edit and deletion for eligible
   await act(async () => button("Delete queued message 1").click()); expect(onCommand).toHaveBeenLastCalledWith({ type: "delete", entryId: failed.id });
   expect(container.textContent).toContain("Could not send"); expect(container.textContent).toContain("Controlled failure");
 });
+
+it("exposes legacy browser drafts that were waiting when the page closed", async () => {
+  const older = { id: "old", sessionId: "chat", scope: "scope", sequence: 1, draftText: "Unsubmitted text", text: "Unsubmitted text", files: [], attachments: [] };
+  const later = { ...older, id: "later", sequence: 2, draftText: "Later text", error: "The attachment upload failed." };
+  await render({ queue: snapshot([]), outbox: [older, later] });
+  const rows = [...container.querySelectorAll<HTMLElement>('[aria-label="Message saved in this browser"]')];
+  expect(rows[1]?.textContent).toContain(later.error);
+  expect(rows[1]?.querySelector<HTMLButtonElement>('button[title="Retry earlier saved messages first"]')?.disabled).toBe(true);
+  await act(async () => button("Retry").click());
+  expect(props.onRetryLocal).toHaveBeenCalledExactlyOnceWith(older.id);
+  await act(async () => button("Recover draft").click());
+  expect(props.onRecoverLocal).toHaveBeenCalledExactlyOnceWith(older.id);
+});

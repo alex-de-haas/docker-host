@@ -1,7 +1,7 @@
 ---
 created: 2026-11-09
-updated: 2026-11-12
-summary: Harness persists ordered messages, immutable attachments and edit reservations while keeping the composer available during background delivery.
+updated: 2026-12-02
+summary: Harness confirms composer submissions to a durable ordered queue with immutable attachments and edit reservations.
 components: [apps/harness]
 ---
 
@@ -27,21 +27,24 @@ messages without repeating that information on each row. Send and Stop remain
 separate actions. Successful completion advances the head in order; an approval or question holds
 the active turn. Stop and execution failure pause the queue, and Resume queue is explicit.
 
-Before server acceptance, a local row distinguishes saving/uploading from delivery to the agent.
-The browser stages submitted text and file blobs in IndexedDB before clearing their composer
-snapshot. Its sequence and serialized uploader preserve submission order when an earlier message
-contains slower uploads. Draft changes are tracked per conversation: switching away, typing in
-another conversation and returning does not leave an unchanged submitted draft available to send
-again. An intentional edit in the original conversation preserves its newer draft, including when
-the replacement text matches the submitted text. When browser storage is unavailable, the composer
-retains the submitted draft until the server accepts it.
+Send keeps the submitted text and attachments visible in the composer while Harness confirms that
+its server queue durably accepted the message. The browser saves a local copy with the original
+file bytes before uploading. If browser storage is unavailable, the draft stays visible with an
+error and sending waits for storage access. The composer shows Adding to queue and locks editing and
+attachment changes. Confirmation clears only the submitted draft in that conversation. Another
+conversation and a newer draft from another view keep their own text and attachments.
 
-A local failure exposes Recover draft only before an enqueue attempt or after a known rejection
-that proves non-admission. Recovery moves the original text, attachment references and file blobs
-into Saved drafts and removes the local row in one IndexedDB transaction, allowing later messages
-to continue without replacing the current composer. A full Saved drafts allowance or failed storage
-transaction preserves the local row. Once enqueue was attempted, unknown replies, authentication
-failures, conflicting identities and corrupt queue evidence retain their original Retry path.
+A failed upload, refused request or timeout unlocks the composer and displays the reason beside
+the retained text and file names. Reloading restores the submitted draft and lets the user send
+it explicitly. Browser reload and renewed access leave the draft available for that decision.
+When a request may already have reached the server, repeat submission uses the original command
+and looks up its receipt through the existing queue contract. If the user edits a message with an
+uncertain outcome, Send original message explicitly retries the original text and attachments first.
+The edited draft and its selected attachments are saved separately while the original is pending.
+They survive reload before, during or after the retry. A separate Send submits the edited draft under
+a new identity. Earlier browser outbox records keep their
+file bytes and request identities in a compatibility list. Retry reconciles the earliest saved
+request. Recover draft can move a definitively unadmitted record into Saved drafts.
 
 Server rows distinguish queued, editing, sending, failed and unknown outcomes. Sending and unknown
 rows remain locked against editing, deletion and reordering. Retry reconciles an uncertain attempt;
@@ -181,9 +184,11 @@ the sessions and worker integration suites. The real Chromium IndexedDB fixture 
 edit reservations, retained file blobs, atomic rejected-head recovery and independent transport
 attempts without assuming Web Locks.
 
-The opt-in `HOSTY_QUEUE_BROWSER=1 npm run test:integration -- harness-local` passes through normal
-Core password login and app PKCE in a parent-managed child. It verifies paused FIFO order, continued
-typing during upload, exact server attachment bytes, edit/reload/recover/Save/Cancel, stashed files,
+The opt-in `HOSTY_QUEUE_BROWSER=1 npm run test:integration -- harness-local` uses normal Core
+password login and app PKCE in a parent-managed child. It exercises paused FIFO order, retained
+composer text and attachments during upload, upload rejection, reload and explicit retry after a
+lost acknowledgement, an edited draft with attachments surviving original replay and reload, exact
+server attachment bytes, edit/reload/recover/Save/Cancel, stashed files,
 reorder/delete, independent edits from two tabs and the 360 px dark layout. Three actual Worker
 requests complete in order after the last browser page closes. Its owned deterministic Ollama HTTP
 fixture calls no external model. Paused queue entries and their exact attachment bytes survive
@@ -206,13 +211,16 @@ the parent verifies Finish and child resource removal.
   both the queued message and pre-existing draft with attachments. Edit different entries in
   separate views, reload both buffers and migrate the legacy single-record format without losing
   stashed or edited file blobs.
-- Verify IndexedDB ordering, reload during uploads/editing, account changes, unavailable storage,
-  late acknowledgements, legacy send recovery and accessible Send/Stop/stack controls. Include an
-  A-to-B-to-A switch while A stages, intentional identical-text replacements and B's retained draft.
-- Exercise atomic local rejection recovery into Saved drafts, byte preservation, full-capacity
-  rollback and advancement past the recovered head. Unknown or unsafe rejection evidence does not
-  authorize recovery. Distinct transport attempts sharing a server command remain fenced when one
-  rejection arrives while another call is unknown, including without browser locks.
+- Hold a queue request open and check that the visible draft is locked until confirmation or
+  failure. Verify that timeout, authentication failure, upload rejection and reload preserve the text
+  and attachment bytes. Confirm that recovery of browser access leaves repeat submission to the
+  user and that a lost response results in one server entry after an exact replay.
+- Verify IndexedDB reload, account changes, unavailable storage, late acknowledgements, legacy
+  send recovery and accessible Send/Stop controls. Switch conversations during submission and
+  preserve newer drafts, including intentional replacements with identical text.
+- Exercise byte preservation and atomic recovery of earlier outbox records. Distinct transport
+  attempts sharing a server command remain fenced when one rejection arrives while another call
+  is unknown, including without browser locks.
 - Run affected Harness tests and type checks, production web/local builds and the sessions,
   worker and Harness Local integration suites. Keep deterministic fixture results distinct from
   Core-managed browser/login/runtime evidence. `HOSTY_QUEUE_PLAYWRIGHT_MODULE` selects an installed

@@ -126,18 +126,26 @@ try {
   const one = await wait(() => queue(session), value => value.entries.length === 1, 'first queued entry');
   await expectText(page, ''); assert.equal(one.paused, true); assert.equal(one.entries[0].state, 'queued');
   await fill(page, second); const large = 'queue upload bytes\n'.repeat(16000); await file(page, 'queued-original.txt', large);
-  const network = await context.newCDPSession(page); await network.send('Network.enable');
-  await network.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: 128 * 1024 });
+  const uploads = url => url.pathname.includes(queuePath(session) + '/uploads/');
+  let releaseUpload;
+  const uploadHeld = new Promise(resolve => { releaseUpload = resolve; });
+  const holdUpload = async route => { await uploadHeld; await route.continue(); };
+  await page.route(uploads, holdUpload);
   try {
-    const uploading = page.waitForRequest(request => request.method() === 'PUT' && new URL(request.url()).pathname.includes('/message-queue/uploads/'));
+    const uploading = page.waitForRequest(request => request.method() === 'PUT' && uploads(new URL(request.url())));
     await page.getByRole('button', { name: 'Send', exact: true }).click(); await uploading;
-    assert.equal(await message(page).isEditable(), true); await fill(page, draft);
-    await page.getByText('Uploading and saving…', { exact: true }).waitFor();
+    await page.getByText('Adding to queue…', { exact: true }).waitFor();
+    await expectText(page, second);
+    assert.equal(await message(page).isEditable(), false, 'The submitted composer stays locked until queue confirmation.');
+    assert.ok((await page.getByLabel('Attachments to send', { exact: true }).textContent()).includes('queued-original.txt'));
+    assert.equal(await rows(page).count(), 1, 'Only the previously confirmed row should be visible.');
+    releaseUpload();
     const two = await wait(() => queue(session), value => value.entries.length === 2, 'file queued entry');
-    assert.deepEqual(two.entries.map(entry => entry.text), [first, second]); await checkFiles(session, two.entries[1], { 'queued-original.txt': large });
-  } finally {
-    await network.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }); await network.detach();
-  }
+    await expectText(page, '');
+    assert.deepEqual(two.entries.map(entry => entry.text), [first, second]);
+    await checkFiles(session, two.entries[1], { 'queued-original.txt': large });
+  } finally { releaseUpload(); await page.unroute(uploads, holdUpload); }
+  await fill(page, draft);
   assert.equal(await row(page, 1).evaluate(element => element.getBoundingClientRect().height <= 40), true, 'Multiline queued text expanded its row.');
   const editFirst = page.getByRole('button', { name: 'Edit queued message 1', exact: true });
   const editIsPainted = () => editFirst.evaluate(element => {
@@ -201,8 +209,100 @@ try {
   assert.ok((await page.getByRole('region', { name: 'Message queue', exact: true }).textContent()).includes('Queue paused'));
   if (process.env.HOSTY_QUEUE_SCREENSHOT) await page.screenshot({ path: process.env.HOSTY_QUEUE_SCREENSHOT, fullPage: true });
 
+  const recovery = await createSession('Queue composer failure and reload acceptance');
+  await command(recovery, { type: 'pause' });
+  await page.setViewportSize({ width: 1280, height: 900 }); await open(page, recovery);
+  const retryText = 'Draft retained through upload failure and a lost queue response ' + token;
+  const uploadError = 'Controlled attachment upload rejection.';
+  const recoveryUploads = url => url.pathname.includes(queuePath(recovery) + '/uploads/');
+  const rejectUpload = route => route.fulfill({ status: 413, json: { code: 'attachment_too_large', message: uploadError } });
+  await page.route(recoveryUploads, rejectUpload);
+  await fill(page, retryText); await file(page, 'retained.txt', 'retained draft attachment');
+  const send = page.getByRole('button', { name: 'Send', exact: true });
+  await send.click();
+  await page.getByRole('alert').filter({ hasText: uploadError }).waitFor();
+  await expectText(page, retryText);
+  assert.equal(await message(page).isEditable(), true, 'An upload failure unlocks the draft.');
+  assert.ok((await page.getByLabel('Attachments to send', { exact: true }).textContent()).includes('retained.txt'));
+  assert.equal((await queue(recovery)).entries.length, 0);
+  assert.equal(await page.getByRole('button', { name: 'Recover draft', exact: true }).count(), 0);
+  await page.unroute(recoveryUploads, rejectUpload);
+
+  const recoveryCommands = url => url.pathname.endsWith(queuePath(recovery) + '/commands');
+  const attempts = [];
+  const loseConfirmation = async route => {
+    attempts.push(route.request().postDataJSON());
+    if (attempts.length === 1) {
+      const accepted = await route.fetch();
+      assert.equal(accepted.status(), 200);
+      await route.abort();
+    } else await route.continue();
+  };
+  await page.route(recoveryCommands, loseConfirmation);
+  try {
+    await send.click();
+    await wait(() => queue(recovery), value => value.entries.length === 1, 'server accepted the request whose reply was lost');
+    await wait(() => message(page).isEditable(), Boolean, 'editable draft after a lost response');
+    await expectText(page, retryText);
+    await open(page, recovery);
+    await expectText(page, retryText);
+    assert.ok((await page.getByLabel('Attachments to send', { exact: true }).textContent()).includes('retained.txt'));
+    await wait(() => send.isEnabled(), Boolean, 'send available for the restored draft');
+    assert.equal(attempts.length, 1, 'Opening the conversation must not resubmit its draft.');
+    await send.click(); await expectText(page, '');
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts[1], attempts[0], 'The browser must replay the original queue command.');
+    const retained = (await queue(recovery)).entries;
+    assert.equal(retained.length, 1);
+    assert.equal(retained[0].text, retryText);
+    await checkFiles(recovery, retained[0], { 'retained.txt': 'retained draft attachment' });
+  } finally { await page.unroute(recoveryCommands, loseConfirmation); }
+
+  const originalText = `Original before editing ${token}`, editedText = `Edited after the lost reply ${token}`;
+  const keptAttachment = 'bytes retained for the edited draft';
+  const addedAttachment = 'bytes first attached after the lost acknowledgement';
+  const loseEditedConfirmation = async route => {
+    if (attempts.length !== 1) return loseConfirmation(route);
+    attempts.push(route.request().postDataJSON());
+    await route.abort();
+  };
+  attempts.length = 0;
+  await page.route(recoveryCommands, loseEditedConfirmation);
+  try {
+    await fill(page, originalText); await file(page, 'kept-original.txt', keptAttachment);
+    await send.click();
+    await wait(() => queue(recovery), value => value.entries.length === 2, 'server accepted the second original');
+    await wait(() => message(page).isEditable(), Boolean, 'second lost reply returned to the composer');
+    await fill(page, editedText); await file(page, 'added-after-failure.txt', addedAttachment);
+    const attachmentRegion = page.getByLabel('Attachments to send', { exact: true });
+    const retainedFiles = async () => {
+      await attachmentRegion.getByLabel('kept-original.txt', { exact: true }).waitFor();
+      await attachmentRegion.getByLabel('added-after-failure.txt', { exact: true }).waitFor();
+    };
+    await retainedFiles();
+    await open(page, recovery); await expectText(page, editedText); await retainedFiles();
+    assert.equal(attempts.length, 1, 'Reloading an edited draft must leave retry to the user.');
+    const sendOriginal = page.getByRole('button', { name: 'Send original message', exact: true });
+    await sendOriginal.click();
+    await wait(() => message(page).isEditable(), Boolean, 'editable draft after a failed original replay');
+    await expectText(page, editedText);
+    await open(page, recovery); await expectText(page, editedText); await retainedFiles();
+    assert.equal(attempts.length, 2, 'A failed original replay must stay manual across reload.');
+    await sendOriginal.click();
+    await wait(() => send.isEnabled(), Boolean, 'edited draft available after original replay');
+    await expectText(page, editedText);
+    assert.deepEqual(attempts.slice(1, 3), [attempts[0], attempts[0]], 'Only the explicitly selected original is replayed.');
+    assert.equal((await queue(recovery)).entries.length, 2);
+    await open(page, recovery); await expectText(page, editedText); await retainedFiles();
+    assert.equal(attempts.length, 3, 'Reloading the edited draft must leave Send to the user.');
+    await send.click(); await expectText(page, '');
+    const committed = await wait(() => queue(recovery), value => value.entries.length === 3, 'edited draft admitted separately');
+    assert.equal(committed.entries[2].text, editedText);
+    await checkFiles(recovery, committed.entries[2], { 'kept-original.txt': keptAttachment, 'added-after-failure.txt': addedAttachment });
+  } finally { await page.unroute(recoveryCommands, loseEditedConfirmation); }
+
   const background = await createSession('Queue background dispatch acceptance');
-  await page.setViewportSize({ width: 1280, height: 900 }); await open(page, background);
+  await open(page, background);
   const prompts = [`First controlled provider turn ${token}`, `Second after closed tab ${token}`, `Third FIFO turn ${token}`];
   await fill(page, prompts[0]); await page.getByRole('button', { name: 'Send', exact: true }).click();
   await wait(() => requests.length, value => value === 1, 'first actual provider Ollama request');
@@ -226,7 +326,7 @@ try {
   assert.equal(await reopened.getByRole('region', { name: 'Message queue', exact: true }).count(), 0);
   assert.ok(states.has('queued') && states.has('editing') && states.has('sending'), 'Real queue stream did not report queued/editing/sending states.');
   assert.deepEqual(fixtureErrors, []); assert.deepEqual(pageErrors, []);
-  console.log('PASS: normal Core password login and app PKCE; real paused FIFO queue, editable composer during upload, server attachment bytes, reload/recover/edit/save/cancel/stash, reorder/delete, independent multi-tab row blobs, 360px dark layout, real queued/editing/sending stream states, and three actual provider requests in order after closing the last tab (owned deterministic Ollama HTTP fixture; no external inference).');
+  console.log('PASS: normal Core password login and app PKCE; real paused FIFO queue, locked and retained draft until queue confirmation, upload rejection, exact retry after reload and a lost reply, edited draft attachment retention across replay and reload, server attachment bytes, reload/recover/edit/save/cancel/stash, reorder/delete, independent multi-tab row blobs, 360px dark layout, real queued/editing/sending stream states, and three actual provider requests in order after closing the last tab (owned deterministic Ollama HTTP fixture; no external inference).');
 } finally {
   releaseFirst();
   if (preference) {

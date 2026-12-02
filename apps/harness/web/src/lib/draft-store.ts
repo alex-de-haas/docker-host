@@ -13,6 +13,7 @@
 import { MENTION_DRAFT_PREFIX } from "./app-mentions";
 
 const PREFIX = "hosty.assistant.draft.";
+const DRAFT_FILE_SELECTION_PREFIX = "hosty.assistant.draft-file-selection.";
 
 /** Long enough for any real message; short enough that local storage cannot be filled from the box. */
 const MAX_DRAFT_CHARS = 32_000;
@@ -53,6 +54,7 @@ export function clearDraft(sessionId: string): void {
     window.localStorage.removeItem(PREFIX + sessionId);
     window.localStorage.removeItem(MENTION_DRAFT_PREFIX + sessionId);
     window.localStorage.removeItem("hosty.assistant.attachments." + sessionId);
+    window.localStorage.removeItem(DRAFT_FILE_SELECTION_PREFIX + sessionId);
     window.localStorage.removeItem("hosty.assistant.pending-send." + sessionId);
   } catch {
     // Ignored for the same reason.
@@ -70,7 +72,8 @@ export function pruneDrafts(liveSessionIds: readonly string[]): void {
     const live = new Set(liveSessionIds);
     for (let index = window.localStorage.length - 1; index >= 0; index -= 1) {
       const key = window.localStorage.key(index);
-      const prefix = key?.startsWith(PREFIX) ? PREFIX : key?.startsWith(MENTION_DRAFT_PREFIX) ? MENTION_DRAFT_PREFIX : key?.startsWith("hosty.assistant.attachments.") ? "hosty.assistant.attachments." : key?.startsWith("hosty.assistant.pending-send.") ? "hosty.assistant.pending-send." : null;
+      const prefix = [PREFIX, MENTION_DRAFT_PREFIX, "hosty.assistant.attachments.", "hosty.assistant.pending-send.", DRAFT_FILE_SELECTION_PREFIX]
+        .find(candidate => key?.startsWith(candidate));
       if (key && prefix && !live.has(key.slice(prefix.length))) {
         window.localStorage.removeItem(key);
       }
@@ -90,4 +93,18 @@ export function readDraftAttachments(sessionId: string): { name: string; size: n
 export function writeDraftAttachments(sessionId: string, attachments: { name: string; size: number }[]): boolean {
   try { localStorage.setItem("hosty.assistant.attachments." + sessionId, JSON.stringify(attachments)); return true; }
   catch { return false; }
+}
+
+// Earlier browser snapshots stored only the file IDs selected for the editable draft.
+export function readDraftFileSelection(sessionId: string, scope: string, draftId: string): string[] | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(DRAFT_FILE_SELECTION_PREFIX + sessionId) ?? "null");
+    return value?.scope === scope && value.draftId === draftId && Array.isArray(value.fileIds)
+      && value.fileIds.every((id: unknown) => typeof id === "string") ? value.fileIds : null;
+  } catch { return null; }
+}
+
+export function clearDraftFileSelection(sessionId: string, scope: string, draftId: string): void {
+  try { if (readDraftFileSelection(sessionId, scope, draftId)) localStorage.removeItem(DRAFT_FILE_SELECTION_PREFIX + sessionId); }
+  catch { /* An older selection cannot apply to a different submission. */ }
 }
