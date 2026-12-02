@@ -135,13 +135,18 @@ export function MessageQueue({ queue, outbox, transcriptRequestIds, busy, editin
           </div>}
         </li>;
       })}
-      {local.map(row => <li key={row.id} className="flex min-w-0 items-center gap-2 px-3 py-1" aria-label="Message saving to queue">
-        {!row.error && <Loader2 className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden />}
-        <p className="min-w-0 flex-[3_1_0%] truncate">{row.draftText || row.text || "Attachments"}</p>
-        <QueueAttachments names={[...row.attachments.map(file => file.displayName ?? queueFileLabel(file.name)), ...row.files.map(file => file.name)]} />
-        <span className="min-w-0 max-w-28 flex-[1_1_0%] truncate text-xs text-muted-foreground" title={row.error ? "Not yet saved to server" : row.files.length ? "Uploading and saving…" : "Saving to queue…"}>{row.error ? "Not yet saved to server" : row.files.length ? "Uploading and saving…" : "Saving to queue…"}</span>
-        {row.error && <><span role="alert" title={row.error} className="shrink-0 text-destructive-foreground"><CircleAlert className="size-4" aria-hidden /><span className="sr-only">{row.error}</span></span><Button type="button" size="sm" className="size-7 p-0 text-xs @sm/queue:w-auto @sm/queue:px-1.5" title="Retry" variant="ghost" onClick={() => onRetryLocal(row.id)}><RotateCcw /><span className="sr-only @sm/queue:not-sr-only">Retry</span></Button>
-          {(!row.command || row.recoverable) && <Button type="button" size="sm" className="size-7 p-0 text-xs @sm/queue:w-auto @sm/queue:px-1.5" title="Recover draft" variant="ghost" onClick={() => onRecoverLocal(row.id)}><Undo2 /><span className="sr-only @sm/queue:not-sr-only">Recover draft</span></Button>}</>}
+      {local.map((row, index) => <li key={row.id} className="space-y-1 px-3 py-1" aria-label="Message saved in this browser">
+        <div className="flex min-w-0 items-center gap-2">
+          <p className="min-w-0 flex-1 truncate">{row.draftText || row.text || "Attachments"}</p>
+          <QueueAttachments names={[...row.attachments.map(file => file.displayName ?? queueFileLabel(file.name)), ...row.files.map(file => file.name)]} />
+          <Button type="button" size="sm" variant="ghost" className="h-7 px-1.5 text-xs" disabled={busy || index > 0}
+            title={index > 0 ? "Retry earlier saved messages first" : "Retry"} onClick={() => onRetryLocal(row.id)}><RotateCcw />Retry</Button>
+          {(!row.command || row.recoverable) && <Button type="button" size="sm" className="h-7 px-1.5 text-xs" variant="ghost" disabled={busy}
+            onClick={() => onRecoverLocal(row.id)}><Undo2 />Recover draft</Button>}
+        </div>
+        <p className={cn("text-xs", row.error ? "text-destructive-foreground" : "text-muted-foreground")}>
+          {row.error || "Saved on this device. Retry to confirm queue admission."}
+        </p>
       </li>)}
     </ol>
     {(error || pendingOperation) && <div className="border-t px-3 py-2 text-xs">

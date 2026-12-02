@@ -1,6 +1,6 @@
 ---
 created: 2026-11-03
-updated: 2026-11-21
+updated: 2026-12-02
 summary: Responsive composer controls with a durable message stack, transcript suggestions, shared agent settings and capability-aware dictation.
 components: [apps/harness]
 ---
@@ -93,30 +93,22 @@ between browsers or origins.
 
 ## Message Stack And Draft Recovery
 
-The message stack sits immediately above the composer. Send captures the current text and
-attachments; after that snapshot is safely staged, the composer accepts the next draft while
-uploads and server submission continue. Text entered after the captured snapshot remains in the
-composer. Draft changes belong to their conversation: typing in B while A is submitting does not
-leave A's unchanged submitted text in its composer after returning to A. Deliberately editing A
-again preserves that replacement, including identical text. The stack shows uploading, saving and
-sending states on the corresponding message,
-with inline errors and Retry controls. The previous amber sending banner is absent. A message
-with an unconfirmed send stays locked while its original request is reconciled.
+The message stack sits immediately above the composer and shows accepted server queue entries.
+Earlier browser outbox records retain explicit recovery controls below accepted entries.
+While Send is saving a message to the queue, the composer keeps its text and attachments visible,
+locks editing and shows Adding to queue. A confirmation clears the submitted draft in that
+conversation. A failure unlocks the composer with the draft intact and shows its cause beside the
+input. After a reload, the retained submission is available to send again explicitly. When server
+acceptance is uncertain, repeat submission uses the original request identity to avoid a duplicate.
+After an edit to an uncertain message, Send original message explicitly retries the original submission.
+The edited text and retained attachments remain in the composer for a separate submission.
+The queue [submission contract](../harness-message-queue/feature.md#composer-and-queue-rows)
+describes the browser persistence and server receipts.
 
-The server owns accepted queued messages and their attachment bytes, and dispatches them in order
-after the active agent turn. Queued messages use single-line previews, a left drag handle (also
-operable with arrow keys), hover/focus edit and delete actions, and compact attachment counts.
-The queue can be paused. Sending entries lose edit/delete controls. Browser outbox records preserve pending
-uploads and exact command identities across reloads, scoped to the Harness origin, installation,
-owner and conversation. Storage failures retain recoverable rows and preserve an unsaved composer.
-
-When a local upload or enqueue is confirmed rejected before admission, Recover draft moves its
-original text and files into Saved drafts, removes that local head and lets later messages proceed.
-The current composer stays intact. This transfer is atomic; unavailable storage or a full Saved
-drafts allowance keeps the original row. Uncertain requests retain Retry and cannot be recovered
-into a replacement send. For durable local rows, a separate journal records each actual HTTP attempt
-under its own local identity while retries keep their original server command identity; one call's
-rejection cannot authorize discarding another call with an unknown outcome.
+The server dispatches queued messages in order after the active agent turn. Queue entries use
+single-line previews, a left drag handle with keyboard support, hover and focus actions, and
+compact attachment counts. The queue can be paused. Sending entries lose edit and delete controls.
+Browser submission records are scoped to the Harness origin, installation, owner and conversation.
 
 Editing first retains the current draft and attachments, reserves the queued entry, then restores
 that message in the composer. The edit buffer is separate from ordinary draft synchronization.
@@ -192,15 +184,15 @@ recording available.
   isolation, profile/explicit-setting precedence, account-switch races, immutable creation replay,
   unavailable catalogs, corrupt/blocked storage and no writes from mounted profiles or failed saves.
 - Close settings during persistence: retain the Send interlock, confirmed result/error and draft.
-- While the agent runs, verify Send queues the next message and the separate Stop action remains
-  available. Check inline upload/send failures and Retry without an amber sending banner.
-- Verify FIFO with slow uploads, exact request replay after lost replies, actor/installation
-  isolation, storage failures, unchanged snapshot cleanup and newer drafts during submission.
-  Switch A to B, type in B and return to A before acknowledgement; keep B intact and retire only
-  A's unchanged submitted draft. Preserve an intentionally re-edited identical draft in A.
-- Recover definitively rejected local snapshots into Saved drafts without replacing the current
-  composer or losing file blobs. Full storage preserves the failed row. Multiple HTTP attempts
-  sharing an exact server request never permit recovery while another attempt remains unknown.
+- While the agent runs, verify Send queues the next message and the Stop action remains available.
+  Hold a submission open to check the composer lock and visible text and attachments. Inject an
+  upload or queue failure and check that the draft remains editable with an inline explanation.
+- Verify explicit repeat submission after reload, exact request replay after lost replies,
+  actor and installation isolation, and storage failures. Switch conversations during submission
+  and check that confirmation only clears the submitted draft. Preserve newer drafts, including
+  intentional replacements with identical text.
+- Preserve earlier browser records and their file blobs during recovery. Multiple HTTP attempts
+  sharing an exact server request retain uncertain admission evidence until it can be resolved.
 - Edit queued text/files with an existing draft, then Save/Cancel/reload/recover. Preserve stashed
   and edited bytes for different entries in separate views, migrate the legacy browser format,
   reject stale reservation writes and reconcile uncertain operations before cleanup.

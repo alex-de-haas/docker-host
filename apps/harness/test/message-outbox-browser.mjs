@@ -135,6 +135,79 @@ try {
       if (await api.readEditDraft(legacyScope, legacy.entryId)) throw new Error("Migrated edit cleanup retained its current pointer.");
     } finally { db.close(); }
   }, created);
+  const acceptedEdits = await page.evaluate(async () => {
+    const api = globalThis.Outbox;
+    return Promise.all([false, true].map(async added => {
+      const sessionId = `accepted-edit-${added}`;
+      const scope = api.outboxScope("install-one", "owner-one", sessionId);
+      const row = await api.stageOutbox({ id: crypto.randomUUID(), scope, sessionId, text: "original", draftText: "original",
+        composer: true, files: api.outboxFiles([new File(["removed bytes"], "removed.txt")]), attachments: [] });
+      const acceptedDraftFiles = added ? api.outboxFiles([new File(["edited bytes"], "edited.txt")]) : [];
+      await api.saveOutbox({ ...row, accepted: true, acceptedDraftFiles });
+      await api.saveOutbox(row);
+      return { added, scope, id: row.id };
+    }));
+  });
+  await open();
+  await page.evaluate(async acceptedEdits => {
+    const api = globalThis.Outbox;
+    for (const { added, scope, id } of acceptedEdits) {
+      const [row] = await api.listOutbox(scope);
+      if (row.id !== id || !row.accepted || row.acceptedDraftFiles?.length !== Number(added)
+        || (added && await row.acceptedDraftFiles[0].bytes.text() !== "edited bytes"))
+        throw new Error("An accepted receipt did not preserve the exact edited file selection through reload.");
+      await api.retireComposerDraft(scope, id, row.acceptedDraftFiles);
+      const { rows, files } = await api.readComposerStorage(scope);
+      if (rows.length || files.length !== Number(added) || (added && await files[0].bytes.text() !== "edited bytes"))
+        throw new Error("Receipt cleanup did not retain the edited selection in the composer.");
+    }
+  }, acceptedEdits);
+  const sharedEdits = await page.evaluate(async () => {
+    const api = globalThis.Outbox;
+    return Promise.all([false, true].map(async added => {
+      const sessionId = `shared-acceptance-${added}`;
+      const scope = api.outboxScope("install-one", "owner-one", sessionId);
+      const id = crypto.randomUUID();
+      const command = { requestId: crypto.randomUUID(), expectedRevision: 7,
+        command: { type: "enqueue", entryId: id, text: "original", attachments: ["original.txt"] } };
+      await api.stageOutbox({ id, scope, sessionId, text: "original", draftText: "original", command,
+        composer: true, files: api.outboxFiles([new File(["original bytes"], "original.txt")]), attachments: [] });
+      const edited = added ? api.outboxFiles([new File(["shared bytes"], "shared.txt")]) : [];
+      await api.saveEditedComposerFiles(scope, id, edited);
+      return { added, scope, id, sessionId, command };
+    }));
+  });
+  await open();
+  await page.evaluate(async edits => {
+    const api = globalThis.Outbox;
+    for (const { added, scope, id, sessionId, command } of edits) {
+      const { rows: [row], editedFiles } = await api.readComposerStorage(scope);
+      if (row.id !== id || row.command.requestId !== command.requestId || editedFiles?.length !== Number(added)
+        || (added && await editedFiles[0].bytes.text() !== "shared bytes"))
+        throw new Error("Shared file edits did not survive reload independently of the original request.");
+      if (!await api.confirmComposerDraft(row)) throw new Error("The unedited sender did not see the other view's saved file edits.");
+      await api.retireComposerDraft(scope, id, []);
+      const retired = await api.readComposerStorage(scope);
+      if (retired.rows.length || retired.editedFiles !== undefined || retired.files.length !== Number(added)
+        || (added && await retired.files[0].bytes.text() !== "shared bytes"))
+        throw new Error("Unchanged acceptance removed shared editable files.");
+      const late = api.outboxFiles([new File(["late bytes"], "late.txt")]);
+      await api.saveEditedComposerFiles(scope, id, late);
+      const transferred = await api.readComposerStorage(scope);
+      if (transferred.files.length !== 1 || await transferred.files[0].bytes.text() !== "late bytes")
+        throw new Error("The exact concurrently retired receipt did not accept the late draft edit.");
+
+      const next = await api.stageOutbox({ id: crypto.randomUUID(), scope, sessionId, text: "next", draftText: "next",
+        composer: true, files: [], attachments: [] });
+      let fenced = false;
+      try { await api.saveEditedComposerFiles(scope, id, []); } catch { fenced = true; }
+      if (!fenced) throw new Error("A stale file edit crossed a newer submission.");
+      await api.confirmComposerDraft(next);
+      await api.retireComposerDraft(scope, next.id);
+      if (!(await api.readComposerAcceptance(scope, id))?.preserveComposerDraft || !await api.wasComposerAccepted(scope, next.id))
+        throw new Error("A second receipt erased the first receipt.");
+    }
+  }, sharedEdits);
   await context.close();
-  console.log("PASS: actual Chromium IndexedDB ordering, installation/user isolation, file/edit reload, independent row/reservation Blob storage, stale acknowledgement, legacy edit migration, preserved-draft reload/removal/capacity, atomic local recovery and independent uncertain-transport admission guards.");
+  console.log("PASS: actual Chromium IndexedDB ordering, installation/user isolation, file/edit reload, independent row/reservation Blob storage, stale acknowledgement, legacy edit migration, preserved-draft reload/removal/capacity, atomic local recovery, independent uncertain-transport admission guards, accepted edited file selection across reload, and shared edits plus independent acceptance markers.");
 } finally { await browser.close(); }
