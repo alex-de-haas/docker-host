@@ -16,7 +16,7 @@
   "dependencies": {
     "@hosty-sdk/app": "*",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "ws": "8.22.2"
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
