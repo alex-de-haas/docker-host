@@ -32,7 +32,8 @@ function deferred<T>() {
 // does. Bytes remain Blobs; their actual browser persistence is covered by the Chromium tests.
 function copyEntry(row: OutboxEntry): OutboxEntry {
   return { ...row, files: row.files.map(file => ({ ...file, ...(file.stored ? { stored: { ...file.stored } } : {}) })),
-    attachments: row.attachments.map(file => ({ ...file })), ...(row.command ? { command: structuredClone(row.command) } : {}) };
+    attachments: row.attachments.map(file => ({ ...file })), ...(row.command ? { command: structuredClone(row.command) } : {}),
+    ...(row.acceptedDraftFiles ? { acceptedDraftFiles: row.acceptedDraftFiles.map(file => ({ ...file })) } : {}) };
 }
 const key = (scope: string, id: string) => JSON.stringify([scope, id]);
 const changed = (scope: string) => window.dispatchEvent(new CustomEvent("hosty:test-outbox-changed", { detail: scope }));
@@ -182,6 +183,7 @@ it("retains a confirmed marker on reload until the composer clears the draft", a
   const row = hook.composerDraft!;
   await act(async () => root.unmount()); root = createRoot(element); await render();
   await until(() => expect(hook.composerDraft).toMatchObject({ id: row.id, accepted: true }));
+  expect(hook.composerDraft?.acceptedDraftFiles).toBeUndefined();
   expect(commandMessageQueue).toHaveBeenCalledOnce();
   await act(async () => { await hook.completeComposerDraft(row.id); });
   expect(hook.composerDraft).toBeNull();
@@ -205,18 +207,26 @@ it("passes attachments retained by the edited draft into atomic receipt cleanup"
   await until(() => expect(hook.composerFiles).toMatchObject([{ name: attached.name, bytes: attached }]));
 });
 
-it("returns the checked outcome for an uncertain previous mutation and keeps current edits unsent", async () => {
+it.each([false, true])("keeps the edited attachment selection with the confirmed original receipt across reload (added a file: %s)", async added => {
   vi.mocked(commandMessageQueue).mockImplementationOnce(async (id, input) => { accepted(id, input); throw new Error("Reply lost"); });
   await render(); await drain();
-  await act(async () => { await expect(hook.enqueue(draft("Before edit"))).rejects.toThrow("Reply lost"); });
+  const removed = new File(["original bytes"], "original.txt");
+  await act(async () => { await expect(hook.enqueue(draft("Before edit", [removed]))).rejects.toThrow("Reply lost"); });
   const row = hook.composerDraft!;
-  const edit = draft("After edit");
+  const replacement = new File(["replacement bytes"], "replacement.txt");
+  const edit = draft("After edit", added ? [replacement] : []);
   await act(async () => {
     await expect(hook.enqueue({ ...edit, composerDraftId: row.id })).rejects.toThrow("Send again to submit your edited draft");
   });
   expect(vi.mocked(commandMessageQueue).mock.calls[1]![1]).toEqual(vi.mocked(commandMessageQueue).mock.calls[0]![1]);
   expect(servers.get("chat-a")!.entries.map(entry => entry.text)).toEqual(["Before edit"]);
-  await act(async () => { await hook.completeComposerDraft(row.id); await hook.enqueue(edit); });
+  expect(uploadQueueAttachment).toHaveBeenCalledOnce();
+  const acceptedDraftFiles = added ? [{ name: replacement.name, bytes: replacement }] : [];
+  expect(rows.get(key(row.scope, row.id))).toMatchObject({ accepted: true, acceptedDraftFiles });
+  await act(async () => root.unmount()); root = createRoot(element); await render();
+  await until(() => expect(hook.composerDraft).toMatchObject({ id: row.id, accepted: true, acceptedDraftFiles }));
+  expect(commandMessageQueue).toHaveBeenCalledTimes(2);
+  await act(async () => { await hook.completeComposerDraft(row.id, hook.composerDraft?.acceptedDraftFiles); await hook.enqueue(edit); });
   expect(servers.get("chat-a")!.entries.map(entry => entry.text)).toEqual(["Before edit", "After edit"]);
 });
 
@@ -231,6 +241,7 @@ it.each(["queue_capacity", "queue_text_invalid", "queue_attachments_invalid"])("
   expect(recordOutboxAttempt).toHaveBeenCalledWith(row.scope, row.id, attempt, true);
   await act(async () => { await hook.enqueue({ ...draft("Edited snapshot"), composerDraftId: row.id }); });
   expect(hook.composerDraft).toMatchObject({ draftText: "Edited snapshot", accepted: true });
+  expect(hook.composerDraft?.acceptedDraftFiles).toBeUndefined();
   expect(hook.composerDraft!.id).not.toBe(row.id);
 });
 

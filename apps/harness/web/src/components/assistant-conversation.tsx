@@ -427,12 +427,13 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       const generation = draftGeneration.current.get(id) ?? 0;
       const selection = readDraftFileSelection(id, queueScope, row.id);
       if (accepted) {
+        const editedReplayFiles = row.acceptedDraftFiles;
         const filesMatch = (!shown && draft.pending.length === 0) || (draft.pending.length === row.files.length
           && fileSnapshots(draft.pending).every((file, index) => file.id === row.files[index]?.id));
         const originalFileSelection = !selection || row.files.every(file => selection.includes(file.id));
         const externallyCleared = shown?.externallyClearedAt === generation && !draft.input && readDraft(id) === ""
           && (!draft.uploaded.length || sameAttachments(draft.uploaded));
-        const unchanged = originalFileSelection && (!shown || shown.generation === generation || externallyCleared);
+        const unchanged = editedReplayFiles === undefined && originalFileSelection && (!shown || shown.generation === generation || externallyCleared);
         const matchingDraft = unchanged && filesMatch && (visibleMatches || externallyCleared);
         const emptyComposer = !draft.input && !draft.pending.length && !draft.uploaded.length;
         const clearStoredDraft = unchanged && storedTextMatches && sameAttachments(readDraftAttachments(id) ?? draft.uploaded)
@@ -455,8 +456,20 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
             // Preserve files still selected for an edited draft before dropping the accepted copy.
             const cleared = matchingDraft && (clearStoredDraft || externallyCleared);
             const selected = selection ? row.files.filter(file => selection.includes(file.id)) : row.files;
-            const restoredEdit = !shown && !storedTextMatches && !!readDraft(id) ? selected : [];
-            const retainedFiles = cleared ? [] : draft.pending.length ? fileSnapshots(draft.pending) : restoredEdit;
+            const restoredEdit = !shown && (!originalFileSelection || !storedTextMatches && !!readDraft(id)) ? selected : [];
+            let retainedFiles = cleared ? [] : draft.pending.length ? fileSnapshots(draft.pending) : restoredEdit;
+            if (editedReplayFiles !== undefined) {
+              // Only the edited selection is eligible for the original file IDs. Keep independent files added since then.
+              const visible = new Map(draft.pending.map(file => [composerFileId(file), file]));
+              const originalIds = new Set(row.files.map(file => file.id));
+              const replayIds = new Set(editedReplayFiles.map(file => file.id));
+              retainedFiles = [...editedReplayFiles, ...fileSnapshots(draft.pending).filter(file => !originalIds.has(file.id) && !replayIds.has(file.id))];
+              const restored = retainedFiles.map(file => visible.get(file.id) ?? restoredFiles([file])[0]!);
+              if (restored.length !== draft.pending.length || restored.some((file, index) => file !== draft.pending[index])) {
+                pendingBySession.current.set(id, restored);
+                setPending(restored);
+              }
+            }
             await completeComposerDraft(row.id, retainedFiles);
           }
           clearDraftFileSelection(id, queueScope, row.id);

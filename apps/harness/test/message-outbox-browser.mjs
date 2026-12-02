@@ -135,6 +135,33 @@ try {
       if (await api.readEditDraft(legacyScope, legacy.entryId)) throw new Error("Migrated edit cleanup retained its current pointer.");
     } finally { db.close(); }
   }, created);
+  const acceptedEdits = await page.evaluate(async () => {
+    const api = globalThis.Outbox;
+    return Promise.all([false, true].map(async added => {
+      const sessionId = `accepted-edit-${added}`;
+      const scope = api.outboxScope("install-one", "owner-one", sessionId);
+      const row = await api.stageOutbox({ id: crypto.randomUUID(), scope, sessionId, text: "original", draftText: "original",
+        composer: true, files: api.outboxFiles([new File(["removed bytes"], "removed.txt")]), attachments: [] });
+      const acceptedDraftFiles = added ? api.outboxFiles([new File(["edited bytes"], "edited.txt")]) : [];
+      await api.saveOutbox({ ...row, accepted: true, acceptedDraftFiles });
+      await api.saveOutbox(row);
+      return { added, scope, id: row.id };
+    }));
+  });
+  await open();
+  await page.evaluate(async acceptedEdits => {
+    const api = globalThis.Outbox;
+    for (const { added, scope, id } of acceptedEdits) {
+      const [row] = await api.listOutbox(scope);
+      if (row.id !== id || !row.accepted || row.acceptedDraftFiles?.length !== Number(added)
+        || (added && await row.acceptedDraftFiles[0].bytes.text() !== "edited bytes"))
+        throw new Error("An accepted receipt did not preserve the exact edited file selection through reload.");
+      await api.retireComposerDraft(scope, id, row.acceptedDraftFiles);
+      const { rows, files } = await api.readComposerStorage(scope);
+      if (rows.length || files.length !== Number(added) || (added && await files[0].bytes.text() !== "edited bytes"))
+        throw new Error("Receipt cleanup did not retain the edited selection in the composer.");
+    }
+  }, acceptedEdits);
   await context.close();
-  console.log("PASS: actual Chromium IndexedDB ordering, installation/user isolation, file/edit reload, independent row/reservation Blob storage, stale acknowledgement, legacy edit migration, preserved-draft reload/removal/capacity, atomic local recovery and independent uncertain-transport admission guards.");
+  console.log("PASS: actual Chromium IndexedDB ordering, installation/user isolation, file/edit reload, independent row/reservation Blob storage, stale acknowledgement, legacy edit migration, preserved-draft reload/removal/capacity, atomic local recovery, independent uncertain-transport admission guards, and accepted edited file selection across reload.");
 } finally { await browser.close(); }

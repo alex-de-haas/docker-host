@@ -8,6 +8,7 @@ export type OutboxEntry = {
   files: OutboxFile[]; attachments: StoredAttachment[]; promptSuggestions?: boolean; withoutAppDetails?: boolean;
   command?: QueueCommandInput; error?: string; durable?: boolean; recoverable?: boolean;
   composer?: true; accepted?: true;
+  acceptedDraftFiles?: OutboxFile[];
 };
 export type EditDraft = { scope: string; entryId: string; viewId: string; reservationId: string;
   stash: QueueDraft & { files: OutboxFile[] }; buffer?: QueueDraft & { files: OutboxFile[] }; originalDraft?: QueueDraft };

@@ -232,6 +232,8 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
         if (!row.accepted) {
           await submit(row, signal);
           row.accepted = true; row.error = undefined;
+          // Persist the edited selection with the receipt so a reload cannot restore the original files.
+          if (row === existing && changed) row.acceptedDraftFiles = value.files;
           // Keep the receipt marker until the composer has retired its local snapshot.
           await saveOutbox(row);
           await loadLocal(scope);

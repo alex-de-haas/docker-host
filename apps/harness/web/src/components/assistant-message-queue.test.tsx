@@ -244,7 +244,7 @@ it("transfers retained file bytes before retiring a replayed original, restores 
   const row = uncertainDraft([new File(["original bytes"], "carry.txt")]);
   controls.hook.composerDraft = row;
   enqueue.mockImplementationOnce(async () => {
-    controls.hook.composerDraft = { ...row, accepted: true, error: undefined };
+    controls.hook.composerDraft = { ...row, accepted: true, acceptedDraftFiles: row.files, error: undefined };
     update(blank());
     throw new Error("The previous message is in the queue. Your edited draft is ready to send.");
   });
@@ -270,6 +270,46 @@ it("transfers retained file bytes before retiring a replayed original, restores 
   await mount();
   expect(container.querySelector('[aria-label="Attachments to send"]')).toBeNull();
   expect(input().value).toBe("Edited message"); expect(enqueue).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { name: "file selection only", text: "Original message", retainFile: true },
+  { name: "cleared text", text: "", retainFile: true },
+  { name: "all files removed", text: "Original message", retainFile: false },
+])("restores the edited draft after a reload between receipt and cleanup ($name)", async ({ text, retainFile }) => {
+  const row = uncertainDraft([new File(["removed bytes"], "removed.txt"), new File(["selected bytes"], "selected.txt")]);
+  const selected = retainFile ? [row.files[1]!] : [];
+  const draftKey = `hosty.assistant.draft.${session.id}`;
+  localStorage.setItem(draftKey, text);
+  controls.hook.composerDraft = { ...row, accepted: true, acceptedDraftFiles: selected, error: undefined };
+  completeComposerDraft.mockImplementationOnce(async (_id: string, files: OutboxFile[]) => {
+    controls.hook.composerDraft = null;
+    controls.hook.composerFiles = files;
+    update(blank());
+  });
+  await mount();
+  expect(input().value).toBe(text); expect(localStorage.getItem(draftKey)).toBe(text);
+  const attachments = container.querySelector('[aria-label="Attachments to send"]')?.textContent;
+  expect(attachments?.includes("selected.txt") ?? false).toBe(retainFile);
+  expect(attachments?.includes("removed.txt") ?? false).toBe(false);
+  expect(completeComposerDraft).toHaveBeenCalledWith(row.id, selected);
+  expect(button("Send").disabled).toBe(false);
+  expect(enqueue).not.toHaveBeenCalled();
+});
+
+it("keeps a newer local attachment when receiving the edited replay selection from another view", async () => {
+  const row = uncertainDraft([new File(["removed bytes"], "removed.txt"), new File(["selected bytes"], "selected.txt")]);
+  controls.hook.composerDraft = row;
+  await mount(); await write("Newer local text"); await chooseFile(new File(["new bytes"], "newer.txt"));
+  await act(async () => {
+    controls.hook.composerDraft = { ...row, accepted: true, acceptedDraftFiles: [row.files[1]!], error: undefined };
+    update(blank());
+  });
+  expect(input().value).toBe("Newer local text");
+  const attachments = container.querySelector('[aria-label="Attachments to send"]')?.textContent;
+  expect(attachments).toContain("selected.txt"); expect(attachments).toContain("newer.txt");
+  expect(attachments).not.toContain("removed.txt");
+  expect(completeComposerDraft).toHaveBeenCalledWith(row.id, [row.files[1], expect.objectContaining({ name: "newer.txt" })]);
 });
 
 it.each([false, true])("keeps edited draft text and restores only files still selected after reload (removed one: %s)", async removed => {
