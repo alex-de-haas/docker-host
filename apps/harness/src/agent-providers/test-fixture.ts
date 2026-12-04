@@ -55,7 +55,8 @@ export async function publicProviderFixture(installationHistory = false, impleme
     loseNextResponse?: boolean; revokeReplay?: boolean;
     sessionLookupGate?: Promise<void>; failSessionLookup?: boolean; failHistoryTokenOnce?: boolean; rejectHistoryStream?: boolean; legacyWorkflowCore?: boolean;
     legacyHistoryRoute?: boolean; capabilitiesTimeoutAfterStart?: boolean; snapshotIssue?: "denied" | "timeout";
-    expireOpeningAuthorization?: boolean; loseStartAuthorizationResponse?: boolean; withholdStartAuthorization?: boolean; loseNextStartResponse?: boolean; refuseNextStart?: boolean; keepReservationAfterCancel?: boolean; retiredPendingDiscard?: string; deferPredictions?: boolean; beforeCancel?: (runId: string) => void;
+    rejectOpeningAuthorization?: { code: string; status: number }; loseStartAuthorizationResponse?: boolean; withholdStartAuthorization?: boolean; loseNextStartResponse?: boolean; refuseNextStart?: boolean; keepReservationAfterCancel?: boolean; retiredPendingDiscard?: string; deferPredictions?: boolean; beforeCancel?: (runId: string) => void;
+    beforeAuthorize?: (operation: string, credential: string | null) => Promise<boolean>;
     connectionRevision: string } = { cancel: "confirmed", reconcile: "confirmed", connectionRevision: "1" };
   const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
   const error = (code: string, message: string, status = 409) => json({ error: { code, message, retryable: false } }, status);
@@ -116,12 +117,16 @@ export async function publicProviderFixture(installationHistory = false, impleme
       }
       if (url.pathname.endsWith("/agent/authorize")) {
         const authorization = JSON.parse(body) as AgentAuthorizationRequest; authorizations.push(authorization);
+        const userCredential = new Headers(init?.headers).get("X-Hosty-User-Token");
+        if (behavior.beforeAuthorize && !await behavior.beforeAuthorize(authorization.operation, userCredential))
+          return error("permission_denied", "This authorization requires the appropriate current credential.", 403);
         if (behavior.legacyWorkflowCore && authorization.ceiling?.workflow?.tools?.some(name =>
           !AGENT_SESSION_WORKFLOW_TOOLS.some(legacy => legacy === name)))
           return error("invalid_input", "Select only the legacy task workflow tool names.", 400);
-        if (authorization.operation === "runs.start" && behavior.expireOpeningAuthorization) {
-          delete behavior.expireOpeningAuthorization;
-          return error("token_invalid", "The opening credential expired.", 401);
+        if (authorization.operation === "runs.start" && behavior.rejectOpeningAuthorization) {
+          const { code, status } = behavior.rejectOpeningAuthorization;
+          delete behavior.rejectOpeningAuthorization;
+          return error(code, "Opening authorization rejected.", status);
         }
         if (authorization.operation === "runs.start" && authorization.runId) {
           const actor = new Headers(init?.headers).get("X-Hosty-User-Token");

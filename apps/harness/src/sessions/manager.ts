@@ -539,7 +539,6 @@ export class SessionManager {
       sessionId: externalStart ? session.record.id : randomUUID() };
     this.providerStates.set(options.sessionId, state);
     const authority = async () => {
-      if (openingCredential) return openingCredential;
       const current = this.live.get(options.sessionId);
       if (current?.record.taskDispatch && current.record.taskExecutionId) return { kind: "task" as const,
         dispatch: current.record.taskDispatch, executionId: current.record.taskExecutionId };
@@ -548,14 +547,16 @@ export class SessionManager {
       return credential;
     };
     let coreCapabilities: readonly string[] = [];
-    const client = backend.client(selection.provider, authority, workspaceConversation(session.record),
+    const makeClient = (actor: typeof authority) => backend.client(selection.provider, actor, workspaceConversation(session.record),
       capabilities => { coreCapabilities = capabilities; }, async (request, reference) => {
         // Reissue exactly these authorized bytes when the response is lost, even after a restart.
         if (!await this.store.withTranscript(options.sessionId, db => db.authorize(request, reference, selection.provider)))
           throw new AppContextError(409, "admission_closed", "The conversation can no longer admit this run.");
       });
+    const client = makeClient(authority);
+    const admissionClient = openingCredential ? makeClient(async () => openingCredential) : undefined;
     const negotiatedCapabilities = admitting && this.profiles && !session.record.taskExecutionId
-      ? (await client.capabilities()).capabilities : undefined;
+      ? (await (admissionClient ?? client).capabilities()).capabilities : undefined;
     const workflow = externalStart ? undefined : admitting ? await this.providerWorkflowBinding(session.record, coreCapabilities, negotiatedCapabilities) : state.lastRunInput?.workflow;
     if (admitting && session.record.taskExecutionId && !workflow)
       throw new AppContextError(409, "task_workflow_setup_required", "Approve Harness's optional task-executor provider permission in Core before running this task. General Core MCP access is separate.");
@@ -570,7 +571,7 @@ export class SessionManager {
       ? { ...block, text: [PROVIDER_SYSTEM_PROMPT, guide].filter(Boolean).join("\n\n") } : block);
     if (acknowledged?.instructions) acknowledged.instructions = configureInstructions(acknowledged.instructions);
     this.historyFeeds?.bind(selection.provider, state.sessionId, session.record.id, session.record.createdBy);
-    return { client, state, negotiatedCapabilities, dispatchRunId: externalStart && admitting ? session.record.id : session.subagentRunId, ...(workflow ? { workflow } : {}),
+    return { client, admissionClient, state, negotiatedCapabilities, dispatchRunId: externalStart && admitting ? session.record.id : session.subagentRunId, ...(workflow ? { workflow } : {}),
       installationHistory: async () => {
         if (!this.historyFeeds) return false;
         // Start independently of user-token/capability reads, including the first run admitted
@@ -612,7 +613,7 @@ export class SessionManager {
           const upload = `${key.slice(0, 8)}-${key.slice(8, 12)}-${key.slice(12, 16)}-${key.slice(16, 20)}-${key.slice(20, 32)}`;
           const mediaType = /\.png$/i.test(file.name) ? "image/png" : /\.jpe?g$/i.test(file.name) ? "image/jpeg"
             : /\.webp$/i.test(file.name) ? "image/webp" : /\.gif$/i.test(file.name) ? "image/gif" : "application/octet-stream";
-          attachments.push(await client.uploadAttachment(upload, bytes, { name: file.name, mediaType }));
+          attachments.push(await (admissionClient ?? client).uploadAttachment(upload, bytes, { name: file.name, mediaType }));
         }
         const currentMcp = externalStart ? { targets: [] } : await this.providerMcpSelection();
         return { input: { text, ...(attachments.length ? { attachments } : {}) },
@@ -5019,6 +5020,11 @@ export class SessionManager {
   private async refreshMcpServers(session: LiveSession): Promise<boolean> {
     if (this.connections?.remote) {
       if (!(session.run instanceof ProviderHarnessRun)) return false;
+      const record = session.record;
+      // Owner sign-in can restore observation and explicit controls, but must not add
+      // automatically configured tools to the externally authorized opening.
+      if (record.externalStart && (record.sourceAdmission?.clientRequestId === record.id
+        || record.providerExecution?.runId === record.id)) return false;
       await session.run.configureMcp(await this.providerMcpSelection());
       return true;
     }

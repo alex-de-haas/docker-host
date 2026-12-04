@@ -36,10 +36,14 @@ export class CoreAgentBackend implements AgentDirectoryBackend {
       throw new AgentApiError("history_unsupported", "Core does not expose installation history.", 404);
     }
     const result = await response.json() as T & { error?: { code?: string; message?: string }; code?: string; message?: string };
+    const code = result.error?.code ?? result.code;
+    // This response is from Core's authorization endpoint, before AgentClient can call the provider.
+    // Keep transport failures and other error responses on the uncertain recovery path.
     if (suffix === "/agent/authorize" && typeof actor === "string" && actor.startsWith("hosty_provider.2.")
-      && !response.ok && (result.error?.code ?? result.code) === "token_invalid")
+      && (response.status === 401 || response.status === 403)
+      && ["token_invalid", "token_expired", "token_revoked", "reauth_required", "permission_denied", "scope_required"].includes(code ?? ""))
       throw new ExternalLaunchAuthorizationRejected(response.status);
-    if (!response.ok) throw new AgentApiError(result.error?.code ?? result.code ?? "core_agent_unavailable",
+    if (!response.ok) throw new AgentApiError(code ?? "core_agent_unavailable",
       result.error?.message ?? result.message ?? "Core could not authorize this provider operation.", response.status, response.status >= 500);
     return result;
   }

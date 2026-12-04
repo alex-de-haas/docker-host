@@ -1,3 +1,4 @@
+import { providerDecisionCardId } from "../agent-providers/decision-identity.js";
 import { currentAgentAuthority } from "../agent-providers/context.js";
 import { ProviderError } from "@hosty-sdk/app/providers";
 import { publicProviderFixture } from "../agent-providers/test-fixture.js";
@@ -148,12 +149,19 @@ it("holds the originally listed profile and Normal policy between creation and o
   }
 });
 
-it.each(["expired credential", "expired before admission", "crash before dispatch", "crash before receipt", "crash after rejection", "expired before posting"])(
+const openingRefusals = new Map([
+  ["expired credential", { code: "token_invalid", status: 401 }],
+  ["permission denied", { code: "permission_denied", status: 403 }],
+  ["scope required", { code: "scope_required", status: 403 }],
+]);
+
+it.each([...openingRefusals.keys(), "expired before admission", "crash before dispatch", "crash before receipt", "crash after rejection", "expired before posting"])(
   "leaves a usable owner chat after a definitely unsubmitted opening (%s)", async failure => {
     const { fixture, manager, store, profiles, execution, id, actor, input, credential } = await openingFixture();
     try {
-      if (failure === "expired credential") {
-        fixture.behavior.expireOpeningAuthorization = true;
+      const refusal = openingRefusals.get(failure);
+      if (refusal) {
+        fixture.behavior.rejectOpeningAuthorization = refusal;
         await expect(execution.start(actor, input, credential, async () => actor))
           .rejects.toMatchObject({ code: "external_launch_authorization_rejected" });
       } else {
@@ -182,7 +190,7 @@ it.each(["expired credential", "expired before admission", "crash before dispatc
         }
         await store.saveRecord(record);
       }
-      const ownerManager = failure === "expired credential" ? manager : fixture.makeManager({ profiles }).manager;
+      const ownerManager = refusal ? manager : fixture.makeManager({ profiles }).manager;
       await ownerManager.recoverProviderRuns();
       const reopened = new AgentSessionService(ownerManager, provider);
       await expect(reopened.start(actor, input, credential, async () => actor)).rejects.toMatchObject({ status: 409 });
@@ -198,13 +206,47 @@ it.each(["expired credential", "expired before admission", "crash before dispatc
   },
 );
 
-it("preserves an opening with uncertain dispatch and never sends it twice", async () => {
+it.each(["lost provider response", "lost Core response", "Core server error"])(
+  "preserves an opening with uncertain dispatch (%s)", async failure => {
+    const { fixture, manager, execution, id, actor, input, credential } = await openingFixture();
+    try {
+      if (failure === "lost provider response") fixture.behavior.loseNextStartResponse = true;
+      if (failure === "lost Core response") fixture.behavior.loseStartAuthorizationResponse = true;
+      if (failure === "Core server error") fixture.behavior.rejectOpeningAuthorization = { code: "permission_denied", status: 503 };
+      await expect(execution.start(actor, input, credential, async () => actor)).rejects.toThrow();
+      await expect(manager.setAutonomy(id, "autonomous", actor.userId)).rejects.toMatchObject({ code: "opening_message_pending" });
+      await expect(execution.start(actor, input, credential, async () => actor)).rejects.toMatchObject({ code: "message_outcome_unknown" });
+      expect(fixture.starts).toHaveLength(failure === "lost provider response" ? 1 : 0);
+    } finally { await fixture.close(); }
+  },
+);
+
+it("uses refreshed owner authority to deliver an answer on a live Normal opening", async () => {
   const { fixture, manager, execution, id, actor, input, credential } = await openingFixture();
+  const ownerCredential = "user:operator";
+  const authorized = new Map<string, string | null>();
   try {
-    fixture.behavior.loseNextStartResponse = true;
-    await expect(execution.start(actor, input, credential, async () => actor)).rejects.toThrow();
-    await expect(manager.setAutonomy(id, "autonomous", actor.userId)).rejects.toMatchObject({ code: "opening_message_pending" });
-    await expect(execution.start(actor, input, credential, async () => actor)).rejects.toMatchObject({ code: "message_outcome_unknown" });
+    fixture.behavior.beforeAuthorize = async (operation, supplied) => {
+      authorized.set(operation, supplied);
+      if (operation === "sessions.read") await manager.refreshSessionCredentials(id, actor.userId, ownerCredential);
+      if (operation === "runs.start") return supplied === credential;
+      if (operation === "runs.read" || operation === "runs.events" || operation === "runs.respond")
+        return supplied === ownerCredential;
+      return true;
+    };
+    await execution.start(actor, input, credential, async () => actor);
+    expect(fixture.sessions.get(id)?.configuration?.approvalMode).toBe("normal");
+    expect(authorized.get("runs.start")).toBe(credential);
+
+    fixture.update(id, { state: "waiting_for_input", phase: "waiting", pending: [{
+      id: "opening-question", kind: "question", revision: "1", delivery: "continue_run",
+      questions: [{ id: "answer", text: "Continue?", allowText: true }],
+    }] });
+    await expect(manager.resolveQuestion(id, providerDecisionCardId(id, "opening-question"), { answer: "Yes" })).resolves.toBe(true);
+    expect(authorized.get("runs.read")).toBe(ownerCredential);
+    expect(authorized.get("runs.respond")).toBe(ownerCredential);
+    expect(fixture.controls).toContainEqual(expect.objectContaining({ runId: id, path: expect.stringMatching(/\/responses$/),
+      input: expect.objectContaining({ decisionId: "opening-question", response: { kind: "question", answers: { answer: "Yes" } } }) }));
     expect(fixture.starts).toHaveLength(1);
   } finally { await fixture.close(); }
 });
