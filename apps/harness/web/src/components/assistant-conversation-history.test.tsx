@@ -9,7 +9,7 @@ import type { DevelopmentWorkspace } from "@/lib/development-api";
 const controls = vi.hoisted(() => ({ workspaces: [] as DevelopmentWorkspace[], ui: { reportSurfaceState: vi.fn(), getNavigation: () => ({ entries: [] }), navigate: vi.fn() } }));
 vi.mock("@hosty-sdk/app/ui/react", () => ({ useHostyUi: () => controls.ui }));
 vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(),
-  getHealth: vi.fn(), refreshProviderHistory: vi.fn(), stopSession: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(), listAppNames: vi.fn(),
+  getHealth: vi.fn(), getConversationHistoryPage: vi.fn(), refreshProviderHistory: vi.fn(), stopSession: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(), listAppNames: vi.fn(),
   listAgentConnections: vi.fn(), getSuggestionPreference: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn(), resolveApproval: vi.fn(), resolveQuestion: vi.fn(),
 }));
 vi.mock("@/lib/development-api", async original => ({ ...await original<object>(), useDevelopmentInventory: () => ({ workspaces: controls.workspaces, loading: false, error: "", refresh: vi.fn() }) }));
@@ -129,6 +129,95 @@ it("waits for the full replay before mounting the real scroller and initially po
   expect(composer.value).toBe("Draft written while history loads");
 });
 
+it("loads an older page once and resumes the same authorized conversation after switching away", async () => {
+  const titles = sessions.map(session => ({ ...session, createdBy: "viewer", lastEventSeq: 1000 }));
+  vi.mocked(api.getSession).mockImplementation(async id => titles.find(session => session.id === id)!);
+  vi.mocked(api.getConversationHistoryPage).mockResolvedValue({
+    events: [textEvent("Earlier page", 898), textEvent("Already in the window", 899)], before: null,
+  });
+  const switchTo = (sessionId: string) => act(async () => window.dispatchEvent(new MessageEvent("message", {
+    source: window.parent, data: { type: "hosty:open-assistant-session", sessionId },
+  })));
+  await mount();
+  expect(api.streamEvents).toHaveBeenLastCalledWith(titles[0]!.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function),
+    { after: 0, recent: 100 });
+  await act(async () => {
+    stream().event({ type: "conversation_history_window", before: 900, seq: 0, ts: "" });
+    stream().event(textEvent("Already in the window", 899));
+    stream().event(textEvent("Most recent message", 1000));
+  });
+  await connect();
+  expect(viewport()?.textContent).toContain("Most recent message");
+  expect(viewport()?.textContent).not.toContain("Earlier page");
+  const button = [...viewport()!.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent === "Load older messages")!;
+  await act(async () => button.click());
+  expect(api.getConversationHistoryPage).toHaveBeenCalledExactlyOnceWith(titles[0]!.id, 900, stream().signal);
+  expect(viewport()?.textContent).toMatch(/Earlier page.*Already in the window.*Most recent message/s);
+  expect(viewport()?.textContent?.match(/Already in the window/g)).toHaveLength(1);
+  expect(viewport()?.textContent).not.toContain("Load older messages");
+
+  await switchTo(titles[1]!.id);
+  await connect("connected", titles[1]!.id);
+  expect(viewport()?.textContent).not.toContain("Most recent message");
+  await switchTo(titles[0]!.id);
+  expect(api.streamEvents).toHaveBeenLastCalledWith(titles[0]!.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function),
+    { after: 1000, recent: 100 });
+  await connect();
+  expect(viewport()?.textContent).toContain("Earlier page");
+  expect(viewport()?.textContent?.match(/Most recent message/g)).toHaveLength(1);
+});
+
+it("folds a long replay into one settings and health refresh after the current status", async () => {
+  const record = { ...sessions[0]!, lastEventSeq: 900, selectionRevision: 900 };
+  vi.mocked(api.getSession).mockResolvedValue(record);
+  await mount();
+  const healthReads = () => vi.mocked(api.getHealth).mock.calls.filter(([id]) => id === record.id);
+  expect(healthReads()).toHaveLength(1);
+  vi.mocked(api.getSession).mockClear();
+  await act(async () => {
+    for (let seq = 1; seq <= 1000; seq++) {
+      stream().event({ type: "session_profile_changed", seq, revision: seq, ts: "2026-11-04T19:00:00Z" });
+    }
+    stream().event({ type: "session_status", seq: 1000, status: "idle", ts: "2026-11-04T19:00:00Z" });
+  });
+  expect(api.getSession).not.toHaveBeenCalled();
+  expect(healthReads()).toHaveLength(1);
+
+  vi.mocked(api.getSession).mockResolvedValue({ ...record, lastEventSeq: 1000, selectionRevision: 1000 });
+  await connect();
+  expect(api.getSession).toHaveBeenCalledExactlyOnceWith(record.id, stream().signal);
+  expect(healthReads()).toHaveLength(2);
+  await connect();
+  expect(api.getSession).toHaveBeenCalledTimes(1);
+  expect(healthReads()).toHaveLength(2);
+});
+
+it("serializes health refreshes and drops pending replies when another chat opens", async () => {
+  const reads: { id: string; signal?: AbortSignal; resolve: (value: api.HarnessHealth) => void }[] = [];
+  vi.mocked(api.getHealth).mockImplementation(async (id, signal) => {
+    if (!id) return { name: "fake", available: true };
+    return new Promise(resolve => reads.push({ id, signal, resolve }));
+  });
+  await mount(); await connect();
+  await act(async () => {
+    for (let seq = 1; seq <= 3; seq++) stream().event({ type: "session_profile_changed", seq, revision: seq, ts: "" });
+  });
+  expect(reads.map(read => read.id)).toEqual(["history-one"]);
+  await act(async () => reads[0]!.resolve({ name: "fake", available: false, reason: "Superseded health" }));
+  expect(container.textContent).not.toContain("Superseded health");
+  expect(reads.map(read => read.id)).toEqual(["history-one", "history-one"]);
+
+  await act(async () => window.dispatchEvent(new MessageEvent("message", { source: window.parent,
+    data: { type: "hosty:open-assistant-session", sessionId: "history-two" } })));
+  expect(reads[1]!.signal?.aborted).toBe(true);
+  expect(reads.map(read => read.id)).toEqual(["history-one", "history-one", "history-two"]);
+  await act(async () => {
+    reads[2]!.resolve({ name: "fake", available: true });
+    reads[1]!.resolve({ name: "fake", available: false, reason: "Health from the first chat" });
+  });
+  expect(container.textContent).not.toContain("Health from the first chat");
+});
+
 it("opens a session with an unresolved approval in the transcript and no approval banner", async () => {
   await mount();
   await act(async () => {
@@ -150,7 +239,7 @@ it("keeps a context boundary visible, reloads the chat and leaves an earlier ope
   await act(async () => stream().event({ seq: 2, ts: "", type: "notice", contextChanged: true,
     contextRequestId: "change", message: "New native context. Earlier messages stay in this chat." }));
   await settle();
-  expect(api.getSession).toHaveBeenCalledWith(sessions[0].id);
+  expect(api.getSession).toHaveBeenCalledWith(sessions[0].id, stream().signal);
   expect(viewport()?.textContent).toContain("New native context");
   expect(viewport()?.textContent).toContain("The decision outcome is unconfirmed.");
   expect([...viewport()!.querySelectorAll("button")].some(b => b.textContent === "Approve")).toBe(false);

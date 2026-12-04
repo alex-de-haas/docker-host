@@ -613,7 +613,7 @@ it.each(["deleted", "retained", "unavailable", "route missing"])("reconciles a l
   localStorage.setItem("hosty.assistant.draft.other-session", "Other retained draft");
   await renderDeletion();
   expect(api.streamEvents).toHaveBeenCalledTimes(1);
-  expect(api.streamEvents).toHaveBeenCalledWith(record.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function));
+  expect(api.streamEvents).toHaveBeenCalledWith(record.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function), { after: 0, recent: 100 });
   const missing = new api.AssistantApiError("session_not_found", "Session not found.", 404);
   vi.mocked(api.getSession).mockResolvedValue(other);
   if (outcome === "deleted") vi.mocked(api.getSession).mockRejectedValue(missing);
@@ -1000,7 +1000,7 @@ it("applies a profile refresh whose saved timestamp precedes its notification", 
 });
 
 
-it.each(["before", "after"])("retains the newer model when a delayed profile snapshot arrives %s its replacement", async order => {
+it("retains the newer model while one replacement waits for a delayed profile read", async () => {
   record.profileLocked = false;
   record.connectionId = "codex";
   record.selectionRevision = 0;
@@ -1024,9 +1024,10 @@ it.each(["before", "after"])("retains the newer model when a delayed profile sna
   await act(async () => emit({ type: "model_selection_changed", revision: 2, selection: latest.executionSelection, seq: 3, ts: latest.updatedAt }));
   await openSettings();
   expect(button("Model")?.textContent).toBe("New model");
-  if (order === "before") await act(async () => releaseStale(stale));
-  await act(async () => releaseLatest?.(latest));
-  if (order === "after") await act(async () => releaseStale(stale));
+  expect(releaseLatest).toBeUndefined();
+  await act(async () => releaseStale(stale));
+  expect(releaseLatest).toBeDefined();
+  await act(async () => releaseLatest!(latest));
   await openSettings();
   expect(button("Model")?.textContent).toBe("New model");
   expect(effortLabel()?.textContent).toBe("High");
@@ -1102,10 +1103,10 @@ it.each(["session_status", "app_context_changed"])("refreshes complete settings 
   const refreshed = { ...snapshot, lastEventSeq: 5, updatedAt: "2026-10-26T12:00:04.000Z",
     ...(eventType === "session_status" ? { status: "running", profileLocked: true, providerLocked: true }
       : { appIds: ["notes"], appContextRevision: 1 }) };
-  // All requests started before the overtaking event carry the obsolete lifecycle/context snapshot.
-  const currentRead = responses.length > 2 ? responses.pop() : undefined;
-  await act(async () => { for (const resolve of responses) resolve(snapshot); });
-  await act(async () => currentRead?.(refreshed));
+  expect(responses).toHaveLength(1);
+  await act(async () => responses[0]!(snapshot));
+  expect(responses).toHaveLength(2);
+  await act(async () => responses[1]!(refreshed));
   await openSettings();
   expect(currentProfile()?.textContent).toBe("Reviewer");
   expect(currentProvider()).not.toBeNull();
@@ -1341,7 +1342,7 @@ it.each(["/chats", "/development"])("preserves the compact assistant's independe
   window.history.replaceState({}, "", "/assistant");
   await render();
   expect(input().value).toBe("Compact retained draft");
-  expect(api.streamEvents).toHaveBeenLastCalledWith(compact.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function));
+  expect(api.streamEvents).toHaveBeenLastCalledWith(compact.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function), { after: 0, recent: 100 });
   expect(api.createSession).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
 });
 

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { ChatTranscript } from "./chat-transcript.js";
+import { boundedTranscriptPage, ChatTranscript, openingTranscriptEvents, type OpeningHistory, type TranscriptPage } from "./chat-transcript.js";
 import { lstat, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -233,6 +233,13 @@ const MAX_VALIDATED_JOURNAL_TAILS = 256;
 const fileIdentity = (info: BigIntStats) => [info.dev, info.ino].join(":");
 const absent = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 const statuses = new Set<SessionStatus>(["idle", "running", "suggesting", "awaiting_approval", "awaiting_question", "cancelled", "abandoned", "failed"]);
+function decodeSessionRecord(id: string, raw: string): SessionRecord {
+  const record = JSON.parse(raw) as SessionRecord;
+  if (!record || record.id !== id || typeof record.createdBy !== "string" || !record.createdBy
+    || !statuses.has(record.status) || !Number.isSafeInteger(record.lastEventSeq) || record.lastEventSeq < 0
+    || typeof record.createdAt !== "string" || typeof record.updatedAt !== "string") throw new Error("invalid session record");
+  return record;
+}
 
 /** Only a syntactically valid JSON prefix at EOF, or an all-NUL suffix, is repairable. */
 function incompleteTail(line: string): boolean {
@@ -288,18 +295,20 @@ export class SessionStore {
   private readonly writes = new Map<string, Promise<unknown>>();
   private readonly sealed = new Map<string, SessionStorageError>();
   private readonly issues = new Map<string, SessionStorageError>();
-  private readonly observerFailures = new Map<string, string>();
   // Cache only an integrity-checked physical generation, never attachment payload buffers.
   private readonly verifiedAttachments = new Map<string, string>();
   // Retain only clean-tail identity/high water; transcript payloads remain on disk.
   private readonly journalTails = new Map<string, JournalTail>();
-  private readonly observers = new Set<(id: string) => Promise<void>>();
+  private readonly observers = new Map<(id: string) => Promise<void>, { batchBackfill: boolean; failures: Set<string> }>();
+  private readonly backfillPage = new AsyncLocalStorage<{ id: string; active: boolean; changed: boolean }>();
 
   recoveryIssues(): { sessionId: string; code: SessionStorageError["code"]; message: string }[] {
     return [...this.issues.values()].map(({ sessionId, code, message }) => ({ sessionId, code, message }));
   }
   projectionIssues(): { sessionId: string; code: "history_projection_unavailable"; message: string }[] {
-    return [...this.observerFailures].map(([sessionId, message]) => ({ sessionId, code: "history_projection_unavailable", message }));
+    const sessions = new Set([...this.observers.values()].flatMap(observer => [...observer.failures]));
+    return [...sessions].map(sessionId => ({ sessionId, code: "history_projection_unavailable",
+      message: "Derived conversation history is unavailable; source data remains committed." }));
   }
   private problem(id: string, error: unknown, message = "This conversation's retained source needs recovery."): SessionStorageError {
     this.journalTails.delete(id);
@@ -345,13 +354,34 @@ export class SessionStore {
       await (create ? durableCreateFile(target, content) : durableWriteFile(target, content));
     }, true);
   }
+  observeChanges(observer: (id: string) => Promise<void>, { batchBackfill = false } = {}): () => void {
+    if (!this.observers.has(observer)) this.observers.set(observer, { batchBackfill, failures: new Set() });
+    return () => this.observers.delete(observer);
+  }
+
+  /** Source writes still settle per record. Refresh opted-in projections for the committed prefix even on interruption. */
+  async withHistoryBackfillPage(id: string, work: () => Promise<void>): Promise<void> {
+    const page = { id, active: true, changed: false };
+    try { await this.backfillPage.run(page, work); }
+    finally {
+      page.active = false;
+      if (page.changed) await Promise.all([...this.observers].filter(([, state]) => state.batchBackfill)
+        .map(([observer, state]) => this.notifyObserver(id, observer, state.failures)));
+    }
+  }
+
   /** Derived failures are diagnostic; they cannot reject an already durable source operation. */
-  observeChanges(observer: (id: string) => Promise<void>): () => void { this.observers.add(observer); return () => this.observers.delete(observer); }
-  private async changed(id: string): Promise<void> {
-    const results = await Promise.allSettled([...this.observers].map(observer => Promise.resolve().then(() => observer(id))));
-    const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-    if (failure) this.observerFailures.set(id, "Derived conversation history is unavailable; source data remains committed.");
-    else this.observerFailures.delete(id);
+  private async notifyObserver(id: string, observer: (id: string) => Promise<void>, failures: Set<string>): Promise<void> {
+    try { await observer(id); failures.delete(id); }
+    catch { failures.add(id); }
+  }
+
+  private async changed(id: string, batchBackfill = false): Promise<void> {
+    const page = batchBackfill ? this.backfillPage.getStore() : undefined;
+    await Promise.all([...this.observers].map(async ([observer, state]) => {
+      if (state.batchBackfill && page?.id === id && page.active) page.changed = true;
+      else await this.notifyObserver(id, observer, state.failures);
+    }));
   }
 
   async ensureWorkspace(id: string): Promise<string | null> {
@@ -459,10 +489,7 @@ export class SessionStore {
       let committedHigh = 0;
       let staleContext = false;
       try {
-        const committed = JSON.parse(await readFile(target, "utf8")) as SessionRecord;
-        if (!committed || committed.id !== record.id || typeof committed.createdBy !== "string" || !committed.createdBy
-          || !statuses.has(committed.status) || !Number.isSafeInteger(committed.lastEventSeq) || committed.lastEventSeq < 0
-          || typeof committed.createdAt !== "string" || typeof committed.updatedAt !== "string") throw new Error("invalid committed record");
+        const committed = decodeSessionRecord(record.id, await readFile(target, "utf8"));
         const lastChange = committed.contextChanges?.at(-1);
         staleContext = Boolean(lastChange && next.contextChanges?.[committed.contextChanges!.length - 1]?.requestId !== lastChange.requestId);
         committedHigh = committed.lastEventSeq;
@@ -479,7 +506,20 @@ export class SessionStore {
       if (next.lastUserPromptAt)
         record.lastUserPromptAt = latestUserPromptAt(record.lastUserPromptAt, next.lastUserPromptAt);
     }, true);
-    await this.changed(record.id);
+    await this.changed(record.id, true);
+  }
+
+  /** Gap progress changes neither the transcript nor its public or execution projections. */
+  async saveProviderHistoryGaps(id: string, gaps: SessionRecord["providerHistoryGaps"]): Promise<void> {
+    const next = structuredClone(gaps);
+    await this.serialize(id, async () => {
+      const target = path.join(this.sessionDir(id), "record.json");
+      let record: SessionRecord;
+      try { record = decodeSessionRecord(id, await readFile(target, "utf8")); }
+      catch (error) { throw this.problem(id, error); }
+      record.providerHistoryGaps = next;
+      await durableWriteFile(target, JSON.stringify(record, null, 2));
+    }, true);
   }
 
   /** The parent's durable workflow outbox contains launch and delivery identities only. */
@@ -637,10 +677,7 @@ export class SessionStore {
       }
       let record: SessionRecord;
       try {
-        record = JSON.parse(raw) as SessionRecord;
-        if (!record || record.id !== id || typeof record.createdBy !== "string" || !record.createdBy
-          || !statuses.has(record.status) || !Number.isSafeInteger(record.lastEventSeq) || record.lastEventSeq < 0
-          || typeof record.createdAt !== "string" || typeof record.updatedAt !== "string") throw new Error("invalid session record");
+        record = decodeSessionRecord(id, raw);
       } catch (error) { throw this.problem(id, error); }
       try {
         if (record.agentConsumerVersion === 2) this.providerTranscripts.add(id);
@@ -821,7 +858,7 @@ export class SessionStore {
         this.rememberJournalTail(id, { high: appended.seq, bytes, lastUserPromptAt, needsNewline: false, generation: attachmentGeneration(after), identity: fileIdentity(after) });
       } catch (error) { throw new DurableWriteError(target, error); }
     }, true);
-    await this.changed(id);
+    await this.changed(id, true);
   }
   async readEvents(id: string, afterSeq = 0): Promise<StoredEvent[]> {
     return this.serialize(id, async () => {
@@ -830,6 +867,28 @@ export class SessionStore {
       return applyProviderHistoryContent((await this.journal(id)).events.filter(event => event.seq > afterSeq));
     });
   }
+  async readSuggestionEvents(id: string): Promise<StoredEvent[]> {
+    return this.serialize(id, async () => {
+      if (await this.deleted(id)) return [];
+      if (await this.hasProviderTranscript(id))
+        return new ChatTranscript(path.join(this.sessionDir(id), "chat.sqlite")).readSuggestionEvents();
+      return (await this.journal(id)).events.filter(event => event.type === "prompt_suggestion_created" || event.type === "prompt_suggestion_resolved");
+    });
+  }
+
+  async readHistoryPage(id: string, before: number | null, limit: number, opening?: OpeningHistory): Promise<TranscriptPage> {
+    return this.serialize(id, async () => {
+      if (await this.deleted(id)) return { events: [], before: null };
+      if (await this.hasProviderTranscript(id))
+        return new ChatTranscript(path.join(this.sessionDir(id), "chat.sqlite")).readPage(before, limit, opening);
+      const newest = applyProviderHistoryContent((await this.journal(id)).events).toReversed();
+      const page = boundedTranscriptPage(before === null ? newest : newest.filter(event => event.seq < before), limit);
+      const earlier = page.before;
+      if (opening && earlier !== null) page.events = openingTranscriptEvents(newest.filter(event => event.seq < earlier), page.events, opening);
+      return page;
+    });
+  }
+
   async deleteSession(id: string): Promise<void> {
     await this.serialize(id, async () => {
       this.journalTails.delete(id);

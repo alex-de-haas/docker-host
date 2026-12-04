@@ -4,6 +4,7 @@ import { ContextUsageIndicator } from "@/components/context-usage";
 import { applyContextUsage, emptyContextUsage } from "@/lib/context-usage";
 import { observedMcpActivity, type McpActivity } from "@/lib/mcp-activity";
 import { HostyNavigationBoundary } from "@hosty-sdk/app/react";
+import { APP_SESSION_ENDED } from "@hosty-sdk/app/browser-auth";
 import { SessionAgentSettings, type AgentSettingsNotice } from "@/components/session-agent-settings";
 import { SessionAutonomy } from "@/components/session-autonomy";
 import { recoveryIssue, SessionExecutionRecovery, type RecoveryIssue } from "@/components/session-execution-recovery";
@@ -76,6 +77,8 @@ import { activityTime, lastSeenStatus, lastSeenText, latestUserPromptAt, orderSe
 import {
   createSession,
   getHealth,
+  getConversationHistoryPage,
+  conversationEventCursor,
   stopSession,
   getSession,
   listAppNames,
@@ -107,6 +110,21 @@ const HISTORY_STORAGE_KEY = "hosty.assistant.history";
 const MAX_ASK_CHARS = 4_000;
 const EMPTY_MCP_ACTIVITY: McpActivity = { total: 0, tools: [] };
 const EMPTY_COMPOSER_FILES: OutboxFile[] = [];
+const RECENT_HISTORY_SIZE = 100;
+const HISTORY_CACHE_SIZE = 4;
+const HISTORY_CACHE_EVENT_LIMIT = 400;
+const HISTORY_CACHE_PAYLOAD_LIMIT = 4 * 1024 * 1024;
+
+type ConversationHistory = {
+  id: string;
+  owner?: string;
+  after: number;
+  before: number | null;
+  events: AssistantEvent[];
+  usage: ReturnType<typeof emptyContextUsage>;
+  ready: boolean;
+  loadingOlder: boolean;
+};
 const RECOVERY_NOTICE_CODES = new Set(["storage_uncertain", "storage_unavailable", "provider_admission_unconfirmed", "source_admission_recovery_required"]);
 
 function isProviderRecoveryNotice(event: AssistantEvent) {
@@ -148,6 +166,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const [historyGaps, setHistoryGaps] = useState<ProviderHistoryGap[]>([]);
   const sessionSnapshot = useRef<AssistantSession | null>(null);
   const titleChanges = useRef(new Map<string, number>());
+  const refreshActiveHealth = useRef<((sessionId: string) => void) | null>(null);
   useLayoutEffect(() => { sessionSnapshot.current = session; }, [session]);
   useEffect(() => {
     const route = new URL(window.location.href);
@@ -168,6 +187,24 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const [historyReadyFor, setHistoryReadyFor] = useState<string | null>(null);
   const historyLoading = !!session && historyReadyFor !== session.id && connection !== "disconnected";
   const [events, setEvents] = useState<AssistantEvent[]>([]);
+  const [historyBefore, setHistoryBefore] = useState<number | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderHistoryError, setOlderHistoryError] = useState<string | null>(null);
+  const activeHistory = useRef<ConversationHistory | null>(null);
+  const historyCache = useRef(new Map<string, ConversationHistory>());
+  const historyScrollAnchor = useRef<{ viewport: HTMLElement; top: number; height: number } | null>(null);
+  const scrollTop = useRef(0);
+
+  useLayoutEffect(() => {
+    const anchor = historyScrollAnchor.current;
+    historyScrollAnchor.current = null;
+    if (anchor?.viewport.isConnected) {
+      const growth = anchor.viewport.scrollHeight - anchor.height;
+      // The viewport may already be anchored by the browser.
+      if (anchor.viewport.scrollTop === anchor.top) anchor.viewport.scrollTop = anchor.top + growth;
+      scrollTop.current = anchor.viewport.scrollTop;
+    }
+  }, [events]);
   const transcriptRequestIds = useMemo(() => new Set(events.flatMap(event => event.type === "user_message" && typeof event.clientRequestId === "string" ? [event.clientRequestId] : [])), [events]);
   const [streams, setStreams] = useState(emptyTranscriptStreams);
   const streamed = streams.root;
@@ -745,12 +782,80 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     finally { sendingRef.current = false; setSending(false); setEditSaving(false); }
   };
 
+  useEffect(() => {
+    const ended = () => {
+      historyCache.current.clear();
+      if (activeHistory.current) activeHistory.current.owner = undefined;
+    };
+    window.addEventListener(APP_SESSION_ENDED, ended);
+    return () => window.removeEventListener(APP_SESSION_ENDED, ended);
+  }, []);
+
+  const loadOlderHistory = useCallback(async (viewport: HTMLElement | null) => {
+    const history = activeHistory.current;
+    const signal = streamAbortRef.current?.signal;
+    if (!history || history.before === null || !history.ready || history.loadingOlder || !signal || signal.aborted) return;
+    history.loadingOlder = true;
+    setLoadingOlder(true);
+    setOlderHistoryError(null);
+    try {
+      const page = await getConversationHistoryPage(history.id, history.before, signal);
+      if (signal.aborted || activeHistory.current !== history) return;
+      if (page.before !== null && (!Number.isSafeInteger(page.before) || page.before < 1 || page.before >= history.before))
+        throw new Error("The older history cursor did not advance.");
+      // Recent history can contain supplemental events for pending decisions outside that window.
+      const current = new Set(history.events.map(event => event.seq));
+      const older = page.events.filter(event => !current.has(event.seq));
+      history.before = page.before;
+      if (older.length) {
+        if (viewport) historyScrollAnchor.current = { viewport, top: viewport.scrollTop, height: viewport.scrollHeight };
+        history.events = [...older, ...history.events].sort((a, b) => a.seq - b.seq);
+        setEvents(history.events.slice());
+      }
+      setHistoryBefore(page.before);
+    } catch (cause) {
+      if (!signal.aborted && activeHistory.current === history)
+        setOlderHistoryError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      history.loadingOlder = false;
+      if (!signal.aborted && activeHistory.current === history) setLoadingOlder(false);
+    }
+  }, []);
+
+  const rememberHistory = useCallback(() => {
+    const history = activeHistory.current;
+    if (!history?.ready || !history.owner || history.events.length > HISTORY_CACHE_EVENT_LIMIT) return;
+    let payloadSize = 0;
+    for (const event of history.events) {
+      payloadSize += JSON.stringify(event).length;
+      if (payloadSize > HISTORY_CACHE_PAYLOAD_LIMIT) return;
+    }
+    const cache = historyCache.current;
+    cache.delete(history.id);
+    cache.set(history.id, history);
+    if (cache.size > HISTORY_CACHE_SIZE) cache.delete(cache.keys().next().value!);
+  }, []);
+
   /** Attaches to one session and follows its log. Shared by reattach, switch and new. */
   const attach = useCallback((record: AssistantSession) => {
     if (activeSessionId.current !== record.id) setReview(null);
     streamAbortRef.current?.abort();
+    rememberHistory();
+    const cached = historyCache.current.get(record.id);
+    historyCache.current.delete(record.id);
+    const history: ConversationHistory =
+      cached && cached.owner === record.createdBy && cached.after <= (record.lastEventSeq ?? 0)
+        ? { ...cached, ready: false, loadingOlder: false }
+        : { id: record.id, owner: record.createdBy, after: 0, before: null, events: [], usage: emptyContextUsage(record.id), ready: false, loadingOlder: false };
+    const resumeAfter = history.after;
+    activeHistory.current = history;
     activeSessionId.current = record.id;
-    setContextUsage(emptyContextUsage(record.id));
+    historyScrollAnchor.current = null;
+    scrollTop.current = 0;
+    setHistoryBefore(history.before);
+    setLoadingOlder(false);
+    setOlderHistoryError(null);
+    setContextUsage(history.usage);
     setContextDetailsOpen(false);
     setSession(record);
     sessionSnapshot.current = record;
@@ -758,7 +863,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     setHistoryGaps(record.providerHistoryGaps ?? []);
     setSubagentSnapshotThrough(record.lastEventSeq ?? 0);
     setHealth(null);
-    void getHealth(record.id).then(value => { if (activeSessionId.current === record.id) setHealth(value); }).catch(() => {});
     setError(null);
     let retainedSend: PendingSend | null = null;
     try { retainedSend = readPendingSend(record.id); setPendingSend(retainedSend); setSendRecoveryBlocked(false); }
@@ -769,7 +873,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     setActivity(null);
     setConnection("connecting");
     setHistoryReadyFor(null);
-    setEvents([]);
+    setEvents(history.events.slice());
     setStreams(emptyTranscriptStreams());
     // Whatever was left unsent in this session, put back in the box. Per session, so switching away
     // and back returns your own half-written sentence rather than someone else's.
@@ -787,23 +891,65 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     }
 
     const abort = new AbortController();
-    let settingsRefresh = 0;
-    let settingsPending = false;
-    let latestModelRevision = record.selectionRevision ?? 0;
-    const refreshSettings = () => {
-      const revision = ++settingsRefresh;
-      const titleRevision = titleChanges.current.get(record.id) ?? 0;
-      settingsPending = true;
-      void getSession(record.id).then(value => {
-        if (!abort.signal.aborted && revision === settingsRefresh && activeSessionId.current === record.id)
-          onSessionChange(value, titleRevision === (titleChanges.current.get(record.id) ?? 0) ? "snapshot" : "preserve");
-      }).catch(() => {}).finally(() => { if (revision === settingsRefresh) settingsPending = false; });
+    const appendHistory = (event: AssistantEvent) => {
+      history.events.push(event);
+      if (history.ready || event.seq < 0) setEvents(history.events.slice());
     };
+    let replaying = true;
+    let replayFrom = record.lastEventSeq ?? 0;
+    let latestModelRevision = record.selectionRevision ?? 0;
+    const active = () => !abort.signal.aborted && activeSessionId.current === record.id;
+    const refreshForEvent = (event: AssistantEvent) => !replaying || event.seq > replayFrom;
+    // Replay can contain many revisions. Fold them into the first read after the stream
+    // catches up. A newer live revision queues one replacement and invalidates the old reply.
+    const queueRefresh = <T,>(read: () => Promise<T>, apply: (value: T) => void) => {
+      let requested = 0;
+      let started = 0;
+      let inFlight = false;
+      const flush = (duringReplay = false) => {
+        if (!active() || replaying && !duringReplay || inFlight || requested === started) return;
+        const revision = started = requested;
+        inFlight = true;
+        void read().then(value => { if (active() && requested === revision) apply(value); }).catch(() => {}).finally(() => {
+          inFlight = false;
+          flush();
+        });
+      };
+      return {
+        get pending() { return inFlight || requested !== started; },
+        request(duringReplay = false) { requested++; flush(duringReplay); },
+        flush,
+      };
+    };
+    const settingsRefresh = queueRefresh(async () => ({
+      titleRevision: titleChanges.current.get(record.id) ?? 0,
+      value: await getSession(record.id, abort.signal),
+    }), ({ value, titleRevision }) => {
+      onSessionChange(value, titleRevision === (titleChanges.current.get(record.id) ?? 0) ? "snapshot" : "preserve");
+    });
+    const healthRefresh = queueRefresh(() => getHealth(record.id, abort.signal), setHealth);
+    refreshActiveHealth.current = id => { if (id === record.id) healthRefresh.request(true); };
     streamAbortRef.current = abort;
+    // Health also controls the composer while the first replay is still loading.
+    healthRefresh.request(true);
     void streamEvents(
       record.id,
       (event) => {
         if (abort.signal.aborted) return;
+        if (event.type === "conversation_history_window") {
+          history.before = typeof event.before === "number" && Number.isSafeInteger(event.before) && event.before > 0 ? event.before : null;
+          setHistoryBefore(history.before);
+          return;
+        }
+        history.after = Math.max(history.after, conversationEventCursor(event));
+        if (event.seq === -1 && event.type === "error") {
+          // A terminal stream denial invalidates a previously authorized view.
+          history.ready = false;
+          history.before = null;
+          if (resumeAfter > 0) history.events = [];
+          historyCache.current.delete(record.id);
+          setHistoryBefore(null);
+        }
         suggestionsReceive(event);
         queueReceive(event);
         if ((event.type === "user_message" || event.type === "session_message_queue") && typeof event.lastUserPromptAt === "string") {
@@ -832,7 +978,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         if (event.type === "session_message_queue") return;
         if (event.type === "session_suggestion") return;
         if (event.type === "context_usage") {
-          setContextUsage(current => applyContextUsage(current, record.id, event));
+          history.usage = applyContextUsage(history.usage, record.id, event);
+          setContextUsage(history.usage);
           return;
         }
         if (event.type === "session_activity") {
@@ -842,14 +989,17 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         }
         if (event.type === "notice" && event.contextChanged === true) {
           // Replayed context boundaries also fence transient output left by the preceding run.
-          setContextUsage(current => applyContextUsage(current, record.id, { ...event, type: "context_usage", usage: null }));
+          history.usage = applyContextUsage(history.usage, record.id, { ...event, type: "context_usage", usage: null });
+          setContextUsage(history.usage);
           setStreams(emptyTranscriptStreams());
           setActivity(null);
           if (event.seq > (record.lastEventSeq ?? 0)) {
             setHistoryGaps([]);
             setContextNotice({ sessionId: record.id, seq: event.seq });
-            refreshSettings();
-            void getHealth(record.id).then(value => { if (!abort.signal.aborted) setHealth(value); }).catch(() => {});
+            if (refreshForEvent(event)) {
+              settingsRefresh.request();
+              healthRefresh.request();
+            }
           }
         }
         if (event.type === "session_profile_changed" || event.type === "session_provider_changed" || event.type === "session_autonomy_changed") {
@@ -866,8 +1016,10 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
             setSessions(current => current.map(applySettings));
             setSession(current => current ? applySettings(current) : current);
           }
-          refreshSettings();
-          void getHealth(record.id).then(value => { if (activeSessionId.current === record.id) setHealth(value); }).catch(() => {});
+          if (refreshForEvent(event)) {
+            settingsRefresh.request();
+            healthRefresh.request();
+          }
           return;
         }
         if (event.type === "model_selection_changed") {
@@ -876,11 +1028,10 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           const apply = (current: AssistantSession) => current.id === record.id && revision > (current.selectionRevision ?? 0)
             ? { ...current, executionSelection: selection, selectionRevision: revision } : current;
           setSession(current => current ? apply(current) : current); setSessions(current => current.map(apply));
-          // A model event can overtake a pending profile snapshot. Replace that request so the
-          // complete profile/provider configuration catches up without rolling back the selection.
+          // Keep the latest full profile snapshot aligned with the fast model event.
           if (revision > latestModelRevision) {
             latestModelRevision = revision;
-            refreshSettings();
+            if (refreshForEvent(event)) settingsRefresh.request();
           }
           return;
         }
@@ -889,9 +1040,11 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         const liveStatus = event.type === "session_status" && event.historical !== true;
         const unnamedMessage = event.type === "user_message" && !sessionSnapshot.current?.title
           && event.seq > (record.lastEventSeq ?? 0);
-        if (settingsPending && (event.type === "user_message" || event.type === "app_context_changed" || liveStatus)
-          || liveStatus && (sessionSnapshot.current?.sourceAdmission || sessionSnapshot.current?.stopUnconfirmed) || unnamedMessage
-          || event.historical !== true && isProviderRecoveryNotice(event)) refreshSettings();
+        if (liveStatus && (sessionSnapshot.current?.sourceAdmission || sessionSnapshot.current?.stopUnconfirmed)
+          || refreshForEvent(event) && (
+            settingsRefresh.pending && (event.type === "user_message" || event.type === "app_context_changed" || liveStatus)
+            || unnamedMessage || event.historical !== true && isProviderRecoveryNotice(event)
+          )) settingsRefresh.request();
         if (event.type === "user_message") {
           const lock = (current: AssistantSession) => current.id === record.id
             ? { ...current, ...(current.providerLocked !== undefined ? { providerLocked: true } : {}), ...(current.profileLocked !== undefined ? { profileLocked: true } : {}) } : current;
@@ -914,9 +1067,10 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         }
         if (event.type === "session_status") {
           // Cancellation closes earlier approval cards, including when replaying a stopped turn.
-          if (event.status === "cancelled") setEvents(current => [...current, event]);
+          if (event.status === "cancelled") appendHistory(event);
           if (event.historical === true || event.seq < (sessionSnapshot.current?.lastEventSeq ?? 0)) return;
           const value = String(event.status ?? "idle");
+          const previousStatus = sessionSnapshot.current?.status;
           if (Array.isArray(event.providerHistoryGaps)) setHistoryGaps(event.providerHistoryGaps as ProviderHistoryGap[]);
           setStatus(value);
           const applyStatus = (item: AssistantSession) => item.id === record.id ? { ...item, status: value,
@@ -935,9 +1089,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
             setStreams(emptyTranscriptStreams());
             // A recovered Docker stop can clear a previously unavailable generation without
             // changing the selected provider or session. Refresh from its terminal event.
-            void getHealth(record.id).then(value => {
-              if (!abort.signal.aborted && activeSessionId.current === record.id) setHealth(value);
-            }).catch(() => {});
+            if (refreshForEvent(event) || value !== previousStatus) healthRefresh.request();
           }
           return;
         }
@@ -949,7 +1101,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           deletedSessionRef.current(record.id, !!pending);
           return;
         }
-        setEvents((current) => [...current, event]);
+        appendHistory(event);
       },
       abort.signal,
       (state) => {
@@ -957,12 +1109,23 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         setConnection(state);
         // The stream reports connected only after its initial historical replay.
         // Keep this boundary through reconnects so an existing reader is not remounted.
-        if (state === "connected") setHistoryReadyFor(record.id);
+        if (state === "connected") {
+          if (!history.ready) setEvents(history.events.slice());
+          history.ready = true;
+          replaying = false;
+          setHistoryReadyFor(record.id);
+          settingsRefresh.flush();
+          healthRefresh.flush();
+        } else if (!replaying) {
+          replaying = true;
+          replayFrom = sessionSnapshot.current?.lastEventSeq ?? replayFrom;
+        }
         if (state !== "connected") setActivity(null);
         if (state === "disconnected") setStreams(emptyTranscriptStreams());
       },
+      { after: resumeAfter, recent: RECENT_HISTORY_SIZE },
     );
-  }, [onSessionChange, suggestionsReceive, queueReceive, fullPage]);
+  }, [onSessionChange, suggestionsReceive, queueReceive, fullPage, rememberHistory]);
 
   // A full-page selection is also a navigation: Shell must restore that exact session on reload.
   const navigateSelection = useCallback(async (sessionId: string | null, workspaceId?: string | null, replace = false) => {
@@ -982,7 +1145,9 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
 
   // Deletion clears the active conversation without creating or selecting another one.
   const detachDeleted = useCallback((sessionId: string) => {
+    historyCache.current.delete(sessionId);
     if (activeSessionId.current !== sessionId) return;
+    activeHistory.current = null;
     streamAbortRef.current?.abort();
     activeSessionId.current = null;
     setSession(null);
@@ -1054,11 +1219,13 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const clearActiveConversation = useCallback(() => {
     selectionIntent.current++;
     streamAbortRef.current?.abort(); activeSessionId.current = null;
+    rememberHistory();
+    activeHistory.current = null;
     requestedSessionRef.current = null; selectedRoute.current = null;
     setRequestedSessionId(null); setSurfaceSessionId(null); setSession(null);
     setStatus("idle"); setEvents([]); setStreams(emptyTranscriptStreams()); setInput(""); setPending([]); setUploaded([]);
     setPendingSend(null); setError(null);
-  }, []);
+  }, [rememberHistory]);
   const pickWorkspace = (target: DevelopmentWorkspace, matched?: AssistantSession) => {
     if (workspaceDeletion.pending.has(target.id) || target.workflow.state === "deleting") return;
     const record = matched && !deletingSessionIds.has(matched.id) ? matched
@@ -1750,9 +1917,21 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
             {connection === "reconnecting" ? "Reconnecting to conversation…" : "Loading conversation history…"}
           </div> : <MessageScrollerProvider key={session?.id ?? "connecting"} autoScroll>
             <MessageScroller className="h-auto flex-1">
-              <MessageScrollerViewport aria-label="Assistant conversation">
+              <MessageScrollerViewport aria-label="Assistant conversation" onScroll={event => {
+                const viewport = event.currentTarget;
+                const currentTop = viewport.scrollTop;
+                const previousTop = scrollTop.current;
+                scrollTop.current = currentTop;
+                if (currentTop < previousTop && currentTop <= 96 && !olderHistoryError) void loadOlderHistory(viewport);
+              }}>
                 <MessageScrollerContent className="mx-auto w-full max-w-[760px] gap-4 p-3 sm:p-4">
 
+                  {historyBefore !== null && <div className="space-y-2 self-center text-center">
+                    <Button type="button" size="sm" variant="ghost" disabled={loadingOlder || connection !== "connected"} onClick={event => {
+                      void loadOlderHistory(event.currentTarget.closest<HTMLElement>('[data-slot="message-scroller-viewport"]'));
+                    }}>{loadingOlder ? "Loading older messages…" : "Load older messages"}</Button>
+                    {olderHistoryError && <p role="status" className="text-sm text-muted-foreground">{olderHistoryError}</p>}
+                  </div>}
                   {health && !health.available && (
                     <MessageScrollerItem messageId="unavailable">
                       <Alert variant="warning" role="status">
@@ -2027,7 +2206,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                       session={{ ...session, status }} busy={sending || stopping || !!pendingSend || sendRecoveryBlocked || mentionSaving || contextSaving || providerSaving || storageBlocked}
                       onSavingChange={onProviderSaving} onNoticeChange={setAgentNotice} onChange={record => {
                         onSessionChange(record);
-                        void getHealth(record.id).then(value => { if (activeSessionId.current === record.id) setHealth(value); }).catch(() => {});
+                        refreshActiveHealth.current?.(record.id);
                       }} />}
                     {session && <SessionAutonomy key={`autonomy:${session.id}`} session={{ ...session, status }} busy={sending || stopping || mentionSaving || contextSaving || providerSaving || storageBlocked}
                       onSavingChange={onProviderSaving} onChange={onSessionChange} onErrorChange={setAutonomyNotice} />}

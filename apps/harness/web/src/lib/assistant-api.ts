@@ -110,9 +110,9 @@ async function call(path: string, init: RequestInit = {}): Promise<Response> {
   return response;
 }
 
-export async function getHealth(sessionId?: string): Promise<HarnessHealth> {
+export async function getHealth(sessionId?: string, signal?: AbortSignal): Promise<HarnessHealth> {
   // The route answers an envelope; the harness is the part that matters here.
-  const body = (await (await call(sessionId ? `/health?sessionId=${encodeURIComponent(sessionId)}` : "/health")).json()) as { harness: HarnessHealth };
+  const body = (await (await call(sessionId ? `/health?sessionId=${encodeURIComponent(sessionId)}` : "/health", { signal })).json()) as { harness: HarnessHealth };
   return body.harness;
 }
 
@@ -271,13 +271,31 @@ export async function cancelSession(sessionId: string): Promise<void> {
  */
 export type StreamConnection = "connecting" | "connected" | "reconnecting" | "disconnected";
 
+export type ConversationHistoryPage = { events: AssistantEvent[]; before: number | null };
+
+export async function getConversationHistoryPage(sessionId: string, before: number, signal: AbortSignal): Promise<ConversationHistoryPage> {
+  const search = new URLSearchParams({ before: String(before), limit: "100" });
+  return (await call("/sessions/" + encodeURIComponent(sessionId) + "/history-page?" + search, { signal })).json();
+}
+
+const TRANSIENT_CONVERSATION_EVENTS = new Set([
+  "conversation_history_window", "provider_history_gaps", "session_activity", "session_suggestion", "session_message_queue", "assistant_delta",
+]);
+
+export function conversationEventCursor(event: AssistantEvent): number {
+  if (event.transient === true || TRANSIENT_CONVERSATION_EVENTS.has(event.type)) return 0;
+  const cursor = event.type === "session_status" && typeof event.replayAfter === "number" ? event.replayAfter : event.seq;
+  return Number.isSafeInteger(cursor) && cursor > 0 ? cursor : 0;
+}
+
 export async function streamEvents(
   sessionId: string,
   onEvent: (event: AssistantEvent) => void,
   signal: AbortSignal,
   onConnection?: (state: StreamConnection) => void,
+  history?: { after: number; recent: number },
 ): Promise<void> {
-  let lastSeq = 0;
+  let lastSeq = history?.after ?? 0;
   let identityRevision = 0;
   let expiredRevision: number | undefined;
   const identity = typeof window === "undefined" ? undefined : window;
@@ -322,8 +340,10 @@ export async function streamEvents(
       const cancelReader = () => cancellation ??= reader?.cancel().catch(() => {}) ?? Promise.resolve();
       const cancelRead = () => { void cancelReader(); };
       try {
+        const search = new URLSearchParams({ after: String(lastSeq) });
+        if (lastSeq === 0 && history) search.set("recent", String(history.recent));
         response = await openEventStream(
-          `/api/sessions/${encodeURIComponent(sessionId)}/events?after=${lastSeq}`,
+          "/api/sessions/" + encodeURIComponent(sessionId) + "/events?" + search,
           { signal: current.signal },
         );
         if (current.signal.aborted || signal.aborted || !visible()) continue;
@@ -367,8 +387,8 @@ export async function streamEvents(
             if (!data) continue;
             try {
               const event = JSON.parse(data) as AssistantEvent;
-              if (typeof event.seq === "number" && event.seq > lastSeq) lastSeq = event.seq;
               onEvent(event);
+              lastSeq = Math.max(lastSeq, conversationEventCursor(event));
               // Replay is historical until the server reports its authoritative current status.
               if (event.type === "session_status" && event.historical !== true) onConnection?.("connected");
               if (event.type === "session_deleted") { onConnection?.("disconnected"); return; }

@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { AgentApiError, type AgentHistoryObservation, type AgentHistorySessionState } from "@hosty-sdk/app/agent";
 import { CoreAgentBackend } from "./core.js";
+import { ProviderHistoryInbox } from "./history-inbox.js";
 import { ProviderHistoryCoverage, type HistoryReceipt, type ProviderHistoryGap } from "./history-coverage.js";
 import { followLiveHistory } from "./live-history.js";
 import { ChatTranscript } from "../sessions/chat-transcript.js";
@@ -88,6 +89,7 @@ it("resumes both durable holes while new live records and other owners continue 
     match: (session, user) => chats.find(chat => chat.sessionId === session && chat.userId === user)?.sessionId,
     bindings: () => chats.map(chat => ({ ...chat, id: chat.sessionId })),
     ready: async () => {}, state: async () => {}, invalid: async () => {}, receive: deliver,
+    backfillPage: (id, receive) => store.withHistoryBackfillPage(id, receive),
   }).catch(error => { if (!stop.signal.aborted) throw error; });
   try {
     await vi.waitFor(() => expect(requested).toHaveLength(4));
@@ -105,6 +107,47 @@ it("resumes both durable holes while new live records and other owners continue 
     live.open(); first.open(); second.open(); stop.abort(); await done;
   }
 }, 60000);
+
+it("reconciles once per committed backfill page with durable source positions intact", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "harness-history-pages-")); folders.push(root);
+  const store = new SessionStore(root), chat = chats[0]!, id = chat.sessionId, count = 1000;
+  const anchor = path.join(root, "anchor.json"), stop = new AbortController();
+  const createdAt = new Date(0).toISOString();
+  await store.createSession({ id, createdBy: chat.userId, status: "idle", title: null, context: null, harnessSessionId: id,
+    createdAt, updatedAt: createdAt, lastEventSeq: 0, agentConsumerVersion: 2 });
+  const scans: number[] = [];
+  store.observeChanges(async chatId => { scans.push(await store.eventHighWater(chatId)); }, { batchBackfill: true });
+  const book = new ProviderHistoryCoverage(store, async () => {});
+  const inbox = new ProviderHistoryInbox(store, stop.signal, (chatId, source, fact) =>
+    book.accept(chatId, source, fact, () => store.appendEvent(chatId,
+      { seq: fact.sessionPosition!, ts: createdAt, type: "assistant_text", providerEventId: fact.cursor })), async () => {});
+  const backend = new CoreAgentBackend({ coreOrigin: "http://core.test", appId: "consumer", serviceToken: "test" });
+  vi.spyOn(backend, "liveHistory").mockResolvedValue({
+    observe: async function* (_cursor, ready, signal) {
+      await ready("fixed-boundary");
+      if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    },
+    states: async through => ({ through, nextSession: null, sessions: [state(chat, count)] }),
+    range: async (_through, _id, _epoch, from, to) => {
+      const end = Math.min(from + 63, to);
+      return { observations: Array.from({ length: end - from + 1 }, (_, index) => record(chat, from + index)),
+        nextPosition: end < to ? end + 1 : null };
+    },
+  });
+  const done = followLiveHistory(backend, provider, anchor, stop.signal, book, {
+    match: (session, user) => session === id && user === chat.userId ? id : undefined,
+    bindings: () => [{ ...chat, id }], ready: async () => {}, state: async () => {}, invalid: async () => {},
+    receive: (chatId, fact) => inbox.deliver(chatId, provider, fact),
+    backfillPage: (chatId, receive) => store.withHistoryBackfillPage(chatId, receive),
+  }).catch(error => { if (!stop.signal.aborted) throw error; });
+  try {
+    const expected = Array.from({ length: Math.ceil(count / 64) }, (_, index) => Math.min(count, (index + 1) * 64));
+    await vi.waitFor(() => expect(scans).toEqual(expected), { timeout: 90000 });
+    expect((await store.readEvents(id)).map(event => event.providerEventId))
+      .toEqual(Array.from({ length: count }, (_, index) => record(chat, index + 1).cursor));
+    expect(await store.withTranscript(id, db => db.acknowledgements(provider))).toMatchObject([{ through: count }]);
+  } finally { stop.abort(); await done; }
+}, 120000);
 
 it("repairs fourteen scoped live writes after a single chat disk fills while another owner stays live", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "harness-disk-repair-")); folders.push(root);
@@ -132,6 +175,7 @@ it("repairs fourteen scoped live writes after a single chat disk fills while ano
   const source = followLiveHistory(backend, provider, anchor, stop.signal, book, {
     match: (session, user) => chats.find(chat => chat.sessionId === session && chat.userId === user)?.sessionId,
     bindings: () => [], ready: async () => {}, state: async () => {}, invalid: async () => {},
+    backfillPage: (id, receive) => store.withHistoryBackfillPage(id, receive),
     receive: async (id, fact) => {
       if (id === first!.sessionId && full) throw Object.assign(new Error("chat disk full"), { code: "ENOSPC" });
       await book.accept(id, provider, fact, async () => {
@@ -228,6 +272,7 @@ it("resolves omitted-session gaps at each receipt boundary across deletion and n
     match: (session, user) => chats.find(chat => chat.sessionId === session && chat.userId === user)?.sessionId,
     bindings: () => [deleted, newborn].map(chat => ({ ...chat, id: chat.sessionId })),
     state: async () => {}, invalid: async () => {}, ready: async () => {},
+    backfillPage: (id, receive) => store.withHistoryBackfillPage(id, receive),
     receive: async (id, fact) => {
       await book.accept(id, provider, fact, async () => {});
       if (id === newborn.sessionId && fact.sessionPosition === 3) receivedNewborn.open();
@@ -271,6 +316,7 @@ it("keeps transient HTTP retries on the live connection and settles every active
   const done = followLiveHistory(backend, provider, anchor, stop.signal, book, {
     match: () => chat.sessionId, bindings: () => [{ ...chat, id: chat.sessionId }],
     state: async () => {}, invalid: async () => {}, ready: async () => {}, receive: async () => { seen.open(); },
+    backfillPage: (id, receive) => store.withHistoryBackfillPage(id, receive),
   }).finally(() => { settled = true; });
   const failure = expect(done).rejects.toThrow();
   try {

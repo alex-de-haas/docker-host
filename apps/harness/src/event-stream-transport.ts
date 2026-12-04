@@ -15,13 +15,14 @@ import { ConnectionError } from "./connections/errors.js";
 import { withAgentAuthority } from "./agent-providers/context.js";
 import type { SessionManager } from "./sessions/manager.js";
 import type { StoredEvent } from "./sessions/store.js";
+import { MAX_TRANSCRIPT_PAGE_SIZE } from "./sessions/chat-transcript.js";
 
 const PROTOCOL = "hosty-events-v1";
 const SOCKET_PATH = "/api/event-stream";
 const TICKET_LIFETIME = 30_000;
 const STREAM_LIFETIME = 3_600_000;
 const QUEUE_LIMIT = 1_048_576;
-type Target = { kind: "summaries" } | { kind: "usage"; connectionId: string } | { kind: "session"; sessionId: string; after: number } | { kind: "decisions" } | { kind: "tasks" } | { kind: "workspaces" } | { kind: "pullRequests"; subscriptionId: string };
+type Target = { kind: "summaries" } | { kind: "usage"; connectionId: string } | { kind: "session"; sessionId: string; after: number; recent?: number } | { kind: "decisions" } | { kind: "tasks" } | { kind: "workspaces" } | { kind: "pullRequests"; subscriptionId: string };
 type Ticket = { actor: AdminActor; credential: string; origin: string; target: Target; expires: number; deadline: number };
 const failure = (status: number, code: string, message: string): never => { throw new AppContextError(status, code, message); };
 const upgradeStatus = (error: unknown) => error instanceof AppContextError || error instanceof AgentApiError || error instanceof ConnectionError ? error.status : 503;
@@ -62,10 +63,11 @@ export class EventStreamTransport {
     if (path === "/api/decisions/events" && this.manager.decisions) return { kind: "decisions" };
     const pr = /^\/api\/pull-requests\/events\?subscriptionId=([a-f0-9]{32})$/.exec(path);
     if (pr) return { kind: "pullRequests", subscriptionId: pr[1]! };
-    const match = /^\/api\/sessions\/([A-Za-z0-9_-]{1,128})\/events(?:\?after=(\d{1,16}))?$/.exec(path);
-    const after = Number(match?.[2] ?? 0);
-    if (!match || !Number.isSafeInteger(after) || after < 0) return failure(400, "event_stream_invalid", "Select a supported event stream.");
-    return { kind: "session", sessionId: match[1]!, after };
+    const match = /^\/api\/sessions\/([A-Za-z0-9_-]{1,128})\/events(?:\?after=(\d{1,16})(?:&recent=([1-9]\d{0,2}))?)?$/.exec(path);
+    const after = Number(match?.[2] ?? 0), recent = match?.[3] ? Number(match[3]) : undefined;
+    if (!match || !Number.isSafeInteger(after) || after < 0 || recent !== undefined && (after !== 0 || recent > MAX_TRANSCRIPT_PAGE_SIZE))
+      return failure(400, "event_stream_invalid", "Select a supported event stream.");
+    return { kind: "session", sessionId: match[1]!, after, recent };
   }
   private async validate(actor: AdminActor, credential: string, signal: AbortSignal): Promise<number> {
     if (actor.via === "delegated-token") {
@@ -232,7 +234,7 @@ export class EventStreamTransport {
           const bytes = Buffer.byteLength(frame(event));
           if (queuedBytes + bytes > QUEUE_LIMIT) { finish(1013); return; }
           queued.push(event); queuedBytes += bytes; void drain();
-        });
+        }, ticket.target.recent);
         if (stopped) { subscription.unsubscribe(); return; }
         unsubscribe = subscription.unsubscribe;
         for (const event of subscription.replay) if (!await deliver(event)) return;

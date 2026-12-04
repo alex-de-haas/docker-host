@@ -42,7 +42,7 @@ beforeEach(async () => {
     response.end(JSON.stringify(validationStatus === 200 ? { active: true, userId: "owner", hostRole: role, activityRequired: activeUntil !== null, activeUntil } : { code: "token_revoked" }));
   })(); });
   const coreOrigin = await listen(core);
-  restore = captureEnv({ HOSTY_APP_ID: "hosty.harness", HOSTY_APP_SERVICE_TOKEN: "test-service", HOSTY_CORE_ORIGIN: coreOrigin, HOSTY_DELEGATED_TOKEN_PUBLIC_KEY: publicKey });
+  restore = captureEnv({ HOSTY_APP_ID: "hosty.harness", HOSTY_APP_INSTALLATION_ID: "test-installation", HOSTY_APP_SERVICE_TOKEN: "test-service", HOSTY_CORE_ORIGIN: coreOrigin, HOSTY_DELEGATED_TOKEN_PUBLIC_KEY: publicKey });
   dir = mkdtempSync(path.join(os.tmpdir(), "hosty-event-stream-"));
   store = new SessionStore(dir, path.join(dir, "cache"));
   manager = new SessionManager(store, new FakeHarnessAdapter(), new AuditReporter(null, null, "hosty.harness"), dir);
@@ -160,6 +160,37 @@ it("preserves delegated credential casing and the durable cursor while closing l
   await vi.waitFor(() => expect(events(view.chunks).some(event => event.type === "session_status")).toBe(true));
   expect(events(view.chunks).filter(event => event.type === "assistant_text")).toEqual([recent]);
   view.socket.close(); await vi.waitFor(() => expect(unsubscribe).toHaveBeenCalledTimes(1));
+});
+
+it("opens a recent window with an older pending approval and pages backwards for the owner", async () => {
+  const record = (await manager.getSession(sessionId))!;
+  const timestamp = new Date().toISOString();
+  const approval = { seq: record.lastEventSeq + 1, ts: timestamp, type: "approval_request", approvalId: "still-pending", toolName: "Write", input: {} };
+  await store.appendEvent(sessionId, approval);
+  for (let i = 1; i <= 8; i++) await store.appendEvent(sessionId, { seq: approval.seq + i, ts: timestamp, type: "assistant_text", text: "row " + i });
+  record.status = "awaiting_approval";
+  await store.saveRecord(record);
+
+  const view = await connected(await ticket(`/api/sessions/${sessionId}/events?after=0&recent=3`));
+  await vi.waitFor(() => expect(events(view.chunks).at(-1)).toMatchObject({ type: "session_status", status: "awaiting_approval" }));
+  const replay = events(view.chunks);
+  expect(replay[0]).toMatchObject({ type: "conversation_history_window", seq: 0, before: approval.seq + 6 });
+  expect(replay.filter(event => event.type === "approval_request")).toEqual([approval]);
+  expect(replay.filter(event => event.type === "assistant_text").map(event => String(event.text))).toEqual(["row 6", "row 7", "row 8"]);
+
+  const path = `/api/sessions/${sessionId}/history-page?before=${replay[0]!.before}&limit=3`;
+  const headers = { authorization: "Bearer hostyg_owner" };
+  const page = await fetch(origin + path, { headers });
+  expect(page.status).toBe(200);
+  expect(page.headers.get("cache-control")).toBe("no-store");
+  expect(await page.json()).toMatchObject({
+    events: [{ text: "row 3" }, { text: "row 4" }, { text: "row 5" }],
+    before: approval.seq + 3,
+  });
+  const unrelated = await manager.createSession({ createdBy: "another-user" });
+  expect((await fetch(origin + path.replace(sessionId, unrelated.id), { headers })).status).toBe(404);
+  expect((await fetch(origin + path.replace("limit=3", "limit=300"), { headers })).status).toBe(400);
+  expect((await mint(`/api/sessions/${sessionId}/events?after=1&recent=3`)).status).toBe(400);
 });
 
 it("replays a durable Unicode record larger than one MiB without truncation or blocking ordinary API requests", async () => {

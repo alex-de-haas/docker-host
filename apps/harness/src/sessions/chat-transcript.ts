@@ -1,6 +1,7 @@
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { applyProviderHistoryContent } from "../agent-providers/history-content.js";
+import { transcriptDecisionId } from "../agent-providers/decision-identity.js";
 import type { StoredEvent } from "./store.js";
 import type { HistoryReceipt } from "../agent-providers/history-coverage.js";
 import { providerIdentityParts } from "../../shared/provider-reference.js";
@@ -8,6 +9,83 @@ import type { AgentAuthorizationRequest, AgentProviderRef } from "@hosty-sdk/app
 
 export type DeliveryAck = { sessionId: string; epoch: string; through: number };
 type Staged = { key: string; ordinal: number; provider: AgentProviderRef; fact: HistoryReceipt };
+
+export const MAX_TRANSCRIPT_PAGE_SIZE = 200;
+const TRANSCRIPT_PAGE_BYTES = 2 * 1024 * 1024;
+export type TranscriptPage = { events: StoredEvent[]; before: number | null };
+export type OpeningHistory = {
+  approvalIds: ReadonlySet<string>;
+  questionIds: ReadonlySet<string>;
+  decisionWaitIds: ReadonlySet<string>;
+  awaitingApproval: boolean;
+  awaitingQuestion: boolean;
+  includeContextUsage: boolean;
+  includeContextChange: boolean;
+};
+
+export function boundedTranscriptPage(newestFirst: Iterable<StoredEvent>, limit: number): TranscriptPage {
+  const events: StoredEvent[] = [];
+  let bytes = 0, before: number | null = null;
+  for (const event of newestFirst) {
+    const size = Buffer.byteLength(JSON.stringify(event));
+    if (events.length && (events.length >= limit || bytes + size > TRANSCRIPT_PAGE_BYTES)) {
+      before = events.at(-1)!.seq;
+      break;
+    }
+    events.push(event); bytes += size;
+  }
+  return { events: events.reverse(), before };
+}
+
+/** A recent window also carries the context and still-pending controls that precede it. */
+export function openingTranscriptEvents(newestFirst: Iterable<StoredEvent>, recent: StoredEvent[], options: OpeningHistory): StoredEvent[] {
+  const approvals = new Set(options.approvalIds), questions = new Set(options.questionIds), waits = new Set(options.decisionWaitIds);
+  let awaitingApproval = options.awaitingApproval && !approvals.size;
+  let awaitingQuestion = options.awaitingQuestion && !questions.size && !waits.size;
+  let usage = options.includeContextUsage, context = options.includeContextChange;
+  const decided = new Set<string>(), support: StoredEvent[] = [];
+  const consider = (event: StoredEvent) => {
+    if (event.type === "context_usage" && usage) {
+      usage = false;
+      return true;
+    }
+    if (event.type === "notice" && event.contextChanged === true) {
+      awaitingApproval = awaitingQuestion = usage = false;
+      approvals.clear(); questions.clear(); waits.clear();
+      const needed = context;
+      context = false;
+      return needed;
+    }
+    if (event.type === "session_status" && event.status === "cancelled") {
+      awaitingApproval = awaitingQuestion = false;
+      approvals.clear(); questions.clear(); waits.clear();
+    }
+    if (event.type === "user_message") awaitingApproval = awaitingQuestion = false;
+    if (event.type === "approval_decision" || event.type === "question_answered" || event.type === "question_cancelled")
+      decided.add(transcriptDecisionId(event));
+    if (event.type === "approval_request" || event.type === "question_request") {
+      if (event.providerHistoryEarlier === true) return false;
+      const key = transcriptDecisionId(event), approval = event.type === "approval_request";
+      const pending = approval ? approvals.delete(key) : questions.delete(key);
+      const waiting = !approval && typeof event.decisionWaitId === "string" && waits.delete(event.decisionWaitId);
+      const fallback = approval ? awaitingApproval : awaitingQuestion && event.blocking !== false && event.delivery !== "message";
+      if (!decided.has(key) && (pending || waiting || fallback)) {
+        decided.add(key);
+        if (approval) awaitingApproval = false; else awaitingQuestion = false;
+        return true;
+      }
+    }
+    return false;
+  };
+  for (let i = recent.length - 1; i >= 0; i--) consider(recent[i]!);
+  if (!usage && !context && !awaitingApproval && !awaitingQuestion && !approvals.size && !questions.size && !waits.size) return recent;
+  for (const event of newestFirst) {
+    if (consider(event)) support.push(event);
+    if (!usage && !context && !awaitingApproval && !awaitingQuestion && !approvals.size && !questions.size && !waits.size) break;
+  }
+  return [...support.reverse(), ...recent];
+}
+
 
 /** The conversation owns this file. Only the browser projection can be rebuilt from its pending inputs. */
 export class ChatTranscript {
@@ -32,6 +110,8 @@ export class ChatTranscript {
       CREATE TABLE transcript (seq INTEGER PRIMARY KEY, body TEXT NOT NULL);
       CREATE INDEX transcript_content ON transcript(json_extract(body,'$.target'),seq)
         WHERE json_extract(body,'$.type') IN ('provider_fragment','provider_history_order');
+      CREATE INDEX transcript_suggestions ON transcript(seq)
+        WHERE json_extract(body,'$.type') IN ('prompt_suggestion_created','prompt_suggestion_resolved');
       CREATE TABLE streams (id TEXT PRIMARY KEY, provider TEXT NOT NULL, session TEXT NOT NULL, epoch TEXT NOT NULL,
         received INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE incoming (stream TEXT NOT NULL, ordinal INTEGER NOT NULL, body TEXT NOT NULL,
@@ -96,6 +176,47 @@ export class ChatTranscript {
       const prior = db.prepare(`SELECT body FROM transcript WHERE json_extract(body,'$.type') IN ('provider_fragment','provider_history_order')
         AND json_extract(body,'$.target') IN (SELECT value FROM json_each(?)) AND seq<=? ORDER BY seq`).all(JSON.stringify(targets), after).map(decode);
       return applyProviderHistoryContent([...prior, ...events]).slice(prior.length);
+    });
+  }
+
+  readSuggestionEvents(): StoredEvent[] {
+    return this.database(db => db.prepare(`SELECT body FROM transcript
+      WHERE json_extract(body,'$.type') IN ('prompt_suggestion_created','prompt_suggestion_resolved') ORDER BY seq`).all()
+      .map(row => JSON.parse(String(row.body)) as StoredEvent));
+  }
+
+  readPage(before: number | null, limit: number, opening?: OpeningHistory): TranscriptPage {
+    return this.database(db => {
+      function* decode(rows: Iterable<{ body?: unknown }>) {
+        for (const row of rows) yield JSON.parse(String(row.body)) as StoredEvent;
+      }
+      const rows = before === null
+        ? db.prepare("SELECT body FROM transcript ORDER BY seq DESC LIMIT ?").iterate(limit + 1)
+        : db.prepare("SELECT body FROM transcript WHERE seq<? ORDER BY seq DESC LIMIT ?").iterate(before, limit + 1);
+      const page = boundedTranscriptPage(decode(rows), limit);
+      const targets = [...new Set(page.events.map(event => event.providerEventId).filter(id => typeof id === "string"))];
+      if (targets.length) {
+        const first = page.events[0]!.seq, last = page.events.at(-1)!.seq;
+        const related = [...decode(db.prepare(`SELECT body FROM transcript
+          WHERE json_extract(body,'$.type') IN ('provider_fragment','provider_history_order')
+          AND json_extract(body,'$.target') IN (SELECT value FROM json_each(?))
+          AND (seq<? OR seq>?) ORDER BY seq`).iterate(JSON.stringify(targets), first, last))];
+        const together = [...page.events, ...related].sort((a, b) => a.seq - b.seq);
+        const positions = new Map(together.filter(event => event.type === "provider_history_order")
+          .map(event => [event.target, event.providerHistoryPosition]));
+        const reconstructed = applyProviderHistoryContent(together).filter(event => event.seq >= first && event.seq <= last).map(event =>
+          positions.has(event.providerEventId) ? { ...event, providerHistoryPosition: positions.get(event.providerEventId) } : event);
+        const bounded = boundedTranscriptPage(reconstructed.reverse(), limit);
+        page.events = bounded.events;
+        page.before = bounded.before ?? page.before;
+      }
+      if (opening && page.before !== null) {
+        const prior = db.prepare(`SELECT body FROM transcript WHERE seq<? AND (
+          json_extract(body,'$.type') IN ('approval_request','approval_decision','question_request','question_answered','question_cancelled','context_usage','user_message')
+          OR json_extract(body,'$.contextChanged')=1 OR json_extract(body,'$.status')='cancelled') ORDER BY seq DESC`).iterate(page.before);
+        page.events = openingTranscriptEvents(decode(prior), page.events, opening);
+      }
+      return page;
     });
   }
 

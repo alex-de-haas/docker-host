@@ -230,6 +230,7 @@ export class ProviderHistoryFeeds {
             },
             ready: async () => { feed.liveRanges = true; supported(); failures = 0; await this.report(key, null); },
             receive: (id, observation) => this.inbox.deliver(id, provider, observation),
+            backfillPage: (id, receive) => this.store.withHistoryBackfillPage(id, receive),
             state: (id, state) => this.state(id, provider, state),
           }, grant);
         } catch (error) {

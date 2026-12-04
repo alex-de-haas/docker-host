@@ -14,6 +14,7 @@ import { TaskService } from "./tasks/service.js";
 import { isSkillManagementRoute, manageSkills, migrateSkillSelection, validSkillIds } from "./skills.js";
 import { createHash } from "node:crypto";
 import { EventStreamTransport } from "./event-stream-transport.js";
+import { MAX_TRANSCRIPT_PAGE_SIZE } from "./sessions/chat-transcript.js";
 import type { ConnectionService } from "./connections/service.js";
 import { WorkerError } from "./runtime/errors.js";
 import { createHostySessionResponse } from "@hosty-sdk/app/session/server";
@@ -922,7 +923,7 @@ async function route(
     sendJson(response, 200, await manager.setConnection(sessionId, body.connectionId, body.confirmLegacy === true)); return;
   }
 
-  if ((await manager.getSession(sessionId))?.handoffPending) {
+  if (ownedSession.handoffPending) {
     sendJson(response, 409, { code: "handoff_pending", message: "Finalize or cancel the prepared handoff first." }); return;
   }
 
@@ -941,14 +942,9 @@ async function route(
   }
 
   if (rest === "" && method === "GET") {
-    const record = await manager.getSession(sessionId);
-    if (!record) {
-      sendJson(response, 404, { code: "session_not_found", message: "Session not found." });
-      return;
-    }
     // Copy before discovery yields: an SSE update may mutate the live record in the meantime.
-    const current = { ...record, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(record) || undefined,
-      stopUnconfirmed: manager.isProviderStopUnconfirmed(record) || undefined };
+    const current = { ...ownedSession, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(ownedSession) || undefined,
+      stopUnconfirmed: manager.isProviderStopUnconfirmed(ownedSession) || undefined };
     const appContext = await captureContext(providers, current.appIds ?? [], current.appContextRevision ?? 0, true);
     sendJson(response, 200, { ...current, appContext, ...(connections ? { providerLocked: await manager.sessionProviderLocked(current) } : {}) });
     return;
@@ -968,6 +964,16 @@ async function route(
       return;
     }
     sendJson(response, 200, record);
+    return;
+  }
+
+  if (rest === "/history-page" && method === "GET") {
+    const before = positiveCursor(url.searchParams.get("before"));
+    const limit = positiveCursor(url.searchParams.get("limit") ?? "100");
+    if (before === undefined || limit === undefined || limit > MAX_TRANSCRIPT_PAGE_SIZE)
+      throw new AppContextError(400, "history_page_invalid", "Provide a transcript cursor and a valid page size.");
+    response.setHeader("Cache-Control", "no-store");
+    sendJson(response, 200, await manager.conversationHistoryPage(sessionId, before, limit));
     return;
   }
 
@@ -1120,6 +1126,12 @@ async function route(
   sendJson(response, 404, { code: "not_found", message: "Unknown route." });
 }
 
+function positiveCursor(value: string | null): number | undefined {
+  if (!value || !/^[1-9]\d{0,15}$/.test(value)) return undefined;
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
 async function streamEvents(
   request: IncomingMessage,
   response: ServerResponse,
@@ -1129,6 +1141,9 @@ async function streamEvents(
   tokenExpSeconds: number,
 ): Promise<void> {
   const afterSeq = Number.parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
+  const recent = positiveCursor(url.searchParams.get("recent"));
+  if (url.searchParams.has("recent") && (afterSeq !== 0 || recent === undefined || recent > MAX_TRANSCRIPT_PAGE_SIZE))
+    throw new AppContextError(400, "event_stream_invalid", "The recent history window requires an initial stream cursor and a valid page size.");
   let closed = false;
   let unsubscribe: (() => void) | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -1179,7 +1194,7 @@ async function streamEvents(
 
   let subscription;
   try {
-    subscription = await manager.subscribe(sessionId, afterSeq, write);
+    subscription = await manager.subscribe(sessionId, afterSeq, write, recent);
   } catch {
     // Deleted between the check above and this line. The headers are already out, so the only
     // honest answer is to close; the client's next attempt gets the 404.

@@ -15,6 +15,7 @@ type Delivery = {
   invalid(id: string, sessionId: string): Promise<void>;
   ready(): Promise<void>;
   receive(id: string, fact: HistoryReceipt): Promise<void>;
+  backfillPage(id: string, receive: () => Promise<void>): Promise<void>;
   state(id: string, state: AgentHistorySessionState): Promise<void>;
 };
 
@@ -120,13 +121,15 @@ async function backfill(connection: Connection, provider: AgentProviderRef, thro
       if (delivery.match(sessionId, userId) !== id) continue;
       try {
         const page = await connection.range(cut, sessionId, epoch, from, to);
-        for (const observation of page.observations) {
-          signal.throwIfAborted();
-          if (delivery.match(observation.sessionId, observation.userId) !== id ||
-              observation.sessionId !== sessionId || observation.userId !== userId)
-            throw new AgentApiError("history_owner_invalid", "Range history changed its destination.", 502);
-          await delivery.receive(id, { ...observation, recoveryGeneration: generation, replayed: true });
-        }
+        await delivery.backfillPage(id, async () => {
+          for (const observation of page.observations) {
+            signal.throwIfAborted();
+            if (delivery.match(observation.sessionId, observation.userId) !== id ||
+                observation.sessionId !== sessionId || observation.userId !== userId)
+              throw new AgentApiError("history_owner_invalid", "Range history changed its destination.", 502);
+            await delivery.receive(id, { ...observation, recoveryGeneration: generation, replayed: true });
+          }
+        });
         if (page.nextPosition !== null) queue.add({ ...job, from: page.nextPosition, due: undefined, failures: 0 });
       } catch (error) {
         signal.throwIfAborted();

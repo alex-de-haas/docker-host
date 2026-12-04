@@ -68,3 +68,30 @@ it("resumes a transcript after its fragments and returns the complete final at t
   chat.append({ seq: 5, ts: "", type: "assistant_text", providerEventId: target, text: "excerpt" });
   expect(new ChatTranscript(file).read(4)).toMatchObject([{ seq: 5, type: "assistant_text", text: "exact reply" }]);
 });
+
+
+it("pages a large retained transcript by sequence and reconciles fragments across the window", async () => {
+  const { chat, file } = await create();
+  const db = new DatabaseSync(file);
+  const target = "run:message:root:m";
+  db.exec("BEGIN IMMEDIATE");
+  const insert = db.prepare("INSERT INTO transcript(seq,body) VALUES (?,?)");
+  for (let seq = 1; seq <= 1000; seq++) {
+    const row = seq === 1 ? { type: "provider_fragment", target, sourceSequence: "1", messageBoundary: "start", text: "" }
+      : seq === 2 ? { type: "provider_fragment", target, sourceSequence: "2", text: "The complete recorded answer" }
+        : seq === 995 ? { type: "assistant_text", providerEventId: target, text: "summary" }
+          : seq === 999 ? { type: "provider_fragment", target, sourceSequence: "3", messageBoundary: "complete", text: "" }
+            : { type: "notice", message: String(seq) };
+    insert.run(seq, JSON.stringify({ seq, ts: "", ...row }));
+  }
+  db.exec("COMMIT"); db.close();
+
+  const recent = chat.readPage(null, 5);
+  expect(recent.events.map(event => event.seq)).toEqual([996, 997, 998, 999, 1000]);
+  expect(recent.before).toBe(996);
+  const older = chat.readPage(recent.before, 5);
+  expect(older.events.map(event => event.seq)).toEqual([991, 992, 993, 994, 995]);
+  expect(older.events.at(-1)).toMatchObject({ text: "The complete recorded answer" });
+  expect(older.before).toBe(991);
+  expect(chat.readPage(2, 5)).toMatchObject({ events: [{ seq: 1 }], before: null });
+});

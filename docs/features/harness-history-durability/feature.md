@@ -106,6 +106,25 @@ Source commits settle before derived observers run. A history projection failure
 is retained as a bounded diagnostic and retried on later reconciliation; it does
 not convert a committed message into a rejected save.
 
+The saved range indicator updates independently from transcript indexing. Backfill defers
+derived history indexing until the provider page settles, including the committed prefix of an
+interrupted page. The inbox commits each source record and tracks its delivery receipt in the
+original order. Live source changes and access checks retain immediate reconciliation.
+
+## Opening Long Conversations
+
+Harness opens the latest bounded window of the local transcript. The opening stream also
+includes outstanding decisions and the applicable context if they precede the window. An
+authenticated page read loads older messages on scroll or request. The client joins pages by
+their durable sequence and keeps the reading position during a prepend. Returning to a
+recently viewed chat resumes from an applied cursor retained in memory for the same owner.
+The server authorizes each stream and page, and current session status is delivered separately
+from the replay cursor.
+
+The browser folds settings notifications from initial replay into a current refresh. In-flight
+settings and health responses are scoped to the selected conversation and discarded when a
+newer request supersedes them.
+
 ## Per-Conversation Projection
 
 The fresh `conversation-history-v2` store uses immutable, hash-addressed files for

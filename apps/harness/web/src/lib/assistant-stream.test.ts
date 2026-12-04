@@ -99,6 +99,30 @@ function heldResponse(events: unknown[] = [], status = 200) {
   return { response: new Response(body, { status }), body, cancel, close: () => { try { source.close(); } catch {} } };
 }
 
+it("resumes a bounded opening from delivered events even when the status checkpoint is ahead", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const first = heldResponse([
+    { type: "conversation_history_window", before: 600, seq: 0 },
+    { type: "user_message", seq: 800, text: "retained" },
+    { type: "provider_history_gaps", seq: 802, gaps: [] },
+    { type: "session_status", seq: 802, replayAfter: 800, status: "running" },
+    { type: "session_status", seq: 803, transient: true, status: "running" },
+  ]);
+  const second = heldResponse([{ type: "assistant_text", seq: 801, text: "delivered on resume" }]);
+  vi.mocked(openEventStream).mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
+  const seen: AssistantEvent[] = [];
+  const task = streamEvents("session", event => seen.push(event), controller.signal, undefined, { after: 0, recent: 100 });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.mocked(openEventStream).mock.calls[0]?.[0]).toBe("/api/sessions/session/events?after=0&recent=100");
+    first.close();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(vi.mocked(openEventStream).mock.calls[1]?.[0]).toBe("/api/sessions/session/events?after=800");
+    expect(seen.at(-1)?.seq).toBe(801);
+  } finally { controller.abort(); first.close(); second.close(); await task; }
+});
+
 it("does not open while initially hidden and removes visibility listeners when aborted there", async () => {
   vi.useFakeTimers();
   visibilityDocument("hidden");
