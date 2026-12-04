@@ -118,6 +118,49 @@ describe("durable source sessions", () => {
     expect(store.projectionIssues()).toEqual([]);
   });
 
+  it("persists gap progress without altering the source fields or clearing an observer failure", async () => {
+    const observer = vi.fn().mockRejectedValue(new Error("synthetic projection failure"));
+    store.observeChanges(observer, { batchBackfill: true });
+    const updated = { ...record(), title: "Current title", status: "running" as const };
+    await store.saveRecord(updated);
+    await store.saveProviderHistoryGaps("one", [{ from: 4, to: 7, unavailable: false, epoch: "archive", sessionId: "native" }]);
+    expect(observer).toHaveBeenCalledOnce();
+    expect(store.projectionIssues()).toMatchObject([{ sessionId: "one", code: "history_projection_unavailable" }]);
+    store = new SessionStore(dir);
+    expect(await store.readRecord("one")).toMatchObject({ title: "Current title", status: "running",
+      providerHistoryGaps: [{ from: 4, to: 7 }] });
+    await store.saveProviderHistoryGaps("one", undefined);
+    expect((await store.readRecord("one"))?.providerHistoryGaps).toBeUndefined();
+  });
+
+  it("refreshes a committed backfill prefix on failure without deferring other observers or live writes", async () => {
+    await store.createSession(record("live"));
+    const seen: Array<[string, number]> = [];
+    let projectionBroken = true;
+    const history = vi.fn(async (id: string) => {
+      if (id === "one" && projectionBroken) throw new Error("synthetic projection failure");
+      seen.push([id, await store.eventHighWater(id)]);
+    });
+    const current = vi.fn(async (_id: string) => {});
+    store.observeChanges(history, { batchBackfill: true });
+    store.observeChanges(current);
+    await store.appendEvent("one", event(1));
+    expect(store.projectionIssues()).toMatchObject([{ sessionId: "one" }]);
+    projectionBroken = false;
+    await expect(store.withHistoryBackfillPage("one", async () => {
+      await store.appendEvent("one", event(2));
+      await store.saveRecord(record());
+      expect(current).toHaveBeenCalledTimes(3);
+      expect(history).toHaveBeenCalledOnce();
+      expect(store.projectionIssues()).toMatchObject([{ sessionId: "one" }]);
+      await store.appendEvent("live", event(1));
+      expect(seen).toEqual([["live", 1]]);
+      throw new Error("interrupted mid-page");
+    })).rejects.toThrow("interrupted mid-page");
+    expect(seen).toEqual([["live", 1], ["one", 2]]);
+    expect(store.projectionIssues()).toEqual([]);
+  });
+
   it("keeps a deleted identity absent after a stale session folder is restored", async () => {
     await store.appendEvent("one", event(1));
     const originalRecord = await readFile(path.join(dir, "sessions", "one", "record.json"));

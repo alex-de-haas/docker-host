@@ -976,7 +976,7 @@ export class SessionManager {
       record[field] = contact;
       await this.store.saveRecord(record);
       const live = this.live.get(id);
-      if (live) this.fanOut(live, { seq: record.lastEventSeq, ts: record.updatedAt, type: "session_status",
+      if (live) this.fanOut(live, { seq: record.lastEventSeq, ts: record.updatedAt, type: "session_status", transient: true,
         status: record.status, [field]: contact ?? null });
     });
   }
@@ -1013,8 +1013,10 @@ export class SessionManager {
     return this.serialize(id, async () => {
       const record = this.live.get(id)?.record ?? await this.store.readRecord(id);
       if (!record || JSON.stringify(record.providerHistoryGaps ?? []) === JSON.stringify(gaps)) return;
+      const previous = record.providerHistoryGaps;
       record.providerHistoryGaps = gaps.length ? gaps : undefined;
-      await this.store.saveRecord(record);
+      try { await this.store.saveProviderHistoryGaps(id, record.providerHistoryGaps); }
+      catch (error) { record.providerHistoryGaps = previous; throw error; }
       const live = this.live.get(id);
       if (live) this.fanOut(live, { type: "provider_history_gaps", seq: record.lastEventSeq,
         ts: new Date().toISOString(), gaps });
@@ -1491,7 +1493,7 @@ export class SessionManager {
           if (session.record.providerStatusContact?.runId !== runId) {
             const contact = { reason: "unavailable" as const, runId, observedAt: projection.snapshot.observedAt };
             session.record.providerStatusContact = contact;
-            this.fanOut(session, { type: "session_status", seq: session.record.lastEventSeq, ts: contact.observedAt,
+            this.fanOut(session, { type: "session_status", seq: session.record.lastEventSeq, ts: contact.observedAt, transient: true,
               status: session.record.status, providerStatusContact: contact });
           }
         }
@@ -3505,7 +3507,7 @@ export class SessionManager {
     // A provider observer may be waiting for this same session lane. Epoch checks fence its callbacks immediately.
     if (handle?.detach) this.trackSubagents(handle.detach());
     await this.flushAppContextEvent(live);
-    this.fanOut(live, { type: "session_status", status: "idle", seq: live.record.lastEventSeq, ts, providerHistoryContact: null });
+    this.fanOut(live, { type: "session_status", status: "idle", seq: live.record.lastEventSeq, ts, transient: true, providerHistoryContact: null });
     if (next.messageQueue?.entries.length) this.fanOut(live, this.queueEvent(live));
     return live.record;
   }
@@ -5453,11 +5455,19 @@ export class SessionManager {
     return !alreadyFinished;
   }
 
+  async conversationHistoryPage(id: string, before: number, limit: number) {
+    const page = await this.store.readHistoryPage(id, before, limit);
+    const events = page.events.flatMap(event => event.type !== "session_status" ? [event]
+      : event.status === "cancelled" ? [{ ...event, historical: true }] : []);
+    return { ...page, events };
+  }
+
   /** Replays persisted events after `afterSeq`, then attaches for live ones. */
   async subscribe(
     id: string,
     afterSeq: number,
     listener: SessionListener,
+    recent?: number,
   ): Promise<{ replay: StoredEvent[]; unsubscribe: () => void }> {
     const session = await this.requireLive(id);
     await this.serialize(id, async () => {
@@ -5479,9 +5489,29 @@ export class SessionManager {
       }
     };
     session.listeners.add(wrapped);
-    let replay: StoredEvent[];
-    try { replay = await this.store.readEvents(id, afterSeq); }
-    catch (error) {
+    let replay: StoredEvent[], window: StoredEvent | undefined;
+    try {
+      if (recent !== undefined && afterSeq === 0) {
+        const { record } = session;
+        const approvalIds = new Set([...session.pendingApprovals.keys(), ...(record.mcpPendingApprovals ?? []).map(item => item.id)]);
+        const questionIds = new Set(session.pendingQuestions.keys());
+        const run = this.providerStates.get(id)?.run;
+        if (run) {
+          const transcriptRun = historyTranscriptRunId(record, run.ref.provider, run.sessionId, run.ref.id);
+          for (const decision of run.pending)
+            (decision.kind === "approval" ? approvalIds : questionIds).add(providerDecisionCardId(transcriptRun, decision.id));
+        }
+        const page = await this.store.readHistoryPage(id, null, recent, {
+          approvalIds, questionIds, decisionWaitIds: new Set(record.decisionWaitIds),
+          awaitingApproval: record.status === "awaiting_approval", awaitingQuestion: record.status === "awaiting_question",
+          includeContextUsage: !!run?.latestContext, includeContextChange: !!record.contextChanges?.length,
+        });
+        replay = page.events;
+        window = { type: "conversation_history_window", before: page.before, seq: 0, ts: record.updatedAt };
+      } else {
+        replay = await this.store.readEvents(id, afterSeq);
+      }
+    } catch (error) {
       // A failed replay returns no cleanup handle; retain only subscriptions owned by live callers.
       session.listeners.delete(wrapped);
       throw error;
@@ -5494,11 +5524,12 @@ export class SessionManager {
     const status: StoredEvent = {
       seq: session.record.lastEventSeq, ts: session.record.updatedAt,
       type: "session_status", status: session.record.status, providerHistoryContact: session.record.providerHistoryContact ?? null, providerStatusContact: session.record.providerStatusContact ?? null, providerHistoryGaps: session.record.providerHistoryGaps ?? [],
+      replayAfter: lastReplayed,
     };
     // Historical statuses still close old approval cards, but only the final snapshot describes
     // current controls and signals replay readiness. Keep the flag out of the durable journal.
     const history = [...replay, ...tail].map(event => event.type === "session_status" ? { ...event, historical: true } : event);
-    return { replay: [...history, this.activityEvent(session), this.suggestionEvent(session), this.queueEvent(session), status], unsubscribe: () => session.listeners.delete(wrapped) };
+    return { replay: [...(window ? [window] : []), ...history, this.activityEvent(session), this.suggestionEvent(session), this.queueEvent(session), status], unsubscribe: () => session.listeners.delete(wrapped) };
   }
 
   async shutdown(): Promise<void> {
