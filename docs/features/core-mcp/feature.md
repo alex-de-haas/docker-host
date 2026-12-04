@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-11-03
+updated: 2026-12-04
 summary: Canonical Core tools group platform features and mediate provider-owned tasks, sessions and history with current authority and conservative Harness policy migration.
 components: [apps/core, apps/harness]
 ---
@@ -49,8 +49,7 @@ never performs or proxies work that belongs to a runtime app's own domain API.
   require `apps.install`. Discovery-only credentials cannot call tools. See
   [Agent MCP directory](../agent-mcp-directory/feature.md).
 
-[OAuth issuance](../mcp-oauth/feature.md#resource-indicators-are-the-audience-rule) can grant the same
-Core lifecycle/update scopes through explicit selectable consent. Invocation enforcement is unchanged:
+[OAuth issuance](../mcp-oauth/feature.md#resource-indicators-are-the-audience-rule) can grant individual Core scopes or Full access to all current and future Core MCP permissions. Invocation enforcement is unchanged:
 a catalog entry is not permission to execute it, and delegated/facade callers remain unable to mutate.
 New authorization creates a new grant; refresh cannot exceed its approved authority.
 
@@ -121,6 +120,7 @@ lifecycle authority — and the tools consult it:
 | administrator session | yes | yes — the full-role credential, by role, as on every `/api` lifecycle route |
 | `hosty:core` token with `mcp:read` | yes | refused, naming the scope |
 | `hosty:core` token with `mcp:lifecycle` | yes | yes |
+| Direct Core OAuth token with `mcp:read` and `mcp:full` | yes | yes, subject to current administrator authority and operation requirements |
 | delegated token (the facade path) | yes | **never** |
 | assistant-specific MCP credential | per Core permission | per Core permission and confirmed assistant link |
 

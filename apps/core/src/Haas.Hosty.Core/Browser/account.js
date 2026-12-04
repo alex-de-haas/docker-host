@@ -155,14 +155,33 @@ async function consentPage() {
   element('p', `Acting as ${view.actingUser}. Access to ${view.audienceDisplayName} (${view.audience}).`, panel);
   element('p', `This request expires in ${view.expiresInSeconds} seconds.`, panel);
   const permissions = permissionGroup(panel, 'Requested permissions');
-  const scopes = view.scopes.map(scope => {
-    const labels = { 'mcp:read': 'Read MCP information', 'mcp:lifecycle': 'Start, stop and restart applications', 'mcp:update': 'Update applications and Core', 'mcp:core-restart': 'Restart Core', 'mcp:workspaces': 'Create, read, edit and delete all Core development workspaces (source files and Git operations)' };
-    const node = input(permissions, labels[scope] || scope, scope, 'checkbox'); node.checked = scope === 'mcp:read';
-    if (scope === 'mcp:read') node.disabled = true; return node;
+  const readPermission = input(permissions, 'Read MCP information', 'mcp:read', 'checkbox');
+  readPermission.checked = true;
+  readPermission.disabled = true;
+  const full = view.audience === 'hosty:core' && view.scopes.includes('mcp:full')
+    ? input(permissions, 'Full access', 'mcp:full', 'checkbox')
+    : null;
+  if (full) {
+    const description = element('p', 'Allows this connection to use all current and future Core MCP permissions until you revoke it.', permissions);
+    description.id = 'oauth-full-access-description';
+    full.setAttribute('aria-describedby', description.id);
+  }
+  const optionalScopes = view.scopes.filter(scope => scope !== 'mcp:read' && scope !== 'mcp:full').map(scope => {
+    const labels = { 'mcp:lifecycle': 'Start, stop and restart applications', 'mcp:update': 'Update applications and Core', 'mcp:core-restart': 'Restart Core', 'mcp:workspaces': 'Create, read, edit and delete all Core development workspaces (source files and Git operations)' };
+    return input(permissions, labels[scope] || scope, scope, 'checkbox');
   });
+  if (full) {
+    full.onchange = () => {
+      for (const scope of optionalScopes) {
+        scope.disabled = full.checked;
+        if (full.checked) scope.checked = false;
+      }
+    };
+  }
   async function decide(decision) {
+    const selected = full?.checked ? [full.value] : optionalScopes.filter(input => input.checked).map(input => input.value);
     const result = await mutate(`/api/auth/oauth/requests/${id(view.id)}/decide`, {
-      decision, scopes: scopes.filter(input => input.checked).map(input => input.value),
+      decision, scopes: [readPermission.value, ...selected],
     });
     // The destination comes from Core's validated, parked OAuth request, never the page query.
     location.assign(result.redirectTo);

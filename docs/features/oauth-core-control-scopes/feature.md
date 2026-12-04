@@ -1,13 +1,13 @@
 ---
 created: 2026-09-08
-updated: 2026-09-09
-summary: OAuth consent can grant Core MCP lifecycle and update scopes in addition to read.
+updated: 2026-12-04
+summary: Direct Core OAuth consent offers individual permissions and opt-in access to current and future Core MCP permissions.
 components: [apps/core]
 ---
 
 # OAuth Core Control Scopes
 
-OAuth consent can grant Core MCP lifecycle and update permissions in addition to read. The
+Administrators can grant individual Core MCP permissions or select **Full access** for a client requesting `mcp:full`. Full access includes new Core MCP permissions as they are registered. Named grants retain their selected permissions. The
 [OAuth feature](../mcp-oauth/feature.md#resource-indicators-are-the-audience-rule) owns metadata,
 consent and refresh semantics; [Core MCP](../core-mcp/feature.md#authorization) owns invocation
 checks. [Credential management](../access-tokens/feature.md#management-surface) owns identification

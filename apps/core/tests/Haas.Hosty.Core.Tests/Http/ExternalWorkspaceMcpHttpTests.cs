@@ -570,6 +570,36 @@ public sealed class ExternalWorkspaceMcpHttpTests
     }
 
     [Fact]
+    public async Task FullOAuthGrantCanPrepareAWorkspaceAndRevocationStopsItsNarrowedToken()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        await SeedAdminAsync(host);
+        await SeedSourceAsync(host);
+        using var client = host.CreateClient();
+        string[] full = ["mcp:read", "mcp:full"];
+        var (clientId, tokens) = await OAuthTokensAsync(host, client, selectedScopes: full, requestedScopes: full);
+        var workspace = await ToolAsync(client, tokens.GetProperty("access_token").GetString()!, "prepare_workspace",
+            new { requestId = Guid.NewGuid().ToString(), taskId = "full-grant-test", appId = SourceApp,
+                name = "Review workspace changes", leaseId = Guid.NewGuid().ToString() });
+        var id = workspace.GetProperty("id").GetString();
+        using var refreshed = await client.PostAsync("/api/auth/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["grant_type"] = "refresh_token", ["client_id"] = clientId, ["refresh_token"] = tokens.GetProperty("refresh_token").GetString()!,
+            ["scope"] = "mcp:read mcp:workspaces",
+        }));
+        Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+        var access = (await ReadJsonAsync(refreshed)).GetProperty("access_token").GetString()!;
+        Assert.Equal(id, (await ToolAsync(client, access, "get_workspace", new { workspaceId = id })).GetProperty("id").GetString());
+
+        // The narrowed access token is still live locally during the grant's revocation cascade.
+        var oauth = host.Services.GetRequiredService<OAuthStore>();
+        await oauth.UpdateAsync<object?>(state => (state with
+        { Grants = [Assert.Single(state.Grants) with { RevokedAt = DateTimeOffset.UtcNow }] }, null));
+        using var refused = await McpAsync(client, access, "tools/list", new { });
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+    }
+
+    [Fact]
     public async Task OAuthWorkspaceGrant_RefreshKeepsAllocationAndNewGrantCanContinueIt()
     {
         await using var host = await CoreHttpHarness.StartAsync();
@@ -776,7 +806,7 @@ public sealed class ExternalWorkspaceMcpHttpTests
     }
 
     private static async Task<(string ClientId, JsonElement Tokens)> OAuthTokensAsync(CoreHttpHarness host, HttpClient client,
-        string? existingClientId = null, string[]? selectedScopes = null)
+        string? existingClientId = null, string[]? selectedScopes = null, string[]? requestedScopes = null)
     {
         const string redirect = "http://127.0.0.1:9993/callback";
         var clientId = existingClientId ?? "external_client_" + Guid.NewGuid().ToString("N");
@@ -788,7 +818,7 @@ public sealed class ExternalWorkspaceMcpHttpTests
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
         using var authorization = await client.GetAsync($"/api/auth/oauth/authorize?client_id={clientId}&redirect_uri={Uri.EscapeDataString(redirect)}" +
             $"&response_type=code&code_challenge={challenge}&code_challenge_method=S256&resource={Uri.EscapeDataString("http://localhost:7070/api/mcp")}" +
-            $"&scope={Uri.EscapeDataString(string.Join(' ', WorkspaceScopes))}");
+            $"&scope={Uri.EscapeDataString(string.Join(' ', requestedScopes ?? WorkspaceScopes))}");
         Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
         var requestId = authorization.Headers.Location!.ToString().Split("request=")[1];
         using var consent = new HttpRequestMessage(HttpMethod.Post, $"/api/auth/oauth/requests/{requestId}/decide")

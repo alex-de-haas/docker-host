@@ -360,6 +360,13 @@ internal static class AccessTokenEndpoints
                             statusCode: StatusCodes.Status400BadRequest);
                     }
 
+                    if (AccessTokenScopes.HasFull(scopes))
+                    {
+                        return CoreJson.Json(
+                            new ErrorResponse("scope_requires_oauth", "Full Core MCP access requires OAuth consent."),
+                            statusCode: StatusCodes.Status400BadRequest);
+                    }
+
                     // These are Core's own authority, so they pair only with the hosty:core audience.
                     // On an app audience such a scope would be one nothing ever reads — issued
                     // cleanly, listed, and silently inert, which is the same trap the unknown-scope
@@ -544,8 +551,14 @@ internal static class AccessTokenEndpoints
         // because its client holds a refresh token and rotates — the opposite trade from a
         // credential in a pocket.
         TimeSpan? absoluteLifetime = null,
-        string? grantId = null)
+        string? grantId = null,
+        bool fromFullCoreOAuthGrant = false)
     {
+        var fullGrant = fromFullCoreOAuthGrant || AccessTokenScopes.HasFull(scopes);
+        if (fullGrant && (kind != AccessTokenKinds.OAuth || audience != AccessTokenScopes.CoreAudience ||
+            grantId is null || !AccessTokenScopes.Grants(scopes, AccessTokenScopes.McpRead)))
+            throw new InvalidOperationException("Full Core MCP access requires an approved Core OAuth grant.");
+
         var now = clock.UtcNow;
         var record = new AuthSessionRecord(
             Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant(),
@@ -558,11 +571,19 @@ internal static class AccessTokenEndpoints
             Label: label,
             Audience: audience,
             Scopes: scopes,
-            GrantId: grantId);
+            GrantId: grantId,
+            FromFullCoreOAuthGrant: fullGrant ? true : null);
 
-        await users.UpdateAsync(state => state with
+        await users.UpdateAsync(state =>
         {
-            Sessions = AuthEndpoints.PruneSessions(state.Sessions, now, lifetimes).Append(record).ToArray(),
+            if (fullGrant && !state.Users.Any(user =>
+                    user.Id == userId && !user.Disabled && AppAccessPolicy.IsAdmin(user)))
+                throw new AppIdentityException("admin_required", "Full Core MCP access requires a current Host administrator.");
+
+            return state with
+            {
+                Sessions = AuthEndpoints.PruneSessions(state.Sessions, now, lifetimes).Append(record).ToArray(),
+            };
         }, cancellationToken);
 
         return record;

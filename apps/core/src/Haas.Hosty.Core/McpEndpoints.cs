@@ -159,8 +159,19 @@ internal static class McpEndpoints
                             statusCode: StatusCodes.Status403Forbidden);
                     }
 
+                    var oauth = http.RequestServices.GetRequiredService<OAuthStore>();
+                    if (ScopedCredentials.IsFromFullCoreOAuthGrant(scoped.Record))
+                    {
+                        var grant = scoped.Record.GrantId is { } grantId
+                            ? await oauth.ReadLiveCoreGrantAsync(grantId, scoped.User.Id, http.RequestAborted)
+                            : null;
+                        if (grant is null || !AccessTokenScopes.IsSubset(scoped.Record.Scopes, grant.Value.Grant.Scopes))
+                            return CoreJson.Json(new ErrorResponse("scope_required", "The current Core OAuth grant is unavailable."),
+                                statusCode: StatusCodes.Status403Forbidden);
+                    }
+
                     await CoreSessionAuthorization.TouchSessionAsync(
-                        users, scoped.Record, clock.UtcNow, http.RequestAborted, http.RequestServices.GetRequiredService<OAuthStore>());
+                        users, scoped.Record, clock.UtcNow, http.RequestAborted, oauth);
 
                     // What this credential may do beyond reading is exactly what it says: the gate
                     // stops being all-or-nothing the moment mutation tools exist, and the scope is

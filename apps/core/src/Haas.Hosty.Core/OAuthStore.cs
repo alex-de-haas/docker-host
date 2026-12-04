@@ -63,6 +63,18 @@ internal sealed class OAuthStore(CoreDataPaths paths, IClock clock)
                 ? candidate with { LastRequestAt = now } : candidate).ToArray() }, null);
         }, cancellationToken);
 
+    internal async Task<(OAuthGrantRecord Grant, OAuthClientRecord Client)?> ReadLiveCoreGrantAsync(
+        string grantId, string userId, CancellationToken ct)
+    {
+        var state = await ReadAsync(ct);
+        var grant = state.Grants.SingleOrDefault(candidate => candidate.Id == grantId &&
+            candidate.UserId == userId && candidate.Audience == AccessTokenScopes.CoreAudience &&
+            IsGrantLive(candidate, clock.UtcNow));
+        if (grant is null) return null;
+        var client = state.Clients.SingleOrDefault(candidate => candidate.ClientId == grant.ClientId && candidate.DeletedAt is null);
+        return client is null ? null : (grant, client);
+    }
+
     /// <summary>A grant is live while it is unrevoked and inside its absolute window.</summary>
     public static bool IsGrantLive(OAuthGrantRecord grant, DateTimeOffset now)
         => grant.RevokedAt is null && grant.ExpiresAt > now;

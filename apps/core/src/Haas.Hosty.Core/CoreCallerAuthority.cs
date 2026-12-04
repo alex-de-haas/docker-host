@@ -130,15 +130,13 @@ internal sealed partial class CoreCapabilityAuthorization
                 string principal;
                 if (record.Kind == AccessTokenKinds.OAuth && record.GrantId is { } grantId)
                 {
-                    var authority = await oauth.ReadAsync(ct);
-                    var grant = authority.Grants.SingleOrDefault(g => g.Id == grantId && g.UserId == user.Id
-                        && g.Audience == AccessTokenScopes.CoreAudience && OAuthStore.IsGrantLive(g, clock.UtcNow));
-                    if (grant is null || !authority.Clients.Any(c => c.ClientId == grant.ClientId && c.DeletedAt is null)
-                        || record.Scopes is null || record.Scopes.Except(grant.Scopes, StringComparer.Ordinal).Any())
-                        throw new AppIdentityException("permission_denied", "The originating Core grant changed.");
+                    if (await oauth.ReadLiveCoreGrantAsync(grantId, user.Id, ct) is not { } current ||
+                        !AccessTokenScopes.IsSubset(record.Scopes, current.Grant.Scopes) ||
+                        AccessTokenScopes.HasFull(current.Grant.Scopes) && !AppAccessPolicy.IsAdmin(user))
+                        throw new AppIdentityException("permission_denied", "The originating Core grant or administrator authority changed.");
                     principal = "oauth:" + grantId;
                 }
-                else if (record.Kind == AccessTokenKinds.Manual && record.GrantId is null)
+                else if (record.Kind == AccessTokenKinds.Manual && record.GrantId is null && !AccessTokenScopes.HasFull(record.Scopes))
                     principal = "manual:" + DevelopmentWorkspaceService.Hash(record.Id);
                 else throw new AppIdentityException("permission_denied", "This credential cannot mediate provider calls.");
                 caller = new(user, principal, null, record.Scopes) { Authority = origin };

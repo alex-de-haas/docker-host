@@ -302,6 +302,8 @@ public sealed class OAuthHttpTests
         var resource = "http://127.0.0.1:31000" + (facade ? "/mcp" : "/api/mcp");
         using var read = await AuthorizeAsync(client, clientId, challenge, resource, "mcp:read");
         Assert.Contains("/oauth/consent?request=", read.Headers.Location!.ToString(), StringComparison.Ordinal);
+        using var full = await AuthorizeAsync(client, clientId, challenge, resource, "mcp:read mcp:full");
+        Assert.Contains("error=invalid_scope", full.Headers.Location!.ToString(), StringComparison.Ordinal);
         using var control = await AuthorizeAsync(client, clientId, challenge, resource, "mcp:read mcp:lifecycle mcp:update");
         Assert.Contains("error=invalid_scope", control.Headers.Location!.ToString(), StringComparison.Ordinal);
     }
@@ -317,6 +319,8 @@ public sealed class OAuthHttpTests
     }
 
     [Theory]
+    [InlineData("mcp:read mcp:full", "mcp:read")]
+    [InlineData("mcp:read mcp:full", "mcp:read mcp:full")]
     [InlineData("mcp:read", "mcp:read")]
     [InlineData("mcp:read mcp:lifecycle", "mcp:read mcp:lifecycle")]
     [InlineData("mcp:read mcp:update", "mcp:read mcp:update")]
@@ -346,6 +350,7 @@ public sealed class OAuthHttpTests
     [Theory]
     [InlineData("", false)]
     [InlineData("mcp:update", false)]
+    [InlineData("mcp:read mcp:full", false)]
     [InlineData("mcp:read unknown", false)]
     [InlineData("mcp:read mcp:update", false)]
     [InlineData("mcp:read  mcp:lifecycle", false)]
@@ -389,6 +394,71 @@ public sealed class OAuthHttpTests
         Assert.Equal("mcp:read mcp:lifecycle", next.GetProperty("scope").GetString());
         Assert.Equal(new[] { "mcp:read", "mcp:lifecycle" },
             Assert.Single((await harness.Services.GetRequiredService<OAuthStore>().ReadAsync()).Grants).Scopes);
+    }
+
+    [Fact]
+    public async Task FullCoreConsentCoversTheCatalogAndSurvivesNarrowedRefresh()
+    {
+        await using var harness = await CoreHttpHarness.StartAsync();
+        await SeedShellAsync(harness);
+        var admin = await SeedSessionAsync(harness, "host.admin");
+        using var client = harness.CreateClient();
+        await EnableRegistrationAsync(client, admin);
+        var clientId = (await RegisterAsync(client, "Codex")).GetProperty("client_id").GetString()!;
+        var (verifier, challenge) = NewPkcePair();
+
+        // Discover the scopes as an MCP client would; consent to the durable permission only.
+        using var discovery = await client.GetAsync("/.well-known/oauth-protected-resource/api/mcp");
+        var metadata = await ReadJsonAsync(discovery);
+        var advertised = metadata.GetProperty("scopes_supported").EnumerateArray().Select(s => s.GetString()!).ToArray();
+        Assert.Contains("mcp:full", advertised);
+        using var authorization = await AuthorizeAsync(client, clientId, challenge, "http://localhost:7070/api/mcp", string.Join(' ', advertised));
+        var requestId = authorization.Headers.Location!.ToString().Split("request=")[1];
+        using var decision = await BrowserAsync(client, HttpMethod.Post, $"/api/auth/oauth/requests/{requestId}/decide", admin,
+            new { decision = "approve", scopes = new[] { "mcp:read", "mcp:full" } });
+        Assert.Equal(HttpStatusCode.OK, decision.StatusCode);
+        var code = (await ReadJsonAsync(decision)).GetProperty("redirectTo").GetString()!.Split("code=")[1].Split('&')[0];
+        var tokens = await RedeemAsync(client, clientId, code, verifier);
+        var oauth = harness.Services.GetRequiredService<OAuthStore>();
+        var grant = Assert.Single((await oauth.ReadAsync()).Grants);
+        Assert.Equal(new[] { "mcp:read", "mcp:full" }, grant.Scopes);
+        foreach (var permission in advertised)
+            Assert.True(AccessTokenScopes.Grants(grant.Scopes, permission), permission);
+
+        const string decisions = "/api/decisions/v1/requests";
+        using var full = await SendAsync(client, HttpMethod.Get, decisions, tokens.GetProperty("access_token").GetString()!);
+        Assert.Equal(HttpStatusCode.OK, full.StatusCode);
+
+        using var narrow = await PostFormAsync(client, new()
+        {
+            ["grant_type"] = "refresh_token", ["client_id"] = clientId,
+            ["refresh_token"] = tokens.GetProperty("refresh_token").GetString()!, ["scope"] = "mcp:read mcp:workspaces",
+        });
+        Assert.Equal(HttpStatusCode.OK, narrow.StatusCode);
+        var narrowed = await ReadJsonAsync(narrow);
+        Assert.Equal("mcp:read mcp:workspaces", narrowed.GetProperty("scope").GetString());
+        using var denied = await SendAsync(client, HttpMethod.Get, decisions, narrowed.GetProperty("access_token").GetString()!);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+
+        var restored = await RefreshAsync(client, clientId, narrowed.GetProperty("refresh_token").GetString()!);
+        Assert.Equal("mcp:read mcp:full", restored.GetProperty("scope").GetString());
+        using var allowed = await SendAsync(client, HttpMethod.Get, decisions, restored.GetProperty("access_token").GetString()!);
+        Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        Assert.Equal(grant.Id, Assert.Single((await oauth.ReadAsync()).Grants).Id);
+
+        // A role change must reach even a scoped API which also serves non-administrator users.
+        var users = harness.Services.GetRequiredService<UserDirectoryStore>();
+        await users.UpdateAsync(state => state with
+        {
+            Users = state.Users.Select(user => user with { Role = "host.user" }).ToArray(),
+        });
+        using var demoted = await SendAsync(client, HttpMethod.Get, decisions, restored.GetProperty("access_token").GetString()!);
+        Assert.False(demoted.IsSuccessStatusCode);
+        using var refused = await PostFormAsync(client, new()
+        {
+            ["grant_type"] = "refresh_token", ["client_id"] = clientId, ["refresh_token"] = restored.GetProperty("refresh_token").GetString()!,
+        });
+        Assert.False(refused.IsSuccessStatusCode);
     }
 
     [Fact]

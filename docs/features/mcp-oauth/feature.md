@@ -1,6 +1,6 @@
 ---
 created: 2026-08-25
-updated: 2026-10-18
+updated: 2026-12-04
 summary: Core acts as an OAuth 2.1 authorization server so MCP clients obtain and rotate scoped tokens themselves.
 components: [apps/core]
 ---
@@ -49,8 +49,8 @@ same introspection. OAuth replaces issuance only, nothing downstream of it.
 The access token is an ordinary scoped access token — `Kind: oauth` on the same session record,
 audience-bound, introspected per call — with one difference: a **one-hour absolute expiry**
 (conventional; introspection already revokes instantly, so the short TTL buys nothing but
-spec-shaped client behavior). Every other `/api` surface refuses it exactly as it refuses a manually
-minted scoped credential.
+spec-shaped client behavior). Direct Core MCP and Core capability endpoints that accept scoped
+credentials check their required permissions. Routes requiring an operator session reject a scoped credential.
 
 An external workspace principal uses the durable grant ID, not the hourly access token. Refresh
 preserves its workspace bindings; a new authorization creates a separate principal even for the same
@@ -89,25 +89,15 @@ the same bar manual issuance sets), an app's declared `mcp` interface URL → th
 facade of an app declaring the `assistant` interface → that app. **A request without a resource,
 or naming anything else, is refused — never defaulted to something broad.** A resource repeated at
 code redemption must be the one consent was given for. App and facade audiences accept only
-`mcp:read`. Core accepts `mcp:read`, optionally with `mcp:lifecycle`, `mcp:update`, `mcp:core-restart`
-and/or `mcp:workspaces`; all combinations require read. Unknown scopes and Core-only scopes on
-other resources are refused. The separately selected workspace scope authorizes only the current
-external principal's source/workspace operations, including source and diff reads; it does not grant
-app lifecycle, update, restart or publication authority. See
-[external development workspaces](../external-development-workspaces/feature.md).
+`mcp:read`. Every direct Core grant includes `mcp:read`. The client can additionally request individual Core MCP permissions or `mcp:full`. Unknown scopes and Core-only scopes on other resources are refused.
 
-The AS metadata and Core's protected-resource metadata advertise the current Core scope catalog;
-app and facade protected-resource metadata advertise only read. An omitted authorization scope
-defaults to read. Consent requires a browser session and CSRF; Core consent also requires an
-administrator. Read is required, while requested Core-only permissions initially appear unchecked.
-The decision endpoint validates the selected subset against the parked request and stores only approved scopes in the code, grant and access token. OAuth never
-issues a full-role credential.
+Authorization-server and Core protected-resource metadata advertise the current catalog. An omitted authorization scope defaults to read. The consent page requires a browser session, CSRF proof and a current administrator for Core. Read is selected. Each optional permission, including **Full access**, starts unchecked and is offered only when the client requested it.
 
-Refresh validates an explicitly supplied scope before rotating: it must be a nonempty valid subset
-of the approved grant, including read. Invalid/unknown/wider scopes return `invalid_scope` without
-consuming the refresh token. An omitted scope issues the grant's approved set. A narrower refresh
-limits that access token only; it does not edit the grant or the replacement refresh token's authority.
-The token response reports the access token's actual scopes.
+Selecting **Full access** grants `mcp:read` and `mcp:full` for the direct Core connection. Core evaluates that grant against the registered Core MCP scopes at use time, so newly registered permissions become available without another login. The user must still be a current administrator. Tool-specific prerequisites, resource ownership and operation reviews still apply. Applications have their own MCP audiences. Manually issued scoped tokens accept only individual permissions. Existing grants retain the scopes their owner approved.
+
+For example, an administrator can still select only the workspace permission to manage source and inspect diffs. The external workspace principal is tied to the grant across token rotation. Lifecycle, update, restart and publication operations have separate scope checks. See [external development workspaces](../external-development-workspaces/feature.md).
+
+A refresh with no scope uses the grant's approved scopes. A client with Full access can request a token restricted to named permissions, including read. The server validates the requested subset before rotating. The narrower token carries only its selected scopes and the next refresh still belongs to the same grant. The token response reports the actual issued scopes. Revoking the grant disables its tokens and further refreshes.
 
 ## Registration Is Behind A Breaker
 
@@ -204,6 +194,7 @@ validated locally until its TTL runs out.
 - Consent bars: a non-administrator refused for `hosty:core` at the decision; denial reaching the
   client as `access_denied`.
 - Discovery: both metadata documents, and the 401 challenge naming the resource-metadata URL.
+- Full access appears unchecked only in a direct Core request that includes it. Verify redemption, current catalog coverage, narrowed and default refresh, actor demotion, revocation and rejection on app audiences.
 - An unregistered redirect_uri answered 400 in place — never a redirect to an unvalidated URI.
 - SDK helpers: the RFC 9728 metadata-URL derivation, and refusal to guess when either URL is
   missing.

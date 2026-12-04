@@ -229,6 +229,10 @@ public sealed class ScopedAccessTokenHttpTests
             new { label = "a", audience = "hosty:core", scopes = new[] { "mcp:write" } });
         Assert.Equal(HttpStatusCode.BadRequest, unknownScope.StatusCode);
 
+        using var oauthOnlyScope = await SendAsync(client, HttpMethod.Post, "/api/auth/credentials", owner,
+            new { label = "manual", audience = "hosty:core", scopes = new[] { "mcp:read", "mcp:full" } });
+        Assert.Equal(HttpStatusCode.BadRequest, oauthOnlyScope.StatusCode);
+
         // Nor may an audience name an app that is not installed: the credential would be valid,
         // listed, and silently useless.
         using var unknownApp = await SendAsync(
