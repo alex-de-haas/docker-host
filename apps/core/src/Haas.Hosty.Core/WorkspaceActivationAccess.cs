@@ -40,10 +40,17 @@ internal sealed class WorkspaceActivationAccess(UserDirectoryStore users, OAuthS
             IReadOnlyList<string>? scopes = null;
             if (principal.StartsWith("oauth:", StringComparison.Ordinal))
             {
-                var authority = await oauth.ReadAsync(ct);
-                var grant = authority.Grants.FirstOrDefault(g => "oauth:" + g.Id == principal && g.UserId == actor.UserId &&
-                    g.Audience == AccessTokenScopes.CoreAudience && OAuthStore.IsGrantLive(g, clock.UtcNow));
-                if (grant is not null && authority.Clients.Any(c => c.ClientId == grant.ClientId && c.DeletedAt is null)) scopes = grant.Scopes;
+                if (await oauth.ReadLiveCoreGrantAsync(principal["oauth:".Length..], actor.UserId, ct) is not { } current)
+                    throw Denied();
+                // Retain the originating token's approval ceiling across refresh. Legacy named
+                // grants can have activation records that predate Full and omit this ceiling.
+                if (actor.OAuthScopes is { } originatingScopes)
+                {
+                    if (!AccessTokenScopes.IsSubset(originatingScopes, current.Grant.Scopes)) throw Denied();
+                    scopes = originatingScopes;
+                }
+                else if (!AccessTokenScopes.HasFull(current.Grant.Scopes))
+                    scopes = current.Grant.Scopes;
             }
             else if (principal.StartsWith("browser:", StringComparison.Ordinal))
             {
@@ -55,6 +62,7 @@ internal sealed class WorkspaceActivationAccess(UserDirectoryStore users, OAuthS
             else if (principal.StartsWith("manual:", StringComparison.Ordinal))
                 scopes = state.Sessions.FirstOrDefault(s => s.UserId == actor.UserId && s.Kind == AccessTokenKinds.Manual &&
                     s.Audience == AccessTokenScopes.CoreAudience && "manual:" + DevelopmentWorkspaceService.Hash(s.Id) == principal &&
+                    !AccessTokenScopes.HasFull(s.Scopes) &&
                     CoreSessionAuthorization.IsSessionLive(s, clock.UtcNow, settings.AuthLifetimes.IdleFor(s.Kind)))?.Scopes;
             if (scopes is null || !AccessTokenScopes.Grants(scopes, AccessTokenScopes.McpRead) ||
                 sourceRequired && !AccessTokenScopes.Grants(scopes, AccessTokenScopes.McpWorkspaces) ||

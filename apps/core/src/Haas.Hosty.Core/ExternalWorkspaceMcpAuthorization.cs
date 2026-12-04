@@ -28,19 +28,20 @@ internal sealed class ExternalWorkspaceMcpAuthorization(UserDirectoryStore users
 
         if (credential.Record.Kind == AccessTokenKinds.OAuth && credential.Record.GrantId is { } grantId)
         {
-            var state = await oauth.ReadAsync(ct);
-            var grant = state.Grants.FirstOrDefault(candidate => candidate.Id == grantId);
-            var client = grant is null ? null : state.Clients.FirstOrDefault(candidate =>
-                candidate.ClientId == grant.ClientId && candidate.DeletedAt is null);
-            if (grant is null || client is null || !OAuthStore.IsGrantLive(grant, clock.UtcNow) ||
-                grant.UserId != credential.User.Id || grant.Audience != AccessTokenScopes.CoreAudience ||
-                !AccessTokenScopes.Grants(grant.Scopes, AccessTokenScopes.McpRead) ||
-                !AccessTokenScopes.Grants(grant.Scopes, AccessTokenScopes.McpWorkspaces) ||
-                credential.Record.Scopes!.Except(grant.Scopes, StringComparer.Ordinal).Any())
+            if (await oauth.ReadLiveCoreGrantAsync(grantId, credential.User.Id, ct) is not { } current ||
+                !AccessTokenScopes.IsSubset(credential.Record.Scopes, current.Grant.Scopes))
                 throw Denied();
             // Access-token rotation deliberately leaves this principal unchanged. A new grant,
             // even to the same OAuth client and user, gets a separate principal.
-            return new(credential.User.Id, "oauth:" + grant.Id, NormalizeLabel(client.Name));
+            string[]? scopeCeiling = null;
+            if (AccessTokenScopes.HasFull(current.Grant.Scopes))
+            {
+                var scopes = credential.Record.Scopes!;
+                scopeCeiling = AccessTokenScopes.HasFull(scopes)
+                    ? [AccessTokenScopes.McpRead, AccessTokenScopes.McpFull]
+                    : scopes.Order(StringComparer.Ordinal).ToArray();
+            }
+            return new(credential.User.Id, "oauth:" + grantId, NormalizeLabel(current.Client.Name)) { OAuthScopes = scopeCeiling };
         }
 
         if (credential.Record.Kind != AccessTokenKinds.Manual || credential.Record.GrantId is not null)
@@ -66,8 +67,10 @@ internal sealed class ExternalWorkspaceMcpAuthorization(UserDirectoryStore users
 internal sealed record ExternalWorkspaceMcpCaller(string UserId, string PrincipalId, string Label, AppRecord? App = null, CoreCallerAuthority? Authority = null)
 {
     internal CoreAppPermissionSource? PermissionSource { get; init; }
+    internal string[]? OAuthScopes { get; init; }
+
     internal WorkspaceActivationActor ActivationActor() => App is null
-        ? new(UserId, "direct-mcp", Principal: PrincipalId)
+        ? new(UserId, "direct-mcp", Principal: PrincipalId, OAuthScopes: OAuthScopes)
         : new(UserId, "app-mcp", App.Id, App.InstalledAt, PrincipalId,
             AppIdentityHash: Authority?.IdentityHash ?? Authority?.Mcp?.GrantHash,
             Mcp: Authority?.Mcp is { } mcp ? new(mcp.GrantHash, mcp.GrantRevision, mcp.SessionId,

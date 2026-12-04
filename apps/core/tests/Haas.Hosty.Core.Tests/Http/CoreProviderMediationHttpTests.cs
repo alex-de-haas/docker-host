@@ -6,6 +6,7 @@ using System.Text.Json;
 using Haas.Hosty.Core;
 using Haas.Hosty.Launch;
 using HostySdk.App;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Haas.Hosty.Core.Tests.Http;
@@ -87,6 +88,45 @@ public sealed class CoreProviderMediationHttpTests
         await host.Services.GetRequiredService<AppRegistryStore>().UpsertAppAsync(provider with { RuntimeState = "stopped" });
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.PostAsJsonAsync("/api/tasks/v1/list", new CoreTaskQuery(reference))).StatusCode);
         Assert.False(Assert.Single((await client.GetFromJsonAsync<ProviderDirectory>("/api/tasks/v1/providers"))!.Providers).Available);
+    }
+
+    [Fact]
+    public async Task NarrowedFullGrantKeepsItsOwnScopesAndRequiresACurrentAdministrator()
+    {
+        using var transport = new ProviderTransport();
+        await using var host = await Start(transport);
+        var provider = await AddProvider(host, "independent.oauth-tasks", "tasks", []);
+        var reference = new HostyProviderRef(provider.Id, PanelIdentity.Installation(provider), "custom");
+        var now = host.Services.GetRequiredService<IClock>().UtcNow;
+        var oauth = host.Services.GetRequiredService<OAuthStore>();
+        var grant = new OAuthGrantRecord("fixture-grant", "fixture-client", "admin", AccessTokenScopes.CoreAudience,
+            [AccessTokenScopes.McpRead, AccessTokenScopes.McpFull], "unused", now, now.AddHours(1));
+        await oauth.UpdateAsync<object?>(state => (state with
+        {
+            Grants = [grant],
+            Clients = [new(grant.ClientId, "Fixture", [], now)],
+        }, null));
+        var users = host.Services.GetRequiredService<UserDirectoryStore>();
+        var credential = await AccessTokenEndpoints.IssueAsync(grant.UserId, AccessTokenKinds.OAuth, "Fixture", users,
+            host.Services.GetRequiredService<IClock>(), host.Services.GetRequiredService<AuthLifetimes>(), default,
+            audience: grant.Audience, scopes: [AccessTokenScopes.McpRead, AccessTokenScopes.McpTasksRead], grantId: grant.Id);
+        var http = new DefaultHttpContext();
+        http.Request.Headers.Authorization = "Bearer " + credential.Id;
+        var authorization = host.Services.GetRequiredService<CoreCapabilityAuthorization>();
+        Task<CoreCapabilityCaller> Admit() => authorization.RequireAsync(http.Request,
+            [AccessTokenScopes.McpTasksRead], [], default, administrator: false);
+
+        var caller = await Admit();
+        Task<CoreCapabilityCaller> Revalidate() => authorization.RevalidateAsync(caller.Authority!, caller.User.Id,
+            caller.PrincipalId, "tasks", reference, "task_list", default, retainedTask: true);
+        var retained = await Revalidate();
+        retained.Require(AccessTokenScopes.McpTasksRead, "");
+        Assert.Equal("scope_required", Assert.Throws<AppIdentityException>(() => retained.Require(AccessTokenScopes.McpTasksWrite, "")).Code);
+
+        await users.UpdateAsync(state => state with
+        { Users = state.Users.Select(user => user with { Role = "host.user" }).ToArray() });
+        Assert.Equal("admin_required", (await Assert.ThrowsAsync<AppIdentityException>(Admit)).Code);
+        Assert.Equal("permission_denied", (await Assert.ThrowsAsync<AppIdentityException>(Revalidate)).Code);
     }
 
     [Theory]

@@ -140,8 +140,7 @@ internal static class AccessTokenKinds
 // everywhere else, including on every ordinary /api route.
 internal static class AccessTokenScopes
 {
-    // The audience naming Core's own MCP endpoint rather than an app. Core's tools are all read-only
-    // today, so this + McpRead is the first credential narrower than "an administrator".
+    // The audience naming Core's own MCP endpoint rather than an app.
     //
     // The colon is load-bearing: an app id must match `^[a-z0-9][a-z0-9._-]{0,62}$`, which admits a
     // plain `core` — so a bare "core" would be an audience an installed app could occupy, and the
@@ -151,6 +150,9 @@ internal static class AccessTokenScopes
 
     // MCP transport floor. Sensitive read families additionally require their explicit domain scopes.
     public const string McpRead = "mcp:read";
+
+    // Optional Core OAuth consent to the current and future Core MCP scope catalog.
+    public const string McpFull = "mcp:full";
 
     // May start, stop and restart apps through Core MCP (docs/features/core-mcp/feature.md). One scope
     // for all three verbs by decision; per-verb scopes wait for a demonstrated need. This is Core's
@@ -164,8 +166,6 @@ internal static class AccessTokenScopes
     // version runs" — least of all months later, when a scope silently grew a meaning.
     public const string McpUpdate = "mcp:update";
 
-    /// <summary>Every scope this host issues. Public so a refusal can name them rather than leaving
-    /// the caller to guess what it should have asked for.</summary>
     public const string McpCoreRestart = "mcp:core-restart";
 
     // Own Core-managed external workspaces, including source and diff reads. This explicit
@@ -188,8 +188,6 @@ internal static class AccessTokenScopes
     public const string McpAgentSessionsRead = "mcp:agent-sessions-read";
     public const string McpAgentSessionsControl = "mcp:agent-sessions-control";
 
-    public static readonly string[] Known = [McpRead, McpLifecycle, McpUpdate, McpCoreRestart, McpWorkspaces, McpEnvironmentsRead, McpEnvironmentsManage, McpEnvironmentApi, McpPublicationRead, McpPublicationWrite, McpAppCreate, McpTasksRead, McpTasksWrite, McpTasksExecute, McpHistoryRead, McpHistoryShare, McpHistoryExport, McpAgentSessionsRead, McpAgentSessionsControl, McpDecisions];
-
     /// <summary>
     /// Scopes that are Core's own authority and mean nothing on an app audience.
     /// </summary>
@@ -197,7 +195,9 @@ internal static class AccessTokenScopes
     /// A set rather than a check per scope: the guards that use it were written for one scope, and a
     /// second copied beside it is how the next scope gets added to only one of them.
     /// </remarks>
-    public static readonly string[] CoreOnly = [McpLifecycle, McpUpdate, McpCoreRestart, McpWorkspaces, McpEnvironmentsRead, McpEnvironmentsManage, McpEnvironmentApi, McpPublicationRead, McpPublicationWrite, McpAppCreate, McpTasksRead, McpTasksWrite, McpTasksExecute, McpHistoryRead, McpHistoryShare, McpHistoryExport, McpAgentSessionsRead, McpAgentSessionsControl, McpDecisions];
+    public static readonly string[] CoreOnly = [McpLifecycle, McpUpdate, McpCoreRestart, McpWorkspaces, McpEnvironmentsRead, McpEnvironmentsManage, McpEnvironmentApi, McpPublicationRead, McpPublicationWrite, McpAppCreate, McpTasksRead, McpTasksWrite, McpTasksExecute, McpHistoryRead, McpHistoryShare, McpHistoryExport, McpAgentSessionsRead, McpAgentSessionsControl, McpDecisions, McpFull];
+
+    public static readonly string[] Known = [McpRead, .. CoreOnly];
 
     public static bool IsKnownScope(string scope)
         => Known.Contains(scope, StringComparer.Ordinal);
@@ -205,7 +205,14 @@ internal static class AccessTokenScopes
     /// <summary>Whether a credential carries a scope. Ordinal, because a scope is a protocol
     /// constant rather than text — `MCP:Read` is not this scope and must not be treated as it.</summary>
     public static bool Grants(IReadOnlyList<string>? scopes, string scope)
-        => scopes is not null && scopes.Contains(scope, StringComparer.Ordinal);
+        => scopes is not null && (scopes.Contains(scope, StringComparer.Ordinal) ||
+            HasFull(scopes) && CoreOnly.Contains(scope, StringComparer.Ordinal));
+
+    public static bool HasFull(IReadOnlyList<string>? scopes)
+        => scopes?.Contains(McpFull, StringComparer.Ordinal) == true;
+
+    public static bool IsSubset(IReadOnlyList<string>? scopes, IReadOnlyList<string>? approvedScopes)
+        => scopes is not null && scopes.All(scope => Grants(approvedScopes, scope));
 
     /// <summary>Normalizes an operator-supplied scope list, or null when any entry is unknown.
     /// Unknown is refused rather than dropped: a typo silently becoming a narrower credential is a

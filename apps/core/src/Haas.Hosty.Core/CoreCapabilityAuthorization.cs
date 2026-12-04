@@ -71,12 +71,11 @@ internal sealed partial class CoreCapabilityAuthorization(UserDirectoryStore use
                 string principal;
                 if (record.Kind == AccessTokenKinds.OAuth && record.GrantId is { } grantId)
                 {
-                    var authority = await oauth.ReadAsync(ct);
-                    var grant = authority.Grants.SingleOrDefault(g => g.Id == grantId && g.UserId == credential.User.Id
-                        && g.Audience == AccessTokenScopes.CoreAudience && OAuthStore.IsGrantLive(g, clock.UtcNow));
-                    if (grant is null || !authority.Clients.Any(c => c.ClientId == grant.ClientId && c.DeletedAt is null)
-                        || record.Scopes is null || record.Scopes.Except(grant.Scopes, StringComparer.Ordinal).Any())
+                    if (await oauth.ReadLiveCoreGrantAsync(grantId, credential.User.Id, ct) is not { } current ||
+                        !AccessTokenScopes.IsSubset(record.Scopes, current.Grant.Scopes))
                         throw new AppIdentityException("scope_required", "The current Core grant is unavailable.");
+                    if (AccessTokenScopes.HasFull(current.Grant.Scopes) && !AppAccessPolicy.IsAdmin(credential.User))
+                        throw new AppIdentityException("admin_required", "Full Core grants require a current administrator.");
                     principal = "oauth:" + grantId;
                 }
                 else if (record.Kind == AccessTokenKinds.Manual && record.GrantId is null)
