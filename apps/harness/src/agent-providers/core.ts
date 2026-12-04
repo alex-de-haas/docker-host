@@ -8,6 +8,12 @@ export type CoreAgentOptions = {
   coreOrigin: string; appId: string; serviceToken: string; runningInContainer?: boolean; fetch?: typeof fetch;
 };
 
+export class ExternalLaunchAuthorizationRejected extends AgentApiError {
+  constructor(status: number) {
+    super("external_launch_authorization_rejected", "Core rejected the opening credential before provider submission.", status);
+  }
+}
+
 /** Core sees the consumer credential; the provider sees only an exact-operation credential. */
 export class CoreAgentBackend implements AgentDirectoryBackend {
   private readonly fetcher: typeof fetch;
@@ -30,6 +36,9 @@ export class CoreAgentBackend implements AgentDirectoryBackend {
       throw new AgentApiError("history_unsupported", "Core does not expose installation history.", 404);
     }
     const result = await response.json() as T & { error?: { code?: string; message?: string }; code?: string; message?: string };
+    if (suffix === "/agent/authorize" && typeof actor === "string" && actor.startsWith("hosty_provider.2.")
+      && !response.ok && (result.error?.code ?? result.code) === "token_invalid")
+      throw new ExternalLaunchAuthorizationRejected(response.status);
     if (!response.ok) throw new AgentApiError(result.error?.code ?? result.code ?? "core_agent_unavailable",
       result.error?.message ?? result.message ?? "Core could not authorize this provider operation.", response.status, response.status >= 500);
     return result;

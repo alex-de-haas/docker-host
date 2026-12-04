@@ -594,6 +594,8 @@ def check(context):
         say('PASS: ordinary chat delegated implementation and verification, replayed spawn, opened both full histories, and kept all three chats private from another signed-in operator')
 
     if context.get('scenario') == 'agent-providers':
+        from core_mcp_acceptance import external_session
+        external_session(context, app, app_origin, call, providers)
         from installation_history_acceptance import check as check_installation_history
         check_installation_history(context, app, app_origin, link, timed)
         if os.environ.get('HOSTY_LIVE_HISTORY_ACCEPTANCE') == '1':

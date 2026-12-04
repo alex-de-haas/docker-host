@@ -23,7 +23,7 @@ internal sealed record CoreAgentInvocation(int Version, string UserId, string Ho
 internal sealed record CoreAgentAuthorization(string Id, CoreCallerAuthority Origin, string UserId, string PrincipalId,
     string CallerAppId, DateTimeOffset CallerInstallation, string? CallerRevision,
     CoreAgentAuthorizeRequest Request, string? ProviderRevision, DateTimeOffset ExpiresAt, bool Admitted = false,
-    CoreAgentLease[]? Leases = null, CoreAgentTaskAuthority? Authority = null, bool WorkspaceLeasesClosed = false, string? Generation = null, string? ImplementationIncarnation = null, int ProtocolVersion = 1, string? GrantEpoch = null, bool WriterScopeClosed = false);
+    CoreAgentLease[]? Leases = null, CoreAgentTaskAuthority? Authority = null, bool WorkspaceLeasesClosed = false, string? Generation = null, string? ImplementationIncarnation = null, int ProtocolVersion = 1, string? GrantEpoch = null, bool WriterScopeClosed = false, HostyProviderRef? ExternalSessionProvider = null, string? ExternalSessionPrincipal = null, string? ExternalSessionIncarnation = null, bool ExternalProfileRead = false);
 internal sealed record CoreAgentLease(string WorkspaceId, string WorktreeId, string SessionId, string LeaseId, string? RequestId = null, bool Released = false, long? Revision = null);
 
 // Only authorization metadata is retained. Prompts, native histories and bearer secrets never enter this store.
@@ -60,7 +60,7 @@ internal sealed partial class CoreAgentAuthorizationStore(CoreDataPaths paths)
                 // A fresh sign-in can resume the exact unadmitted command. Admitted work retains its
                 // original authority and replacement provider implementations have a distinct lifecycle.
                 if (expired is null || previous.GrantEpoch != expired.GrantEpoch || value.Request.Operation != "runs.start"
-                    || previous.Admitted || previous.Authority is not null
+                    || previous.Admitted || previous.Authority is not null || previous.ExternalSessionProvider is not null
                     || previous.Origin == value.Origin || previous.ImplementationIncarnation != value.ImplementationIncarnation
                     || previous.ProviderRevision != value.ProviderRevision || previous.CallerRevision != value.CallerRevision)
                     return previous;
@@ -156,7 +156,7 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
     AppRegistryStore apps, CoreCapabilityAuthorization authorization, AppSessionGrantStore grants,
     CoreAgentAuthorizationStore store, DelegatedTokenSigningKey signing, IClock clock,
     AgentPolicyStore policies, HostyCoreRuntimeConfig config, DevelopmentWorkspaceService workspaces, AgentSkillLibrary skills,
-    CoreTaskAdapter tasks, CoreProviderOperationStore operations, UserDirectoryStore users)
+    CoreTaskAdapter tasks, CoreProviderOperationStore operations, UserDirectoryStore users, CoreProviderMediation mediation)
 {
     internal const string Prefix = "hosty_agent.2.";
     internal const string ExecutionHeader = "X-Hosty-Agent-Execution";
@@ -225,10 +225,38 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         CoreCapabilityCaller caller;
         CoreCallerAuthority origin;
         DateTimeOffset expires;
+        HostyProviderRef? externalSessionProvider = null;
+        string? externalSessionPrincipal = null;
+        string? externalSessionIncarnation = null;
+        var externalProfileRead = false;
         if (input.Authority is { } task)
         {
             if (!string.IsNullOrEmpty(credential)) throw Invalid("Do not mix task dispatch and user credentials.");
             (caller, origin, expires) = await TaskAuthority(consumer, task, input.Operation, ct);
+        }
+        else if (credential.StartsWith(CoreProviderMediation.Prefix, StringComparison.Ordinal))
+        {
+            var launch = await mediation.SessionStartClaimsAsync(consumer, credential, ct, allowProfileRead: true);
+            externalProfileRead = launch.Operation == "profiles.list";
+            var sessionId = launch.ResourceIds.SingleOrDefault();
+            var permitted = input.Operation switch
+            {
+                "capabilities" or "connections.list" or "connections.models" => true,
+                "sessions.read" => input.Path == $"/sessions/{sessionId}",
+                "sessions.create" or "sessions.configure" => input.SessionId == sessionId,
+                "runs.start" => input.SessionId == sessionId && input.RunId == sessionId && input.Conversation?.SessionId == sessionId,
+                "runs.read" or "runs.events" or "runs.closure" => input.RunId == sessionId,
+                _ => false,
+            };
+            if (!permitted || externalProfileRead && input.Operation is not ("connections.list" or "capabilities") || Workflow(input) is not null)
+                throw new AppIdentityException("permission_denied", "The external launch authority belongs to one initial conversation and run.");
+            externalSessionProvider = launch.Provider;
+            origin = launch.Origin;
+            externalSessionPrincipal = launch.PrincipalId;
+            externalSessionIncarnation = launch.ImplementationIncarnation;
+            var (user, _) = await identity.RequireAccessibleUserAsync(consumer.Id, launch.UserId, ct);
+            caller = new(user, CoreCapabilityAuthorization.AppPrincipal(consumer), consumer, null);
+            expires = clock.UtcNow.AddHours(24);
         }
         else
         {
@@ -259,9 +287,12 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         var id = input.Operation == "runs.start"
             ? OriginalStartId(consumer, caller.User.Id, caller.PrincipalId, input.Provider, input.SessionId!, input.RunId!)
             : Hash($"operation-v3:{CoreJson.Text(consumer.PermissionRevision)}:{CoreJson.Text(provider.PermissionRevision)}:{requestIdentity}");
+        if (input.Operation != "runs.start" && externalSessionProvider is not null)
+            id = Hash(CoreJson.Text(new[] { id, CoreJson.Text(externalSessionProvider), externalSessionIncarnation, externalProfileRead.ToString() }));
         if (input.Operation != "runs.start" && descriptor.Incarnation is { } generation) id = Hash($"{id}:{generation}");
         var proposed = new CoreAgentAuthorization(id, origin, caller.User.Id, caller.PrincipalId,
-            consumer.Id, consumer.InstalledAt, consumer.PermissionRevision, input, provider.PermissionRevision, expires, Authority: input.Authority, ImplementationIncarnation: descriptor.Incarnation, ProtocolVersion: 2);
+            consumer.Id, consumer.InstalledAt, consumer.PermissionRevision, input, provider.PermissionRevision, expires, Authority: input.Authority, ImplementationIncarnation: descriptor.Incarnation, ProtocolVersion: 2, ExternalSessionProvider: externalSessionProvider, ExternalSessionPrincipal: externalSessionPrincipal,
+            ExternalSessionIncarnation: externalSessionIncarnation, ExternalProfileRead: externalProfileRead);
         var record = await store.Put(proposed, ct);
         try { await ValidateRecord(provider, record, ct, admitted: false); }
         catch (AppIdentityException) when (input.Operation == "runs.start" && !record.Admitted && record.Authority is null && record.Origin != origin)
@@ -275,7 +306,7 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
             && ProviderAccessService.Describe(consumer, "agent-sessions", named: true).Any(session =>
                 session is { Available: true, Version: 1 } && session.Capabilities.Contains(CoreProviderMediation.ProfileManagementCapability));
         return new(input.Provider, descriptor.Url!, token, tokenExpires, id, record.ExpiresAt,
-            managementAvailable ? ["workflow.subagents", "workflow.profile-management"] : ["workflow.subagents"]);
+            externalSessionProvider is not null ? [] : managementAvailable ? ["workflow.subagents", "workflow.profile-management"] : ["workflow.subagents"]);
     }
     private static ProviderDescriptor Descriptor(AppRecord provider, HostyProviderRef reference)
     {
@@ -302,6 +333,21 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         {
             (origin, _, _) = await TaskAuthority(consumer, task, record.Request.Operation, ct);
             if (origin.User.Id != record.UserId || origin.PrincipalId != record.PrincipalId) throw new AppIdentityException("permission_denied", "The original task actor changed.");
+        }
+        else if (record.ExternalSessionProvider is { } external)
+        {
+            var current = ProviderAccessService.Find(consumer, "agent-sessions", external.Key, external.ImplementationId);
+            var policy = CoreProviderPolicy.For("agent-sessions", record.ExternalProfileRead ? "profiles.list" : "sessions.start");
+            if (current is not { Available: true, Version: 1 } || current.Incarnation != record.ExternalSessionIncarnation
+                || !current.Capabilities.Contains(policy.Capability!))
+                throw new AppIdentityException("permission_denied", "The agent-session launch interface changed.");
+            origin = await authorization.RevalidateAsync(record.Origin, record.UserId, record.ExternalSessionPrincipal!,
+                "agent-sessions", external, policy.ToolName, ct);
+            policy.Require(origin);
+            await identity.RequireAccessibleUserAsync(provider.Id, record.UserId, ct);
+            origin = new(origin.User, record.PrincipalId, consumer, null)
+            { EffectivePermissions = AppManagementAuthorization.HasPermission(consumer, CoreAppPermissions.ReadSkills)
+                ? [CoreAppPermissions.ReadSkills] : [] };
         }
         else
         {

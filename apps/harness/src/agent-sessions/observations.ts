@@ -70,7 +70,10 @@ export class AgentObservations {
     return this.change(state => {
       if (state.runs.filter(r => r.owner === record.createdBy).length >= 100000) throw new Error("The retained execution metadata budget is exhausted.");
       const attempt = record.providerExecution?.run;
-      const run: ObservedRun = { id: randomUUID(), owner: record.createdBy, conversation: record.id, nativeSession: this.binding(state, record)?.id ?? null,
+      const initial = record.externalStart && attempt?.ref.id === record.id;
+      const previous = initial && state.runs.find(run => run.id === record.id && run.owner === record.createdBy);
+      if (previous) return previous.id;
+      const run: ObservedRun = { id: initial ? record.id : randomUUID(), owner: record.createdBy, conversation: record.id, nativeSession: this.binding(state, record)?.id ?? null,
         revision: "1", state: "queued", observedAt: new Date().toISOString(), stopConfirmed: false, generation: recovered ? null : this.generation,
         ...(attempt && { providerAttempt: { ref: attempt.ref, generation: attempt.generation }, writerScopeClosed: attempt.writerScopeClosed }) };
       state.runs.push(run);

@@ -14,6 +14,8 @@ internal sealed partial class CoreAgentExecution
         string targetId, string? installation, string key, string[]? requested, CancellationToken ct)
     {
         var (record, origin) = await ValidateRecord(provider, await store.Get(reference, ct), ct);
+        if (record.ExternalSessionProvider is not null)
+            throw new AppIdentityException("permission_denied", "An external chat launch grants no additional MCP targets.");
         if (record.Authority is not null && (origin.App?.Id != record.CallerAppId || origin.App.InstalledAt != record.CallerInstallation))
             throw new CoreProviderException("mcp_origin_unsupported", "Configured MCP connections require the retained task's originating consumer grant.", 422);
         JsonElement selected = default;

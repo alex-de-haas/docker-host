@@ -310,6 +310,21 @@ checks the current source attempt, executor installation, input revision and ori
 it issues no general user credential. Stop acknowledgements after revocation release only the exact
 previously admitted session and lease. `task_result` belongs to the bound executor's private channel.
 
+External clients discover reviewed interfaces with `agent_session_providers`, then list saved
+profile IDs, revisions, names and descriptions with `agent_session_profiles`. Use `start_session`
+with the qualified provider, a saved profile ID and revision, the opening prompt and a fresh
+request UUID. Core mediates a Normal Harness conversation for the authenticated user. Retain the
+same UUID and unchanged input after an uncertain response. The receipt returns the qualified
+conversation and run. Use `agent_run_get` for current execution and stop confirmation, then
+`history_read` for the assistant message recorded by the provider. The run can take time to appear
+while Harness projects the provider's execution history. History access requires its own grant. Starting requires `mcp:agent-sessions-start` in addition
+to `mcp:agent-sessions-read`. The external grant covers only the opening turn and supplies no
+workspace or additional MCP target authority. Opening settings stay fixed while admission is
+pending. A definitely rejected opening leaves the chat available to its owner and cannot be
+resubmitted by retrying the launch. A potentially dispatched opening retains its recovery fence.
+For a named launch interface, the grant and request replay are bound to its reviewed implementation
+incarnation. The conversation reference points to a separately declared history interface.
+
 The `agent-sessions` provider interface exposes minimal native-session references, current run
 observations, read/control capabilities, cancellation receipts and subject-bound notifications through
 `/api/agent-sessions/v1`. Conversation, native-session and run IDs are separate, provider-qualified
@@ -345,6 +360,10 @@ restart or an uncertain native stop requires explicit recovery. Core contains no
 conversation dependency for these canonical operations.
 
 ## Testing Expectations
+
+- Exercise an external scoped client against an isolated Core, installed Harness and independent
+  agent provider. Verify profile discovery, exact launch replay, a conflicting prompt under the
+  same UUID, provider-confirmed stop and the final reply through history.
 
 - Managed session acceptance verifies an empty Core, canonical MCP environment replay and disposal,
   cross-user history sharing/revocation, actual application ownership and Core/Shell password login.

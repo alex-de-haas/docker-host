@@ -115,6 +115,16 @@ internal sealed class CoreProviderMcpTools(IHttpContextAccessor accessor, CoreCa
         [Description("Include named implementations in addition to static entries.")] bool named = false)
         => CoreProviderResults.Run(async () => await sessions.ProvidersAsync(await Caller("agent-sessions", "sessions.get", cancellationToken), cancellationToken, named));
 
+    [McpServerTool(Name = "agent_session_profiles", ReadOnly = true, Destructive = false)]
+    [Description("List saved profile IDs, revisions, names and descriptions visible to the acting user at the selected reviewed agent-session provider.")]
+    public Task<CallToolResult> SessionProfiles(CoreAgentProfiles input, CancellationToken cancellationToken)
+        => CoreProviderResults.Run(async () => await sessions.ProfilesAsync(await Caller("agent-sessions", "profiles.list", cancellationToken), input, cancellationToken));
+
+    [McpServerTool(Name = "start_session", ReadOnly = false, Destructive = false, Idempotent = true)]
+    [Description("Start a separate Normal chat using a saved profile and opening prompt. Keep the same request UUID and input on retry. Observe the qualified run with agent_run_get and read the actual reply through history_read.")]
+    public Task<CallToolResult> StartSession(CoreAgentSessionStart input, CancellationToken cancellationToken)
+        => CoreProviderResults.Run(async () => await sessions.StartAsync(await Caller("agent-sessions", "sessions.start", cancellationToken), input, cancellationToken));
+
     [McpServerTool(Name = "agent_session_list", ReadOnly = true, Destructive = false)]
     [Description("Query bounded native-session metadata from one qualified provider, optionally for a conversation. Availability and coverage must remain explicit; no transcript or hidden native state is included.")]
     public Task<CallToolResult> SessionList([Description("Explicit provider, optional conversation/cursor and page size 1–200.")] CoreAgentSessionQuery input, CancellationToken cancellationToken)

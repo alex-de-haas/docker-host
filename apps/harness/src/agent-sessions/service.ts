@@ -3,6 +3,7 @@ import { sameProviderRef } from "../../shared/provider-reference.js";
 import { createHash } from "node:crypto";
 import { ProviderError, type MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import type { AgentRun, AgentSession, AgentSessionPage, AgentSessionQuery, NativeSessionRef, ProviderRef, RunRef, RunCancel, RunCancelReceipt } from "@hosty-sdk/app/agent-sessions";
+import { withAgentAuthority } from "../agent-providers/context.js";
 import { ExportCursors } from "../history/export-cursors.js";
 import { AppContextError } from "../sessions/app-context.js";
 import type { SessionManager } from "../sessions/manager.js";
@@ -28,6 +29,41 @@ export class AgentSessionService {
   private actor(actor: Actor): void {
     if (!actor.userId || !actor.principalId || actor.hostRole !== "host.admin") fail("permission_denied", "Execution observations require the current administrator and resource owner.", 403);
   }
+  async profiles(actor: Actor, provider: ProviderRef, credential: string) {
+    this.actor(actor);
+    if (!sameProviderRef(provider, this.provider)) return missing();
+    const directory = await withAgentAuthority(async () => credential, () => this.manager.profiles?.read());
+    if (!directory) return fail("profiles_unavailable", "Profiles are unavailable.", 409);
+    return { profiles: directory.profiles.map(({ id, revision, name, description }) => ({ id, revision, name, description })) };
+  }
+
+  async start(actor: MediatedProviderInvocation, input: Record<string, unknown>, credential: string, validate: () => Promise<unknown>) {
+    this.actor(actor);
+    if (!sameProviderRef(input.provider as ProviderRef, this.provider)) return missing();
+    const id = uuid(actor.resourceIds[0] ?? ""), requestId = uuid(input.requestId as string), profileId = uuid(input.profileId as string);
+    const { profileRevision, prompt } = input;
+    if (actor.operation !== "sessions.start" || actor.resourceIds.length !== 1 || typeof profileRevision !== "number"
+      || !Number.isSafeInteger(profileRevision) || profileRevision < 1 || typeof prompt !== "string" || !prompt.trim() || prompt.length > 32768)
+      return fail("invalid_input", "Use a saved profile revision and a non-empty opening prompt up to 32768 characters.");
+    const fingerprint = stamp([actor.userId, actor.principalId, requestId, profileId, profileRevision, prompt]);
+    // Use the ordinary durable creation and message receipts. The digest is included in the
+    // creation fingerprint so a changed prompt is rejected before any second message admission.
+    await withAgentAuthority(async () => credential, async () => {
+      await validate();
+      await this.manager.createSession({ profileId, profileRevision, createdBy: actor.userId, autonomy: "normal",
+        clientRequestId: id, externalStart: { id, fingerprint } });
+      try { await validate(); }
+      catch (error) {
+        if (error instanceof ProviderError && error.code === "token_invalid")
+          await this.manager.rejectUnsubmittedOpening(id, actor.userId);
+        throw error;
+      }
+      await this.manager.postMessage(id, prompt, credential, [], { externalStart: true, clientRequestId: id, actorUserId: actor.userId,
+        expectedRevision: 0, selectionRevision: 0 });
+    });
+    return { conversation: { provider: this.provider, id }, run: { provider: this.provider, id } };
+  }
+
   private reference(ref: NativeSessionRef | RunRef): string { if (!ref || !sameProviderRef(ref.provider, this.provider)) return missing(); return uuid(ref.id); }
   private run(value: ObservedRun): AgentRun {
     const current = value.stopConfirmed || value.generation === this.manager.observations.generation;

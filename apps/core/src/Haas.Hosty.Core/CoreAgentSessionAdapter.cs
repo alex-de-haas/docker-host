@@ -3,6 +3,9 @@ using HostySdk.App;
 
 namespace Haas.Hosty.Core;
 
+internal sealed record CoreAgentProfiles(HostyProviderRef Provider);
+internal sealed record CoreAgentSessionStart(HostyProviderRef Provider, string ProfileId, long ProfileRevision, string Prompt, string RequestId);
+internal sealed record CoreAgentSessionStartReceipt(HostyConversationRef Conversation, HostyRunRef Run);
 internal sealed record CoreAgentSessionQuery(HostyProviderRef Provider, HostyConversationRef? Conversation = null, string? Cursor = null, int Limit = 50);
 internal sealed record CoreAgentSessionGet(HostyNativeSessionRef NativeSession);
 internal sealed record CoreAgentRunGet(HostyRunRef Run);
@@ -10,6 +13,30 @@ internal sealed record CoreAgentRunCancel(HostyRunRef Run, string RequestId, str
 internal sealed partial class CoreAgentSessionAdapter(CoreProviderMediation providers) : ICoreAgentRunAccess
 {
     internal Task<ProviderDirectory> ProvidersAsync(CoreCapabilityCaller caller, CancellationToken ct, bool named = false) => providers.ListAsync(caller, "agent-sessions", ct, named);
+    internal Task<JsonElement> ProfilesAsync(CoreCapabilityCaller caller, CoreAgentProfiles input, CancellationToken ct)
+        => providers.SendAsync(caller, input.Provider, CoreProviderPolicy.For("agent-sessions", "profiles.list"), "POST", "/profiles/list", input, [], null, ct);
+
+    internal async Task<JsonElement> StartAsync(CoreCapabilityCaller caller, CoreAgentSessionStart input, CancellationToken ct)
+    {
+        if (caller.Authority?.Kind is not ("operator" or "scoped" or "app"))
+            throw new AppIdentityException("permission_denied", "Start requires an external user credential or reviewed application authority.");
+        if (!Guid.TryParseExact(input.ProfileId, "D", out _) || input.ProfileRevision is < 1 or > 9007199254740991
+            || string.IsNullOrWhiteSpace(input.Prompt) || input.Prompt.Length > 32768)
+            throw new CoreProviderException("invalid_input", "Select a saved profile revision and a non-empty prompt up to 32768 characters.", 400);
+        var requestId = CoreProviderOperationStore.Normalize(input.RequestId);
+        var scope = CoreProviderMediation.Hash(System.Text.Encoding.UTF8.GetBytes(CoreJson.Text(new[] { caller.User.Id, caller.PrincipalId, requestId })));
+        var id = Guid.ParseExact(scope[..32], "N").ToString("D");
+        var result = await providers.SendAsync(caller, input.Provider, CoreProviderPolicy.For("agent-sessions", "sessions.start"), "POST", "/sessions/start",
+            input, [id], requestId, ct);
+        var receipt = result.Deserialize(CoreJson.TypeInfo<CoreAgentSessionStartReceipt>()) ?? throw Invalid();
+        if (receipt.Run != new HostyRunRef(input.Provider, id) || receipt.Conversation?.Id != id
+            || receipt.Conversation.Provider?.AppId != input.Provider.AppId
+            || receipt.Conversation.Provider?.InstallationId != input.Provider.InstallationId
+            || !await providers.DeclaresConversationHistoryAsync(receipt.Conversation.Provider, ct))
+            throw Invalid();
+        return result;
+    }
+
     internal async Task<JsonElement> ListAsync(CoreCapabilityCaller caller, CoreAgentSessionQuery input, CancellationToken ct)
     {
         if (input.Limit is < 1 or > 200 || input.Cursor?.Length > 4096) throw new CoreProviderException("invalid_input", "Use page size 1–200 and a bounded cursor.", 400);

@@ -1,5 +1,11 @@
+import { currentAgentAuthority } from "../agent-providers/context.js";
+import { ProviderError } from "@hosty-sdk/app/providers";
+import { publicProviderFixture } from "../agent-providers/test-fixture.js";
+import { ProfileStore } from "../profiles/store.js";
+import { HistoryService } from "../history/service.js";
+import type { MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -80,4 +86,125 @@ it("resumes content-free run notifications and wakes on confirmed executor exit"
   expect(JSON.stringify(changed)).not.toContain("private prompt");
   const other = await service.notifications({ ...owner, principalId: "other-client" }, { run, cursor: first.cursor, waitSeconds: 0 });
   expect(other.rescanRequired).toBe(true);
+});
+
+async function openingFixture(legacy = false) {
+  const credential = "hosty_provider.2.fixture.signature";
+  const fixture = await publicProviderFixture(false, undefined, credential);
+  const profiles = new ProfileStore(fixture.root, async () => ({ name: "External launch", description: "Fixture profile",
+    instructions: "Saved instructions", connectionId: legacy ? "legacy-account" : fixture.connectionId, model: null, reasoningEffort: null, skillIds: [] }),
+    async () => [], async ids => {
+      if (!ids.includes("legacy-account")) return new Map();
+      expect(await currentAgentAuthority()).toBe(credential);
+      return new Map([["legacy-account", fixture.connectionId]]);
+    });
+  const { manager, store } = fixture.makeManager({ profiles });
+  const execution = new AgentSessionService(manager, provider);
+  const id = randomUUID();
+  const actor: MediatedProviderInvocation = { version: 2, kind: "agent-sessions", key: provider.key, operation: "sessions.start",
+    userId: fixture.owner, hostRole: "host.admin", principalId: "external-client", callerAppId: null, callerInstallation: null, resourceIds: [id] };
+  const { profiles: [profile] } = await execution.profiles(actor, provider, credential);
+  const input = { provider, profileId: profile!.id, profileRevision: profile!.revision, prompt: "Opening prompt", requestId: randomUUID() };
+  return { fixture, manager, store, profiles, execution, id, actor, input, credential, profile };
+}
+
+it("holds the originally listed profile and Normal policy between creation and opening admission", async () => {
+  const { fixture, manager, store, execution, id, actor, input, credential, profile } = await openingFixture(true);
+  const history = new HistoryService(store, provider);
+  try {
+    expect(profile).toEqual({ id: expect.any(String), revision: 2, name: "External launch", description: "Fixture profile" });
+    let validated = 0;
+    const receipt = await execution.start(actor, input, credential, async () => {
+      if (++validated === 2) {
+        await expect(manager.setProfile(id, { profileId: null, expectedRevision: 0 })).rejects.toMatchObject({ code: "opening_message_pending" });
+        await expect(manager.setModel(id, { selection: { model: null }, expectedRevision: 0 })).rejects.toMatchObject({ code: "opening_message_pending" });
+        await expect(manager.setAutonomy(id, "autonomous", actor.userId)).rejects.toMatchObject({ code: "opening_message_pending" });
+      }
+      return actor;
+    });
+    expect(fixture.sessions.get(id)?.configuration?.approvalMode).toBe("normal");
+    expect(fixture.sessions.get(id)?.configuration?.instructions?.some(block => block.text.includes("Saved instructions"))).toBe(true);
+    expect(await execution.start(actor, input, credential, async () => actor)).toEqual(receipt);
+    await expect(execution.start(actor, { ...input, prompt: "Different prompt" }, credential, async () => actor))
+      .rejects.toMatchObject({ code: "creation_conflict" });
+    expect(fixture.starts).toHaveLength(1);
+    expect(fixture.starts[0]?.input.input).toMatchObject({ text: "Opening prompt" });
+    expect(await store.readRecord(id)).toMatchObject({ createdBy: fixture.owner, autonomy: "normal" });
+    fixture.complete(id, "Actual provider reply");
+    await vi.waitFor(async () => {
+      expect(await execution.getRun(actor, receipt.run)).toMatchObject({ state: "succeeded", stopConfirmed: true });
+      const entries = (await history.read(actor, { conversation: receipt.conversation, kinds: ["message"] })).entries;
+      expect(entries.filter(entry => entry.data.kind === "message" && entry.data.role === "user")).toHaveLength(1);
+      expect(entries).toContainEqual(expect.objectContaining({ run: receipt.run,
+        data: expect.objectContaining({ role: "assistant", state: "complete", parts: [expect.objectContaining({ text: "Actual provider reply" })] }) }));
+    });
+    expect((await manager.setAutonomy(id, "autonomous", actor.userId)).autonomy).toBe("autonomous");
+    const stranger = { ...actor, userId: "other-owner" };
+    await expect(execution.getRun(stranger, receipt.run)).rejects.toMatchObject({ code: "not_found" });
+    await expect(history.read(stranger, { conversation: receipt.conversation })).rejects.toMatchObject({ code: "not_found" });
+  } finally {
+    history.close();
+    await fixture.close();
+  }
+});
+
+it.each(["expired credential", "expired before admission", "crash before dispatch", "crash before receipt", "crash after rejection", "expired before posting"])(
+  "leaves a usable owner chat after a definitely unsubmitted opening (%s)", async failure => {
+    const { fixture, manager, store, profiles, execution, id, actor, input, credential } = await openingFixture();
+    try {
+      if (failure === "expired credential") {
+        fixture.behavior.expireOpeningAuthorization = true;
+        await expect(execution.start(actor, input, credential, async () => actor))
+          .rejects.toMatchObject({ code: "external_launch_authorization_rejected" });
+      } else {
+        let validated = 0;
+        await expect(execution.start(actor, input, credential, async () => {
+          if (++validated === 2) throw failure === "expired before admission"
+            ? new ProviderError("token_invalid", "Expired before posting", 401)
+            : new ProviderError("provider_unavailable", "Lost the launch before posting", 503);
+          return actor;
+        })).rejects.toMatchObject({ status: failure === "expired before admission" ? 401 : 503 });
+        const record = (await store.readRecord(id))!;
+        if (failure === "expired before posting") {
+          record.createdAt = new Date(Date.now() - 121_000).toISOString();
+        } else if (failure !== "expired before admission") {
+          record.sourceAdmission = { runId: randomUUID(), clientRequestId: id, state: "preparing",
+            draft: { text: input.prompt, attachments: [] } };
+          record.status = "running";
+          if (failure === "crash before dispatch" || failure === "crash after rejection") {
+            const fingerprint = createHash("sha256").update(JSON.stringify({ actorUserId: actor.userId, text: input.prompt,
+              attachments: [], appContextRevision: 0, withoutAppDetails: false, selectionRevision: 0 })).digest("hex");
+            const receipt = { clientRequestId: id, actorUserId: actor.userId, fingerprint };
+            await store.saveMessageReceipt(id, failure === "crash after rejection"
+              ? { ...receipt, state: "rejected", error: { code: "draft_not_accepted", message: "Never submitted" } }
+              : { ...receipt, state: "unknown" });
+          }
+        }
+        await store.saveRecord(record);
+      }
+      const ownerManager = failure === "expired credential" ? manager : fixture.makeManager({ profiles }).manager;
+      await ownerManager.recoverProviderRuns();
+      const reopened = new AgentSessionService(ownerManager, provider);
+      await expect(reopened.start(actor, input, credential, async () => actor)).rejects.toMatchObject({ status: 409 });
+      expect(fixture.starts).toHaveLength(0);
+      expect((await ownerManager.setAutonomy(id, "autonomous", actor.userId)).autonomy).toBe("autonomous");
+      await ownerManager.postMessage(id, "Owner follow-up", "user:operator", [], { clientRequestId: randomUUID(), actorUserId: actor.userId });
+      expect(fixture.starts).toHaveLength(1);
+      expect(fixture.starts[0]?.input.input).toMatchObject({ text: "Owner follow-up" });
+      expect((await store.readProviderExecution(id))?.runId).not.toBe(id);
+      await expect(reopened.start(actor, input, credential, async () => actor)).rejects.toMatchObject({ status: 409 });
+      expect(fixture.starts).toHaveLength(1);
+    } finally { await fixture.close(); }
+  },
+);
+
+it("preserves an opening with uncertain dispatch and never sends it twice", async () => {
+  const { fixture, manager, execution, id, actor, input, credential } = await openingFixture();
+  try {
+    fixture.behavior.loseNextStartResponse = true;
+    await expect(execution.start(actor, input, credential, async () => actor)).rejects.toThrow();
+    await expect(manager.setAutonomy(id, "autonomous", actor.userId)).rejects.toMatchObject({ code: "opening_message_pending" });
+    await expect(execution.start(actor, input, credential, async () => actor)).rejects.toMatchObject({ code: "message_outcome_unknown" });
+    expect(fixture.starts).toHaveLength(1);
+  } finally { await fixture.close(); }
 });

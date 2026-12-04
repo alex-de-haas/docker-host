@@ -53,6 +53,8 @@ export interface SessionRecord {
   suggestionHistoryVersion?: 1;
   /** Provider-owned execution attempt identity; distinct from chat and native session IDs. */
   agentRunId?: string;
+  externalStart?: true;
+  externalOpeningRejected?: true;
   providerObservedRunId?: string;
   providerHistoryGaps?: import("../agent-providers/history.js").ProviderHistoryGap[];
   providerStatusContact?: { runId: string; observedAt: string; reason: "unavailable" | "denied" | "invalid" };

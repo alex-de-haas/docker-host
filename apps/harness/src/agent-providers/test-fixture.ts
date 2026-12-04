@@ -17,11 +17,11 @@ import { CoreAgentBackend } from "./core.js";
 import { AgentConnectionDirectory, agentSelectionId } from "./directory.js";
 
 /** Test-only public HTTP/SSE peer. It contains no engine, worker transport or provider credentials. */
-export async function publicProviderFixture(installationHistory = false, implementationId?: string) {
+export async function publicProviderFixture(installationHistory = false, implementationId?: string, credential = "test-owner-authority") {
   const root = await mkdtemp(path.join(os.tmpdir(), "hosty-public-provider-"));
   const provider = { appId: "independent.example", installationId: "installation-one", key: "coding", ...(implementationId ? { implementationId } : {}) };
   const selection = { provider, connection: { id: "account", revision: "1" } };
-  const connectionId = agentSelectionId(selection), owner = "operator", credential = "test-owner-authority";
+  const connectionId = agentSelectionId(selection), owner = "operator";
   const capabilities: AgentCapabilities = { version: 2, eventVersions: ["agent-event.1"],
     capabilities: ["session.resume", "configuration.resume-compatible", "decisions.questions", "runs.barrier", "runs.park", "runs.reconcile", AGENT_CAPABILITIES.retire, AGENT_CAPABILITIES.consumerWorkflow],
     limits: { maxCommandBytes: 1048576, maxEventBytes: 1048576, maxSnapshotBytes: 1048576, maxReplayBytes: 4194304,
@@ -55,7 +55,7 @@ export async function publicProviderFixture(installationHistory = false, impleme
     loseNextResponse?: boolean; revokeReplay?: boolean;
     sessionLookupGate?: Promise<void>; failSessionLookup?: boolean; failHistoryTokenOnce?: boolean; rejectHistoryStream?: boolean; legacyWorkflowCore?: boolean;
     legacyHistoryRoute?: boolean; capabilitiesTimeoutAfterStart?: boolean; snapshotIssue?: "denied" | "timeout";
-    loseStartAuthorizationResponse?: boolean; withholdStartAuthorization?: boolean; loseNextStartResponse?: boolean; refuseNextStart?: boolean; keepReservationAfterCancel?: boolean; retiredPendingDiscard?: string; deferPredictions?: boolean; beforeCancel?: (runId: string) => void;
+    expireOpeningAuthorization?: boolean; loseStartAuthorizationResponse?: boolean; withholdStartAuthorization?: boolean; loseNextStartResponse?: boolean; refuseNextStart?: boolean; keepReservationAfterCancel?: boolean; retiredPendingDiscard?: string; deferPredictions?: boolean; beforeCancel?: (runId: string) => void;
     connectionRevision: string } = { cancel: "confirmed", reconcile: "confirmed", connectionRevision: "1" };
   const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
   const error = (code: string, message: string, status = 409) => json({ error: { code, message, retryable: false } }, status);
@@ -119,6 +119,10 @@ export async function publicProviderFixture(installationHistory = false, impleme
         if (behavior.legacyWorkflowCore && authorization.ceiling?.workflow?.tools?.some(name =>
           !AGENT_SESSION_WORKFLOW_TOOLS.some(legacy => legacy === name)))
           return error("invalid_input", "Select only the legacy task workflow tool names.", 400);
+        if (authorization.operation === "runs.start" && behavior.expireOpeningAuthorization) {
+          delete behavior.expireOpeningAuthorization;
+          return error("token_invalid", "The opening credential expired.", 401);
+        }
         if (authorization.operation === "runs.start" && authorization.runId) {
           const actor = new Headers(init?.headers).get("X-Hosty-User-Token");
           if (!admissionRefs.has(authorization.runId)) admissionRefs.set(authorization.runId, randomUUID());
