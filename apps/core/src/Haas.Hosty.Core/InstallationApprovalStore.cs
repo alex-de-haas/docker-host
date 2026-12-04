@@ -60,8 +60,9 @@ internal static class CoreAppPermissions
     public const string AgentProviders = "providers.agent";
     public const string AgentSessionProviders = "providers.agent-sessions";
     public const string AgentSessionsRead = "core.agent-sessions.read";
+    public const string AgentSessionsStart = "core.agent-sessions.start";
     public const string AgentSessionsControl = "core.agent-sessions.control";
-    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, WorkspaceCore, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ResetApps, ReadCore, ReadStorage, CleanupStorage, ManageStoragePolicies, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TextToSpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
+    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, AgentSessionsStart, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, WorkspaceCore, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ResetApps, ReadCore, ReadStorage, CleanupStorage, ManageStoragePolicies, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TextToSpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
 
     // The old name grants exactly the same authority. Other retired permissions remain unsupported.
     public static string Normalize(string permission) => permission == LegacySources ? Sources : permission;
@@ -102,6 +103,7 @@ internal static class CoreAppPermissions
         AgentProviders => "Invoke independently installed agent providers on your behalf",
         AgentSessionProviders => "Discover and use declared agent session providers",
         AgentSessionsRead => "Observe authorized agent sessions and execution runs",
+        AgentSessionsStart => "Start an ordinary agent conversation on behalf of the current user",
         AgentSessionsControl => "Cancel authorized execution runs",
         FeedbackManage => "Read user feedback and screenshots, reassign reports and record agent processing as the initiating administrator",
         Sources => "Access and modify application source code, including code Hosty executes on this host in development mode; create, read, edit and delete all Core workspaces as the initiating user; use separately authorized source-provider connections",

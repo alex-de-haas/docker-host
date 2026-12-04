@@ -9,6 +9,7 @@ import { providerDecisionCardId, transcriptRunId, type QuestionAnswers } from ".
 
 export type ProviderRunContext = {
   client: AgentClient;
+  admissionClient?: AgentClient;
   state: ProviderExecutionState;
   persistence: ProviderExecutionPersistence;
   configuration: AgentConfiguration;
@@ -58,7 +59,7 @@ export class ProviderHarnessRun implements HarnessRun {
 
   private async admit(text: string): Promise<void> {
     const context = this.context = await this.load(true);
-    const execution = this.execution = new ProviderExecution(context.client, context.state, context.persistence);
+    const execution = this.execution = new ProviderExecution(context.admissionClient ?? context.client, context.state, context.persistence);
     await this.requireWorkflowCapability(context.workflow, context.negotiatedCapabilities);
     const configuration: AgentConfiguration = { ...structuredClone(context.configuration),
       ...(this.options.autonomy !== undefined ? { approvalMode: this.options.autonomy } : {}),
@@ -109,6 +110,10 @@ export class ProviderHarnessRun implements HarnessRun {
     await execution.start(context.dispatchRunId ?? randomUUID(), { ...input, expectedSessionRevision: session.revision,
       configurationRevision: session.configurationRevision,
       continuation: session.nativeState === "not_created" ? "start" : "resume" }, undefined, context.workflow);
+    if (context.admissionClient) {
+      this.execution = new ProviderExecution(context.client, context.state, context.persistence);
+      delete context.admissionClient;
+    }
   }
 
   waitForAdmission(): Promise<void> { return this.admission; }

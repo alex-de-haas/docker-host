@@ -19,6 +19,8 @@ export function project(record: SessionRecord, events: StoredEvent[], provider: 
   const add = (event: StoredEvent, data: HistoryData, actor: HistoryEntry["actor"]) => entries.push({
     ref: { conversation: { provider, id: record.id }, id: `event-${event.seq}` }, createdAt: event.ts,
     updatedAt: event.ts, actor, data,
+    ...(record.externalStart && (event.providerSource as { runId?: unknown } | undefined)?.runId === record.id
+      ? { run: { provider, id: record.id } } : {}),
   });
   let assistant: ProjectedEntry | undefined;
   const finish = (state: "complete" | "interrupted") => {

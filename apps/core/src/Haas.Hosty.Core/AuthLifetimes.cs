@@ -186,6 +186,7 @@ internal static class AccessTokenScopes
     public const string McpHistoryShare = "mcp:history-share";
     public const string McpHistoryExport = "mcp:history-export";
     public const string McpAgentSessionsRead = "mcp:agent-sessions-read";
+    public const string McpAgentSessionsStart = "mcp:agent-sessions-start";
     public const string McpAgentSessionsControl = "mcp:agent-sessions-control";
 
     /// <summary>
@@ -195,7 +196,7 @@ internal static class AccessTokenScopes
     /// A set rather than a check per scope: the guards that use it were written for one scope, and a
     /// second copied beside it is how the next scope gets added to only one of them.
     /// </remarks>
-    public static readonly string[] CoreOnly = [McpLifecycle, McpUpdate, McpCoreRestart, McpWorkspaces, McpEnvironmentsRead, McpEnvironmentsManage, McpEnvironmentApi, McpPublicationRead, McpPublicationWrite, McpAppCreate, McpTasksRead, McpTasksWrite, McpTasksExecute, McpHistoryRead, McpHistoryShare, McpHistoryExport, McpAgentSessionsRead, McpAgentSessionsControl, McpDecisions, McpFull];
+    public static readonly string[] CoreOnly = [McpLifecycle, McpUpdate, McpCoreRestart, McpWorkspaces, McpEnvironmentsRead, McpEnvironmentsManage, McpEnvironmentApi, McpPublicationRead, McpPublicationWrite, McpAppCreate, McpTasksRead, McpTasksWrite, McpTasksExecute, McpHistoryRead, McpHistoryShare, McpHistoryExport, McpAgentSessionsRead, McpAgentSessionsControl, McpAgentSessionsStart, McpDecisions, McpFull];
 
     public static readonly string[] Known = [McpRead, .. CoreOnly];
 

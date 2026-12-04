@@ -19,7 +19,7 @@ export async function agentSessionRoute(request: IncomingMessage, response: Serv
       return true;
     }
     const route = url.pathname.slice(root.length), operation = route.slice(1).replaceAll("/", ".");
-    if (request.method !== "POST" || url.search || !["sessions.query", "sessions.get", "runs.get", "runs.cancel", "runs.notifications"].includes(operation)) throw new ProviderError("not_found", "Unknown execution observation operation.", 404);
+    if (request.method !== "POST" || url.search || !["profiles.list", "sessions.start", "sessions.query", "sessions.get", "runs.get", "runs.cancel", "runs.notifications"].includes(operation)) throw new ProviderError("not_found", "Unknown execution observation operation.", 404);
     const token = request.headers.authorization?.match(/^Bearer (hosty_provider\.2\.[^\s]+)$/)?.[1];
     if (!token || request.headers.cookie) throw new ProviderError("permission_denied", "Use an exact Core-mediated execution credential.", 401);
     const chunks: Buffer[] = []; let length = 0;
@@ -31,7 +31,9 @@ export async function agentSessionRoute(request: IncomingMessage, response: Serv
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new ProviderError("invalid_input", "Expected a JSON object.", 400);
     const abort = new AbortController(); const disconnected = () => abort.abort(); response.once("close", disconnected);
     try {
-    const result = operation === "sessions.query" ? await service.list(actor, input as AgentSessionQuery)
+    const result = operation === "profiles.list" ? await service.profiles(actor, input.provider as AgentSessionQuery["provider"], token)
+      : operation === "sessions.start" ? await service.start(actor, input, token, validate)
+      : operation === "sessions.query" ? await service.list(actor, input as AgentSessionQuery)
       : operation === "sessions.get" ? await service.getSession(actor, input.nativeSession as NativeSessionRef)
       : operation === "runs.notifications" ? await service.notifications(actor, input as Parameters<AgentSessionService["notifications"]>[1], abort.signal)
       : operation === "runs.get" ? await service.getRun(actor, input.run as RunRef)

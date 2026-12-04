@@ -151,6 +151,7 @@ function projectedIds(events: StoredEvent[]): Set<string> {
 }
 
 interface LiveSession {
+  externalOpeningCredential?: string;
   sourceAdmissionInFlight?: { id: string; settled: Promise<void> };
   subagentRunId?: string;
   suggestionAllowed?: boolean;
@@ -532,7 +533,10 @@ export class SessionManager {
     const retained = this.providerStates.get(options.sessionId) ?? await this.store.readProviderExecution(options.sessionId) ?? session.record.providerExecution;
     if (retained && agentSelectionId(retained.selection) !== agentSelectionId(selection))
       throw new ConnectionError(409, "provider_connection_changed", "This conversation is bound to another provider installation or account.");
-    const state: ProviderExecutionState = retained ?? { version: 1, selection: structuredClone(selection), sessionId: randomUUID() };
+    const openingCredential = admitting ? session.externalOpeningCredential : undefined;
+    const externalStart = openingCredential !== undefined;
+    const state: ProviderExecutionState = retained ?? { version: 1, selection: structuredClone(selection),
+      sessionId: externalStart ? session.record.id : randomUUID() };
     this.providerStates.set(options.sessionId, state);
     const authority = async () => {
       const current = this.live.get(options.sessionId);
@@ -543,15 +547,17 @@ export class SessionManager {
       return credential;
     };
     let coreCapabilities: readonly string[] = [];
-    const client = backend.client(selection.provider, authority, workspaceConversation(session.record),
+    const makeClient = (actor: typeof authority) => backend.client(selection.provider, actor, workspaceConversation(session.record),
       capabilities => { coreCapabilities = capabilities; }, async (request, reference) => {
         // Reissue exactly these authorized bytes when the response is lost, even after a restart.
         if (!await this.store.withTranscript(options.sessionId, db => db.authorize(request, reference, selection.provider)))
           throw new AppContextError(409, "admission_closed", "The conversation can no longer admit this run.");
       });
+    const client = makeClient(authority);
+    const admissionClient = openingCredential ? makeClient(async () => openingCredential) : undefined;
     const negotiatedCapabilities = admitting && this.profiles && !session.record.taskExecutionId
-      ? (await client.capabilities()).capabilities : undefined;
-    const workflow = admitting ? await this.providerWorkflowBinding(session.record, coreCapabilities, negotiatedCapabilities) : state.lastRunInput?.workflow;
+      ? (await (admissionClient ?? client).capabilities()).capabilities : undefined;
+    const workflow = externalStart ? undefined : admitting ? await this.providerWorkflowBinding(session.record, coreCapabilities, negotiatedCapabilities) : state.lastRunInput?.workflow;
     if (admitting && session.record.taskExecutionId && !workflow)
       throw new AppContextError(409, "task_workflow_setup_required", "Approve Harness's optional task-executor provider permission in Core before running this task. General Core MCP access is separate.");
     if (admitting && session.record.taskExecutionId && (!workflow!.tools?.includes("task_result") || workflow!.policy?.tools?.task_result?.mode === "disabled"))
@@ -565,7 +571,7 @@ export class SessionManager {
       ? { ...block, text: [PROVIDER_SYSTEM_PROMPT, guide].filter(Boolean).join("\n\n") } : block);
     if (acknowledged?.instructions) acknowledged.instructions = configureInstructions(acknowledged.instructions);
     this.historyFeeds?.bind(selection.provider, state.sessionId, session.record.id, session.record.createdBy);
-    return { client, state, negotiatedCapabilities, dispatchRunId: session.subagentRunId, ...(workflow ? { workflow } : {}),
+    return { client, admissionClient, state, negotiatedCapabilities, dispatchRunId: externalStart && admitting ? session.record.id : session.subagentRunId, ...(workflow ? { workflow } : {}),
       installationHistory: async () => {
         if (!this.historyFeeds) return false;
         // Start independently of user-token/capability reads, including the first run admitted
@@ -607,9 +613,9 @@ export class SessionManager {
           const upload = `${key.slice(0, 8)}-${key.slice(8, 12)}-${key.slice(12, 16)}-${key.slice(16, 20)}-${key.slice(20, 32)}`;
           const mediaType = /\.png$/i.test(file.name) ? "image/png" : /\.jpe?g$/i.test(file.name) ? "image/jpeg"
             : /\.webp$/i.test(file.name) ? "image/webp" : /\.gif$/i.test(file.name) ? "image/gif" : "application/octet-stream";
-          attachments.push(await client.uploadAttachment(upload, bytes, { name: file.name, mediaType }));
+          attachments.push(await (admissionClient ?? client).uploadAttachment(upload, bytes, { name: file.name, mediaType }));
         }
-        const currentMcp = await this.providerMcpSelection();
+        const currentMcp = externalStart ? { targets: [] } : await this.providerMcpSelection();
         return { input: { text, ...(attachments.length ? { attachments } : {}) },
           selection: { model: session.record.executionSelection?.model ?? null, reasoningEffort: session.record.executionSelection?.reasoningEffort ?? null },
           resources: await this.providerWorktreeResources(session),
@@ -1825,6 +1831,14 @@ export class SessionManager {
       if (receipt) await this.store.saveMessageReceipt(id, { ...receipt, ...rejected });
       if (entry) await this.messageQueues.settle(record, entry.id, rejected);
       else record.handoffDraft = source.draft;
+      if (record.externalStart && source.clientRequestId === id) {
+        record.externalOpeningRejected = true;
+        if (session.run instanceof ProviderHarnessRun) {
+          await session.run.detach();
+          session.run = null;
+        }
+        if (session.credential?.startsWith("hosty_provider.2.")) session.credential = null;
+      }
       delete record.sourceAdmission;
       if (record.status === "running" && (!state?.run || state.run.stopConfirmed)) record.status = "idle";
       await this.store.saveRecord(record);
@@ -3043,6 +3057,7 @@ export class SessionManager {
     autonomy?: unknown;
     browserDefaults?: unknown;
     reservedHandoffId?: string;
+    externalStart?: { id: string; fingerprint: string };
     subagent?: { id: string; parentSessionId: string; runId: string };
     taskExecutionId?: string;
     taskConfiguration?: import("../tasks/configurations.js").TaskConfiguration;
@@ -3065,7 +3080,11 @@ export class SessionManager {
       const requestId = input.clientRequestId;
       if (requestId !== undefined && (typeof requestId !== "string" || !/^[a-zA-Z0-9-]{1,128}$/.test(requestId)))
         throw new AppContextError(400, "request_id_invalid", "Invalid creation request id.");
-      const fingerprint = JSON.stringify({ ...(input.subagent ? { subagent: input.subagent } : {}), ...(input.taskConfiguration ? { taskConfiguration: input.taskConfiguration } : {}), ...(input.taskExecutionId ? { taskExecutionId: input.taskExecutionId } : {}), ...(input.profileId !== undefined ? { profileId: input.profileId, profileRevision: input.profileRevision } : {}), ...(input.skillIds !== undefined ? { skillIds: input.skillIds } : {}), title: normalizeTitle(input.title), context: input.context ?? null, appIds, ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}), ...(executionSelection ? { executionSelection } : {}), ...(input.autonomy !== undefined ? { autonomy: input.autonomy } : {}) });
+      if (input.externalStart && !this.connections?.remote)
+        throw new AppContextError(409, "provider_required", "External starts require provider-mediated execution.");
+      if (input.externalStart && this.removalStatus(input.externalStart.id, input.createdBy))
+        throw new AppContextError(410, "session_removed", "The original conversation was removed.");
+      const fingerprint = JSON.stringify({ ...(input.externalStart ? { externalStart: input.externalStart } : {}), ...(input.subagent ? { subagent: input.subagent } : {}), ...(input.taskConfiguration ? { taskConfiguration: input.taskConfiguration } : {}), ...(input.taskExecutionId ? { taskExecutionId: input.taskExecutionId } : {}), ...(input.profileId !== undefined ? { profileId: input.profileId, profileRevision: input.profileRevision } : {}), ...(input.skillIds !== undefined ? { skillIds: input.skillIds } : {}), title: normalizeTitle(input.title), context: input.context ?? null, appIds, ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}), ...(executionSelection ? { executionSelection } : {}), ...(input.autonomy !== undefined ? { autonomy: input.autonomy } : {}) });
       if (typeof requestId === "string") {
         const existing = (await this.store.listRecords()).find(r => r.createdBy === input.createdBy && r.creationRequest?.id === requestId);
         if (existing) {
@@ -3134,7 +3153,8 @@ export class SessionManager {
         ...(input.taskExecutionId ? { taskExecutionId: input.taskExecutionId, autonomy: "autonomous" as const } : {}),
         retentionVersion: 1,
         executionMode: this.executionMode ?? (await this.settings?.read())?.executionMode ?? "native",
-        id: input.subagent?.id ?? input.reservedHandoffId ?? randomUUID(),
+        id: input.externalStart?.id ?? input.subagent?.id ?? input.reservedHandoffId ?? randomUUID(),
+        ...(input.externalStart ? { externalStart: true as const } : {}),
         ...(input.subagent ? { parentSessionId: input.subagent.parentSessionId, subagentStartPending: true, subagentAssignmentRunId: input.subagent.runId } : {}),
         ...(input.reservedHandoffId ? { handoffPending: true } : {}),
         ...binding,
@@ -3419,6 +3439,7 @@ export class SessionManager {
   private async changeContextLocked(live: LiveSession, input: ReturnType<typeof contextChangeInput>, credential: string, automaticResume = false) {
     await this.flushAppContextEvent(live);
     const record = live.record, previous = record.selection, id = record.id;
+    await this.requireOpeningSettled(record);
     const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex");
     const receipt = record.contextChanges?.find(change => change.requestId === input.requestId);
     if (receipt) {
@@ -3504,10 +3525,42 @@ export class SessionManager {
     return config;
   }
 
+  async rejectUnsubmittedOpening(id: string, owner: string): Promise<void> {
+    await this.serialize(id, async () => {
+      const { record } = await this.requireLive(id);
+      if (record.createdBy !== owner || !record.externalStart || record.sourceAdmission
+        || await this.store.readMessageReceipt(id, id)) return;
+      record.externalOpeningRejected = true;
+      await this.store.saveRecord(record);
+    });
+  }
+
+  // Called in the conversation lane. Only a definitely unsubmitted opening can expire.
+  private async externalOpening(record: SessionRecord): Promise<"pending" | "accepted" | "rejected" | undefined> {
+    if (!record.externalStart) return undefined;
+    if (record.externalOpeningRejected) return "rejected";
+    const receipt = await this.store.readMessageReceipt(record.id, record.id);
+    if (receipt?.state === "accepted" || receipt?.state === "rejected") return receipt.state;
+    if (!receipt && !record.sourceAdmission && Date.now() >= Date.parse(record.createdAt) + 120_000) {
+      // Core launch credentials live at most two minutes. Persist closure before allowing
+      // edits or owner sends so a renewed credential cannot revive this opening.
+      record.externalOpeningRejected = true;
+      await this.store.saveRecord(record);
+      return "rejected";
+    }
+    return "pending";
+  }
+
+  private async requireOpeningSettled(record: SessionRecord): Promise<void> {
+    if (await this.externalOpening(record) === "pending")
+      throw new AppContextError(409, "opening_message_pending", "Wait for the externally requested opening message to settle.");
+  }
+
   async setProfile(id: string, input: Record<string, unknown>): Promise<SessionRecord> {
     return this.serialize(id, async () => {
       if (!this.profiles) throw new AppContextError(409, "profiles_unavailable", "Profiles are unavailable.");
       const session = await this.requireLive(id);
+      await this.requireOpeningSettled(session.record);
       if (session.run || session.record.workerRun || session.record.profileLocked || await this.sessionProviderLocked(session.record))
         throw new AppContextError(409, "profile_locked", "A started chat keeps its profile. Start a new chat to use another.");
       if (input.expectedRevision !== (session.record.selectionRevision ?? 0)) throw new AppContextError(409, "selection_conflict", "Chat settings changed. Refresh before selecting again.");
@@ -3533,6 +3586,7 @@ export class SessionManager {
     if (this.live.get(id)?.record.status === "suggesting") await this.endSuggestions(id);
     return this.serialize(id, async () => {
       const session = await this.requireLive(id);
+      await this.requireOpeningSettled(session.record);
       if (session.record.workerRun || ["running", "awaiting_approval", "awaiting_question"].includes(session.record.status)) throw new SessionBusyError();
       if (input.expectedRevision !== (session.record.selectionRevision ?? 0)) throw new AppContextError(409, "selection_conflict", "Model selection changed. Refresh this chat before retrying.");
       if (session.record.taskExecutionId) throw new AppContextError(409, "task_managed_session", "An accepted task keeps its model selection. Start a new task attempt to change it.");
@@ -3564,6 +3618,7 @@ export class SessionManager {
     return this.serialize(id, async () => {
       if (!this.connections) throw new ConnectionError(409, "providers_unavailable", "Provider selection is unavailable.");
       const session = await this.requireLive(id);
+      await this.requireOpeningSettled(session.record);
       if (session.record.taskExecutionId) throw new AppContextError(409, "task_managed_session", "An accepted task keeps its provider. Start a new task attempt to change it.");
       const locked = await this.sessionProviderLocked(session.record);
       if (this.connections.remote && locked && !session.record.selection)
@@ -3586,6 +3641,7 @@ export class SessionManager {
     return this.serialize(id, async () => {
       const session = await this.requireLive(id);
       if (session.record.createdBy !== actor) throw new AppContextError(403, "session_forbidden", "This session belongs to another user.");
+      await this.requireOpeningSettled(session.record);
       await this.flushAppContextEvent(session);
       const ids = parseAppIds(value);
       this.checkRevision(session.record, revision);
@@ -4091,6 +4147,7 @@ export class SessionManager {
     return this.serialize(id, async () => {
       const session = await this.requireLive(id);
       if (session.record.createdBy !== userId) throw new AppContextError(403, "session_forbidden", "This session belongs to another user.");
+      await this.requireOpeningSettled(session.record);
       if (session.record.handoffPending || session.record.handoffDispatch?.state === "queued" ||
           ["running", "awaiting_approval", "awaiting_question"].includes(session.record.status)) throw new SessionBusyError();
       if ((session.record.autonomy ?? "normal") === value) return session.record;
@@ -4359,7 +4416,7 @@ export class SessionManager {
     });
   }
 
-  async postMessage(id: string, text: string, credential?: string, attachments: string[] = [], context: { subagentInput?: "assignment" | "result"; subagentRunId?: string; queueEntryId?: string; feedback?: FeedbackMessageReference; taskContinuation?: { id: string; generation: number; owner: string; snapshot: string }; decisionContinuation?: Pick<DecisionWait, "id" | "owner" | "snapshot" | "cancellationGeneration">; promptSuggestions?: boolean; taskDispatch?: boolean; selectionRevision?: unknown; expectedRevision?: unknown; withoutDetails?: boolean; dispatchId?: string; workspaceCredential?: string | null; clientRequestId?: unknown; actorUserId?: string } = {}): Promise<MessageReceipt | void> {
+  async postMessage(id: string, text: string, credential?: string, attachments: string[] = [], context: { externalStart?: true; subagentInput?: "assignment" | "result"; subagentRunId?: string; queueEntryId?: string; feedback?: FeedbackMessageReference; taskContinuation?: { id: string; generation: number; owner: string; snapshot: string }; decisionContinuation?: Pick<DecisionWait, "id" | "owner" | "snapshot" | "cancellationGeneration">; promptSuggestions?: boolean; taskDispatch?: boolean; selectionRevision?: unknown; expectedRevision?: unknown; withoutDetails?: boolean; dispatchId?: string; workspaceCredential?: string | null; clientRequestId?: unknown; actorUserId?: string } = {}): Promise<MessageReceipt | void> {
     const submittedAt = context.queueEntryId || context.subagentInput || context.taskDispatch || context.taskContinuation
       || context.decisionContinuation || context.feedback ? null : new Date().toISOString();
     const clientRequestId = context.clientRequestId === undefined ? undefined : this.messageRequest(context.clientRequestId);
@@ -4394,6 +4451,14 @@ export class SessionManager {
             throw new AppContextError(409, "message_request_rejected", "This message was not sent. Review its rejection before starting another turn.");
           if (result.state === "accepted") return result;
         }
+      }
+      if (context.externalStart) {
+        if (await this.externalOpening(session.record) === "rejected")
+          throw new AppContextError(409, "opening_message_rejected", "The opening expired or was rejected. Continue from the owner chat.");
+        if (session.record.autonomy !== "normal" || (session.record.autonomyRevision ?? 0) !== 0)
+          throw new AppContextError(409, "opening_policy_changed", "The original Normal policy changed.");
+      } else {
+        await this.requireOpeningSettled(session.record);
       }
       this.store.assertWritable(id);
       this.assertNotRetiring(session.record);
@@ -4453,13 +4518,14 @@ export class SessionManager {
         && !(context.decisionContinuation && session.record.status === "awaiting_question" && session.record.parkedQuestionRun)) {
         throw new SessionBusyError();
       }
-      const workspaceCredential = context.workspaceCredential ?? credential ?? session.workspaceCredential ?? session.credential;
+      const retainedCredential = session.credential?.startsWith("hosty_provider.2.") ? null : session.credential;
+      const workspaceCredential = context.workspaceCredential ?? credential ?? session.workspaceCredential ?? retainedCredential;
       if (session.record.taskWorkspace) {
         if (!context.taskDispatch || session.record.taskExecutionId !== session.record.taskWorkspace.executionId)
           throw new AppContextError(403, "task_workspace_forbidden", "Retained task workspace access cannot authorize a new conversation turn.");
         await this.taskWorkspaceCall(session, { kind: "observe" });
         // The subsequent lease command rechecks workflow and writer admission before model start.
-      } else if (this.development?.available && workspaceCredential) {
+      } else if (this.development?.available && workspaceCredential && !context.externalStart) {
         // Legacy delegation cannot authenticate the workspace API. The service-owned snapshot
         // still observes Core state even when the conversation lost its local associations.
         const workflow = workspaceCredential.startsWith("hosty_delegated.")
@@ -4542,7 +4608,7 @@ export class SessionManager {
           }
         }
         if (credential) {
-          if (!credential.startsWith("hosty_delegated.")) this.decisions?.authorize(session.record.createdBy, credential);
+          if (!context.externalStart && !credential.startsWith("hosty_delegated.")) this.decisions?.authorize(session.record.createdBy, credential);
           if (context.workspaceCredential === undefined) session.workspaceCredential = null;
           // A fresh credential is also the documented recovery from a lapsed chain, so an existing run
           // gets its servers rebuilt here rather than waiting for the next timer tick — otherwise
@@ -4591,7 +4657,10 @@ export class SessionManager {
         const admissionRunId = randomUUID();
         const settled = new Promise<void>(resolve => {
           settleSourceAdmission = () => {
-            if (session.sourceAdmissionInFlight?.id === admissionRunId) delete session.sourceAdmissionInFlight;
+            if (session.sourceAdmissionInFlight?.id === admissionRunId) {
+              delete session.sourceAdmissionInFlight;
+              if (context.externalStart) delete session.externalOpeningCredential;
+            }
             resolve();
           };
         });
@@ -4696,6 +4765,7 @@ export class SessionManager {
           await this.store.saveRecord(session.record);
           // Starting a native adapter may itself have effects, even if it throws before returning.
           dispatched = true;
+          if (context.externalStart && credential) session.externalOpeningCredential = credential;
           const handle = selectedAdapter.start({
             requireNativeResume: context.subagentInput === "result" || !!context.decisionContinuation || !!context.taskContinuation,
             promptSuggestions: session.suggestionAllowed,
@@ -4789,7 +4859,11 @@ export class SessionManager {
         if (session.record.sourceAdmission?.runId === admitted.sourceId) delete session.record.sourceAdmission;
         await this.store.saveRecord(session.record);
       });
-    }).finally(() => settleSourceAdmission?.());
+    }).finally(async () => {
+      settleSourceAdmission?.();
+      if (context.externalStart && admission.current)
+        await this.recoverUnpreparedDraft(id).catch(() => undefined);
+    });
   }
 
   /**
@@ -4946,6 +5020,11 @@ export class SessionManager {
   private async refreshMcpServers(session: LiveSession): Promise<boolean> {
     if (this.connections?.remote) {
       if (!(session.run instanceof ProviderHarnessRun)) return false;
+      const record = session.record;
+      // Owner sign-in can restore observation and explicit controls, but must not add
+      // automatically configured tools to the externally authorized opening.
+      if (record.externalStart && (record.sourceAdmission?.clientRequestId === record.id
+        || record.providerExecution?.runId === record.id)) return false;
       await session.run.configureMcp(await this.providerMcpSelection());
       return true;
     }
@@ -5525,6 +5604,10 @@ export class SessionManager {
     if (receipt && receipt.state !== "unknown" && record.sourceAdmission === admission) {
       if (receipt.error?.code === "draft_not_accepted" && admission.draft &&
         !record.messageQueue?.entries.some(row => row.attempt?.clientRequestId === receipt.clientRequestId)) record.handoffDraft = admission.draft;
+      if (record.externalStart && admission.clientRequestId === record.id && receipt.state === "rejected") {
+        record.externalOpeningRejected = true;
+        if (receipt.error?.code === "draft_not_accepted" && record.status === "running") record.status = "idle";
+      }
       // Settling source metadata cannot replay input; native exit remains governed by its run.
       delete record.sourceAdmission; await this.store.saveRecord(record);
     }

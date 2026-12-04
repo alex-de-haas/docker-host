@@ -1,3 +1,4 @@
+import { ExternalLaunchAuthorizationRejected } from "./core.js";
 import { sameProviderRef } from "../../shared/provider-reference.js";
 import { createHash } from "node:crypto";
 import type {
@@ -96,7 +97,23 @@ export class ProviderExecution {
       await this.save(next);
     });
     // Keep the admitted/uncertain request until its resource/control receipt is durably projected.
-    return this.client.execute(prepared);
+    try { return await this.client.execute(prepared); }
+    catch (error) {
+      // Only a definitive Core authorization refusal on a fresh operation proves these
+      // bytes never reached the provider. Transport and provider failures stay journaled.
+      if (error instanceof ExternalLaunchAuthorizationRejected) {
+        await this.change(async () => {
+          const next = structuredClone(this.state);
+          delete next.mutations?.[this.key(prepared)];
+          if (prepared.operation === "runs.start" && next.runId === prepared.runId) {
+            delete next.runId;
+            delete next.lastRunInput;
+          }
+          await this.save(next);
+        });
+      }
+      throw error;
+    }
   }
 
   async create(configuration: AgentConfiguration, correlation?: AgentSessionCreate["correlation"]): Promise<AgentSession> {
