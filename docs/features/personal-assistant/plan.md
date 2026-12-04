@@ -1,14 +1,14 @@
 ---
 status: Draft
 created: 2026-11-16
-updated: 2026-11-21
-summary: One continuing assistant chat that discusses requests, delegates work quietly, reports progress and remembers across interactions and channels.
+updated: 2026-12-04
+summary: One continuing assistant that discusses requests, delegates work quietly, reports progress and remembers across interactions and channels.
 components: [apps/harness]
 ---
 
 # Personal Assistant
 
-The owner wants a conversation that still reads naturally the next day. They can add a detail
+The owner wants to pick up a conversation naturally the next day. They can add a detail
 while work is underway, ask about another subject and get a useful answer while the first request
 continues. For example, with access to the relevant workspace and film library:
 
@@ -52,16 +52,37 @@ The earlier exclusion of learned memory from Composable Human And Agent Work rem
 that independently useful composition. This request selects a separate memory investigation for
 Personal Assistant; it does not make memory mandatory for Core, ordinary chats or delegation.
 
+## Current Direction: External Personal Assistant (2026-12-04)
+
+The owner now uses a Dot as the personal assistant and has paired a server running Codex App
+as one of its devices. The Dot can reach the server's authorized Hosty MCP tools and use Codex
+App for native edits in registered worktrees. In the owner's first trial, it prepared a
+workspace, edited the code for a small fix and prepared a pull request. This is an operator
+report about that setup.
+
+The owner enabled [MCP Full access](../mcp-oauth/feature.md#resource-indicators-are-the-audience-rule)
+on the direct Core connection. This covers current and newly registered Core MCP permissions.
+The owner also retains per-tool controls in their setup. Core applies its current authority and
+operation checks to each request. Native edits use registered worktrees and activity leases.
+Publication has its own authorization.
+[External development workflow](../external-development-workspaces/feature.md)
+
+The native Hosty assistant is deferred. This plan stays Draft to preserve the design and
+options, including voice, text and optional history. Use the external assistant in daily work
+and record recurring gaps against the contracts that own them. Revisit native implementation
+when those observations give a concrete reason to do so. The remaining sections describe the
+native candidate and its acceptance if that work resumes.
+
 ## Owner Scenario (2026-11-17)
 
 The owner described the target in their own words. The points below are requirements unless marked
 open; open points are repeated under [Decisions Before Ready](#decisions-before-ready).
 
-- **One chat everywhere.** The Shell side-panel assistant becomes this continuing assistant: one chat
-  without a session list, scrollable back through its whole history, loaded progressively and marked
-  with timestamps. Date navigation is open. Telegram, other channels and every connected device show
-  the same synchronized timeline. Ordinary sessions stay available elsewhere in Harness and
-  workspaces; their exact place is open.
+- **One continuing assistant.** The owner can speak or type without losing the context of the
+  current exchange. The Harness page and Shell side panel provide the same access to ongoing work
+  and open Decisions. The default view, history retention and third-party channels remain open
+  under [Voice, Text And History](#voice-text-and-history-2026-11-27). Ordinary sessions stay
+  available in Harness and workspaces. Their exact place is open.
 - **A single entry point that discusses first.** The owner drops requests, questions and ideas here.
   A request may begin with a long discussion. The assistant analyzes it, asks for missing details,
   summarizes the agreed scope and dispatches when the owner asks for execution. A clear initial
@@ -87,13 +108,13 @@ open; open points are repeated under [Decisions Before Ready](#decisions-before-
   assistant orients itself chronologically and loads only the relevant memory and history.
 - **Work overview.** A compact live summary shows which agents work on what, their stage and
   progress, what is blocked and what recently finished. It appears in a side panel of the Harness
-  client and, on request, as a short report in chat and Telegram. See [Work Overview](#work-overview).
+  client and, on request, as a short report in the current conversation. See [Work Overview](#work-overview).
 - **Quiet by default.** Finished delegated work may be announced by a short system message without a
   model call. Stage-by-stage progress is not pushed unless requested, routine work may need no report
-  at all, and Telegram must not buzz for every step.
+  at all. An enabled channel follows the notification policy.
 - **Recurring routines.** The owner can say "check X every morning". The routine stays silent unless
   something needs attention, then reports the problem or raises a Decision.
-- **Decisions for real choices.** Human input uses Decisions, also from Telegram, and only for
+- **Decisions for real choices.** Human input uses Decisions only for
   choices that need the owner’s answer or approval. Ordinary conversational clarification stays in chat.
 - **Configuration.** The assistant has its own configuration with a selected model and a default
   reasoning effort.
@@ -118,7 +139,7 @@ observations are not runtime acceptance of this proposal.
 | User history, profiles and skills exist; reusable personal facts have no common memory contract. | [Persistent Memory](../persistent-memory/plan.md) owns durable facts, scopes, correction, forgetting and retrieval. This feature consumes it. |
 | Child-task delivery and [Decisions](../shared-decisions/feature.md) already retain outcomes and continuation evidence. | [Assistant Events](../assistant-events-and-continuation/plan.md) adds assistant-addressed watches and input delivery; use Decisions for required human answers. |
 | Core notifications persist human-facing records; Core domain SSE is an ephemeral refresh hint. | [Notifications D6/D7](../notifications/plan.md#deliverables) retains generic durable delivery and external channel ownership. A live stream alone cannot fulfill a notification promise. |
-| The [Shell side panel](../assistant-entry-points/feature.md) hosts the Harness chat with a session list. | It becomes the continuing assistant timeline without a session list; ordinary sessions remain reachable in Harness and workspaces. Shell keeps hosting the panel and Harness owns its content. |
+| The [Shell side panel](../assistant-entry-points/feature.md) hosts the Harness chat with a session list. | It hosts the continuing assistant in the selected presentation; ordinary sessions remain reachable in Harness and workspaces. Shell keeps hosting the panel and Harness owns its content. |
 | [Basic Tasks](../basic-tasks/feature.md) shows the owner's numbered tasks in the global Tasks view; success needs an explicit result, a confirmed stop and the selected review. | Assistant delegation must not flood that view or impose the full barrier on trivial requests. The weight/visibility model is open below; global list changes belong to [Work Orchestration D3](../harness-work-orchestration/plan.md#deliverables). |
 | Each provider app admits at most four occupied sessions by default since the 2026-11-16 extraction, and rejects further runs without a queue. | The owner questions this cap; [Invocation Admission](../agent-invocation-admission/plan.md#owner-question-on-capacity-2026-11-17) records the decision. |
 | Scheduling is planned in [Durable Agent Jobs D1-D3](../durable-agent-jobs/plan.md#deliverables). | Recurring routines created from the assistant consume those schedules; this feature adds no scheduler. |
@@ -204,11 +225,10 @@ the existing result path. The assistant presents the relevant answer once. A pla
 can deliver a requested completion when a model summary adds no value.
 
 Keep tool traces, partial worker streams and execution details in the existing authorized
-execution views. Harness can offer expandable details and task progress. A private channel such
-as Telegram can present the same exchange as short messages, with a reply reference or a link
-where supported. The conversation should make sense with every trace collapsed or omitted. A worker can return
-a ready user-facing answer with its source references. Route it into the right reply without
-requiring another model call just to rewrite it.
+execution views. Harness can offer expandable details and task progress. If selected, a private
+text channel can deliver the replies addressed to it with a reply reference or link. Each visible
+exchange should be understandable on its own. A worker can return a ready answer with its source
+references for direct delivery to the right reply.
 
 ## Delegated Work Weight And Visibility
 
@@ -307,7 +327,7 @@ Proposed vocabulary is not a shipped wire schema:
 | Record | Lifetime and responsibility |
 | --- | --- |
 | Assistant address | Owner/installation, selected configuration and preference references; survives individual interactions. It is not an authority principal. |
-| Timeline | Existing Harness-owned conversation/history storage, extended with logical input/reply relationships; one authoritative visible record, independent of native context. |
+| Timeline | Existing Harness-owned conversation/history storage, extended with logical input/reply relationships; the canonical source for retained entries and their presentation, independent of native context. |
 | Input receipt | Stable channel/request identity, content fingerprint, sequence, purpose, configuration/context revision and disposition. Survives a lost response. |
 | Interaction | A conversational request and its context references. Several inputs can target one active run. A detached lookup or worker has its own execution identity and returns an attributed result. |
 | Task link | Input to qualified root/attempt reference and dispatch receipt; points to task-owned state instead of copying its lifecycle. Carries the selected visibility and notification level. |
@@ -316,9 +336,9 @@ Proposed vocabulary is not a shipped wire schema:
 
 Extend Harness's existing durable storage and history projections. A small assistant correlation
 index is reasonable; a second message payload ledger is not. Compaction alters model input only.
-Users can page/search retained original messages regardless of a short interaction's context.
-Define deletion, reset, archive and task cancellation separately; deleting a short run's cache
-cannot erase task results, outstanding obligations or the visible transcript.
+Authorized users can retrieve retained entries independently of an interaction's context or the
+default view. Define retention, deletion, reset and task cancellation separately. Task results
+and outstanding obligations survive native cache cleanup.
 
 ## Simple, Reliable Operation
 
@@ -409,7 +429,7 @@ denials when the model requests an operation outside the admitted subset.
 
 Fresh runs also need provider-owned retirement. The common invocation plan owns safe native session,
 attachment and receipt retention; Harness only requests the supported operation after confirmed
-stop and settled obligations. Retiring native state preserves the visible timeline, task results
+stop and settled obligations. Retiring native state preserves the retained conversation, task results
 and replay fences. A short-run feature is incomplete if it grows provider storage without bounds.
 
 ## Memory And Context Assembly
@@ -419,10 +439,10 @@ enhancement. Start with explicit user facts/preferences and confirmed decisions.
 extraction can propose memories later under the memory owner's policy; whole-history extraction,
 self-modified instructions and automatic learning are not prerequisites.
 
-The owner asks for memory that accumulates without degrading. Repeated re-summarization must not be
-the only copy of old details: retained originals in history stay the source of truth, summaries are
-navigation aids with covered ranges, memories carry time, and recall loads only the needed excerpts.
-Select the mechanism by comparing the systems listed under research.
+The owner asks for memory that accumulates without degrading. Confirmed decisions and saved facts
+retain their provenance. Summaries carry coverage and link to the retained originals where available.
+Recall loads only the necessary excerpts. Where the selected policy discards a conversation detail,
+recall can report the coverage gap and use only the surviving evidence.
 
 Assemble bounded input using common Durable Agent Jobs D7 services in this order:
 
@@ -483,12 +503,66 @@ create permanent unattended authority. Expired authority parks work visibly. Cha
 Decisions with native controls where available, such as message buttons, and accept a free-text
 answer; the answer resolves the exact Decision under the same identity rules as Harness.
 
-The Shell side panel and the Harness page are the first UI. They show one continuing timeline
-without a session list, loaded progressively with timestamps and the selected history navigation, plus the work
-overview, pending Decisions, memory inspection/correction and failed/pending delivery. Authorized native clients can page the same timeline. Channel adapters map messages and
-replies to it with stable identities and respect the destination’s available history and controls. SSE/reconnect converges from authoritative state while
-preserving drafts. Channel-neutral contracts and an adapter fixture belong to initial
-acceptance; a real Telegram/Discord deployment remains Notifications D7 and separate approval.
+The Shell side panel and the Harness page are the first UI. The selected presentation keeps text
+input, current work, pending Decisions, memory controls and delivery status reachable. SSE and
+reconnect recover authoritative state while preserving drafts. A local adapter fixture can verify
+the channel-neutral contract. If selected later, Telegram or Discord uses Notifications D7 for
+delivery and follows the narrower text behavior below.
+
+## Voice, Text And History (2026-11-27)
+
+The owner wants to explore voice and typed conversation with the same assistant. The earlier
+full-length chat and synchronized third-party timelines are now options. A work overview with
+short summaries and separate recall may be enough. Compare how each option feels when the owner
+is checking current work, following up by text after speaking, and looking for an idea that never
+became a plan, task or Ideas entry.
+
+| Default view to compare | How past discussions are reached |
+| --- | --- |
+| Work overview with input and recent replies | An authorized archive or on-demand recall returns relevant excerpts when asked. Durable reports and Decisions stay reachable from the overview. |
+| Compact activity view | Show grouped exchanges with a short account of each topic. Open source excerpts on demand where retained. |
+| Conversation timeline | Browse retained messages in order. Group voice interactions to keep long transcripts from dominating the view. |
+
+Choose how much to retain independently of what appears by default. For voice, compare temporary
+captions with a retained summary or outcome, grouped retained transcripts in the archive, and
+selected transcript excerpts. For typed conversation, compare a searchable archive with keeping
+only selected extracts and outcomes. Audio retention, transcript retention and discoverability
+need separate decisions. A summary can preserve outcomes but miss the details of an abandoned
+idea. If originals or excerpts are retained, use the existing source and authorized
+[Conversation History recall](../conversation-history/plan.md) to search by date and terms.
+Evaluate whether its lexical search suffices before adding another index. Any index follows the
+source's access and expiry rules. Label summaries as such and report unretained detail as
+unavailable. Keep accepted command receipts, Decisions, results and promised reports durable
+under their existing owners across all display and transcript choices.
+
+### Optional GPT-Live Channel
+
+Evaluate GPT-Live client delegation with WebRTC in Harness as one voice option. The live model
+can listen while speaking and keep the dialogue going while Harness resolves intent and context,
+dispatches tasks, checks authority and
+owns durable results. Compare it with the existing dictation and read-aloud path for cases where
+the owner only wants to talk or listen occasionally.
+[OpenAI voice options](https://developers.openai.com/api/docs/guides/voice-agents) ·
+[Hosty speech](../provider-consumption/feature.md)
+
+GPT-Live sends a delegation identity and time offset separately from transcript fragments.
+Correlate them with the intended exchange and accept a request through the common Harness input
+path. Partial captions may be revised and need no permanent entries. If retained, group speech
+in attributable excerpts with timing and distinguish interrupted playback from completed playback. A closed microphone or interrupted playback leaves accepted work and its
+report obligation intact. On reconnect, restore selected context and reconcile the original
+Hosty receipts before any resubmission. Keep voice setup credentials on the trusted server.
+[GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client) ·
+[GPT-Live sessions](https://developers.openai.com/api/docs/guides/live-conversations)
+
+### Optional External Text Channels
+
+The initial Harness experience can stand on its own. Decide whether Telegram, Discord or a
+similar bot adds enough value. If selected, start the comparison with a limited text channel
+for new messages and replies, plus explicitly chosen status, result or Decision notices. That
+channel can invoke the same authorized assistant while projecting only the exchanges sent or
+addressed to it. Native voice, archive browsing and work overview remain available in Harness
+according to the selected design. Full replication of private text and voice history is a
+separate scope decision. Keeping external channels out is also an option.
 
 ## Shared Work And Dependency Sequence
 
@@ -530,17 +604,17 @@ text alone is not evidence of better continuity.
 
 ## Deliverables
 
-- [ ] D1. Resolve the product/record contracts, initial provider and enforceable invocation profile, authority/retention defaults and exact shared-feature delivery/transfer boundaries; record the selected tradeoffs and obtain explicit Ready approval before implementation.
-- [ ] D2. Integrate common command admission and Harness history storage into the assistant address/timeline, reply and topic correlation, qualified workspace/plan focus and routing of reads or amendments to an existing draft, preserving ordinary chat/task behavior and recoverable attachments without a second transcript or dispatcher.
+- [ ] D1. Resolve the product/record contracts, initial provider and enforceable invocation profile, authority/retention defaults and exact shared-feature delivery boundaries. Compare the voice, history, default view and optional external text channel choices. Record the selected scope before explicit Ready approval.
+- [ ] D2. Integrate common command admission and Harness history storage into the assistant address, retained conversation records, reply and topic correlation, qualified workspace/plan focus and routing of reads or amendments to an existing draft, preserving ordinary chat/task behavior and recoverable attachments without a second transcript or dispatcher.
 - [ ] D3. Integrate the common bounded context and invocation-admission services for continued foreground dialogue, supported active-run follow-ups, queue fallback and isolated work where needed, including time to a useful answer under load, related-command ordering, run-qualified controls, admitted tool subsets, native retirement, stale-result fences and visible unsupported/saturated states.
 - [ ] D4. Connect delegated work and profile selection with retained dispatch references, selected context and task/Decision navigation under the selected weight/visibility model, keeping routine internal work out of the default global Tasks view and checking known dispatch prerequisites first; extend the existing delegation entry point where needed without binding the assistant itself to a root or duplicating task orchestration.
 - [ ] D5. Integrate Persistent Memory and extended Conversation History for scoped memory packs, explicit save/correct/forget, date/keyword recall and evidence-backed answers; expose the sources and stale/partial/unavailable outcomes in the assistant experience.
 - [ ] D6. Integrate Assistant Events-owned watches and delivery obligations with notification levels and task/Decision presentation, including early results, reviewed success, recovery without another user prompt, durable report append, model-free completion messages, silent routine success, visible unresolved delivery, fallback summaries and separate watch/task cancellation.
-- [ ] D7. Deliver the continuing assistant UI in the Shell side panel and Harness page: one timeline without a session list, progressive history loading with timestamps and the selected history navigation, an always-available composer, coherent request-linked replies across interleaved topics, optional execution detail, memory controls and pending questions/delivery; keep ordinary sessions reachable elsewhere and preserve drafts and accessibility across live updates and reconnection.
-- [ ] D8. Define and verify a channel-neutral assistant input/reply binding with an independent adapter fixture, reusing common delivery and identity contracts; leave actual external channel deployment with Notifications D7.
+- [ ] D7. Deliver the continuing assistant UI in the Shell side panel and Harness page: the selected default view and recall affordance, an always-available text input, coherent request-linked replies, selected voice controls, optional execution detail, memory controls and pending questions/delivery; keep ordinary sessions reachable elsewhere and preserve drafts and accessibility across live updates and reconnection.
+- [ ] D8. Define and verify a channel-neutral assistant input/reply binding with an independent adapter fixture, reusing common delivery and identity contracts. Verify voice or external text bindings if selected. Optional external bot delivery remains with Notifications D7.
 - [ ] D9. Run the integrated acceptance matrix and memory/latency evaluations below, report provider limitations and full costs, and resolve failures before claiming the continuing-assistant behavior.
 - [ ] D10. Document shipped behavior, limits, retention and recovery in feature.md, reconcile related owners, remove this plan only after all deliverables pass and regenerate the index with the appropriate implementation versions.
-- [ ] D11. Deliver the work overview as a derived view over authoritative task, routine and Decision state: running work with stage and progress, blocked work with reason, pending Decisions and recent results, rendered live in the side panel and reported briefly on request in chat and channels.
+- [ ] D11. Deliver the work overview as a derived view over authoritative task, routine and Decision state: running work with stage and progress, blocked work with reason, pending Decisions and recent results, rendered live in the side panel and reported briefly on request in the current channel.
 - [ ] D12. Integrate recurring routines created from the assistant over Durable Agent Jobs schedules, with silent success, problem reports or Decisions, and list/pause/cancel from chat and the overview.
 - [ ] D13. Implement the selected specialist mechanism and assistant configuration with model and default reasoning effort, so discussions draw on specialist roles inside the same timeline without redirecting the owner.
 
@@ -548,9 +622,11 @@ text alone is not evidence of better continuity.
 
 - Select the first provider/model and supported short-invocation restrictions after capability and
   latency evaluation. Exact model names and numeric SLOs are not selected by this Draft.
-- The owner's target is one assistant address with one timeline shared by Harness, native clients
-  and channels (2026-11-17). Decide how group chats and project-specific views relate to it, and
-  where ordinary sessions remain reachable and how the owner navigates to a past date.
+- Choose the native default view and how to recover an older discussion. Set separate policies
+  for typed exchanges, voice transcripts and audio, including what can be searched after expiry.
+- Decide whether to include GPT-Live or another voice mode, and whether to include any external
+  text adapter. If selected, define which requests, subscriptions and Decisions it supports.
+  Specify how private and group or project-specific views relate to the same assistant.
 - Set context, queue, concurrency, wake, memory-pack and retention budgets; distinguish hard limits
   from observed usage and target latency. Choose saturation behavior rather than promising zero delay.
 - Approve memory packaging/backend and explicit-save defaults under Persistent Memory. Automatic
@@ -581,9 +657,15 @@ Later acceptance must cover:
   the plan operation. Then finish the plan, checking the correction against its source. Repeat with
   active-input support and with only next-turn input. Compare time to a useful answer, model/tool
   calls and correctness before selecting the implementation.
-- Reopen the timeline and read it with all technical details hidden. Both answers must be attributable
-  from the words or reply links, once each, with no mixed worker output. Check the same transcript
-  through the plain-text channel fixture.
+- Reopen the selected view and check that both answers can be attributed once each using words
+  or reply links. Confirm that technical output stays in the execution view. Compare how easily
+  the owner can find current work and recall yesterday's unfiled idea without scrolling.
+- If voice is selected, start a delayed task by voice and ask an unrelated question while it runs.
+  End the call, continue by text and recover its result once. Verify interrupted playback, partial
+  transcripts, reconnection and the selected retention policy. A missing original must be reported
+  as unavailable.
+- If a text adapter is selected, check replies and authorized result delivery through a limited
+  channel fixture. Verify that it shows the exchanges addressed to it and protects private history.
 - Discuss an existing Draft across compaction, inspect its open questions, then request an edit.
   Switch focus to a different workspace while it runs. Verify that only the intended worktree
   draft changed, the returned link resolves to that version and implementation never started.
@@ -616,8 +698,9 @@ Later acceptance must cover:
   cleanup, and never rerun the completed task. Use focused deterministic fault fixtures first.
 - A task question parks only dependent work; answer its exact Decision through Harness and a
   channel fixture without granting access to another private conversation.
-- Display/search the retained transcript independently of active model context; memory and history
-  access revocation must invalidate derived context before another disclosure.
+- Recover authorized retained excerpts independently of active model context and the default view.
+  Expiry or access revocation must update recall coverage and invalidate derived context before
+  another disclosure.
 - Evaluate the same multi-day scripted journeys with recent-context only, explicit memory plus
   lexical/temporal recall, and any proposed semantic retrieval. Measure correct decisions, stale
   fact use, repeated questions, irrelevant recall, tool reads, latency and total token/cost usage.
