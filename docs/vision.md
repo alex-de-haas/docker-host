@@ -1,6 +1,6 @@
 ---
 created: 2026-08-19
-updated: 2026-11-21
+updated: 2026-12-04
 ---
 
 # Hosty Platform Vision
@@ -1428,6 +1428,17 @@ Decisions 1–5: 2026-08-19.
     permission failures belong to the target. The owner also questioned the default provider
     capacity of four. Mechanisms are chosen after comparing existing systems; this remains planning
     only, with no implementation, commits or publication authorized.
+
+    **2026-11-27 refinement.** Keep one continuing assistant and explore voice and text in its
+    native interface. A work overview and searchable recall are alternatives to a long timeline.
+    Transcript retention and presentation remain open. Telegram and Discord are optional and may
+    use a limited text view. The [Draft comparison](features/personal-assistant/plan.md#voice-text-and-history-2026-11-27)
+    records the choices without selecting a channel or retention policy.
+
+    **2026-12-04 direction.** Use a Dot with a server-side Codex App as the personal assistant for
+    now. Continue improving its authorized MCP and registered-workspace workflow. The native
+    Harness assistant remains a [Draft option](features/personal-assistant/plan.md#current-direction-external-personal-assistant-2026-12-04).
+    Revisit it in light of gaps observed in the external workflow.
 
 ## Personal And Shared Environments (owner exploration, 2026-10-23)
 
