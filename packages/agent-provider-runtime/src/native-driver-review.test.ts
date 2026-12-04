@@ -427,6 +427,7 @@ describe("native authority renewal and stop reconciliation", () => {
     await vi.waitFor(async () => expect(await f.controller.snapshot(id)).toMatchObject({
       state: "succeeded", stopConfirmed: true, effects: { certainty: "unknown", unresolvedCallIds: expect.any(Array) },
     }));
+    await waitForInitialWorkspaceRelease(f, id);
     const native = (await f.driver.engine.journal.load(id)).receipt;
     expect(native).toMatchObject({ state: "completed", exitConfirmed: true, effects: { "unfinished-effect": "started" } });
     const snapshot = await f.controller.snapshot(id);
