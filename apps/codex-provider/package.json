@@ -17,7 +17,7 @@
     "@hosty-sdk/app": "*",
     "@openai/codex": "0.167.0",
     "js-tiktoken": "1.0.21",
-    "ws": "8.22.2"
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "tsx": "^4.23.15",
