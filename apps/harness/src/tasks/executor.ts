@@ -54,8 +54,8 @@ export class HarnessTaskExecutor {
     } catch { return null; }
   }
   private touch(record: Execution) { record.receipt.revision++; record.receipt.updatedAt = new Date().toISOString(); }
-  async options(): Promise<TaskExecutorOptions> {
-    const directory = await this.manager.profiles?.read();
+  async options(agentOrigin = false): Promise<TaskExecutorOptions> {
+    const directory = agentOrigin ? await this.manager.launchAccess.profileDirectory() : await this.manager.profiles?.read();
     return { version: 1, revision: directory?.revision ?? 0,
       options: await Promise.all((directory?.profiles ?? []).map(async p => ({
         id: p.id, revision: p.revision, name: p.name, description: p.description,

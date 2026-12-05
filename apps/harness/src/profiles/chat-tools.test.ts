@@ -12,22 +12,29 @@ const otherSkill = "b".repeat(64);
 const initial = { name: "General", description: "", instructions: "General instructions", connectionId: null,
   model: null, reasoningEffort: null, skillIds: [] };
 const modelCatalog = { revision: "v1", models: [{ id: "m", label: "Model", efforts: [{ id: "high", label: "High" }] }] };
-const connections: Pick<ConnectionService, "list" | "models"> = {
-  list: async () => ({ defaultId: "account", connections: [{ id: "account", name: "Account", kind: "agent", revision: 1, available: true }] }),
-  models: async () => modelCatalog,
-};
+const connections: Pick<ConnectionService, "models"> = { models: vi.fn(async () => modelCatalog) };
 let directory: string;
 let profiles: ProfileStore;
 const catalog = vi.fn<() => Promise<string[] | null>>();
 const guard = vi.fn<() => Promise<void>>();
 const validateProfile = vi.fn(async (input: unknown) => profileConfig(input));
-const call = (name: string, input: Record<string, unknown>) => callProfileChatTool(name, input, { profiles, connections, validateProfile, guard });
+const access = {
+  options: async () => ({ profiles: [], connections: [{ connectionId: "account", bindingRevision: skill, name: "Account", providerName: undefined }] }),
+  profileDirectory: async () => ({ ...await profiles.read(), defaultId: null }),
+  direct: async (id: string) => {
+    if (id !== "account") throw new Error("Agent access denied");
+    return { connectionId: id, bindingRevision: skill };
+  },
+  chatProfile: async (profile: Awaited<ReturnType<ProfileStore["read"]>>["profiles"][number]) => profile,
+};
+const call = (name: string, input: Record<string, unknown>) => callProfileChatTool(name, input, { profiles, connections, access, validateProfile, guard });
 
 beforeEach(async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), "hosty-profile-chat-"));
   catalog.mockReset().mockResolvedValue([skill, otherSkill]);
   guard.mockReset().mockResolvedValue(undefined);
   validateProfile.mockClear();
+  vi.mocked(connections.models).mockClear();
   profiles = new ProfileStore(directory, async () => initial, catalog);
 });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
@@ -39,10 +46,22 @@ it("reads summaries, full profiles and model/effort choices without changing any
   const before = await readFile(file, "utf8");
   expect(await call("profile_list", {})).toEqual({ directoryRevision: state.revision, defaultId: null, profiles: [{ id, name, description, revision }] });
   expect(await call("profile_list", { profileId: id })).toMatchObject({ profile: state.profiles[0] });
-  expect(await call("profile_options", {})).toEqual({ defaultId: "account", connections: [{ id: "account", name: "Account", available: true }] });
+  expect(await call("profile_options", {})).toEqual({ defaultId: null, connections: [{ id: "account", name: "Account", available: true }] });
+  await expect(call("profile_options", { connectionId: "hidden" })).rejects.toThrow("Agent access denied");
+  expect(connections.models).not.toHaveBeenCalled();
   expect(await call("profile_options", { connectionId: "account" })).toEqual({ connectionId: "account", ...modelCatalog });
   expect(await readFile(file, "utf8")).toBe(before);
   expect(guard).not.toHaveBeenCalled();
+});
+
+it("withholds models if direct access closes during the provider lookup", async () => {
+  const grant = vi.spyOn(access, "direct");
+  grant.mockResolvedValueOnce({ connectionId: "account", bindingRevision: skill }).mockRejectedValueOnce(new Error("Agent access denied"));
+  try {
+    await expect(call("profile_options", { connectionId: "account" })).rejects.toThrow("Agent access denied");
+    expect(connections.models).toHaveBeenCalledWith("account", skill);
+    expect(grant).toHaveBeenLastCalledWith("account", skill);
+  } finally { grant.mockRestore(); }
 });
 
 it("fits a full directory of long Unicode descriptions within the workflow budget and retains detail by ID", async () => {

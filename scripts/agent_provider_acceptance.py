@@ -90,7 +90,7 @@ class ProviderAcceptance:
                 assert fixture.is_file()
                 environment = manifest['services'][0]['runtimes']['local'].setdefault('environment', {})
                 environment['HOSTY_HARNESS_CODEX_COMMAND'] = str(fixture)
-                if self.context.get('scenario') == 'agent-providers':
+                if self.context.get('scenario') in ('agent-providers', 'harness-local'):
                     environment['TEST_UNIQUE_THREAD_IDS'] = '1'
                 if os.environ.get('HOSTY_LIVE_HISTORY_ACCEPTANCE') == '1':
                     runtime = manifest['services'][0]['runtimes']['local']

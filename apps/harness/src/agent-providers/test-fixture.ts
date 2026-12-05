@@ -57,7 +57,7 @@ export async function publicProviderFixture(installationHistory = false, impleme
     legacyHistoryRoute?: boolean; capabilitiesTimeoutAfterStart?: boolean; snapshotIssue?: "denied" | "timeout";
     rejectOpeningAuthorization?: { code: string; status: number }; loseStartAuthorizationResponse?: boolean; withholdStartAuthorization?: boolean; loseNextStartResponse?: boolean; refuseNextStart?: boolean; keepReservationAfterCancel?: boolean; retiredPendingDiscard?: string; deferPredictions?: boolean; beforeCancel?: (runId: string) => void;
     beforeAuthorize?: (operation: string, credential: string | null) => Promise<boolean>;
-    connectionRevision: string } = { cancel: "confirmed", reconcile: "confirmed", connectionRevision: "1" };
+    connectionRevision: string; extraAccount?: boolean } = { cancel: "confirmed", reconcile: "confirmed", connectionRevision: "1" };
   const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
   const error = (code: string, message: string, status = 409) => json({ error: { code, message, retryable: false } }, status);
   const digest = (configuration: AgentConfiguration) => createHash("sha256").update(JSON.stringify(configuration)).digest("hex");
@@ -181,7 +181,10 @@ export async function publicProviderFixture(installationHistory = false, impleme
     if (route === "/capabilities" && starts.length && behavior.capabilitiesTimeoutAfterStart)
       throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
     if (route === "/capabilities") return json(capabilities);
-    if (route === "/connections") return json({ connections: [{ id: "account", revision: behavior.connectionRevision, name: "Account", ready: true }], nextCursor: null });
+    if (route === "/connections") return json({ connections: [
+      { id: "account", revision: behavior.connectionRevision, name: "Account", ready: true },
+      ...(behavior.extraAccount ? [{ id: "new-account", revision: "1", name: "New account", ready: true }] : []),
+    ], nextCursor: null });
     if (route === "/connections/account/models") return json({ revision: "1", models: [{ id: "model", reasoningEfforts: [null] }], defaultModel: "model" });
     if (parts[0] === "sessions" && parts.length === 2) {
       const id = parts[1]!;

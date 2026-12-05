@@ -62,6 +62,7 @@ import { CoreAgentBackend } from "../agent-providers/core.js";
 import { ProviderHistoryFeeds, type HistoryContactIssue, type ProviderHistoryGap } from "../agent-providers/history.js";
 import type { AgentHistoryObservation, AgentHistorySessionState, AgentProviderRef } from "@hosty-sdk/app/agent";
 import { agentSelectionId } from "../agent-providers/directory.js";
+import { AgentLaunchAccess, type DirectLaunch } from "../agent-providers/launch-access.js";
 import type { AgentConnectionSelection } from "../agent-providers/types.js";
 import { withAgentAuthority } from "../agent-providers/context.js";
 import { ProviderHarnessRun, type ProviderRunContext } from "../agent-providers/run.js";
@@ -335,6 +336,7 @@ export class SessionManager {
   private readonly queuePumps = new Map<string, Promise<void>>();
   private readonly queueWakeRequested = new Set<string>();
   private readonly subagents: SessionSubagents;
+  readonly launchAccess: AgentLaunchAccess;
   private readonly messageQueues: MessageQueue;
   private readonly suggestionHistory: SuggestionHistory;
   private serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
@@ -436,9 +438,11 @@ export class SessionManager {
       }, (id, gaps) => this.updateProviderGaps(id, gaps),
       (id, provider, summary) => this.serialize(id, () => this.applyHistoryState(id, provider, summary)),
       (id, provider, signal) => this.observeAttemptStatus(id, provider, signal));
+    this.launchAccess = new AgentLaunchAccess(store.preferencesDir, this.connections, this.profiles);
     this.subagents = new SessionSubagents(store, {
       parent: id => this.getSession(id),
-      profiles: async () => (await this.profiles?.read())?.profiles ?? [],
+      profiles: async () => (await this.launchAccess.profileDirectory()).profiles,
+      profileBinding: (profileId, profileRevision) => this.launchAccess.profile({ profileId, profileRevision }),
       launch: (parent, launch) => this.launchSubagent(parent, launch),
       resume: (parent, wait) => this.resumeSubagents(parent, wait),
       publish: (parent, children, pending, recovering) => this.publishSubagents(parent, children, pending, recovering),
@@ -809,7 +813,8 @@ export class SessionManager {
       const profiles = this.profiles;
       if (!profiles) throw new AppContextError(409, "profiles_unavailable", "Profiles are unavailable.");
       return withAgentAuthority(async () => credential, () => callProfileChatTool(management, input.input, {
-        profiles, connections: this.connections, validateProfile: value => this.validateProfile(value), guard: validateOperator,
+        profiles, connections: this.connections, access: this.launchAccess,
+        validateProfile: value => this.validateProfile(value, true), guard: validateOperator,
       }));
     }
     await guard();
@@ -1864,7 +1869,9 @@ export class SessionManager {
   }
 
   subagentAction(id: string, action: string, input: Record<string, unknown>, revalidate: () => Promise<void>): Promise<unknown> {
-    return this.subagents.action(id, action, input, revalidate);
+    const dispatch = () => this.subagents.action(id, action, input, revalidate);
+    if (action !== "subagent-profiles" && action !== "subagent-spawn") return dispatch();
+    return withAgentAuthority(async () => this.ownerCredential((await this.requireLive(id)).record), dispatch);
   }
 
   private trackSubagents(work: Promise<void>): void {
@@ -1911,6 +1918,12 @@ export class SessionManager {
     const credential = this.ownerCredential(parent);
     const record = await withAgentAuthority(async () => credential, () => this.createSession({
       subagent: { id: childId, parentSessionId: parent.id, runId: launch.runId }, clientRequestId: childId, createdBy: parent.createdBy,
+      reviewAgentLaunch: async () => {
+        if (!launch.binding) throw new AppContextError(403, "agent_launch_unavailable", "This child has no reviewed connection.");
+        await this.launchAccess.verify({ profileId: launch.child.profileId, profileRevision: launch.profileRevision },
+          { connectionId: launch.binding.connectionId, connectionIdentity: launch.binding.bindingRevision });
+        return launch.binding;
+      },
       profileId: launch.child.profileId, profileRevision: launch.profileRevision, appIds: launch.appIds, autonomy: launch.autonomy,
       title: launch.title ?? launch.child.profileName, ...(launch.workspace ? { context: { workspace: launch.workspace.id } } : {}),
     }));
@@ -1931,7 +1944,9 @@ export class SessionManager {
     }
     if (launch.workspace && (await this.getSession(childId))?.workspaceAssociation?.id !== launch.workspace.id)
       throw new AppContextError(409, "subagent_workspace_changed", "The original child workspace association changed.");
-    await this.dispatchSubagentInput(record, credential, launch.runId, launch.child.prompt, "assignment");
+    await this.dispatchSubagentInput(record, credential, launch.runId, launch.child.prompt, "assignment", () =>
+      withAgentAuthority(async () => credential, () => this.launchAccess.verify({ profileId: launch.child.profileId, profileRevision: launch.profileRevision },
+        record, launch.binding)));
     await this.serialize(childId, async () => {
       const child = await this.requireLive(childId);
       if (child.record.subagentStartPending) { delete child.record.subagentStartPending; await this.store.saveRecord(child.record); }
@@ -1992,7 +2007,7 @@ export class SessionManager {
     return parentSessionId;
   }
 
-  private async dispatchSubagentInput(record: SessionRecord, credential: string, runId: string, text: string, kind: "assignment" | "result"): Promise<void> {
+  private async dispatchSubagentInput(record: SessionRecord, credential: string, runId: string, text: string, kind: "assignment" | "result", verifyAgentLaunch?: () => Promise<void>): Promise<void> {
     const id = record.id;
     const receipt = await this.store.readMessageReceipt(id, runId);
     if (receipt?.state === "accepted" && receipt.actorUserId === record.createdBy) return;
@@ -2031,7 +2046,7 @@ export class SessionManager {
     }
     try {
       await this.postMessage(id, text, undefined, [], { clientRequestId: runId, actorUserId: record.createdBy, workspaceCredential: credential,
-        expectedRevision: record.appContextRevision ?? 0, selectionRevision: record.selectionRevision ?? 0, subagentInput: kind, subagentRunId: runId });
+        expectedRevision: record.appContextRevision ?? 0, selectionRevision: record.selectionRevision ?? 0, subagentInput: kind, subagentRunId: runId, verifyAgentLaunch });
     } catch (error) {
       if (error instanceof SessionBusyError) throw new AppContextError(409, "subagent_busy", "Waiting for the current conversation turn.");
       throw error;
@@ -3060,6 +3075,7 @@ export class SessionManager {
     browserDefaults?: unknown;
     reservedHandoffId?: string;
     externalStart?: { id: string; fingerprint: string };
+    reviewAgentLaunch?: () => Promise<DirectLaunch>;
     subagent?: { id: string; parentSessionId: string; runId: string };
     taskExecutionId?: string;
     taskConfiguration?: import("../tasks/configurations.js").TaskConfiguration;
@@ -3094,6 +3110,7 @@ export class SessionManager {
           return existing;
         }
       }
+      const reviewed = await input.reviewAgentLaunch?.();
       await validateSelection(this.providers, appIds);
       if (input.profileId !== undefined && !this.profiles) throw new AppContextError(409, "profiles_unavailable", "Profiles are unavailable.");
       if (input.connectionId !== undefined && !this.connections) throw new ConnectionError(409, "providers_unavailable", "Provider selection is unavailable.");
@@ -3114,7 +3131,10 @@ export class SessionManager {
           if (current && (!("available" in current) || current.available)) rememberedBinding = await this.connections.binding(current.id);
         } catch { /* Optional browser convenience cannot prevent ordinary profile/default resolution. */ }
       }
-      const binding = rememberedBinding ?? await this.connections?.binding(selectedProfile?.connectionId ?? input.connectionId);
+      const binding = rememberedBinding ?? await this.connections?.binding(reviewed?.connectionId ?? selectedProfile?.connectionId ?? input.connectionId);
+      if (reviewed && (binding?.connectionId !== reviewed.connectionId || binding?.connectionIdentity !== reviewed.bindingRevision
+        || selectedProfile && selectedProfile.connectionId !== reviewed.connectionId))
+        throw new AppContextError(403, "agent_launch_unavailable", "This agent launch option is unavailable. Read the current launch options.");
       if (input.taskConfiguration) {
         const expected = input.taskConfiguration.binding;
         const currentIdentity = binding?.connectionIdentity;
@@ -3123,7 +3143,7 @@ export class SessionManager {
           || binding?.connectionRevision !== expected.connectionRevision || binding?.harnessKind !== expected.harnessKind)
           throw new AppContextError(409, "configuration_connection_changed", "The inherited provider binding changed. Prepare a new task role from the current parent.");
       }
-      await this.validateProfileSelection(selectedProfile, binding?.connectionId);
+      await this.validateProfileSelection(selectedProfile, binding?.connectionId, reviewed?.bindingRevision);
       if (executionSelection && (executionSelection.model || executionSelection.reasoningEffort)) {
         if (!binding?.connectionId || !this.connections) throw new ConnectionError(409, "provider_required", "Choose a provider for this model selection.");
         const { validateSelection } = await import("../agent-providers/models.js");
@@ -3512,15 +3532,20 @@ export class SessionManager {
     return live.record;
   }
 
-  private async validateProfileSelection(config: AgentProfileConfig | null, connectionId?: string): Promise<void> {
+  private async validateProfileSelection(config: AgentProfileConfig | null, connectionId?: string, bindingRevision?: string): Promise<void> {
     if (!config || !config.model && !config.reasoningEffort) return;
     if (!connectionId || !this.connections) throw new ConnectionError(409, "provider_required", "Choose a provider for this profile's model.");
     const { validateSelection } = await import("../agent-providers/models.js");
-    validateSelection({ model: config.model, reasoningEffort: config.reasoningEffort }, await this.connections.models(connectionId));
+    validateSelection({ model: config.model, reasoningEffort: config.reasoningEffort }, await this.connections.models(connectionId, bindingRevision));
   }
 
-  async validateProfile(input: unknown): Promise<AgentProfileConfig> {
+  async validateProfile(input: unknown, agent = false): Promise<AgentProfileConfig> {
     const config = profileConfig(input);
+    if (agent) {
+      const reviewed = config.connectionId ? await this.launchAccess.direct(config.connectionId) : undefined;
+      await this.validateProfileSelection(config, reviewed?.connectionId, reviewed?.bindingRevision);
+      return config;
+    }
     const binding = await this.connections?.binding(config.connectionId ?? undefined);
     if (config.connectionId && !binding) throw new ConnectionError(409, "provider_required", "Choose an available provider connection.");
     await this.validateProfileSelection(config, binding?.connectionId);
@@ -4418,7 +4443,7 @@ export class SessionManager {
     });
   }
 
-  async postMessage(id: string, text: string, credential?: string, attachments: string[] = [], context: { externalStart?: true; subagentInput?: "assignment" | "result"; subagentRunId?: string; queueEntryId?: string; feedback?: FeedbackMessageReference; taskContinuation?: { id: string; generation: number; owner: string; snapshot: string }; decisionContinuation?: Pick<DecisionWait, "id" | "owner" | "snapshot" | "cancellationGeneration">; promptSuggestions?: boolean; taskDispatch?: boolean; selectionRevision?: unknown; expectedRevision?: unknown; withoutDetails?: boolean; dispatchId?: string; workspaceCredential?: string | null; clientRequestId?: unknown; actorUserId?: string } = {}): Promise<MessageReceipt | void> {
+  async postMessage(id: string, text: string, credential?: string, attachments: string[] = [], context: { externalStart?: true; verifyAgentLaunch?: (record: SessionRecord) => Promise<void>; subagentInput?: "assignment" | "result"; subagentRunId?: string; queueEntryId?: string; feedback?: FeedbackMessageReference; taskContinuation?: { id: string; generation: number; owner: string; snapshot: string }; decisionContinuation?: Pick<DecisionWait, "id" | "owner" | "snapshot" | "cancellationGeneration">; promptSuggestions?: boolean; taskDispatch?: boolean; selectionRevision?: unknown; expectedRevision?: unknown; withoutDetails?: boolean; dispatchId?: string; workspaceCredential?: string | null; clientRequestId?: unknown; actorUserId?: string } = {}): Promise<MessageReceipt | void> {
     const submittedAt = context.queueEntryId || context.subagentInput || context.taskDispatch || context.taskContinuation
       || context.decisionContinuation || context.feedback ? null : new Date().toISOString();
     const clientRequestId = context.clientRequestId === undefined ? undefined : this.messageRequest(context.clientRequestId);
@@ -4454,6 +4479,7 @@ export class SessionManager {
           if (result.state === "accepted") return result;
         }
       }
+      await context.verifyAgentLaunch?.(session.record);
       if (context.externalStart) {
         if (await this.externalOpening(session.record) === "rejected")
           throw new AppContextError(409, "opening_message_rejected", "The opening expired or was rejected. Continue from the owner chat.");
@@ -4561,7 +4587,7 @@ export class SessionManager {
             try { release = await this.connections!.reserve(saved); }
             catch (error) {
               if (!(error instanceof ConnectionError && error.code === "provider_connection_changed") || !credential
-                || actorUserId !== session.record.createdBy || !clientRequestId || context.subagentInput
+                || actorUserId !== session.record.createdBy || !clientRequestId || context.subagentInput || context.externalStart
                 || context.taskDispatch || context.decisionContinuation || context.dispatchId || !session.record.providerExecution) throw error;
               const current = await this.connections!.resolveCurrentBinding?.(saved);
               if (!current?.selection || current.selection.provider.installationId === saved.selection?.provider.installationId) throw error;

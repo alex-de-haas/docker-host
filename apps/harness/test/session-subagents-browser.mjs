@@ -21,9 +21,9 @@ try {
     page.getByRole("button", { name: "Sign in", exact: true }).click()]);
   const csrf = await (await context.request.get(core + "/api/auth/csrf")).json();
   await authenticateHarness(context, core, csrf.token, config);
-  async function api(route, data) {
+  async function api(route, data, method = data ? "POST" : "GET") {
     const response = await context.request.fetch(config.harness + "/api" + route, {
-      method: data ? "POST" : "GET", headers: { Origin: config.harness }, data,
+      method, headers: { Origin: config.harness }, data,
     });
     assert.ok(response.ok(), route + " returned " + response.status());
     return response.json();
@@ -34,6 +34,10 @@ try {
       description: "Isolated handoff verification", instructions: "Act as the assigned " + role + ".",
       connectionId: config.connectionId, model: null, reasoningEffort: null, skillIds: [] } });
   }
+  const launch = await api("/agent-launch-access");
+  for (const profile of launch.profiles.filter(row => row.name.startsWith("Family fixture ")))
+    await api("/agent-launch-access", { kind: "profiles", id: profile.id, profileRevision: profile.revision,
+      bindingRevision: profile.binding.bindingRevision, enabled: true }, "PUT");
   const parent = await api("/sessions", { title: "Profile handoff", profileId: null, connectionId: config.connectionId, autonomy: "autonomous" });
   const url = new URL(config.link);
   url.searchParams.set("session", parent.id);

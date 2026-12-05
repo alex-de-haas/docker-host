@@ -10,6 +10,7 @@ export const stoppedAssignment = { code: "subagent_stopped_before_start", messag
 type Ports = {
   parent(id: string): Promise<SessionRecord | null>;
   profiles(): Promise<AgentProfile[]>;
+  profileBinding(id: string, revision: number): Promise<import("../agent-providers/launch-access.js").DirectLaunch>;
   launch(parent: SessionRecord, launch: ChildLaunch): Promise<void>;
   resume(parent: SessionRecord, wait: ChildWait): Promise<void>;
   publish(parent: string, children: SessionSubagent[], pending: boolean, recovering: boolean): Promise<void>;
@@ -89,7 +90,8 @@ export class SessionSubagents {
         const profile = (await this.ports.profiles()).find(value => value.id === profileId && value.revision === profileRevision);
         if (!profile) throw new AppContextError(409, "profile_changed", "Read the current profile before launching this child.");
         const child: SessionSubagent = { id: randomUUID(), profileId, profileName: profile.name, prompt, status: "starting", chatAvailable: false };
-        family.launches.push({ child, profileRevision, requestId, runId: randomUUID(), title, dispatched: false,
+        const binding = await this.ports.profileBinding(profileId, profileRevision);
+        family.launches.push({ child, profileRevision, binding, requestId, runId: randomUUID(), title, dispatched: false,
           workspace: parent.workspaceAssociation ?? undefined, autonomy: parent.autonomy ?? "normal", appIds: parent.appIds ?? [] });
         await save();
         return child;

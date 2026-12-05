@@ -1,3 +1,4 @@
+import type { AgentLaunchAccess } from "../agent-providers/launch-access.js";
 import type { ConnectionService } from "../connections/service.js";
 import { AppContextError } from "../sessions/app-context.js";
 import { profileConfigFields, type ProfileStore } from "./store.js";
@@ -5,7 +6,8 @@ import type { AgentProfileConfig } from "./types.js";
 
 type ProfileChatDependencies = {
   profiles: ProfileStore;
-  connections?: Pick<ConnectionService, "list" | "models"> | null;
+  access: Pick<AgentLaunchAccess, "options" | "profileDirectory" | "direct" | "chatProfile">;
+  connections?: Pick<ConnectionService, "models"> | null;
   guard: () => Promise<void>;
   validateProfile: (input: unknown) => Promise<AgentProfileConfig>;
 };
@@ -34,23 +36,26 @@ export async function callProfileChatTool(name: string, input: Record<string, un
     if (input.connectionId !== undefined) {
       if (typeof input.connectionId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(input.connectionId))
         throw new AppContextError(400, "profile_invalid", "Supply a connectionId from profile_options.");
-      return { connectionId: input.connectionId, ...await deps.connections.models(input.connectionId) };
+      const reviewed = await deps.access.direct(input.connectionId);
+      const catalog = await deps.connections.models(input.connectionId, reviewed.bindingRevision);
+      await deps.access.direct(input.connectionId, reviewed.bindingRevision);
+      return { connectionId: input.connectionId, ...catalog };
     }
-    const directory = await deps.connections.list();
-    return { defaultId: directory.defaultId, connections: directory.connections.map(({ id, name, available, reason, provider }) => ({
-      id, name, available, ...(reason ? { reason } : {}), ...(provider?.name ? { providerName: provider.name } : {}),
+    const { connections } = await deps.access.options();
+    return { defaultId: null, connections: connections.map(({ connectionId, name, providerName }) => ({
+      id: connectionId, name, available: true, ...(providerName ? { providerName } : {}),
     })) };
   }
   if (name === "profile_list") {
     requireFields(input, ["profileId"]);
     const id = input.profileId === undefined ? undefined : readId(input.profileId);
-    const directory = await deps.profiles.read();
+    const directory = await deps.access.profileDirectory();
     const state = { directoryRevision: directory.revision, defaultId: directory.defaultId, ...(directory.catalogUnavailable ? { catalogUnavailable: true } : {}) };
     if (!id) return { ...state, profiles: directory.profiles.map(({ id, name, description, revision }) =>
       ({ id, name, description: descriptionPreview(description), revision })) };
     const profile = directory.profiles.find(profile => profile.id === id);
-    if (!profile) throw new AppContextError(404, "profile_not_found", "This profile was deleted. Read the directory again.");
-    return { ...state, profile };
+    if (!profile) throw new AppContextError(404, "profile_not_found", "This profile is unavailable. Read the directory again.");
+    return { ...state, profile: await deps.access.chatProfile(profile) };
   }
 
   if (name !== "profile_create" && name !== "profile_edit")
@@ -68,15 +73,15 @@ export async function callProfileChatTool(name: string, input: Record<string, un
   if (edit) {
     id = readId(input.profileId);
     if (Object.keys(values).length === 0) throw new AppContextError(400, "profile_invalid", "Supply at least one profile change.");
-    const directory = await deps.profiles.read();
+    const directory = await deps.access.profileDirectory();
     if (directory.revision !== input.expectedRevision) throw new AppContextError(409, "profiles_changed", "Profiles changed. Reload before editing.");
     const saved = directory.profiles.find(profile => profile.id === id);
-    if (!saved) throw new AppContextError(404, "profile_not_found", "This profile was deleted. Read the directory again.");
+    if (!saved) throw new AppContextError(404, "profile_not_found", "This profile is unavailable. Read the directory again.");
     const { id: _id, revision: _revision, ...config } = saved;
     base = config;
   }
   const config = await deps.validateProfile({ ...base, ...values });
   const stored = await deps.profiles.save(config, input.expectedRevision, id, "require-installed", deps.guard);
   const profile = id ? stored.profiles.find(profile => profile.id === id)! : stored.profiles.at(-1)!;
-  return { directoryRevision: stored.revision, profile };
+  return { directoryRevision: stored.revision, profile: await deps.access.chatProfile(profile) };
 }

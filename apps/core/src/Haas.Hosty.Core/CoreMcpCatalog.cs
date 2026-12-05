@@ -96,6 +96,7 @@ internal static class CoreMcpCatalog
         ProviderTool("task_edit", Tasks, "tasks", "edit"),
         ProviderTool("task_action", Tasks, "tasks", "action"),
         ProviderTool("agent_session_providers", Sessions, "agent-sessions", "sessions.get"),
+        ProviderTool("agent_session_launch_options", Sessions, "agent-sessions", "launch.options"),
         ProviderTool("agent_session_profiles", Sessions, "agent-sessions", "profiles.list"),
         ProviderTool("start_session", Sessions, "agent-sessions", "sessions.start"),
         ProviderTool("agent_session_list", Sessions, "agent-sessions", "sessions.query"),

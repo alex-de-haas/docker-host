@@ -1,6 +1,7 @@
 import { providerDecisionCardId } from "../agent-providers/decision-identity.js";
-import { currentAgentAuthority } from "../agent-providers/context.js";
+import { currentAgentAuthority, withAgentAuthority } from "../agent-providers/context.js";
 import { ProviderError } from "@hosty-sdk/app/providers";
+import { agentConnectionId } from "../agent-providers/directory.js";
 import { publicProviderFixture } from "../agent-providers/test-fixture.js";
 import { ProfileStore } from "../profiles/store.js";
 import { HistoryService } from "../history/service.js";
@@ -15,6 +16,7 @@ import { SessionStore } from "../sessions/store.js";
 import { AuditReporter } from "../audit.js";
 import type { HarnessAdapter, HarnessStartOptions } from "../harness/adapter.js";
 import { AgentSessionService } from "./service.js";
+import { HarnessTaskExecutor } from "../tasks/executor.js";
 const provider = { appId: "independent.executor", installationId: "install-one", key: "default" };
 const owner = { userId: "owner", principalId: "client-one", hostRole: "host.admin" };
 let dir: string, manager: SessionManager, store: SessionStore, service: AgentSessionService, options: HarnessStartOptions, proof: boolean, stops: number;
@@ -89,31 +91,35 @@ it("resumes content-free run notifications and wakes on confirmed executor exit"
   expect(other.rescanRequired).toBe(true);
 });
 
-async function openingFixture(legacy = false) {
+async function openingFixture(legacy = false, grant = true) {
   const credential = "hosty_provider.2.fixture.signature";
   const fixture = await publicProviderFixture(false, undefined, credential);
   const profiles = new ProfileStore(fixture.root, async () => ({ name: "External launch", description: "Fixture profile",
-    instructions: "Saved instructions", connectionId: legacy ? "legacy-account" : fixture.connectionId, model: null, reasoningEffort: null, skillIds: [] }),
+    instructions: "Saved instructions", connectionId: legacy ? "legacy-account" : agentConnectionId(fixture.selection), model: null, reasoningEffort: null, skillIds: [] }),
     async () => [], async ids => {
       if (!ids.includes("legacy-account")) return new Map();
       expect(await currentAgentAuthority()).toBe(credential);
-      return new Map([["legacy-account", fixture.connectionId]]);
+      return new Map([["legacy-account", agentConnectionId(fixture.selection)]]);
     });
-  const { manager, store } = fixture.makeManager({ profiles });
+  const { manager, store, connections } = fixture.makeManager({ profiles });
   const execution = new AgentSessionService(manager, provider);
   const id = randomUUID();
   const actor: MediatedProviderInvocation = { version: 2, kind: "agent-sessions", key: provider.key, operation: "sessions.start",
     userId: fixture.owner, hostRole: "host.admin", principalId: "external-client", callerAppId: null, callerInstallation: null, resourceIds: [id] };
-  const { profiles: [profile] } = await execution.profiles(actor, provider, credential);
+  const profile = (await withAgentAuthority(async () => credential, () => profiles.read())).profiles[0]!;
+  const options = await manager.launchAccess.operatorOptions();
+  const binding = options.profiles.find(row => row.id === profile.id)!.binding!;
+  if (grant) await manager.launchAccess.set({ kind: "profiles", id: profile.id, enabled: true,
+    bindingRevision: binding.bindingRevision, profileRevision: profile.revision });
   const input = { provider, profileId: profile!.id, profileRevision: profile!.revision, prompt: "Opening prompt", requestId: randomUUID() };
-  return { fixture, manager, store, profiles, execution, id, actor, input, credential, profile };
+  return { fixture, manager, store, connections, profiles, execution, id, actor, input, credential, profile, binding };
 }
 
 it("holds the originally listed profile and Normal policy between creation and opening admission", async () => {
   const { fixture, manager, store, execution, id, actor, input, credential, profile } = await openingFixture(true);
   const history = new HistoryService(store, provider);
   try {
-    expect(profile).toEqual({ id: expect.any(String), revision: 2, name: "External launch", description: "Fixture profile" });
+    expect(await execution.profiles(actor, provider, credential)).toEqual({ profiles: [{ id: profile.id, revision: 2, name: "External launch", description: "Fixture profile" }] });
     let validated = 0;
     const receipt = await execution.start(actor, input, credential, async () => {
       if (++validated === 2) {
@@ -147,6 +153,117 @@ it("holds the originally listed profile and Normal policy between creation and o
     history.close();
     await fixture.close();
   }
+});
+
+it("defaults closed and independently pins grants to the account and profile revisions across restart", async () => {
+  const { fixture, manager, store, profiles, execution, actor, input, credential, profile, binding } = await openingFixture(false, false);
+  const direct = { provider, direct: binding, prompt: input.prompt, requestId: randomUUID() };
+  const profileGrant = { kind: "profiles", id: profile.id, profileRevision: profile.revision, bindingRevision: binding.bindingRevision, enabled: true };
+  const connectionGrant = { kind: "connections", id: binding.connectionId, bindingRevision: binding.bindingRevision, enabled: true };
+  const start = (value: Record<string, unknown>, target = actor, service = execution) => service.start(target, value, credential, async () => target);
+  try {
+    const before = fixture.requests.length;
+    expect(await execution.launchOptions(actor, provider, credential)).toEqual({ profiles: [], connections: [] });
+    for (const value of [input, direct, { ...input, profileId: randomUUID() },
+      { ...direct, direct: { ...binding, connectionId: "unknown-account" } }])
+      await expect(start(value)).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    expect(fixture.requests).toHaveLength(before);
+    expect(fixture.starts).toHaveLength(0);
+    expect(await store.listRecords()).toEqual([]);
+    const human = await manager.createSession({ createdBy: actor.userId, profileId: profile.id, profileRevision: profile.revision });
+    expect(human.connectionId).toBe(binding.connectionId);
+    const taskExecutor = new HarnessTaskExecutor(manager);
+    expect(await taskExecutor.options()).toMatchObject({ options: [{ id: profile.id }] });
+    expect(await taskExecutor.options(true)).toMatchObject({ options: [], defaultId: null });
+    await manager.launchAccess.set(profileGrant);
+    expect(await taskExecutor.options(true)).toMatchObject({ options: [{ id: profile.id, revision: profile.revision }], defaultId: null });
+    expect(await execution.launchOptions(actor, provider, credential)).toMatchObject({ profiles: [{ id: profile.id }], connections: [] });
+    await expect(start(direct)).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    expect(fixture.starts).toHaveLength(0);
+    const first = await start(input);
+    await manager.launchAccess.set(connectionGrant);
+    fixture.behavior.extraAccount = true;
+    const added = (await manager.launchAccess.operatorOptions()).connections.find(row => row.name === "New account")!;
+    expect(added.checked).toBe(false);
+    expect(await execution.launchOptions(actor, provider, credential)).toMatchObject({ connections: [binding] });
+    await expect(start({ ...direct, direct: { connectionId: added.id, bindingRevision: added.bindingRevision } },
+      { ...actor, resourceIds: [randomUUID()] })).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    await manager.launchAccess.set({ ...profileGrant, enabled: false });
+    const restarted = fixture.makeManager({ profiles }).manager;
+    const afterRestart = new AgentSessionService(restarted, provider);
+    expect(await afterRestart.launchOptions(actor, provider, credential)).toMatchObject({ profiles: [], connections: [binding] });
+    expect(await start(input, actor, afterRestart)).toEqual(first);
+    const otherActor = { ...actor, resourceIds: [randomUUID()] };
+    await expect(start(input, otherActor, afterRestart)).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    await expect(start({ ...direct, direct: { ...binding, bindingRevision: "0".repeat(64) } }, otherActor, afterRestart))
+      .rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    await start(direct, otherActor, afterRestart);
+    expect(fixture.starts).toHaveLength(2);
+    expect((await store.readRecord(otherActor.resourceIds[0]!))?.agentProfile).toBeNull();
+    expect(fixture.sessions.get(otherActor.resourceIds[0]!)?.configuration?.connection).toEqual(fixture.selection.connection);
+
+    await restarted.launchAccess.set(profileGrant);
+    const directory = await profiles.read();
+    const { id, revision, ...config } = directory.profiles[0]!;
+    const changed = await profiles.save({ ...config, instructions: "Changed after review" }, directory.revision, id);
+    const current = changed.profiles[0]!;
+    expect(await new HarnessTaskExecutor(restarted).options(true)).toMatchObject({ options: [], defaultId: null });
+    const newProfile = await profiles.save({ ...config, name: "New profile", connectionId: null }, changed.revision);
+    const unbound = newProfile.profiles.at(-1)!;
+    await expect(restarted.launchAccess.set({ ...profileGrant, id: unbound.id, profileRevision: unbound.revision }))
+      .rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    expect(await afterRestart.launchOptions(actor, provider, credential)).toMatchObject({ profiles: [], connections: [binding] });
+    for (const value of [{ ...input, profileRevision: revision }, { ...input, profileRevision: current.revision },
+      { ...input, profileId: newProfile.profiles.at(-1)!.id, profileRevision: 1 }])
+      await expect(start(value, { ...actor, resourceIds: [randomUUID()] }, afterRestart)).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    fixture.behavior.connectionRevision = "2";
+    expect(await afterRestart.launchOptions(actor, provider, credential)).toEqual({ profiles: [], connections: [] });
+    await expect(start(direct, { ...actor, resourceIds: [randomUUID()] }, afterRestart)).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    expect(fixture.starts).toHaveLength(2);
+  } finally { await fixture.close(); }
+});
+
+it("retains and revokes unavailable grants without granting access when the account reconnects", async () => {
+  const { fixture, manager, connections, profiles, execution, actor, input, credential, profile, binding } = await openingFixture();
+  const readConnections = connections.list.bind(connections);
+  const offline = vi.spyOn(connections, "list");
+  try {
+    const grant = { kind: "connections", id: binding.connectionId, enabled: true, bindingRevision: binding.bindingRevision };
+    await manager.launchAccess.set(grant);
+    offline.mockResolvedValue({ ...await readConnections(), connections: [] });
+    expect(await execution.launchOptions(actor, provider, credential)).toEqual({ connections: [], profiles: [] });
+    await profiles.remove(profile.id, (await profiles.read()).revision);
+    offline.mockRejectedValue(new Error("Provider offline"));
+    const retained = await manager.launchAccess.operatorOptions();
+    expect(retained.connections).toContainEqual(expect.objectContaining({ id: binding.connectionId, retained: true, checked: false }));
+    expect(retained.profiles).toContainEqual(expect.objectContaining({ id: profile.id, retained: true, checked: false }));
+    await manager.launchAccess.set({ ...grant, enabled: false });
+    expect((await manager.launchAccess.set({ kind: "profiles", id: profile.id, enabled: false })).profiles).toEqual([]);
+    offline.mockRestore();
+    expect(await execution.launchOptions(actor, provider, credential)).toEqual({ connections: [], profiles: [] });
+    for (const value of [input, { provider, direct: binding, prompt: input.prompt, requestId: randomUUID() }]) {
+      await expect(execution.start(actor, value, credential, async () => actor)).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    }
+    expect(fixture.starts).toHaveLength(0);
+  } finally { offline.mockRestore(); await fixture.close(); }
+});
+
+it("rechecks the saved revision before dispatch even when creation already has a receipt", async () => {
+  const { fixture, manager, profiles, execution, id, actor, input, credential } = await openingFixture();
+  try {
+    let calls = 0;
+    await expect(execution.start(actor, input, credential, async () => {
+      if (++calls === 2) {
+        const directory = await profiles.read();
+        const { id: profileId, revision: _revision, ...config } = directory.profiles[0]!;
+        await profiles.save({ ...config, instructions: "Edited during opening" }, directory.revision, profileId);
+      }
+    })).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    await expect(execution.start(actor, input, credential, async () => actor)).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+    expect(fixture.starts).toHaveLength(0);
+    expect(fixture.sessions.has(id)).toBe(false);
+    expect((await manager.setAutonomy(id, "autonomous", actor.userId)).autonomy).toBe("autonomous");
+  } finally { await fixture.close(); }
 });
 
 const openingRefusals = new Map([

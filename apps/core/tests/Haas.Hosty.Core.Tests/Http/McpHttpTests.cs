@@ -35,7 +35,7 @@ public sealed class McpHttpTests
         Assert.Equal(
             [
                 "abort_workspace_merge", "acquire_workspace_lease", "agent_run_cancel", "agent_run_get", "agent_session_get",
-                "agent_session_list", "agent_session_profiles", "agent_session_providers", "app_create", "app_creation_capabilities", "app_creation_guide",
+                "agent_session_launch_options", "agent_session_list", "agent_session_profiles", "agent_session_providers", "app_create", "app_creation_capabilities", "app_creation_guide",
                 "app_creation_status", "app_local_status", "apply_app_dev_mode", "apply_app_update", "apply_app_update_source", "apply_app_update_sources", "commit_workspace",
                 "configure_workspace_runtime", "conversation_get", "conversation_list",
                 "decision_acknowledge", "decision_continuation", "decision_create", "decision_get", "decision_invalidate",

@@ -157,6 +157,7 @@ internal static class CoreJson
 [JsonSerializable(typeof(CoreTaskDispatchAuthorityView))]
 [JsonSerializable(typeof(CoreTaskCancelInput))]
 [JsonSerializable(typeof(CoreAgentProfiles))]
+[JsonSerializable(typeof(CoreAgentDirectLaunch))]
 [JsonSerializable(typeof(CoreAgentSessionStart))]
 [JsonSerializable(typeof(CoreAgentSessionStartReceipt))]
 [JsonSerializable(typeof(CoreAgentSessionQuery))]

@@ -14,7 +14,7 @@ export interface ConnectionService {
   adapter(binding: ConnectionBinding, docker?: boolean): Promise<HarnessAdapter>;
   summary(): Promise<ConnectionHealth>;
   health(binding?: ConnectionBinding | null, docker?: boolean): Promise<ConnectionHealth>;
-  models(id: string): Promise<ConnectionModelCatalog>;
+  models(id: string, bindingRevision?: string): Promise<ConnectionModelCatalog>;
   usage(id: string, refresh?: boolean): Promise<ProviderUsage>;
   shutdown(): Promise<void>;
   /** Deprecated compatibility methods; provider-owned connections reject these operations. */

@@ -3,6 +3,7 @@ import { sameProviderRef } from "../../shared/provider-reference.js";
 import { createHash } from "node:crypto";
 import { ProviderError, type MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import type { AgentRun, AgentSession, AgentSessionPage, AgentSessionQuery, NativeSessionRef, ProviderRef, RunRef, RunCancel, RunCancelReceipt } from "@hosty-sdk/app/agent-sessions";
+import { isDirectLaunch } from "../agent-providers/launch-access.js";
 import { withAgentAuthority } from "../agent-providers/context.js";
 import { ExportCursors } from "../history/export-cursors.js";
 import { AppContextError } from "../sessions/app-context.js";
@@ -32,34 +33,54 @@ export class AgentSessionService {
   async profiles(actor: Actor, provider: ProviderRef, credential: string) {
     this.actor(actor);
     if (!sameProviderRef(provider, this.provider)) return missing();
-    const directory = await withAgentAuthority(async () => credential, () => this.manager.profiles?.read());
-    if (!directory) return fail("profiles_unavailable", "Profiles are unavailable.", 409);
-    return { profiles: directory.profiles.map(({ id, revision, name, description }) => ({ id, revision, name, description })) };
+    const { profiles } = await this.launchOptions(actor, provider, credential);
+    return { profiles };
+  }
+
+  async launchOptions(actor: Actor, provider: ProviderRef, credential: string) {
+    this.actor(actor);
+    if (!sameProviderRef(provider, this.provider)) return missing();
+    return withAgentAuthority(async () => credential, () => this.manager.launchAccess.options());
   }
 
   async start(actor: MediatedProviderInvocation, input: Record<string, unknown>, credential: string, validate: () => Promise<unknown>) {
     this.actor(actor);
     if (!sameProviderRef(input.provider as ProviderRef, this.provider)) return missing();
-    const id = uuid(actor.resourceIds[0] ?? ""), requestId = uuid(input.requestId as string), profileId = uuid(input.profileId as string);
-    const { profileRevision, prompt } = input;
-    if (actor.operation !== "sessions.start" || actor.resourceIds.length !== 1 || typeof profileRevision !== "number"
-      || !Number.isSafeInteger(profileRevision) || profileRevision < 1 || typeof prompt !== "string" || !prompt.trim() || prompt.length > 32768)
-      return fail("invalid_input", "Use a saved profile revision and a non-empty opening prompt up to 32768 characters.");
-    const fingerprint = stamp([actor.userId, actor.principalId, requestId, profileId, profileRevision, prompt]);
+    const id = uuid(actor.resourceIds[0] ?? ""), requestId = uuid(input.requestId as string);
+    const { profileRevision, prompt, direct } = input;
+    if (actor.operation !== "sessions.start" || actor.resourceIds.length !== 1 || typeof prompt !== "string" || !prompt.trim() || prompt.length > 32768)
+      return fail("invalid_input", "Supply a non-empty opening prompt up to 32768 characters.");
+    const choice = direct != null
+      ? isDirectLaunch(direct) && input.profileId == null && profileRevision == null
+        && Object.keys(direct).every(key => key === "connectionId" || key === "bindingRevision")
+        ? { connectionId: direct.connectionId, bindingRevision: direct.bindingRevision } : null
+      : typeof profileRevision === "number" && Number.isSafeInteger(profileRevision) && profileRevision >= 1
+        ? { profileId: uuid(input.profileId as string), profileRevision } : null;
+    if (!choice) return fail("invalid_input", "Select one saved profile revision or one reviewed direct connection.");
+    // Keep the legacy profile fingerprint byte-for-byte for retained creation receipts.
+    const fingerprint = stamp([actor.userId, actor.principalId, requestId,
+      ...("profileId" in choice ? [choice.profileId, choice.profileRevision] : ["direct", choice.connectionId, choice.bindingRevision]), prompt]);
     // Use the ordinary durable creation and message receipts. The digest is included in the
     // creation fingerprint so a changed prompt is rejected before any second message admission.
     await withAgentAuthority(async () => credential, async () => {
       await validate();
-      await this.manager.createSession({ profileId, profileRevision, createdBy: actor.userId, autonomy: "normal",
-        clientRequestId: id, externalStart: { id, fingerprint } });
+      await this.manager.createSession({ ...("profileId" in choice ? choice : { connectionId: choice.connectionId }),
+        createdBy: actor.userId, autonomy: "normal", clientRequestId: id, externalStart: { id, fingerprint },
+        reviewAgentLaunch: () => this.manager.launchAccess.review(choice) });
       try { await validate(); }
       catch (error) {
         if (error instanceof ProviderError && error.code === "token_invalid")
           await this.manager.rejectUnsubmittedOpening(id, actor.userId);
         throw error;
       }
-      await this.manager.postMessage(id, prompt, credential, [], { externalStart: true, clientRequestId: id, actorUserId: actor.userId,
-        expectedRevision: 0, selectionRevision: 0 });
+      try {
+        await this.manager.postMessage(id, prompt, credential, [], { externalStart: true, clientRequestId: id, actorUserId: actor.userId,
+          expectedRevision: 0, selectionRevision: 0, verifyAgentLaunch: record => this.manager.launchAccess.verify(choice, record) });
+      } catch (error) {
+        if (error instanceof AppContextError && error.code === "agent_launch_unavailable")
+          await this.manager.rejectUnsubmittedOpening(id, actor.userId);
+        throw error;
+      }
     });
     return { conversation: { provider: this.provider, id }, run: { provider: this.provider, id } };
   }

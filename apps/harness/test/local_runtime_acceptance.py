@@ -471,10 +471,10 @@ def check(context):
     parsed = urllib.parse.urlparse(link)
     app_origin = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, '', '', '', ''))
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    def call(host, route, body=None, csrf=None):
+    def call(host, route, body=None, csrf=None, method=None):
         headers = {'Content-Type':'application/json','Origin':host}
         if csrf: headers['X-Hosty-CSRF'] = csrf
-        with client.open(urllib.request.Request(host+route, data=json.dumps(body).encode() if body is not None else None, headers=headers), timeout=60) as response:
+        with client.open(urllib.request.Request(host+route, data=json.dumps(body).encode() if body is not None else None, headers=headers, method=method), timeout=60) as response:
             return json.load(response)
     assert call(app_origin, '/api/auth/identity')['status'] != 'active'
     form = urllib.parse.urlencode({'email':'activation-fixture@example.test','password':password,'returnTo':'/api/auth/session'}).encode()
@@ -593,9 +593,11 @@ def check(context):
             visitor.harness('/sessions/' + chat_id, expected=404)
         say('PASS: ordinary chat delegated implementation and verification, replayed spawn, opened both full histories, and kept all three chats private from another signed-in operator')
 
-    if context.get('scenario') == 'agent-providers':
+    if context.get('scenario') in ('agent-providers', 'harness-local'):
         from core_mcp_acceptance import external_session
-        external_session(context, app, app_origin, call, providers)
+        external_session(context, app, app_origin, call, providers, timed)
+
+    if context.get('scenario') == 'agent-providers':
         from installation_history_acceptance import check as check_installation_history
         check_installation_history(context, app, app_origin, link, timed)
         if os.environ.get('HOSTY_LIVE_HISTORY_ACCEPTANCE') == '1':

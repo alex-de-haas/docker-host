@@ -7,6 +7,7 @@ import type { AgentRunSnapshot } from "@hosty-sdk/app/agent";
 import { AppContextError } from "../sessions/app-context.js";
 import { AuditReporter } from "../audit.js";
 import type { HarnessAdapter, HarnessStartOptions } from "../harness/adapter.js";
+import type { ConnectionService } from "../connections/service.js";
 import { ProfileStore } from "../profiles/store.js";
 import { SessionBusyError, SessionManager } from "../sessions/manager.js";
 import { DevelopmentClient } from "../sessions/development.js";
@@ -16,7 +17,7 @@ import { observeChild, type ChildLaunch, type SessionSubagent } from "./types.js
 let dir: string, store: SessionStore, profiles: ProfileStore, manager: SessionManager;
 let starts: Map<string, HarnessStartOptions>, sends: Array<{ id: string; text: string }>;
 const checked = async () => {};
-const profileConfig = (name: string) => ({ name, description: name, instructions: "", connectionId: null, model: null, reasoningEffort: null, skillIds: [] });
+const profileConfig = (name: string) => ({ name, description: name, instructions: "", connectionId: "fixture-account", model: null, reasoningEffort: null, skillIds: [] });
 const provider = { appId: "test-provider", installationId: "test-installation", key: "test" };
 const adapter: HarnessAdapter = {
   name: "family-fixture", capabilities: { questions: false, appMcp: false, liveReconfigure: false, autoAllow: false, denyReason: false },
@@ -27,8 +28,21 @@ const adapter: HarnessAdapter = {
       setMcpServers: async () => false, resolveApproval: () => false, resolveQuestion: () => false };
   },
 };
+const binding = { connectionId: "fixture-account", connectionIdentity: "a".repeat(64), connectionRevision: 1, harnessKind: "codex" as const };
+const connection = { id: binding.connectionId, name: "Fixture", kind: binding.harnessKind, revision: 1, bindingRevision: binding.connectionIdentity, available: true };
+const connections = {
+  list: async () => ({ connections: [connection], defaultId: null }),
+  binding: async (id: unknown) => id === undefined || id === binding.connectionId ? binding : null,
+  adapter: async () => adapter,
+  reserve: async () => () => {},
+  shutdown: async () => {},
+} as unknown as ConnectionService;
 const build = (development: DevelopmentClient | null = null) => new SessionManager(store, adapter, new AuditReporter(null, null, "harness"), dir,
-  null, null, null, null, null, null, null, development, null, undefined, profiles);
+  null, null, null, null, null, null, connections, development, null, undefined, profiles);
+const grantProfiles = async () => {
+  for (const row of (await manager.launchAccess.operatorOptions()).profiles)
+    await manager.launchAccess.set({ kind: "profiles", id: row.id, profileRevision: row.revision, bindingRevision: row.binding!.bindingRevision, enabled: true });
+};
 const terminal = (launch: ChildLaunch, answer: string): AgentRunSnapshot => ({
   ref: { provider, id: launch.runId }, sessionId: randomUUID(), generation: "1", revision: "7", state: "succeeded", phase: "terminal",
   stopConfirmed: true, freshness: "current", observedAt: new Date().toISOString(), configurationRevision: "1", lastSequence: "9",
@@ -42,6 +56,7 @@ beforeEach(async () => {
   store = new SessionStore(dir, path.join(dir, "cache"));
   profiles = new ProfileStore(dir, async () => profileConfig("Development"));
   starts = new Map(); sends = []; manager = build();
+  await grantProfiles();
 });
 afterEach(async () => {
   await manager.shutdown(); vi.restoreAllMocks(); await rm(dir, { recursive: true, force: true });
@@ -49,6 +64,7 @@ afterEach(async () => {
 
 it("delivers exact profile-selected child results across owner reconnect, busy parent and restart", async () => {
   const directory = await profiles.save(profileConfig("QA"), (await profiles.read()).revision);
+  await grantProfiles();
   const first = directory.profiles.find(profile => profile.name === "Development")!, qa = directory.profiles.find(profile => profile.name === "QA")!;
   const parent = await manager.createSession({ createdBy: "alice" }), other = await manager.createSession({ createdBy: "bob" });
   await manager.refreshSessionCredentials(parent.id, "alice", "fixture-alice");
@@ -83,6 +99,9 @@ it("delivers exact profile-selected child results across owner reconnect, busy p
   await manager.shutdown(); race.mockRestore();
   manager = build(); await manager.recoverSubagents();
   expect((await store.readSessionFamily(parent.id)).waits[0]?.state).toBe("ready");
+  expect(await manager.subagentAction(parent.id, "subagent-status", { childSessionId: childId }, checked))
+    .toMatchObject({ child: { id: childId } });
+  expect(await manager.subagentAction(parent.id, "subagent-wait", wait, checked)).toMatchObject({ state: "ready" });
   await manager.refreshSessionCredentials(other.id, "bob", "fixture-bob");
   expect(sends.filter(item => item.text.startsWith("Harness subagent results"))).toHaveLength(0);
   await manager.refreshActorCredentials("alice", "fresh-alice");
