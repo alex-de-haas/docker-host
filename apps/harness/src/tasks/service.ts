@@ -1,3 +1,4 @@
+import { withAgentAuthority } from "../agent-providers/context.js";
 import { sameProviderRef } from "../../shared/provider-reference.js";
 import { TaskAttention } from "./attention.js";
 import { TaskControls } from "./controls.js";
@@ -15,7 +16,7 @@ import { mediatedTaskRequest } from "./mediation.js";
 import { mediatedSessionWorkflow } from "../agent-providers/session-workflow-mediation.js";
 import { MediatedTaskExecutorClient, TaskExecutorClient } from "@hosty-sdk/app/tasks/server";
 import { taskReferenceKey, taskStatuses, type TaskAction, type TaskActor, type TaskAssignee, type TaskCreate, type TaskEdit,
-  type TaskExecutionInput, type TaskProviderRef, type TaskRecord, type TaskStatus } from "@hosty-sdk/app/tasks";
+  type TaskExecutionInput, type TaskProviderRef, type TaskRecord, type TaskSelection, type TaskStatus } from "@hosty-sdk/app/tasks";
 import { fingerprint, TaskStore, activeAttempt, taskError, providerRef, uuid } from "./store.js";
 import { TaskPolicies, type TaskLimits } from "./policy.js";
 import { HarnessTaskExecutor, type ExecutionAuthority } from "./executor.js";
@@ -281,18 +282,38 @@ export class TaskService {
     if (!session.taskContext && action === "task-execution-get") return { sessionId, mode: session.autonomy ?? "normal",
       selectionRevision: session.selectionRevision ?? 0, contextRevision: session.appContextRevision ?? 0, autonomyRevision: session.autonomyRevision ?? 0 };
     if (action === "task-bind-workspace") return this.sources.bind(sessionId, input);
+    const agentOrigin = dispatchGuard !== undefined;
+    const scoped = <T>(run: () => T) => agentOrigin ? withAgentAuthority(async () => credential ?? "", run) : run();
+    if (agentOrigin && ["task-create", "task-edit", "task-action"].includes(action)) {
+      const replacement = input.input as TaskCreate["input"] | undefined;
+      const assignee = replacement?.assignee;
+      let selected: TaskSelection | undefined;
+      if (action === "task-action" && ["ready", "start", "retry", "request_changes"].includes(String(input.action))) {
+        const task = await this.store.get(uuid(input.taskId), { userId: session.createdBy, appId: null });
+        if (task.assignee?.kind === "app" && this.own(task.assignee.executor)) {
+          selected = activeAttempt(task)?.request.selection ?? (input.selection as TaskSelection | undefined) ?? task.assignee.selection ?? undefined;
+          if (!selected) return taskError("selection_required", "Select an approved executor option.", 409);
+        }
+      } else if (assignee?.kind === "app" && this.own(assignee.executor)) {
+        selected = assignee.selection ?? undefined;
+      }
+      if (selected?.kind === "option") await scoped(() => this.manager.launchAccess.profile({ profileId: selected.id, profileRevision: selected.revision }));
+    }
     if (session.taskContext && action === "task-create") return this.orchestration.create(sessionId, input);
     if (session.taskContext && action === "task-edit") return this.orchestration.edit(sessionId, input);
-    if (action === "task-prepare-executor") return this.orchestration.prepare(sessionId, input);
-    if (action === "task-delegate") return this.orchestration.delegate(sessionId, input);
+    if (action === "task-prepare-executor") return scoped(() => this.orchestration.prepare(sessionId, input, agentOrigin));
+    if (action === "task-delegate") return scoped(() => this.orchestration.delegate(sessionId, input, agentOrigin));
     if (action === "task-wait") return this.orchestration.wait(sessionId, input);
     if (action === "task-plan") return this.orchestration.plan(sessionId, input);
     if (action === "task-execution-get") return this.orchestration.summary(sessionId, input);
     if (session.taskContext && action === "task-action") return this.orchestration.action(sessionId, input);
     if (session.taskContext && action === "task-get") return this.orchestration.get(sessionId, input.taskId);
     if (session.taskContext && action === "task-list") return this.orchestration.summary(sessionId, input);
-    if (action === "task-executor-options") { if (session.taskContext) await this.orchestration.context(sessionId); return this.executor.options(); }
-    if (session.taskContext && action === "task-options") { await this.orchestration.context(sessionId); return this.executor.options(); }
+    if (action === "task-executor-options") { if (session.taskContext) await this.orchestration.context(sessionId); return scoped(() => this.executor.options(agentOrigin)); }
+    if (action === "task-options" && (session.taskContext || agentOrigin && input.executor && this.own(input.executor as TaskProviderRef))) {
+      if (session.taskContext) await this.orchestration.context(sessionId);
+      return scoped(() => this.executor.options(agentOrigin));
+    }
     if (action === "task-request-input") {
       const title = session.taskContext && this.own(session.taskContext.taskRef)
         ? await this.store.get(session.taskContext.taskRef.id, { userId: session.createdBy, appId: null }).then(task => `${task.number} · ${task.title}`) : undefined;

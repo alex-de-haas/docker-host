@@ -16,6 +16,7 @@ export interface ChildLaunch {
   requestId: string;
   runId: string;
   profileRevision: number;
+  binding?: { connectionId: string; bindingRevision: string };
   title?: string;
   workspace?: { id: string; revision: number };
   workspaceResolved?: boolean;

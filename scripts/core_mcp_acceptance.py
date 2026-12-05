@@ -104,16 +104,22 @@ def harness_history(context, owner, member, conversation):
     say('PASS: authoritative Harness history, named-user sharing/revocation, no resharing and canonical/private catalog ownership')
 
 
-def external_session(context, app, app_origin, call, providers):
+def external_session(context, app, app_origin, call, providers, timed):
     """Call the external MCP against the installed Harness and independent Codex fixture."""
     request, say, origin, wait_for = (context[key] for key in ('request', 'say', 'origin', 'wait_for'))
     account = providers.configure_for_harness(app_origin, call, 'codex', 'External session fixture',
                                               secret='synthetic-external-session-fixture')
     profile_name = 'External MCP fixture'
     directory = call(app_origin, '/api/profiles')
-    call(app_origin, '/api/profiles', {'expectedRevision': directory['revision'],
+    directory = call(app_origin, '/api/profiles', {'expectedRevision': directory['revision'],
         'profile': {'name': profile_name, 'description': 'Isolated external launch', 'instructions': '',
                     'connectionId': account['id'], 'model': None, 'reasoningEffort': None, 'skillIds': []}})
+    saved = next(p for p in directory['profiles'] if p['name'] == profile_name)
+    settings = '/api/agent-launch-access'
+    profile_grant = {'kind': 'profiles', 'id': saved['id'], 'enabled': True,
+                     'bindingRevision': account['bindingRevision'], 'profileRevision': saved['revision']}
+    connection_grant = {'kind': 'connections', 'id': account['id'], 'enabled': True,
+                        'bindingRevision': account['bindingRevision']}
     credential = request('/api/auth/credentials', {'label': 'Disposable external session MCP', 'audience': 'hosty:core',
         'scopes': ['mcp:read', 'mcp:agent-sessions-read', 'mcp:agent-sessions-start', 'mcp:history-read']},
         confirm_settings=True)
@@ -123,11 +129,32 @@ def external_session(context, app, app_origin, call, providers):
         entries = tool('agent_session_providers')['providers']
         source = next(p for p in entries if p['appId'] == app and 'session.start' in p['capabilities'])
         provider = {key: source[key] for key in ('appId', 'installationId', 'key')}
-        profiles = tool('agent_session_profiles', {'input': {'provider': provider}})['profiles']
+        arguments = {'input': {'provider': provider}}
+        def options():
+            result = tool('agent_session_launch_options', arguments)
+            return {'connections': [row for row in result['connections'] if row['connectionId'] == account['id']],
+                    'profiles': [row for row in result['profiles'] if row['id'] == saved['id']]}
+        def rejected(start):
+            result = rpc('tools/call', {'name': 'start_session', 'arguments': {'input': start}})
+            assert result.get('isError') and 'agent_launch_unavailable' in json.dumps(result), result
+        profile_start = {'provider': provider, 'profileId': saved['id'], 'profileRevision': saved['revision'],
+                         'prompt': 'Say hello from the profile launch fixture', 'requestId': str(uuid.uuid4())}
+        direct_start = {'provider': provider, 'direct': {'connectionId': account['id'], 'bindingRevision': account['bindingRevision']},
+                        'prompt': 'Say hello from the direct launch fixture', 'requestId': str(uuid.uuid4())}
+        assert options() == {'connections': [], 'profiles': []}
+        assert all(p['id'] != saved['id'] for p in tool('agent_session_profiles', arguments)['profiles'])
+        rejected(profile_start)
+        rejected(direct_start)
+        view = call(app_origin, settings, profile_grant, method='PUT')
+        profile_row = next(p for p in view['profiles'] if p['id'] == saved['id'])
+        assert profile_row['checked'] and profile_row['connectionName'] == account['name']
+        assert options()['connections'] == []
+        rejected({**direct_start, 'requestId': str(uuid.uuid4())})
+        profiles = tool('agent_session_profiles', arguments)['profiles']
         profile = next(p for p in profiles if p['name'] == profile_name)
         assert set(profile) == {'id', 'revision', 'name', 'description'}
-        start = {'provider': provider, 'profileId': profile['id'], 'profileRevision': profile['revision'],
-                 'prompt': 'External MCP opening message', 'requestId': str(uuid.uuid4())}
+        assert profile['id'] == saved['id'] and profile['revision'] == saved['revision']
+        start = {**profile_start, 'requestId': str(uuid.uuid4())}
         receipt = tool('start_session', {'input': start})
         assert tool('start_session', {'input': start}) == receipt
         conflict = rpc('tools/call', {'name': 'start_session', 'arguments': {'input': {**start, 'prompt': 'Changed prompt'}}})
@@ -138,9 +165,10 @@ def external_session(context, app, app_origin, call, providers):
                 assert 'not_found' in json.dumps(observed), observed
                 return False
             run = observed['structuredContent']
-            if not run['stopConfirmed']:
+            assert run['conversation'] == receipt['conversation'], run
+            if not run['stopConfirmed'] or run['state'] == 'unknown':
                 return False
-            assert run['state'] == 'succeeded' and run['conversation'] == receipt['conversation'], run
+            assert run['state'] == 'succeeded', run
             return run
         wait_for(completed, 90)
         def final_response():
@@ -153,6 +181,18 @@ def external_session(context, app, app_origin, call, providers):
             return any(entry.get('run') == receipt['run'] and entry['data']['parts'][0]['text'] == 'hello'
                        for entry in replies)
         wait_for(final_response, 90)
+        call(app_origin, settings, connection_grant, method='PUT')
+        call(app_origin, settings, {**profile_grant, 'enabled': False}, method='PUT')
+        timed('restart')
+        assert options()['profiles'] == []
+        assert options()['connections'] == [{'connectionId': account['id'], 'bindingRevision': account['bindingRevision'],
+                                              'name': account['name'], 'providerName': account['provider']['name']}]
+        assert tool('start_session', {'input': start}) == receipt
+        rejected({**profile_start, 'requestId': str(uuid.uuid4())})
+        rejected({**direct_start, 'direct': {**direct_start['direct'], 'bindingRevision': '0' * 64}, 'requestId': str(uuid.uuid4())})
+        receipt = tool('start_session', {'input': {**direct_start, 'requestId': str(uuid.uuid4())}})
+        wait_for(completed, 90)
+        wait_for(final_response, 90)
     finally:
         request('/api/auth/credentials/'+credential['id'], method='DELETE', confirm_settings=True)
-    say('PASS: external Core MCP discovered a saved profile, admitted one native provider turn, replayed it and read the final reply')
+    say('PASS: external Core MCP enforced independent launch grants across restart and read replies from profile and direct fixture launches')

@@ -1,5 +1,6 @@
 "use client";
 import { TaskLimits } from "@/components/task-limits";
+import { AgentLaunchAccess } from "@/components/agent-launch-access";
 import { AgentProfiles } from "@/components/agent-profiles";
 import { SpeechSettingsPanel } from "./speech-settings";
 import { PromptTemplatesSettings } from "@/components/prompt-templates-settings";
@@ -27,7 +28,7 @@ import {
   type SettingsResponse,
 } from "@/lib/api";
 
-type SettingsSection = "tasks" | "profiles" | "sources" | "skills" | "prompt" | "access" | "templates" | "speech";
+type SettingsSection = "tasks" | "profiles" | "sources" | "skills" | "prompt" | "access" | "templates" | "speech" | "agent-launch";
 
 export function GatewaySettings({
   section = "profiles",
@@ -45,7 +46,7 @@ export function GatewaySettings({
   const [workflow, setWorkflow] = useState("");
   const [ordinaryDays, setOrdinaryDays] = useState("");
   const [completedDays, setCompletedDays] = useState("");
-  const needsSettings = activeSection !== "templates" && activeSection !== "speech";
+  const needsSettings = activeSection !== "templates" && activeSection !== "speech" && activeSection !== "agent-launch";
 
   useEffect(() => {
     // Personal templates do not depend on access to shared Harness settings.
@@ -111,6 +112,7 @@ export function GatewaySettings({
             {(
               [
                 ["profiles", "Agent profiles"],
+                ["agent-launch", "Agent launch access"],
                 ["tasks", "Tasks"],
                 ["templates", "Prompt templates"],
                 ["speech", "Speech"],
@@ -125,6 +127,7 @@ export function GatewaySettings({
             ))}
           </TabsList>
         </div>
+        <TabsContent value="agent-launch"><AgentLaunchAccess /></TabsContent>
         <TabsContent value="speech"><SpeechSettingsPanel /></TabsContent>
         {templatesVisited && <TabsContent value="templates" forceMount className="data-[state=inactive]:hidden"><PromptTemplatesSettings /></TabsContent>}
         {needsSettings && !data && (error ? <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>

@@ -126,8 +126,10 @@ export class AgentConsumerConnections implements ConnectionService {
     }
     return selected;
   }
-  async models(id: string): Promise<ConnectionModelCatalog> {
+  async models(id: string, bindingRevision?: string): Promise<ConnectionModelCatalog> {
     const entry = await this.options.directory.get(id, this.options.authority);
+    if (bindingRevision !== undefined && agentSelectionId(entry.selection) !== bindingRevision)
+      throw new ConnectionError(409, "provider_connection_changed", "Select the current provider installation and account revision.");
     if (!entry.available) throw new ConnectionError(503, "provider_unavailable", entry.reason ?? "Provider connection is unavailable.");
     const catalog = await this.options.backend.models(entry.selection.provider, entry.selection.connection.id, this.options.authority);
     if (catalog.nextCursor) throw new ConnectionError(503, "catalog_unavailable", "This provider model catalog requires unsupported pagination.");

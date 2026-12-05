@@ -54,6 +54,7 @@ internal sealed record CoreProviderPolicy(string Kind, string Operation, string 
             var details = operation switch
             {
                 "profiles.list" => ("agent_session_profiles", "session.profiles"),
+                "launch.options" => ("agent_session_launch_options", "session.launch-options"),
                 "sessions.start" => ("start_session", "session.start"),
                 "sessions.query" => ("agent_session_list", "session.list"),
                 "sessions.get" => ("agent_session_get", "session.read"),
@@ -225,7 +226,7 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
     {
         var claims = ReadClaims(token);
         if (claims.Version != 2 || claims.Expires <= clock.UtcNow.ToUnixTimeSeconds()
-            || claims.Kind != "agent-sessions" || (claims.Operation != "sessions.start" && !(allowProfileRead && claims.Operation == "profiles.list"))
+            || claims.Kind != "agent-sessions" || (claims.Operation != "sessions.start" && !(allowProfileRead && claims.Operation is ("profiles.list" or "launch.options")))
             || claims.Provider.AppId != consumer.Id || claims.Provider.InstallationId != PanelIdentity.Installation(consumer)
             || claims.ProviderRevision != consumer.PermissionRevision
             || (claims.Operation == "sessions.start"
@@ -262,7 +263,7 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
     internal async Task<JsonElement> SendAsync<T>(CoreCapabilityCaller caller, HostyProviderRef provider, CoreProviderPolicy policy,
         string method, string path, T input, string[] resources, string? requestId, CancellationToken ct,
         CoreTaskDispatchRef? taskDispatch = null, CoreTaskExecutorDelegation? taskDelegation = null,
-        Func<JsonElement, JsonElement>? validateResponse = null)
+        Func<JsonElement, JsonElement>? validateResponse = null, string? requiredCapability = null)
     {
         ValidateReference(provider);
         var body = RequestBody(input, policy.Mutation ? requestId = CoreProviderOperationStore.Normalize(requestId) : null);
@@ -272,6 +273,8 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         async Task<JsonElement> Dispatch()
         {
             var binding = await IssueAsync(caller, provider, policy, method, path, body, resources, ct, taskDispatch, taskDelegation);
+            if (requiredCapability is not null && !binding.Descriptor.Capabilities.Contains(requiredCapability))
+                throw new CoreProviderException("provider_capability_required", "The selected provider does not support this launch option.", 409);
             if (bindLaunch && binding.Descriptor.Incarnation != launchIncarnation)
                 throw new CoreProviderException("provider_changed", "The selected launch implementation changed.", 409);
             using var request = new HttpRequestMessage(new HttpMethod(method), binding.Descriptor.Url!.TrimEnd('/') + path);

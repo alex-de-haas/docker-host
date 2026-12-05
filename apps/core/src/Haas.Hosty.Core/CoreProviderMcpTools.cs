@@ -120,8 +120,13 @@ internal sealed class CoreProviderMcpTools(IHttpContextAccessor accessor, CoreCa
     public Task<CallToolResult> SessionProfiles(CoreAgentProfiles input, CancellationToken cancellationToken)
         => CoreProviderResults.Run(async () => await sessions.ProfilesAsync(await Caller("agent-sessions", "profiles.list", cancellationToken), input, cancellationToken));
 
+    [McpServerTool(Name = "agent_session_launch_options", ReadOnly = true, Destructive = false)]
+    [Description("List approved direct connection IDs and binding revisions, and approved saved profile revisions, at the selected agent-session provider.")]
+    public Task<CallToolResult> SessionLaunchOptions(CoreAgentProfiles input, CancellationToken cancellationToken)
+        => CoreProviderResults.Run(async () => await sessions.LaunchOptionsAsync(await Caller("agent-sessions", "launch.options", cancellationToken), input, cancellationToken));
+
     [McpServerTool(Name = "start_session", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Start a separate Normal chat using a saved profile and opening prompt. Keep the same request UUID and input on retry. Observe the qualified run with agent_run_get and read the actual reply through history_read.")]
+    [Description("Start a separate Normal chat using a saved profile revision or a reviewed direct binding from agent_session_launch_options, and an opening prompt. Keep the same request UUID and input on retry. Observe the qualified run with agent_run_get and read the actual reply through history_read.")]
     public Task<CallToolResult> StartSession(CoreAgentSessionStart input, CancellationToken cancellationToken)
         => CoreProviderResults.Run(async () => await sessions.StartAsync(await Caller("agent-sessions", "sessions.start", cancellationToken), input, cancellationToken));
 

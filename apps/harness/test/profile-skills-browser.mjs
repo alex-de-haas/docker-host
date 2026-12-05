@@ -21,9 +21,9 @@ try {
     page.getByRole("button", { name: "Sign in", exact: true }).click()]);
   const csrf = await (await context.request.get(core + "/api/auth/csrf")).json();
   await authenticateHarness(context, core, csrf.token, config);
-  async function api(route, data) {
+  async function api(route, data, method = data ? "POST" : "GET") {
     const response = await context.request.fetch(config.harness + "/api" + route, {
-      method: data ? "POST" : "GET", headers: { Origin: config.harness }, data,
+      method, headers: { Origin: config.harness }, data,
     });
     assert.ok(response.ok(), route + " returned " + response.status());
     return response.json();
@@ -47,6 +47,9 @@ try {
     }
     throw new Error("Profile chat turn " + action + " did not finish: " + (await page.locator("main").innerText()).slice(-2400));
   }
+  const access = await api("/agent-launch-access");
+  const binding = access.connections.find(connection => connection.id === config.connectionId);
+  await api("/agent-launch-access", { kind: "connections", id: binding.id, bindingRevision: binding.bindingRevision, enabled: true }, "PUT");
   const before = await api("/profiles");
   const catalog = await api("/skills");
   const manager = await api("/sessions", { title: "Profile authoring", profileId: null, connectionId: config.connectionId, autonomy: "autonomous" });
@@ -70,6 +73,9 @@ try {
   const created = (await api("/profiles")).profiles.find(profile => profile.name === name);
   assert.equal(created.revision, 1);
   assert.deepEqual(created.skillIds, [installed.id]);
+  const reviewed = (await api("/agent-launch-access")).profiles.find(row => row.id === created.id);
+  await api("/agent-launch-access", { kind: "profiles", id: reviewed.id, profileRevision: reviewed.revision,
+    bindingRevision: reviewed.binding.bindingRevision, enabled: true }, "PUT");
   const oldChat = await api("/sessions", { profileId: created.id, profileRevision: created.revision });
   await openChat(oldChat.id);
   await turn(oldChat.id, "snapshot", "Snapshot chat started.");

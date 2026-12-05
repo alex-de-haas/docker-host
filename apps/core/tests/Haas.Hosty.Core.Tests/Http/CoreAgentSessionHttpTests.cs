@@ -111,7 +111,7 @@ public sealed class CoreAgentSessionHttpTests
         {
             ConfirmedRoles = ["agent-sessions", "conversation-history"], Endpoints = [new("api", "http", "http://executor.invalid", true)],
             Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> {
-                ["agent-sessions"] = [new("custom", "api", "/v1", 1, ["session.start", "session.profiles",
+                ["agent-sessions"] = [new("custom", "api", "/v1", 1, ["session.start", "session.profiles", "session.launch-options",
                     .. named ? new[] { NamedProviderImplementations.Capability } : []])],
                 ["conversation-history"] = [new("transcript", "api", "/history", 1, ["history.read"])],
             },
@@ -135,9 +135,11 @@ public sealed class CoreAgentSessionHttpTests
             audience: AccessTokenScopes.CoreAudience, scopes: [AccessTokenScopes.McpRead, AccessTokenScopes.McpAgentSessionsRead])).Id;
         using var client = host.CreateClient();
         client.DefaultRequestHeaders.Authorization = new("Bearer", token);
-        var input = new CoreAgentSessionStart(provider, Guid.NewGuid().ToString(), 1, "Opening prompt", Guid.NewGuid().ToString());
+        var input = new CoreAgentSessionStart(provider, "Opening prompt", Guid.NewGuid().ToString(), Guid.NewGuid().ToString(), 1);
         var profiles = await DirectEnvironmentHttpTests.Tool(client, "agent_session_profiles", new { input = new CoreAgentProfiles(provider) });
         Assert.Empty(profiles.GetProperty("structuredContent").GetProperty("profiles").EnumerateArray());
+        var options = await DirectEnvironmentHttpTests.Tool(client, "agent_session_launch_options", new { input = new CoreAgentProfiles(provider) });
+        Assert.Empty(options.GetProperty("structuredContent").GetProperty("connections").EnumerateArray());
         var denied = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input });
         Assert.True(denied.GetProperty("isError").GetBoolean());
         Assert.Empty(source.StartScopes);
@@ -153,6 +155,42 @@ public sealed class CoreAgentSessionHttpTests
         Assert.True(conflict.GetProperty("isError").GetBoolean());
         Assert.Contains("request_conflict", conflict.ToString());
         Assert.Equal(2, source.StartScopes.Count);
+
+        var direct = new CoreAgentDirectLaunch("agent-account", new string('a', 64));
+        foreach (var invalid in new[] { input with { Direct = direct }, input with { ProfileId = null, ProfileRevision = null, Direct = direct with { BindingRevision = "stale" } } })
+        {
+            var rejected = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = invalid });
+            Assert.True(rejected.ToString().Contains("invalid_input"), rejected.ToString());
+        }
+        Assert.Equal(2, source.StartScopes.Count);
+        var catalog = await DirectEnvironmentHttpTests.Mcp(client, "tools/list", new { });
+        var schema = catalog.GetProperty("tools").EnumerateArray().Single(t => t.GetProperty("name").GetString() == "start_session")
+            .GetProperty("inputSchema").GetProperty("properties").GetProperty("input");
+        Assert.Equal(new[] { "prompt", "provider", "requestId" },
+            schema.GetProperty("required").EnumerateArray().Select(p => p.GetString()).Order().ToArray());
+        var legacy = JsonSerializer.SerializeToElement(new { input.Provider, input.ProfileId, input.ProfileRevision, input.Prompt, input.RequestId },
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Equal(CoreProviderMediation.RequestBody(legacy, input.RequestId), CoreProviderMediation.RequestBody(input, input.RequestId));
+
+        var directInput = new { provider, direct, prompt = "Standalone prompt", requestId = Guid.NewGuid().ToString() };
+        var standalone = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = directInput });
+        Assert.Equal(3, source.StartScopes.Count);
+        Assert.Equal(source.StartScopes[^1], standalone.GetProperty("structuredContent").GetProperty("run").GetProperty("id").GetString());
+
+        if (!named)
+        {
+            var original = source.App;
+            var interfaces = original.Interfaces.ToDictionary();
+            interfaces["agent-sessions"] = [new("custom", "api", "/v1", 1, ["session.start", "session.profiles"])];
+            await registry.UpsertAppAsync(original with { Interfaces = interfaces });
+            var unsupported = await DirectEnvironmentHttpTests.Tool(client, "start_session",
+                new { input = new { provider, direct, prompt = "Standalone prompt", requestId = Guid.NewGuid().ToString() } });
+            Assert.Contains("provider_capability_required", unsupported.ToString());
+            Assert.Equal(3, source.StartScopes.Count);
+            var oldProfile = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = input with { RequestId = Guid.NewGuid().ToString() } });
+            Assert.True(oldProfile.TryGetProperty("structuredContent", out _), oldProfile.ToString());
+            await registry.UpsertAppAsync(original);
+        }
 
         source.HistoryKey = "undeclared";
         var invalidHistory = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = input with { RequestId = Guid.NewGuid().ToString() } });
@@ -190,7 +228,7 @@ public sealed class CoreAgentSessionHttpTests
                 new(request.Headers.Authorization!.Parameter!, "agent-sessions", "custom", operation, request.Method.Method, path, CoreProviderMediation.Hash(bytes)), ct);
             Assert.Equal("owner", actor.UserId); Assert.Null(actor.CallerAppId);
             using var input = JsonDocument.Parse(bytes);
-            if (path == "/profiles/list")
+            if (path is "/profiles/list" or "/launch/options")
             {
                 var credential = request.Headers.Authorization!.Parameter!;
                 var execution = Services.GetRequiredService<CoreAgentExecution>();
@@ -223,6 +261,7 @@ public sealed class CoreAgentSessionHttpTests
             object result = path switch
             {
                 "/profiles/list" => new { profiles = Array.Empty<object>() },
+                "/launch/options" => new { profiles = Array.Empty<object>(), connections = Array.Empty<object>() },
                 "/sessions/start" => new CoreAgentSessionStartReceipt(
                     new(new(App.Id, PanelIdentity.Installation(App), HistoryKey), StartScopes[^1]),
                     new(launcher!, StartScopes[^1])),

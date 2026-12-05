@@ -11,6 +11,7 @@ import { SettingsStore } from "../settings/store.js";
 import { ProfileStore } from "../profiles/store.js";
 import { ProviderDirectory, CORE_PROVIDER_ID, type McpProvider } from "../settings/providers.js";
 import { TASK_ORCHESTRATION_GUIDE, taskTools } from "../tasks/tools.js";
+import { agentConnectionId } from "./directory.js";
 import { publicProviderFixture, type PublicProviderFixture } from "./test-fixture.js";
 
 const fixtures: PublicProviderFixture[] = [];
@@ -35,11 +36,16 @@ async function fixture(options: { enabled?: boolean; offered?: boolean; availabl
   vi.spyOn(providers, "read").mockResolvedValue(options.available === false ? null : { providers: [], installedAppIds: [], revision: "reviewed-directory" });
   vi.spyOn(providers, "core").mockReturnValue(core); vi.spyOn(providers, "readApps").mockResolvedValue([]);
   const profiles = options.subagents || options.management ? new ProfileStore(path.join(f.root, "family-profiles"), async () => ({
-    name: "Reviewer", description: "", instructions: "", model: null, connectionId: f.connectionId, reasoningEffort: null, skillIds: [],
+    name: "Reviewer", description: "", instructions: "", model: null, connectionId: agentConnectionId(f.selection), reasoningEffort: null, skillIds: [],
   })) : undefined;
   if (options.subagents) f.capabilities.capabilities.push(AGENT_CAPABILITIES.sessionSubagents);
   if (options.management) f.capabilities.capabilities.push(AGENT_CAPABILITIES.profileManagement);
   const { manager, store } = f.makeManager({ settings, providers, profiles });
+  if (profiles) {
+    const { profiles: [row] } = await manager.launchAccess.operatorOptions();
+    await manager.launchAccess.set({ kind: "profiles", id: row!.id, profileRevision: row!.revision,
+      bindingRevision: row!.binding!.bindingRevision, enabled: true });
+  }
   const taskAction = vi.fn(async () => ({ recorded: true })); manager.taskAction = taskAction;
   return { f, manager, store, settings, initialSettings, providers, profiles, taskAction };
 }
@@ -103,8 +109,15 @@ it("saves shared profiles only for the admitted operator and honors management t
   const call = (action: string, input: Record<string, unknown> = {}) => manager.providerWorkflow(record.id, { action, input, agent }, actor, async () => actor);
   const identity = vi.spyOn(appSession, "resolveAppSession").mockResolvedValue({ status: "active", identity: { hostRole: "host.admin", userId: f.owner } });
   const directory = await manager.profiles!.read();
+  expect(await call("profile-options")).toEqual({ defaultId: null, connections: [] });
+  await expect(call("profile-options", { connectionId: agentConnectionId(f.selection) })).rejects.toMatchObject({ code: "agent_launch_unavailable" });
+  expect(await call("profile-list", { profileId: directory.profiles[0]!.id })).toMatchObject({ profile: { connectionId: null } });
+  await expect(call("profile-list", { profileId: randomUUID() })).rejects.toMatchObject({ code: "profile_not_found" });
   expect(await call("profile-create", { expectedRevision: directory.revision, profile: { name: "Chat reviewer" } }))
     .toMatchObject({ directoryRevision: directory.revision + 1, profile: { name: "Chat reviewer" } });
+  const catalogAfterCreate = await call("profile-list");
+  expect(catalogAfterCreate).toMatchObject({ profiles: [{ name: "Reviewer" }] });
+  expect(JSON.stringify(catalogAfterCreate)).not.toContain("Chat reviewer");
   expect(identity).toHaveBeenCalledWith(f.credential, expect.any(AbortSignal));
   await expect(call("profile-edit")).rejects.toMatchObject({ code: "workflow_action_unavailable" });
   identity.mockResolvedValue({ status: "expired" });

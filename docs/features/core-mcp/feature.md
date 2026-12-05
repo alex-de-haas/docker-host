@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-12-04
+updated: 2026-12-05
 summary: Canonical Core tools group platform features and mediate provider-owned tasks, sessions and history with current authority and conservative Harness policy migration.
 components: [apps/core, apps/harness]
 ---
@@ -310,10 +310,13 @@ checks the current source attempt, executor installation, input revision and ori
 it issues no general user credential. Stop acknowledgements after revocation release only the exact
 previously admitted session and lease. `task_result` belongs to the bound executor's private channel.
 
-External clients discover reviewed interfaces with `agent_session_providers`, then list saved
-profile IDs, revisions, names and descriptions with `agent_session_profiles`. Use `start_session`
-with the qualified provider, a saved profile ID and revision, the opening prompt and a fresh
-request UUID. Core mediates a Normal Harness conversation for the authenticated user. Retain the
+External clients discover reviewed interfaces with `agent_session_providers`, then read approved
+saved profiles and direct connection bindings with `agent_session_launch_options`. The
+`agent_session_profiles` operation still lists approved saved profiles. Use `start_session` with
+the qualified provider, the opening prompt, a fresh request UUID, and either a saved profile ID
+and revision or the direct connection ID and binding revision. Core mediates a Normal Harness
+conversation for the authenticated user. See [Agent launch access](../agent-launch-access/feature.md).
+Retain the
 same UUID and unchanged input after an uncertain response. The receipt returns the qualified
 conversation and run. Use `agent_run_get` for current execution and stop confirmation, then
 `history_read` for the assistant message recorded by the provider. The run can take time to appear

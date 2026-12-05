@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-11-21
+updated: 2026-12-05
 summary: Shared Harness agent configurations with connection, model, reasoning, role instructions and explicit skills, selectable before a conversation starts.
 components: [apps/harness]
 ---
@@ -89,8 +89,8 @@ tool's approval policy for the next turn.
 
 | Tool | Result |
 | --- | --- |
-| `profile_list` | Lists names, description previews of up to 240 characters, and revisions. Pass a profile ID to read its full configuration. |
-| `profile_options` | Lists available provider connections. Pass a connection ID to read its model and reasoning options. |
+| `profile_list` | Lists approved profiles with names, description previews of up to 240 characters, and revisions. Pass an approved profile ID for details. |
+| `profile_options` | Lists connections approved for direct agent use. Pass an approved connection ID to read its model and reasoning options. |
 | `profile_create` | Saves a new profile with the current directory revision and returns the stored profile. |
 | `profile_edit` | Updates only the supplied fields of an existing profile at the expected directory revision. |
 
@@ -101,8 +101,8 @@ a new conversation. Running conversations retain their profile snapshots.
 
 Core checks the originating operator and admitted provider run. Harness checks the chat owner,
 active administrator identity and selected tool before dispatch. Task runs and delegated child
-chats have their own workflows. External-client access is discussed in
-[idea I20](../../ideas.md#i20-how-external-agents-interact-with-hosty).
+chats have their own workflows. [Agent launch access](../agent-launch-access/feature.md) governs
+which connections and profiles chat tools and external clients can use.
 
 ## Conversation Selection And Persistence
 

@@ -490,6 +490,13 @@ async function route(
     return;
   }
 
+  if (url.pathname === "/api/agent-launch-access" && (method === "GET" || method === "PUT")) {
+    if (actor.via !== "app-session") throw new AppContextError(403, "operator_session_required", "Open Harness settings through Core to review agent launch access.");
+    response.setHeader("cache-control", "no-store");
+    sendJson(response, 200, method === "GET" ? await manager.launchAccess.operatorOptions() : await manager.launchAccess.set(await readJson(request)));
+    return;
+  }
+
   if (url.pathname.startsWith("/api/profiles")) response.setHeader("cache-control", "no-store");
   if (manager.profiles && url.pathname === "/api/profiles") {
     if (method === "GET") { sendJson(response, 200, await manager.profiles.read()); return; }
