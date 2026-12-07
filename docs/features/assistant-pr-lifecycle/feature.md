@@ -1,6 +1,6 @@
 ---
 created: 2026-09-29
-updated: 2026-11-20
+updated: 2026-12-07
 summary: GitHub pull request publication, review, merge and completion for assistant session workspaces.
 components: [apps/core, apps/harness]
 ---
@@ -95,6 +95,12 @@ operation retains its resolved author for recovery. Harness records the contribu
 Core retains contributors and adds missing Co-Authored-By trailers. Recorded contributors are also
 retained in merge/squash messages. Ordinary workspace/native commits keep their explicit attribution.
 Repository commit and merge instructions remain the agent's responsibility.
+
+A workspace commit receipt that confirms failure before a commit result was recorded also settles
+the publication receipt as failed. Core matches the request ID, actor and exact workspace command.
+The next publication command also reconciles older pending commit receipts against the workspace
+journal. A failed commit remains in history, and an authorized caller can submit a new request.
+Missing or uncertain workspace evidence keeps the publication pending.
 
 Publish also updates the title/body of an existing open PR when called again with a new request ID,
 the same expected head and the intended draft state. It preserves the PR number and reconciles the
@@ -281,6 +287,8 @@ original request clears stale diagnostics after success and still reconciles exi
 - Exercise lost create/merge responses with identical retry IDs, changed arguments, external actions,
   mismatched PR associations, stale heads, failed/unknown CI and unresolved reviews.
 - Verify verified/user-configured attribution, commit retry identity and retained contributors.
+  Exercise shared-workspace commit review refusal and recovery of matching legacy pending receipts.
+  Verify that missing or mismatched workspace evidence continues to block later publication commands.
 - Exercise dependency cycles, incomplete multi-workspace dispositions, corrective branch history and
   exact merge-bound checks/artifacts, including unavailable release evidence after a confirmed merge.
 - Verify submitted and merged cleanup preserves dirty files, active leases and runtime consumers, and
