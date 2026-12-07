@@ -38,7 +38,7 @@ export function AgentLaunchAccess() {
 
   return <div className="space-y-6">
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    {!options && !error && <p role="status">Loading agent launch accessâ€¦</p>}
+    {!options && !error && <p role="status">{"Loading agent launch access\u2026"}</p>}
     {options && <>
       <fieldset className="space-y-3">
         <legend className="font-semibold">Direct connections</legend>
@@ -47,7 +47,7 @@ export function AgentLaunchAccess() {
         {options.connections.map(row => <label key={row.id} className="flex items-start gap-3">
           <Checkbox checked={row.checked || row.retained === true} disabled={busy || (!row.retained && !row.bindingRevision)}
             onCheckedChange={value => void toggle("connections", row.id, value === true, row.bindingRevision)} />
-          <span>{row.name}{row.providerName ? ` Â· ${row.providerName}` : ""}{row.retained && !row.checked ? " Â· Inactive grant. Uncheck to revoke." : row.bindingRevision ? "" : " Â· Unavailable"}</span>
+          <span>{row.name}{row.providerName ? ` \u00b7 ${row.providerName}` : ""}{row.retained && !row.checked ? " \u00b7 Inactive grant. Uncheck to revoke." : row.bindingRevision ? "" : " \u00b7 Unavailable"}</span>
         </label>)}
       </fieldset>
       <fieldset className="space-y-3">
@@ -58,8 +58,8 @@ export function AgentLaunchAccess() {
           <Checkbox checked={row.checked || row.retained === true} disabled={busy || (!row.retained && !row.binding)}
             onCheckedChange={value => void toggle("profiles", row.id, value === true, row.binding?.bindingRevision, row.revision)} />
           <span>{row.name}<span className="block text-sm text-muted-foreground">
-            {row.connectionName ? [row.connectionName, row.providerName].filter(Boolean).join(" Â· ") : "Set an explicit, available connection on this profile."}
-            {row.retained && !row.checked && " Â· Inactive grant. Uncheck to revoke."}
+            {row.connectionName ? [row.connectionName, row.providerName].filter(Boolean).join(" \u00b7 ") : "Set an explicit, available connection on this profile."}
+            {row.retained && !row.checked && " \u00b7 Inactive grant. Uncheck to revoke."}
           </span></span>
         </label>)}
       </fieldset>
