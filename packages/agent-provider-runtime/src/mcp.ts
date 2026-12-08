@@ -19,7 +19,6 @@ export class ProviderMcp {
   readonly policy: McpToolPolicy;
   readonly workflow: ProviderWorkflow;
   private targets = new Map<string, Target>();
-  private autonomous = new Set<string>();
   private preferences: AssistantSettings = { systemPrompt: "", mcpProviders: {}, mcpAutoAllow: {}, mcpSkillDigests: {} };
   constructor(private readonly authority: ProviderAuthority, private readonly origin: () => string,
     notify: (runId: string, event: { type: "approval_request"; approvalId: string; toolName: string; input: unknown }) => Promise<void>,
@@ -32,8 +31,8 @@ export class ProviderMcp {
         if (this.preferences !== previous) continue;
         this.preferences = { ...previous, ...patch }; return structuredClone(this.preferences);
       }
-    } }, notify, settled, 24 * 60 * 60 * 1000, runId => this.autonomous.has(runId));
-    this.workflow = new ProviderWorkflow(authority, notify, settled, runId => this.autonomous.has(runId));
+    } }, notify, settled, 24 * 60 * 60 * 1000);
+    this.workflow = new ProviderWorkflow(authority, notify, settled);
     this.proxy = new McpProxy(async (runId, key) => {
       const target = this.targets.get(key); if (!target || target.runId !== runId) return null;
       const minted = await authority.mcp(target.admissionRef, target.target, target.tools);
@@ -47,7 +46,7 @@ export class ProviderMcp {
     this.proxy.allowedTool = (runId, key, name) => { const target = this.targets.get(key); return !!target && target.runId === runId && (!target.tools || target.tools.includes(name))
       && (workspaceEditing || target.target.kind !== "core" || !workspaceAcquisition.has(name)); };
   }
-  async configure(runId: string, admissionRef: string, selection: AgentMcpSelection | undefined, autonomous: boolean): Promise<{ servers: Record<string, unknown>; prefixes: string[] }> {
+  async configure(runId: string, admissionRef: string, selection: AgentMcpSelection | undefined): Promise<{ servers: Record<string, unknown>; prefixes: string[] }> {
     if (selection?.connections?.length) throw new AgentApiError("unsupported_capability", "External MCP connections must be configured by this provider; arbitrary URLs and commands are not accepted.", 422);
     const prepared: Array<{ key: string; target: Target; policy?: AgentMcpPolicy }> = [];
     const targets = [];
@@ -68,12 +67,11 @@ export class ProviderMcp {
     nextPreferences.mcpPolicyMigrated = nextPreferences.mcpPolicyMigrated?.filter(marker => !marker.startsWith("provider:") || !replaced.has(marker.slice("provider:".length)));
     for (const { key, target, policy } of prepared) {
       const identity = mcpTargetKey(target.target);
-      (nextPreferences.mcpDefaults ??= {})[key] = { identity, mode: policy?.default ?? "ask" };
+      (nextPreferences.mcpDefaults ??= {})[key] = { identity, mode: policy?.default ?? "run" };
       nextPreferences.mcpAutoAllow[key] = policy?.autoAllowReadOnly === true;
       for (const [name, rule] of Object.entries(policy?.tools ?? {})) (nextPreferences.mcpToolRules ??= {})[JSON.stringify([key, name])] = { identity, mode: rule.mode === "run" && !rule.definition ? "ask" : rule.mode, definition: rule.definition };
     }
     this.preferences = nextPreferences;
-    if (autonomous) this.autonomous.add(runId); else this.autonomous.delete(runId);
     for (const item of prepared) this.targets.set(item.key, item.target);
     for (const [key, target] of this.targets) if (target.runId === runId && !keys.has(key)) this.targets.delete(key);
     const workflow = this.workflow.target(runId); if (workflow) targets.push(workflow);
@@ -83,5 +81,5 @@ export class ProviderMcp {
       prefixes: targets.map(target => `mcp__${target.appId}__`) };
   }
   resolve(runId: string, decisionId: string, allowed: boolean) { return this.policy.resolve(runId, decisionId, allowed) || this.workflow.resolve(runId, decisionId, allowed); }
-  close(runId: string): void { this.workflow.close(runId); this.proxy.unregister(runId); this.autonomous.delete(runId); for (const [key, target] of this.targets) if (target.runId === runId) this.targets.delete(key); }
+  close(runId: string): void { this.workflow.close(runId); this.proxy.unregister(runId); for (const [key, target] of this.targets) if (target.runId === runId) this.targets.delete(key); }
 }

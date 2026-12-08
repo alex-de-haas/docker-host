@@ -37,7 +37,7 @@ describe("abandoning a session nobody returned to", () => {
 
   async function waitingSession(): Promise<string> {
     const record = await manager.createSession({ createdBy: "user_admin" });
-    await manager.postMessage(record.id, "write a file", "seed-credential");
+    await manager.postMessage(record.id, "reviewtool", "seed-credential");
     // The fake harness parks on an approval, which is the state this sweep exists for.
     await vi.waitFor(async () => {
       expect((await store.readRecord(record.id))?.status).toBe("awaiting_approval");

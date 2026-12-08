@@ -8,7 +8,7 @@ const sdk = vi.hoisted(() => ({ query: vi.fn() }));
 vi.mock("@anthropic-ai/claude-agent-sdk", () => ({ query: (args: unknown) => sdk.query(args) }));
 const finishers: Array<() => void> = [];
 afterEach(() => { for (const finish of finishers.splice(0)) finish(); vi.useRealTimers(); sdk.query.mockReset(); });
-function fixture(options: { neverFinish?: boolean; rejectedInterrupt?: boolean; autonomy?: "normal" | "autonomous" } = {}) {
+function fixture(options: { neverFinish?: boolean; rejectedInterrupt?: boolean } = {}) {
   let finish!: () => void;
   const finished = new Promise<void>(resolve => { finish = resolve; }); finishers.push(finish);
   const query = { async *[Symbol.asyncIterator]() {
@@ -22,17 +22,17 @@ function fixture(options: { neverFinish?: boolean; rejectedInterrupt?: boolean; 
     stop: vi.fn(async () => ({ stopped: sdkStopped, allClosed: true, reason: sdkStopped ? undefined : "sdk_stop_unconfirmed" })) };
   const events: HarnessEvent[] = [];
   const run = trackedAdapter(new ClaudeHarnessAdapter(), processes as unknown as TrackedNativeProcesses)
-    .start({ sessionId: "isolated-claude-stop", cwd: "/unused-fixture", autonomy: options.autonomy, onEvent: event => events.push(event) });
+    .start({ sessionId: "isolated-claude-stop", cwd: "/unused-fixture", onEvent: event => events.push(event) });
   run.send("Synthetic cancellation fixture");
   return { run, query, processes, events };
 }
 
-it("bounds a hanging Claude interrupt, denies pending permission and closes once before confirming the SDK stream", async () => {
+it("bounds a hanging Claude interrupt, cancels the pending question and closes once before confirming the SDK stream", async () => {
   const f = fixture();
   await vi.waitFor(() => expect(f.events.some(event => event.type === "native_effect")).toBe(true));
   const options = sdk.query.mock.calls[0]![0].options;
-  const permission = options.canUseTool("Write", { file_path: "fixture" });
-  expect(f.events.some(event => event.type === "approval_request")).toBe(true);
+  const permission = options.canUseTool("AskUserQuestion", { questions: [{ header: "Input", question: "Continue?", options: [] }] });
+  expect(f.events.some(event => event.type === "question_request")).toBe(true);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const polite = f.run.interrupt();
   const first = f.run.stopAndWait!(), repeated = f.run.stopAndWait!();
@@ -78,8 +78,8 @@ it("does not create an SDK query when Stop wins its asynchronous initialization"
   expect(sdk.query).not.toHaveBeenCalled();
 });
 
-it.each(["normal", "autonomous"] as const)("denies late SDK tool and question callbacks during Stop in %s mode", async autonomy => {
-  const f = fixture({ autonomy });
+it("denies late SDK tool and question callbacks during Stop", async () => {
+  const f = fixture();
   await vi.waitFor(() => expect(f.events.some(event => event.type === "native_effect")).toBe(true));
   const callback = sdk.query.mock.calls[0]![0].options.canUseTool;
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -161,8 +161,8 @@ it("keeps the SDK stream open after interrupt ACK until its delayed exact termin
   expect(events.find(event => event.type === "command_result")).not.toHaveProperty("exitCode");
 });
 
-it.each(["normal", "autonomous"] as const)("uses the documented PreToolUse deny fence during the terminal drain in %s mode", async autonomy => {
-  const f = fixture({ autonomy });
+it("uses the documented PreToolUse deny fence during the terminal drain", async () => {
+  const f = fixture();
   await vi.waitFor(() => expect(f.events.some(event => event.type === "native_effect")).toBe(true));
   const hook = sdk.query.mock.calls[0]![0].options.hooks.PreToolUse[0].hooks[0];
   const input = { hook_event_name: "PreToolUse", session_id: "sdk-session", transcript_path: "/unused-fixture/transcript", cwd: "/unused-fixture",

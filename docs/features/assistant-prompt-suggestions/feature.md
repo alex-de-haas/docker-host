@@ -1,6 +1,6 @@
 ---
 created: 2026-10-28
-updated: 2026-11-11
+updated: 2026-12-08
 summary: Native next-message suggestions retained in Harness conversation history with explicit recorded choices, guarded draft insertion and bounded collection.
 components: [apps/harness]
 ---
@@ -15,8 +15,8 @@ remains empty; the user sends it explicitly.
 ## Composer And Personal Preference
 
 **Prompt suggestions** in the composer's **Add to message** menu is enabled by default and saved
-for the authenticated Harness user. It is independent of shared agent profiles, model selection,
-reasoning effort and autonomy. Older clients that omit the opt-in retain ordinary turn completion.
+for the authenticated Harness user. It is independent of shared agent profiles, model selection and
+reasoning effort. Older clients that omit the opt-in retain ordinary turn completion.
 Task execution and translation cannot opt in to prediction work.
 
 The transcript displays a plain-text card with **Use suggestion** and **Dismiss**. Its original text

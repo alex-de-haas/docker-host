@@ -92,7 +92,7 @@ export class SessionSubagents {
         const child: SessionSubagent = { id: randomUUID(), profileId, profileName: profile.name, prompt, status: "starting", chatAvailable: false };
         const binding = await this.ports.profileBinding(profileId, profileRevision);
         family.launches.push({ child, profileRevision, binding, requestId, runId: randomUUID(), title, dispatched: false,
-          workspace: parent.workspaceAssociation ?? undefined, autonomy: parent.autonomy ?? "normal", appIds: parent.appIds ?? [] });
+          workspace: parent.workspaceAssociation ?? undefined, appIds: parent.appIds ?? [] });
         await save();
         return child;
       });

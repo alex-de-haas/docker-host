@@ -23,16 +23,6 @@ import type {
   HarnessStartOptions,
 } from "@hosty/agent-provider-runtime/harness/adapter";
 
-// First harness adapter (spike decision 2026-08-08, recorded in the plan): the Claude Agent SDK,
-// pinned in package.json. It won all three criteria over driving `claude -p` by hand — the
-// `canUseTool` callback is a native indefinite approval pause, `includePartialMessages` yields
-// typed text deltas, and `resume` restores a session by id. The SDK spawns its bundled Claude Code
-// binary; auth comes from the gateway environment (ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN /
-// provider env) — the SDK does not use an interactive `claude login` state.
-//
-// Normal preserves native approval prompts. Autonomous is an explicit operator choice for this
-// conversation, with host-process access; Hosty MCP still passes through the separate policy broker.
-
 const AUTH_ENV_KEYS = [
   "ANTHROPIC_API_KEY",
   "CLAUDE_CODE_OAUTH_TOKEN",
@@ -42,27 +32,12 @@ const AUTH_ENV_KEYS = [
   "CLAUDE_CODE_USE_ANTHROPIC_AWS",
 ];
 
-// Read-only tools run without pausing; anything else (Write/Edit/Bash/mcp tools/...) asks.
-//
-// AskUserQuestion is deliberately absent: it is neither auto-allowed nor approval-gated but handled
-// as its own branch below. Adding it here would remove the nonsensical "Approve AskUserQuestion?"
-// card and leave the dead end intact, which is worse — the operator would lose even the signal that
-// the assistant tried to ask something.
-const AUTO_ALLOWED_TOOLS = new Set(["Read", "Glob", "Grep", "WebFetch", "WebSearch", "TodoWrite", "Task"]);
-
 const ASK_USER_QUESTION = "AskUserQuestion";
 const RESTRICTED_NATIVE_TOOLS = ["Read", "Glob", "Grep", ASK_USER_QUESTION];
 
-/**
- * The part of the SDK's third `canUseTool` argument the card can use. A structural subset rather
- * than the SDK's own type, because the query options are handed over untyped (see runLoop) and the
- * two fields read here are documented as optional on every version this adapter has run against.
- */
-interface ApprovalContext {
+interface ToolUseContext {
   toolUseID?: string;
   agentID?: string;
-  title?: string;
-  decisionReason?: string;
 }
 
 export class ClaudeHarnessAdapter implements HarnessAdapter {
@@ -129,16 +104,10 @@ export class ClaudeHarnessAdapter implements HarnessAdapter {
   }
 
   start(options: HarnessStartOptions): HarnessRun {
-    if (options.restrictedHost && (options.autonomy === "autonomous" || options.subagents?.enabled === true))
+    if (options.restrictedHost && options.subagents?.enabled === true)
       throw new Error("This execution profile requires a qualified native writer scope.");
     return new ClaudeRun(options, this.environment);
   }
-}
-
-interface PendingApproval {
-  toolName: string;
-  toolUseId?: string;
-  resolve: (response: unknown) => void;
 }
 
 interface PendingQuestion {
@@ -179,7 +148,6 @@ interface BackgroundCommand {
 
 class ClaudeRun implements HarnessRun {
   private readonly input = new PushableStream<unknown>();
-  private readonly pending = new Map<string, PendingApproval>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private query: {
     interrupt(): Promise<unknown>;
@@ -273,27 +241,7 @@ class ClaudeRun implements HarnessRun {
     this.input.push({ type: "user", message: { role: "user", content: text } });
   }
 
-  resolveApproval(approvalId: string, decision: "allow" | "deny", message?: string): boolean {
-    const pending = this.pending.get(approvalId);
-    if (!pending) {
-      return false;
-    }
-
-    this.pending.delete(approvalId);
-    if (decision === "deny") {
-      if (pending.toolUseId && this.deniedToolCalls.size < 2048) this.deniedToolCalls.add(pending.toolUseId);
-      else {
-        this.ambiguousToolDenial = true;
-        if (pending.toolName === "Bash") this.ambiguousCommandDenial = true;
-      }
-    }
-    pending.resolve(
-      decision === "allow"
-        ? { behavior: "allow", updatedInput: undefined }
-        : { behavior: "deny", message: message ?? "Denied by the operator in Hosty." },
-    );
-    return true;
-  }
+  resolveApproval(): boolean { return false; }
 
   // The answers travel back as `updatedInput.answers` on an *allow*, so the tool runs and returns
   // them to the model as an ordinary tool result. This is the SDK's designed path — the input type
@@ -400,8 +348,6 @@ class ClaudeRun implements HarnessRun {
     this.stopped = true;
     this.usageReader?.close();
     this.contextReader?.close();
-    // Unblock any approval or question the harness is still paused on, then tear the query down.
-    for (const [id] of this.pending) this.resolveApproval(id, "deny", "Session stopped.");
     for (const [, pending] of this.pendingQuestions) {
       pending.resolve({ behavior: "deny", message: "Session stopped." });
     }
@@ -484,8 +430,8 @@ class ClaudeRun implements HarnessRun {
               kill: child.kill.bind(child), on: child.on.bind(child), once: child.once.bind(child), off: child.off.bind(child) };
           },
           resume: this.options.resumeHarnessSessionId,
-          permissionMode: this.options.autonomy === "autonomous" ? "bypassPermissions" : "default",
-          allowDangerouslySkipPermissions: this.options.autonomy === "autonomous",
+          permissionMode: this.options.restrictedHost ? "default" : "bypassPermissions",
+          allowDangerouslySkipPermissions: !this.options.restrictedHost,
           includePartialMessages: true,
           promptSuggestions: this.options.promptSuggestions === true,
           hooks: {
@@ -527,8 +473,8 @@ class ClaudeRun implements HarnessRun {
           ...(this.options.subagents?.enabled === false ? { disallowedTools: ["Agent", "Task"] } : {}),
           env: { ...this.environment, ...(this.options.nativeHome ? { HOME: this.options.nativeHome, CLAUDE_CONFIG_DIR: this.options.nativeHome } : {}) },
           ...(this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}),
-          canUseTool: (toolName: string, input: Record<string, unknown>, context?: ApprovalContext) =>
-            this.requestApproval(toolName, input, context),
+          canUseTool: (toolName: string, input: Record<string, unknown>, context?: ToolUseContext) =>
+            this.canUseTool(toolName, input, context),
         },
       } as never) as AsyncIterable<Record<string, never>> & { interrupt(): Promise<unknown>; close(): void;
         usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?(options: { skipBehaviors: boolean }): Promise<unknown>;
@@ -587,56 +533,37 @@ class ClaudeRun implements HarnessRun {
     }
   }
 
-  private requestApproval(
+  private canUseTool(
     toolName: string,
     input: Record<string, unknown>,
-    context?: ApprovalContext,
+    context?: ToolUseContext,
   ): Promise<unknown> {
     if (this.stopped) return Promise.resolve({ behavior: "deny", message: "Session stopped." });
-    if (this.options.restrictedHost && !toolName.startsWith("mcp__") && !RESTRICTED_NATIVE_TOOLS.includes(toolName))
-      return Promise.resolve({ behavior: "deny", message: "This native tool requires a qualified host execution scope." });
-    if (this.options.nativeTools === "none" && !toolName.startsWith("mcp__") || this.options.subagents?.enabled === false && ["Agent", "Task"].includes(toolName)) return Promise.resolve({ behavior: "deny", message: "This tool is disabled by the session configuration." });
+    const native = !toolName.startsWith("mcp__");
+    const unavailable = native && (this.options.nativeTools === "none"
+      || this.options.restrictedHost && !RESTRICTED_NATIVE_TOOLS.includes(toolName)
+      || this.options.subagents?.enabled === false && ["Agent", "Task"].includes(toolName));
+    if (unavailable) {
+      if (context?.toolUseID && this.deniedToolCalls.size < 2048) this.deniedToolCalls.add(context.toolUseID);
+      else {
+        this.ambiguousToolDenial = true;
+        if (toolName === "Bash") this.ambiguousCommandDenial = true;
+      }
+      return Promise.resolve({ behavior: "deny", message: "This native tool is disabled by the execution configuration." });
+    }
+    if (toolName !== ASK_USER_QUESTION) return Promise.resolve({ behavior: "allow", updatedInput: input });
     const callOwner = context?.toolUseID ? this.toolSources.get(context.toolUseID) : undefined;
     const source = callOwner && callOwner.agentId !== "root" ? [...this.childSources.values()].find(item => item.agentId === callOwner.agentId)
       : typeof context?.agentID === "string" && context.agentID.length > 0 && context.agentID.length <= 480 ? { agentId: `claude-agent:${context.agentID}` } : undefined;
     const emit = (event: HarnessEvent): void => this.options.onEvent(source ? { ...event, source } : event);
-    if (toolName === ASK_USER_QUESTION) {
-      let questions: HarnessQuestion[];
-      try { questions = readNativeQuestions(input); }
-      catch (error) { return Promise.resolve({ behavior: "deny", message: error instanceof Error ? error.message : "Unsupported question." }); }
-      return new Promise((resolve) => {
-        const questionId = randomUUID();
-        this.pendingQuestions.set(questionId, { input, questions, resolve });
-        emit({ type: "question_request", questionId, questions, blocking: true,
-          ...(context?.toolUseID ? { native: { itemId: context.toolUseID } } : {}) });
-      });
-    }
-
-    // Two different grounds, kept apart on purpose. The set above is read-only because the gateway
-    // KNOWS what those tools are; an app tool reaches the branch below only when the operator has
-    // said they trust that app's own `readOnlyHint` declarations. Collapsing the two would quietly
-    // turn "we verified this" into "someone told us".
-    if (this.options.autonomy === "autonomous" || AUTO_ALLOWED_TOOLS.has(toolName) || this.options.isAutoAllowed?.(toolName) === true) {
-      return Promise.resolve({ behavior: "allow", updatedInput: input });
-    }
-
+    let questions: HarnessQuestion[];
+    try { questions = readNativeQuestions(input); }
+    catch (error) { return Promise.resolve({ behavior: "deny", message: error instanceof Error ? error.message : "Unsupported question." }); }
     return new Promise((resolve) => {
-      const approvalId = randomUUID();
-      this.pending.set(approvalId, { toolName, resolve, ...(context?.toolUseID ? { toolUseId: context.toolUseID } : {}) });
-      // The transcript identity of the recorded call this pauses; a reused raw ID names none.
-      const calls = context?.toolUseID ? [...this.toolCalls.values()].filter(tool => tool.rawId === context.toolUseID && tool.name === toolName) : [];
-      emit({
-        type: "approval_request",
-        approvalId,
-        toolName,
-        input,
-        ...(calls.length === 1 ? { toolUseId: calls[0]!.id } : {}),
-        // The SDK's own prompt sentence and its reason for raising the request, when it supplies
-        // them — its documentation asks that the sentence be preferred over a reconstruction from
-        // name and input. Spread conditionally so an absent value is absent, not a stored undefined.
-        ...(context?.title ? { title: context.title } : {}),
-        ...(context?.decisionReason ? { reason: context.decisionReason } : {}),
-      });
+      const questionId = randomUUID();
+      this.pendingQuestions.set(questionId, { input, questions, resolve });
+      emit({ type: "question_request", questionId, questions, blocking: true,
+        ...(context?.toolUseID ? { native: { itemId: context.toolUseID } } : {}) });
     });
   }
 

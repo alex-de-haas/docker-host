@@ -1,6 +1,6 @@
 ---
 created: 2026-10-16
-updated: 2026-11-25
+updated: 2026-12-08
 summary: Core coordinates pause, verified completion and explicit workspace deletion while protecting source used by Core or ordinary applications.
 components: [apps/core, apps/harness]
 ---
@@ -280,6 +280,6 @@ See [workspace branch names](../assistant-session-workspaces/feature.md#workspac
 - Verify immutable allocation identity, symlink refusal, accepted legacy recovery, real managed stop
   failures, restart and retry, resource cleanup, and bulk replay excluding new allocations.
 - UI tests cover a single red Delete action across states, advisory loading/failure, cancellation,
-  warnings, progress and lost-response recovery. MCP tests cover explicit Ask in Normal/Autonomous,
+  warnings, progress and lost-response recovery. MCP tests cover explicit Ask on autonomous runs,
   Run unprompted, Disabled/stale dispatch, and no secondary Core confirmation.
 - Run Core/Harness builds and affected tests plus the managed multi-user sessions integration suite.

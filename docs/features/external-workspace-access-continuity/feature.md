@@ -1,6 +1,6 @@
 ---
 created: 2026-10-29
-updated: 2026-10-29
+updated: 2026-12-08
 summary: Existing app and initiating-user permissions cover all Core workspaces, with stable allocation identity and one UI/MCP Delete operation.
 components: [apps/core, apps/harness]
 ---
@@ -49,9 +49,9 @@ freezes its original allocation set; replay excludes later and recreated workspa
 per-workspace removal/failure and consumer outcomes. Legacy accepted cleanup/discard receipts remain
 recoverable. The old `cleanup_workspace` MCP entry is retired from discovery.
 
-Explicit MCP **Ask** asks once in Normal and Autonomous chats; **Run unprompted** adds no prompt;
+Explicit MCP **Ask** asks once in each chat. **Run unprompted** adds no prompt;
 **Disabled** hides the tool and refuses stale dispatch. Core has no second confirmation requirement.
-Default, unspecified tool policy retains the existing chat-autonomy behavior. A user-requested cleanup
+With no saved preference an enabled tool runs without a prompt. A user-requested cleanup
 condition, such as only completed and merged workspaces, belongs to target selection for that task;
 it does not constrain an explicit unconditional Delete.
 

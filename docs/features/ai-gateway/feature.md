@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-11-11
+updated: 2026-12-08
 summary: Hosty Harness, the optional administrator assistant app hosting operator chat sessions on a host-resident agent harness.
 components: [apps/harness, apps/shell]
 ---
@@ -190,7 +190,7 @@ See [assistant MCP delegation](../delegated-token-exchange/feature.md).
   Run unprompted and Disabled rules, including writes, through its local proxy. See
   [MCP approval rules](../assistant-approval-rules/feature.md) for identity binding, migration,
   cancellation, restart recovery and native adapter coordination. Core/app authorization remains
-  independent. Native file and shell tools retain their adapter-specific policy.
+  independent. Available native file and shell tools run without per-command confirmation.
 - **Where state lives:** Core stays the registry (which apps exist, which declare `mcp`, at what
   URL); the gateway owns MCP prompting rules; Core owns provider offers. Settings live
   in `{data}/settings.json`, written temp-then-rename so a crash mid-write cannot leave a truncated
@@ -207,21 +207,13 @@ a stopped process does not transfer a chat to another provider.
 
 ### Claude
 
-[Chat autonomy](../assistant-session-autonomy/feature.md) selects native approval mode. Autonomous
-uses `bypassPermissions` with explicit SDK opt-in; Normal uses the behavior below.
+Claude Code runs available native tools without confirmation. On an unrestricted host, the adapter
+sets `permissionMode: "bypassPermissions"` with the SDK's explicit bypass opt-in. Restricted hosts
+use the provider's restricted tool set. The callback rejects unavailable tools and handles native
+questions. MCP invocation policy is enforced at dispatch by the broker.
 
-- Drives the Claude Agent SDK with streaming input, partial-message deltas, and
-  `settingSources: ["user", "project"]` — project instructions and connection-local user settings
-  are included. The isolated connection home does not inherit the operator's global Claude home.
-- In Normal mode, `permissionMode: "default"` with read-only tools (Read, Glob, Grep, WebFetch, WebSearch,
-  TodoWrite, Task) auto-allowed; every other tool pauses inside `canUseTool` until the operator
-  decides in Harness. A deny unblocks the harness with a message. The SDK's third `canUseTool`
-  argument is read for its `title` (the SDK's own prompt sentence) and `decisionReason`; both ride on
-  the `approval_request` event when present and the card shows them under its own heading. A deny
-  carrying the operator's reason reaches the model as `Denied by the operator in Hosty: <reason>` —
-  behind a fixed prefix, so a refusal stays a refusal whatever was typed. The reason is collapsed to
-  one line first: the prefix guards the line it is on, and a second line would arrive unprefixed,
-  reading like an instruction of its own.
+- The Claude Agent SDK streams partial-message deltas. Unrestricted connections load their own
+  user settings. Restricted runs disable settings sources.
 - Each connection supplies an isolated environment with an Anthropic API key or manual
   `claude setup-token` token from Core secrets. Its own `CLAUDE_CONFIG_DIR` keeps native state
   separate from other accounts; inherited credentials for other providers are removed.
@@ -240,11 +232,8 @@ uses `bypassPermissions` with explicit SDK opt-in; Normal uses the behavior belo
 
 #### Questions
 
-- `AskUserQuestion` is a **third branch** alongside auto-allow and the approval card: it is neither
-  auto-allowed nor approval-gated. Approving the act of being asked a question is nonsense, and it
-  is what the shipped version did — the operator saw "Approve AskUserQuestion?", allowed it, and the
-  tool then ran with no answers and reported that the questions were not answered, at which point
-  the model fell back to asking for the request in prose.
+- When Claude invokes `AskUserQuestion`, the provider presents the questions and waits for
+  the operator's answers.
 - The answer travels back as `updatedInput.answers` on an **allow**, keyed by question text, so the
   tool runs and returns the answers to the model as an ordinary tool result. This is the SDK's
   designed path: `AskUserQuestionInput` carries an optional `answers` map documented as "User
@@ -261,12 +250,10 @@ uses `bypassPermissions` with explicit SDK opt-in; Normal uses the behavior belo
   process, repeated reports of the same failure for the same server produce one notice. Recovery
   clears that state; a changed cause or a later failure after recovery is reported again.
 
-- Drives `codex app-server` over stdio JSON-RPC. Approvals arrive as *blocking server→client
-  requests* (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`) and the
-  action waits for the reply, which is the same pause `canUseTool` provides. Assistant text streams
-  as `item/agentMessage/delta`; `thread/start` yields the id that `thread/resume` restores, and it
-  works across process restarts. (The older "Codex cannot pause per tool call" limitation is true
-  of `codex exec` only.)
+- The provider drives `codex app-server` over stdio JSON-RPC. Assistant text streams as
+  `item/agentMessage/delta`. A thread ID returned by `thread/start` restores the session on resume.
+  Thread creation, resume and turn start all apply `approvalPolicy: "never"`. Unrestricted native
+  operations use full process access. Restricted hosts retain their tool limits and read-only sandbox.
 - Authentication comes from the chat's named connection: ChatGPT device-code sign-in, an API key,
   or an existing host login. Managed API keys are passed over stdin to `codex login --with-api-key`;
   managed OAuth uses the native app-server login protocol. Managed homes live in Core cache, with
@@ -288,44 +275,12 @@ uses `bypassPermissions` with explicit SDK opt-in; Normal uses the behavior belo
   Codex events also retain the original server and tool as separate fields; the panel uses these
   to preserve names containing `__`, including when app display-name discovery is unavailable.
   Each call gets one row, including failed calls; `item/started` does not add a duplicate.
-- **No questions.** Codex has `item/tool/requestUserInput` in the same server→client request family
-  as its approval methods, but it is gated behind `tools.experimental_request_user_input` — off by
-  default — and its payload shape is only inferable from the binary's serde symbols. Implementing a
-  guessed shape is how this adapter has been caught twice: a reply Codex cannot act on is
-  indistinguishable from one it never received. The capability flag reports `questions: false`, and
-  the generic empty reply to unimplemented server requests is safe here because the binary carries
-  "failed to deserialize ToolRequestUserInputResponse" — a wrong reply fails loudly.
-- **No deny reasons.** The current `item/*` approval reply is a bare `decline`; only the legacy
-  methods carry a rejection text, and a capability that held for some requests and not others would
-  have the card promising delivery it cannot keep. The flag reports `denyReason: false`, the panel
-  hides the reason box, and the API answers `400 deny_reason_unsupported` to a reason it cannot
-  deliver rather than storing a message nobody received.
-- A `fileChange` approval request names the item and, often, the root Codex wants write access
-  under; the change list belongs to the item and is not on the request. The card shows that root
-  as the entry, and falls back to the raw payload when the request names neither.
+- Native question requests create operator decisions. MCP tools with an explicit Ask rule
+  prompt through the provider's MCP broker before dispatch.
 - The operator system prompt rides in once as a header on the first message, since the protocol
   exposes no per-session instruction channel; Codex's own instruction sources are untouched.
-- Three protocol properties are load-bearing and easy to get wrong, so they are pinned in
-  `codex-protocol.ts` and enforced by a scripted test fake that fails the suite on a violation:
-  - **The sandbox is what creates the approval.** Codex asks only when an action must escalate out
-    of its sandbox, so Normal runs `read-only`; Autonomous explicitly uses `danger-full-access`. With the latter there is nothing to
-    escalate past and writes execute silently (a live run denied three approvals and the file was
-    created anyway). An approved action then runs outside the sandbox.
-  - **Two decision vocabularies, chosen per method.** v2 `item/*` approvals take
-    `accept` | `decline` | `cancel`; the legacy `execCommandApproval` / `applyPatchApproval` take
-    `approved` | `{denied: {rejection}}`. A v1-shaped reply to a v2 method is accepted at the wire
-    level and then silently does nothing — indistinguishable from a denial, so it is only caught by
-    checking that an *allow* actually performed the action. Session-scoped variants
-    (`acceptForSession`, `approved_for_session`) are never sent.
-  - **A refused item still completes.** Codex emits `item/completed` for an item whose approval was
-    refused, so the adapter tracks the approval's `itemId` and suppresses the tool-use event;
-    otherwise the transcript would report a denied command as executed.
-- Sandbox vocabulary is asymmetric between endpoints: `thread/start` takes `sandbox` as a plain
-  string (`"read-only"`), `turn/start` takes `sandboxPolicy` as an internally tagged object
-  (`{type: "readOnly"}`). Swapping them is a `-32600`.
-- After a denial Codex tries a different mechanism rather than stopping (patch, then shell), so
-  each attempt raises its own approval card. `decline` is used rather than `cancel` so the agent
-  finishes its turn and explains; Cancel in Shell is the hard stop.
+- Thread start and resume use the string-valued `sandbox` field. Turn start uses the tagged
+  `sandboxPolicy` object. Provider protocol fixtures check both representations.
 
 ## Shell Surface
 
@@ -334,19 +289,9 @@ uses `bypassPermissions` with explicit SDK opt-in; Normal uses the behavior belo
   row or collapse to a one-line badge), a status chip, and a New-session reset.
 - Notices and inline errors wrap long unbroken identifiers within their cards, including MCP
   transport type names, so diagnostics do not introduce horizontal scrolling in the transcript.
-- **Approval cards are typed by what is being asked**, because an operator approves consequences,
-  not JSON. A shell command shows the model's own description as its heading over the command in a
-  non-wrapping block — a digest or a long path broken across lines is a command the operator would
-  have to reassemble before approving — and a Codex command adds its working directory. The command
-  block reserves bottom padding for overlay scrollbars and a separate gap before the working
-  directory, whose long paths wrap within the card. An edit
-  shows the text that leaves and the text that arrives, a write its content, a Codex file change its
-  paths and diff — or the root it asks write access under, when the request carries no change list.
-  An app tool names the app's server and the tool, with its arguments listed by name
-  (strings verbatim, anything else as JSON). Anything the card does not recognize falls back to the
-  JSON it always showed. The harness's own prompt sentence and its reason for asking appear under
-  the heading when the harness sent them. The description of a call is a pure module
-  (`web/src/lib/tool-display.ts`), unit-tested apart from rendering.
+- An MCP approval card identifies the server and tool, lists arguments, and offers Allow and Deny.
+  Replayed transcripts preserve recorded outcomes for earlier native approvals. Tool argument
+  formatting uses the shared `web/src/lib/tool-display.ts` module.
 - **A deny may carry a reason** on a harness whose decline can deliver one (the `denyReason`
   capability; the box is absent otherwise). The card has a one-line box beside its buttons; Enter
   there is a deny, since typing a reason is already the decision. The gateway bounds the reason at
@@ -491,7 +436,7 @@ staleness and separation from conversation context.
 - Questions, at the adapter: the Claude branch is tested against a stand-in for the SDK, pinning that
   the answer comes back as `{behavior: "allow", updatedInput: {...input, answers}}` — a deny carrying
   the answer would pass every UI-level check and still reproduce the original loop. The
-  malformed-ask decline and the "non-question writes still pause" branch order are covered too.
+  malformed-question case is covered alongside native writes that proceed without an approval.
 - Settings: defaults (empty prompt, every app provider off, Core on), round trip surviving a restart, rejection
   of malformed writes without storing them, pruning of toggles for uninstalled apps, the admin gate,
   and the unauthenticated page shell.
@@ -533,9 +478,8 @@ staleness and separation from conversation context.
 - Codex adapter (vitest, against `test/fake-codex-server.mjs`): handshake, resume, streaming,
   completed and failed MCP calls with names and arguments preserved, one row per call before the answer,
   explicit server/tool boundaries for names containing double underscores,
-  approval allow and deny, suppression of a refused item's tool-use, process death, missing binary,
-  harness selection, and binary resolution. The fake fails the suite on a protocol violation —
-  wrong sandbox shape, the v1 decision vocabulary on a v2 method, or a session-scoped approval.
+  approval policy on start/resume/turn, process death, missing binary, harness selection, and binary
+  resolution. Restricted runs exercise their narrower tool and filesystem policy.
 - An approval change is never verified by denying alone: a gate that rejects everything looks
   identical to one that is silently ineffective. Confirm live that a denial leaves nothing behind
   **and** that an approval performs the action. The same rule governs questions, and it is sharper
@@ -547,7 +491,7 @@ staleness and separation from conversation context.
   malformed shape, missing key.
 - Shell: eslint + `next build` gate the surface; there are no unit tests for it, so changes are
   verified live — install the gateway, set a credential, run a chat turn, and confirm a proposed
-  write pauses on an approval card and executes only after Allow.
+  MCP call configured as Ask pauses until Allow. A native command on a supported host executes without an approval card.
 - Display assets have no automated coverage: a changed icon is checked by rendering it and looking
   at it at both card and sidebar size, and by confirming the manifest path resolves.
 - Core as a provider: the settings suite pins the Core row first with its URL and interface, on and

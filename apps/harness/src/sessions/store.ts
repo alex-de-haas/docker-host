@@ -40,8 +40,6 @@ export type SessionStatus =
   | "abandoned"
   | "failed";
 
-export type SessionAutonomy = "normal" | "autonomous";
-
 export interface SessionRecord {
   parentSessionId?: string;
   subagents?: import("../subagents/types.js").SessionSubagent[];
@@ -115,7 +113,8 @@ export interface SessionRecord {
   retentionCleanup?: { requestId: string; expectedRevision: number };
   /** Recorded execution mode for legacy data and recovery; the selected application profile governs idle sessions. */
   executionMode?: "native" | "docker";
-  autonomy?: SessionAutonomy;
+  /** Read only to match snapshots and queued submissions saved before mode selection was removed. */
+  autonomy?: "normal" | "autonomous";
   developmentWorkspaces?: import("./development.js").DevelopmentWorkspace[];
   developmentLease?: string;
   taskWorkspace?: { source?: import("@hosty-sdk/app/providers").TaskSourceReference; dispatch: import("@hosty-sdk/app/providers").TaskDispatchRef; executionId: string; workspaceId: string; leaseId: string };

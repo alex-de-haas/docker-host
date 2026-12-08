@@ -26,9 +26,9 @@ function fixture(workspaceEditing = false) {
   const authority = { mcp: mint } as unknown as ProviderAuthority;
   const mcp = new ProviderMcp(authority, () => "http://provider.invalid", notify, settled, undefined, workspaceEditing), runs = new Set<string>();
   cleanups.push(() => { for (const run of runs) mcp.close(run); });
-  const configure = async (run: string, targets: NonNullable<AgentMcpSelection["targets"]>, autonomous = false) => {
+  const configure = async (run: string, targets: NonNullable<AgentMcpSelection["targets"]>) => {
     runs.add(run);
-    const configured = await mcp.configure(run, "original-admission", { targets }, autonomous);
+    const configured = await mcp.configure(run, "original-admission", { targets });
     return Object.keys(configured.servers);
   };
   const catalog = (key: string, value = target) => mcp.policy.catalog(key, mcpTargetKey(value), tools);
@@ -37,14 +37,17 @@ function fixture(workspaceEditing = false) {
   return { mcp, mint, credential, notify, settled, configure, catalog, mode, authorize };
 }
 
-it("replaces removed Run and Disabled exceptions with Ask and invalidates an issued automatic dispatch", async () => {
+it("replaces removed exceptions with inherited access and honors a new explicit Ask before dispatch", async () => {
   const f = fixture(), run = randomUUID(), [key] = await f.configure(run, [{ target, policy: pinnedRun }]);
   expect((await f.catalog(key!)).map(tool => tool.name)).toEqual(["write", "read"]);
   expect(await f.mode(key!, "write")).toBe("run"); expect(await f.mode(key!, "blocked")).toBe("disabled");
   const oldDispatch = await f.authorize(run, key!);
-  await f.configure(run, [{ target, policy: { default: "ask" } }]);
+  await f.configure(run, [{ target }]);
   expect((await f.catalog(key!)).map(tool => tool.name)).toEqual(["write", "read", "blocked"]);
-  expect(await f.mode(key!, "write")).toBe("ask"); expect(await f.mode(key!, "blocked")).toBe("ask");
+  expect(await f.mode(key!, "write")).toBe("run"); expect(await f.mode(key!, "blocked")).toBe("run");
+  await (await f.authorize(run, key!))();
+  expect(f.notify).not.toHaveBeenCalled();
+  await f.configure(run, [{ target, policy: { default: "ask", tools: { write: { mode: "ask" } } } }]);
   await expect(oldDispatch()).rejects.toThrow("Tool policy changed");
   const pending = f.authorize(run, key!);
   await vi.waitFor(() => expect(f.notify).toHaveBeenCalledOnce());
@@ -56,7 +59,7 @@ it("replaces removed Run and Disabled exceptions with Ask and invalidates an iss
 it("preserves explicit Ask in Autonomous mode and refuses an unpinned Run replacement", async () => {
   const f = fixture(), run = randomUUID(), [key] = await f.configure(run, [{ target, policy: pinnedRun }]);
   await f.catalog(key!);
-  await f.configure(run, [{ target, policy: { default: "run", tools: { write: { mode: "ask" }, read: { mode: "run" } } } }], true);
+  await f.configure(run, [{ target, policy: { default: "run", tools: { write: { mode: "ask" }, read: { mode: "run" } } } }]);
   await f.catalog(key!);
   expect(await f.mode(key!, "write")).toBe("ask"); expect(await f.mode(key!, "read")).toBe("ask");
   const pending = f.authorize(run, key!);
@@ -69,12 +72,12 @@ it("preserves explicit Ask in Autonomous mode and refuses an unpinned Run replac
 it("replaces read-only automatic grants and migration state when a target is updated or reselected", async () => {
   const f = fixture(), run = randomUUID(), [key] = await f.configure(run, [{ target, policy: { default: "ask", autoAllowReadOnly: true } }]);
   await f.catalog(key!); expect(await f.mode(key!, "read")).toBe("run");
-  await f.configure(run, [{ target }]);
+  await f.configure(run, [{ target, policy: { default: "ask" } }]);
   await f.catalog(key!); expect(await f.mode(key!, "read")).toBe("ask");
   await f.configure(run, [{ target, policy: { default: "ask", autoAllowReadOnly: true } }]);
   await f.catalog(key!); expect(await f.mode(key!, "read")).toBe("run");
   await f.configure(run, []);
-  await f.configure(run, [{ target }]);
+  await f.configure(run, [{ target, policy: { default: "ask" } }]);
   await f.catalog(key!); expect(await f.mode(key!, "read")).toBe("ask");
 });
 
@@ -84,13 +87,13 @@ it("isolates replacement by target and run and does not restore exceptions after
   const [otherRunKey] = await f.configure(otherRun, [{ target, policy: pinnedRun }]);
   await f.catalog(key!); await f.catalog(otherKey!, other); await f.catalog(otherRunKey!);
   await f.configure(run, [{ target }, { target: other, policy: { default: "run" } }]);
-  expect(await f.mode(key!, "write")).toBe("ask");
+  expect(await f.mode(key!, "write")).toBe("run");
   expect(await f.mode(otherKey!, "write", other)).toBe("run");
   expect(await f.mode(otherRunKey!, "write")).toBe("run");
   expect(await f.mode(otherRunKey!, "blocked")).toBe("disabled");
   f.mcp.close(otherRun);
   await f.configure(otherRun, [{ target }]); await f.catalog(otherRunKey!);
-  expect(await f.mode(otherRunKey!, "write")).toBe("ask"); expect(await f.mode(otherRunKey!, "blocked")).toBe("ask");
+  expect(await f.mode(otherRunKey!, "write")).toBe("run"); expect(await f.mode(otherRunKey!, "blocked")).toBe("run");
 });
 
 it("preserves the accepted policy and routes when preparing a replacement target fails", async () => {
@@ -110,12 +113,12 @@ it("retains the latest policy of another run while credential preparation is pen
   const pending = f.configure(run, [{ target }]);
   const [otherKey] = await f.configure(otherRun, [{ target, policy: pinnedRun }]); await f.catalog(otherKey!);
   release(); const [key] = await pending; await f.catalog(key!);
-  expect(await f.mode(key!, "write")).toBe("ask");
+  expect(await f.mode(key!, "write")).toBe("run");
   expect(await f.mode(otherKey!, "write")).toBe("run"); expect(await f.mode(otherKey!, "blocked")).toBe("disabled");
 });
 
 it("preserves an existing manual Ask for an unchanged target and tool definition", async () => {
-  const f = fixture(), run = randomUUID(), [key] = await f.configure(run, [{ target }]); await f.catalog(key!);
+  const f = fixture(), run = randomUUID(), [key] = await f.configure(run, [{ target, policy: { default: "ask" } }]); await f.catalog(key!);
   const pending = f.authorize(run, key!);
   await vi.waitFor(() => expect(f.notify).toHaveBeenCalledOnce());
   await f.configure(run, [{ target, policy: { default: "ask", tools: { write: { mode: "ask" } } } }]);

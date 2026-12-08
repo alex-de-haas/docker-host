@@ -416,11 +416,22 @@ async function chooseApproval(label: string, option: string) {
   await click([...document.querySelectorAll<HTMLElement>('[role="option"]')].find(node => node.textContent === option)!);
 }
 
+it("saves an explicit Ask for an application tool even when the provider also asks", async () => {
+  data.settings.mcpDefaults!.notes = { identity: "notes-1", mode: "ask" };
+  await render(); await click(button("Notes"));
+  expect(container.querySelector('[aria-label="Approval for delete"]')?.textContent).toBe("Use default");
+  await chooseApproval("delete", "Ask"); await save();
+  const preferences = vi.mocked(call).mock.calls.find(([endpoint]) => endpoint === "/settings/mcp/preferences")!;
+  expect(JSON.parse(preferences[1]!.body as string)).toMatchObject({
+    rules: { '["notes","delete"]': { identity: "notes-1", mode: "ask" } }, removeRules: [], resetProviders: [],
+  });
+});
+
 it("saves explicit child-chat Ask and Disabled as local preferences without Core review", async () => {
   const key = chatWorkflowCatalog();
   await render(); await click(button("Chat subagents"));
   expect(container.querySelector('[aria-label="Allow Chat subagents"]')).toBeNull();
-  expect(container.querySelector('[aria-label="Approval for subagent_spawn"]')?.textContent).toBe("Follow session mode");
+  expect(container.querySelector('[aria-label="Approval for subagent_spawn"]')?.textContent).toBe("Use default");
   await chooseApproval("subagent_spawn", "Ask");
   await click(document.getElementById("tool-hosty:chat-workflow-subagent_wait")!);
   await save();
@@ -441,10 +452,10 @@ it.each(["Chat subagents", "all enabled tools"])("pins bulk %s changes only for 
   expect(input.removeRules).toEqual([]);
 });
 
-it("restores the session's approval mode by removing the child-chat rule", async () => {
+it("restores the default by removing the child-chat rule", async () => {
   const key = chatWorkflowCatalog();
   data.settings.mcpToolRules![key("subagent_spawn")] = { identity: "chat-1", mode: "ask" };
-  await render(); await click(button("Chat subagents")); await chooseApproval("subagent_spawn", "Follow session mode"); await save();
+  await render(); await click(button("Chat subagents")); await chooseApproval("subagent_spawn", "Use default"); await save();
   expect(vi.mocked(call).mock.calls.map(([endpoint]) => endpoint)).toEqual(["/settings/mcp/preferences"]);
   expect(JSON.parse(vi.mocked(call).mock.calls[0]![1]!.body as string)).toMatchObject({ defaults: {}, rules: {}, removeRules: [key("subagent_spawn")] });
 });

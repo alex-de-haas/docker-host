@@ -20,7 +20,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
 }));
 
 /** Starts a run and hands back the canUseTool the adapter registered with the SDK. */
-async function startRun(autonomy: "normal" | "autonomous" = "normal", resumeHarnessSessionId?: string): Promise<{
+async function startRun(resumeHarnessSessionId?: string): Promise<{
   canUseTool: (tool: string, input: Record<string, unknown>) => Promise<unknown>;
   events: HarnessEvent[];
   run: import("@hosty/agent-provider-runtime/harness/adapter").HarnessRun;
@@ -40,7 +40,7 @@ async function startRun(autonomy: "normal" | "autonomous" = "normal", resumeHarn
   const { ClaudeHarnessAdapter } = await import("./claude.js");
   const run = new ClaudeHarnessAdapter().start({
     sessionId: "s1",
-    autonomy, resumeHarnessSessionId,
+    resumeHarnessSessionId,
     cwd: "/tmp",
     onEvent: (event) => events.push(event),
   });
@@ -137,30 +137,14 @@ describe("claude adapter questions", () => {
     expect(events.some(e => e.type === "question_request")).toBe(false);
   });
 
-  it("still pauses non-question writes on an approval", async () => {
-    // Guards the branch order: AskUserQuestion is handled first, but everything else must keep
-    // reaching the approval gate rather than falling into the question path.
-    const { canUseTool, events } = await startRun();
-
-    void canUseTool("Write", { file_path: "/tmp/x", content: "y" });
-    await new Promise((resolve) => setTimeout(resolve, 5));
-
-    expect(events.some((event) => event.type === "approval_request")).toBe(true);
-    expect(events.some((event) => event.type === "question_request")).toBe(false);
+  it.each([undefined, "native-thread"])("runs writes without a native approval on start or resume (%s)", async thread => {
+    const { canUseTool, events, run } = await startRun(thread);
+    expect(queryMock.mock.calls.at(-1)?.[0].options).toMatchObject({
+      permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, resume: thread,
+    });
+    await expect(canUseTool("Bash", { command: "fixture" })).resolves.toMatchObject({ behavior: "allow" });
+    await expect(canUseTool("Write", { file_path: "/tmp/x", content: "y" })).resolves.toMatchObject({ behavior: "allow" });
+    expect(events.some(event => event.type === "approval_request" || event.type === "question_request")).toBe(false);
+    await run.stop();
   });
-});
-
-it("applies Autonomous to the SDK and restores Normal on resume", async () => {
-  const autonomous = await startRun("autonomous", "native-thread");
-  expect(queryMock.mock.calls.at(-1)?.[0].options).toMatchObject({ permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, resume: "native-thread" });
-  await expect(autonomous.canUseTool("Bash", { command: "fixture" })).resolves.toMatchObject({ behavior: "allow" });
-  expect(autonomous.events.some(e => e.type === "approval_request")).toBe(false);
-  await autonomous.run.stop();
-  const normal = await startRun("normal", "native-thread");
-  expect(queryMock.mock.calls.at(-1)?.[0].options).toMatchObject({ permissionMode: "default", allowDangerouslySkipPermissions: false });
-  const pending = normal.canUseTool("Bash", { command: "fixture" });
-  const approval = normal.events.find(e => e.type === "approval_request");
-  expect(approval?.type).toBe("approval_request");
-  await normal.run.stop();
-  await expect(pending).resolves.toMatchObject({ behavior: "deny" });
 });

@@ -102,7 +102,7 @@ for (const outcome of ['complete', 'cancel', 'queued-disabled', 'queued-enabled'
         reserve: async () => () => {}, validateSelection: async () => {} }, 1);
       await engine.submit('run', { conversationId: 'chat', operation: 'chat', binding: { connectionId: 'fixture', connectionRevision: 1, harnessKind: 'claude' },
         selection: { model: 'claude-sonnet-4-5', reasoningEffort: null }, resource: { kind: 'conversation', id: 'chat' },
-        input: 'Run the isolated fixture.', options: { autonomy: 'autonomous', promptSuggestions: true }, autoAllowedPrefixes: [] });
+        input: 'Run the isolated fixture.', options: { promptSuggestions: true }, autoAllowedPrefixes: [] });
       await until(() => childResponses.size === 3 && native.some(message => message.type === 'result'),
         'SDK did not yield a root result with three active children');
       if (!outcome.endsWith('-enabled')) await engine.disableSuggestions('run', 'disable-predictions');
@@ -272,7 +272,7 @@ for (const outcome of ['nested-disabled', 'nested-enabled', 'nested-cancel-disab
           reserve: async () => () => {}, validateSelection: async () => {} }, 1);
         await engine.submit('run', { conversationId: 'chat', operation: 'chat', binding: { connectionId: 'fixture', connectionRevision: 1, harnessKind: 'claude' },
           selection: { model: 'claude-sonnet-4-5', reasoningEffort: null }, resource: { kind: 'conversation', id: 'chat' },
-          input: 'Run the isolated nested fixture.', options: { autonomy: 'autonomous', promptSuggestions: true }, autoAllowedPrefixes: [] });
+          input: 'Run the isolated nested fixture.', options: { promptSuggestions: true }, autoAllowedPrefixes: [] });
         await until(() => commandResponses.size === 3 && childResponses.size === 3 && native.some(message => message.type === 'result'),
           'Three children did not start their actual background commands');
         if (!outcome.endsWith('-enabled')) await engine.disableSuggestions('run', 'disable-predictions');

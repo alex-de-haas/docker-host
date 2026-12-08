@@ -40,9 +40,7 @@ it("retains command output under the existing command ID without adding output t
     expect(results.map(event => event.status)).toEqual(["completed", "failed", "unknown"]);
     expect(results[0]!.output).toContain("Tests 14 passed (14)"); expect(results[1]!.output).toBe("token=secret");
     expect(JSON.stringify(commands)).not.toMatch(/secret|aggregatedOutput|stdout/);
-    run.send("denied"); await vi.waitFor(() => expect(events.some(event => event.type === "approval_request")).toBe(true));
-    const approval = events.find(event => event.type === "approval_request")!;
-    expect(approval.type === "approval_request" && run.resolveApproval(approval.approvalId, "deny")).toBe(true);
+    run.send("denied");
     await vi.waitFor(() => expect(events.filter(event => event.type === "result")).toHaveLength(2));
     expect(events.filter(event => event.type === "tool_result")).toHaveLength(3);
   } finally { await run.stop(); }

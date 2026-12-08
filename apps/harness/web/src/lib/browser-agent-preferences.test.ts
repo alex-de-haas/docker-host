@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AssistantSession } from "./assistant-api";
-import { loadBrowserAgentDefaults, readBrowserAgentDefaults, rememberAutonomy, rememberManualModel, rememberManualProvider } from "./browser-agent-preferences";
+import { loadBrowserAgentDefaults, readBrowserAgentDefaults, rememberManualModel, rememberManualProvider } from "./browser-agent-preferences";
 
 const { appFetch } = vi.hoisted(() => ({ appFetch: vi.fn() }));
 vi.mock("@hosty-sdk/app/browser-auth", () => ({ appFetch }));
@@ -17,7 +17,7 @@ function installStorage() {
 function record(values: Partial<AssistantSession> = {}): AssistantSession {
   return { id: "chat-private", title: null, status: "idle", createdAt: "2026-11-05T00:00:00Z",
     createdBy: "owner-a", connectionId: "connection-a", executionSelection: { model: "model-a", reasoningEffort: "high" },
-    autonomy: "normal", ...values };
+    ...values };
 }
 let browser: ReturnType<typeof installStorage>;
 beforeEach(() => { browser = installStorage(); appFetch.mockReset(); });
@@ -25,15 +25,14 @@ afterEach(() => { vi.unstubAllGlobals(); });
 const onlyKey = () => [...browser.data.keys()][0]!;
 
 describe("browser agent defaults", () => {
-  it("remembers the latest confirmed provider per owner without replacing model or autonomy choices", () => {
+  it("remembers the latest confirmed provider per owner without replacing model choices", () => {
     rememberManualModel(record());
-    rememberAutonomy(record({ autonomy: "autonomous" }));
     rememberManualProvider(record({ connectionId: "opaque-provider-account-revision-a" }));
     rememberManualProvider(record({ connectionId: "opaque-provider-account-revision-b" }));
     rememberManualProvider(record({ createdBy: "owner-b", connectionId: "another-owner-provider" }));
     expect(readBrowserAgentDefaults("owner-a")).toEqual({
       connectionId: "opaque-provider-account-revision-b",
-      models: { "connection-a": { model: "model-a", reasoningEffort: "high" } }, autonomy: "autonomous",
+      models: { "connection-a": { model: "model-a", reasoningEffort: "high" } },
     });
     expect(readBrowserAgentDefaults("owner-b")).toEqual({ connectionId: "another-owner-provider" });
     expect(JSON.stringify([...browser.data.values()])).not.toContain("chat-private");
@@ -43,11 +42,10 @@ describe("browser agent defaults", () => {
     });
   });
 
-  it("retains the provider hint when a fresh other-tab model or autonomy choice is saved", () => {
+  it("retains the provider hint when a fresh other-tab model choice is saved", () => {
     rememberManualProvider(record({ connectionId: "provider-from-another-tab" }));
     rememberManualModel(record());
-    rememberAutonomy(record({ autonomy: "autonomous" }));
-    expect(readBrowserAgentDefaults("owner-a")).toMatchObject({ connectionId: "provider-from-another-tab", autonomy: "autonomous" });
+    expect(readBrowserAgentDefaults("owner-a")).toMatchObject({ connectionId: "provider-from-another-tab" });
   });
 
   it("round-trips model/effort per owner and connection, including explicit provider defaults", () => {
@@ -64,7 +62,7 @@ describe("browser agent defaults", () => {
     expect(readBrowserAgentDefaults("owner-a")).toBeUndefined();
   });
 
-  it("merges fresh other-tab data and preserves model pairs when saving autonomy", () => {
+  it("reads legacy browser settings and preserves other tabs’ model choices when saving", () => {
     rememberManualModel(record());
     browser.data.set(onlyKey(), JSON.stringify({ models: {
       "connection-a": { model: "from-other-tab", reasoningEffort: null },
@@ -75,9 +73,8 @@ describe("browser agent defaults", () => {
       "connection-a": { model: "from-other-tab", reasoningEffort: null },
       "connection-b": { model: null, reasoningEffort: "medium" },
       "connection-c": { model: "model-a", reasoningEffort: "high" },
-    }, autonomy: "autonomous" });
-    rememberAutonomy(record({ autonomy: "normal" }));
-    expect(readBrowserAgentDefaults("owner-a")?.autonomy).toBe("normal");
+    } });
+    expect(JSON.parse(browser.data.get(onlyKey())!)).not.toHaveProperty("autonomy");
     expect(Object.keys(readBrowserAgentDefaults("owner-a")!.models!)).toHaveLength(3);
     browser.data.delete(onlyKey());
     expect(readBrowserAgentDefaults("owner-a")).toBeUndefined();
@@ -87,10 +84,9 @@ describe("browser agent defaults", () => {
     const saved = { ...record(), agentProfile: { id: "private-profile", model: "profile-model", secret: "credential-value" },
       token: "credential-value", context: { sessionId: "private-session" } } as unknown as AssistantSession;
     rememberManualModel(saved);
-    rememberAutonomy(saved);
     expect(JSON.parse(browser.data.get(onlyKey())!)).toEqual({ models: {
       "connection-a": { model: "model-a", reasoningEffort: "high" },
-    }, autonomy: "normal" });
+    } });
     expect(browser.data.get(onlyKey())).not.toMatch(/profile|private|credential|token|session/i);
   });
 
@@ -99,16 +95,13 @@ describe("browser agent defaults", () => {
   ])("does not remember task or unattributed selections: %j", values => {
     rememberManualModel(record(values));
     rememberManualProvider(record(values));
-    rememberAutonomy(record(values));
     expect(browser.storage.setItem).not.toHaveBeenCalled();
   });
 
-  it.each([undefined, ""])("stores autonomy without a provider but skips its model: %j", connectionId => {
+  it.each([undefined, ""])("skips provider and model hints without a connection: %j", connectionId => {
     rememberManualModel(record({ connectionId }));
     rememberManualProvider(record({ connectionId }));
     expect(browser.storage.setItem).not.toHaveBeenCalled();
-    rememberAutonomy(record({ connectionId }));
-    expect(readBrowserAgentDefaults("owner-a")).toEqual({ autonomy: "normal" });
   });
 
   it.each([
@@ -123,15 +116,15 @@ describe("browser agent defaults", () => {
     rememberManualModel(record());
     browser.data.set(onlyKey(), raw);
     expect(readBrowserAgentDefaults("owner-a")).toBeUndefined();
-    expect(() => rememberAutonomy(record())).not.toThrow();
+    expect(() => rememberManualProvider(record())).not.toThrow();
   });
 
   it("ignores extra storage fields rather than returning or retaining them", () => {
     rememberManualModel(record());
     browser.data.set(onlyKey(), JSON.stringify({ autonomy: "normal", ownerId: "other-owner", token: "private", profile: { id: "private" } }));
-    expect(readBrowserAgentDefaults("owner-a")).toEqual({ autonomy: "normal" });
+    expect(readBrowserAgentDefaults("owner-a")).toBeUndefined();
     rememberManualModel(record());
-    expect(JSON.parse(browser.data.get(onlyKey())!)).toEqual({ autonomy: "normal", models: {
+    expect(JSON.parse(browser.data.get(onlyKey())!)).toEqual({ models: {
       "connection-a": { model: "model-a", reasoningEffort: "high" },
     } });
   });
@@ -148,7 +141,6 @@ describe("browser agent defaults", () => {
     browser.storage.getItem.mockImplementation(() => { throw new Error("blocked"); });
     expect(() => rememberManualModel(record())).not.toThrow();
     expect(() => rememberManualProvider(record())).not.toThrow();
-    expect(() => rememberAutonomy(record())).not.toThrow();
     expect(browser.storage.setItem).not.toHaveBeenCalled();
     expect(readBrowserAgentDefaults("owner-a")).toBeUndefined();
     browser.storage.getItem.mockReturnValue(null);
@@ -156,26 +148,26 @@ describe("browser agent defaults", () => {
     expect(() => rememberManualModel(record())).not.toThrow();
     expect(readBrowserAgentDefaults("owner-a")).toBeUndefined();
     vi.stubGlobal("window", undefined);
-    expect(() => rememberAutonomy(record())).not.toThrow();
+    expect(() => rememberManualProvider(record())).not.toThrow();
     expect(readBrowserAgentDefaults("owner-a")).toBeUndefined();
   });
 
   it("loads the authenticated owner's latest preferences on every request", async () => {
     rememberManualModel(record());
-    rememberAutonomy(record({ createdBy: "owner-b", autonomy: "autonomous" }));
+    rememberManualProvider(record({ createdBy: "owner-b", connectionId: "other-account" }));
     appFetch.mockResolvedValueOnce(new Response(JSON.stringify({ status: "active", userId: "owner-a" })));
     expect(await loadBrowserAgentDefaults()).toEqual({ ...readBrowserAgentDefaults("owner-a"), ownerId: "owner-a" });
     appFetch.mockResolvedValueOnce(new Response(JSON.stringify({ status: "active", userId: "owner-b" })));
-    expect(await loadBrowserAgentDefaults()).toEqual({ autonomy: "autonomous", ownerId: "owner-b" });
+    expect(await loadBrowserAgentDefaults()).toEqual({ connectionId: "other-account", ownerId: "owner-b" });
     expect(appFetch.mock.calls).toEqual([["/api/auth/identity"], ["/api/auth/identity"]]);
   });
 
   it("binds creation hints to the authenticated owner and never trusts or persists a stored owner ID", async () => {
-    rememberAutonomy(record());
-    browser.data.set(onlyKey(), JSON.stringify({ autonomy: "autonomous", ownerId: "owner-b" }));
+    rememberManualProvider(record());
+    browser.data.set(onlyKey(), JSON.stringify({ connectionId: "other-account", ownerId: "owner-b" }));
     appFetch.mockResolvedValueOnce(new Response(JSON.stringify({ status: "active", userId: "owner-a" })));
-    expect(await loadBrowserAgentDefaults()).toEqual({ autonomy: "autonomous", ownerId: "owner-a" });
-    expect(readBrowserAgentDefaults("owner-a")).toEqual({ autonomy: "autonomous" });
+    expect(await loadBrowserAgentDefaults()).toEqual({ connectionId: "other-account", ownerId: "owner-a" });
+    expect(readBrowserAgentDefaults("owner-a")).toEqual({ connectionId: "other-account" });
     rememberManualModel(record());
     expect(browser.data.get(onlyKey())).not.toContain("ownerId");
   });

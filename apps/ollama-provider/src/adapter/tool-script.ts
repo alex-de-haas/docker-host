@@ -57,7 +57,7 @@ setInterval(() => {}, 1000); // The supervisor owns termination, including Windo
   const hash=before?.hash??"missing";
   if(name==="inspect_patch") result={sha256:hash};
   else {
-   if(hash!==expectedHash) throw Error("File changed after the patch was proposed; request a fresh approval");
+   if(hash!==expectedHash) throw Error("File changed after patch inspection. Read it again before retrying.");
    const tmp=path.join(path.dirname(p),".hosty-patch-"+crypto.randomUUID());
    try {const h=await fs.open(tmp,"wx",before?before.mode&0o777:0o600);try{await h.writeFile(content);await h.sync();}finally{await h.close();}
     const current=await text(args.path).catch(e=>{if(e.code==="ENOENT")return null;throw e;});

@@ -6,7 +6,6 @@ import { observedMcpActivity, type McpActivity } from "@/lib/mcp-activity";
 import { HostyNavigationBoundary } from "@hosty-sdk/app/react";
 import { APP_SESSION_ENDED } from "@hosty-sdk/app/browser-auth";
 import { SessionAgentSettings, type AgentSettingsNotice } from "@/components/session-agent-settings";
-import { SessionAutonomy } from "@/components/session-autonomy";
 import { recoveryIssue, SessionExecutionRecovery, type RecoveryIssue } from "@/components/session-execution-recovery";
 import { StorageRecoveryNotice } from "@/components/storage-recovery-notice";
 import { SessionExecutionIndicator } from "@/components/session-execution-indicator";
@@ -170,7 +169,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const [contextDetailsOpen, setContextDetailsOpen] = useState(false);
   const [contextNotice, setContextNotice] = useState<{ sessionId: string; seq: number } | null>(null);
   const [agentNotice, setAgentNotice] = useState<AgentSettingsNotice | null>(null);
-  const [autonomyNotice, setAutonomyNotice] = useState<AgentSettingsNotice | null>(null);
   const [activity, setActivity] = useState<SessionActivity | null>(null);
   const [connection, setConnection] = useState<StreamConnection>("connecting");
   const [historyReadyFor, setHistoryReadyFor] = useState<string | null>(null);
@@ -987,10 +985,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
             }
           }
         }
-        if (event.type === "session_profile_changed" || event.type === "session_provider_changed" || event.type === "session_autonomy_changed") {
-          const settings: Partial<AssistantSession> = event.type === "session_autonomy_changed"
-            ? (event.autonomy === "normal" || event.autonomy === "autonomous" ? { autonomy: event.autonomy } : {})
-            : typeof event.connectionId === "string" && (typeof event.connectionRevision === "number" || typeof event.connectionRevision === "string")
+        if (event.type === "session_profile_changed" || event.type === "session_provider_changed") {
+          const settings: Partial<AssistantSession> = typeof event.connectionId === "string" && (typeof event.connectionRevision === "number" || typeof event.connectionRevision === "string")
               && ["agent", "codex", "claude", "ollama"].includes(String(event.harnessKind)) && typeof event.providerLocked === "boolean"
               ? { connectionId: event.connectionId, connectionRevision: event.connectionRevision, harnessKind: event.harnessKind as AssistantSession["harnessKind"], providerLocked: event.providerLocked } : {};
           const applySettings = (current: AssistantSession) => current.id === record.id && event.seq >= (current.lastEventSeq ?? 0) && activityTime({ updatedAt: event.ts }) >= activityTime(current)
@@ -2189,8 +2185,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                         onSessionChange(record);
                         refreshActiveHealth.current?.(record.id);
                       }} />}
-                    {session && <SessionAutonomy key={`autonomy:${session.id}`} session={{ ...session, status }} busy={sending || stopping || mentionSaving || contextSaving || providerSaving || storageBlocked}
-                      onSavingChange={onProviderSaving} onChange={onSessionChange} onErrorChange={setAutonomyNotice} />}
                     </div>
                     {session?.connectionId && <ProviderUsageIndicator key={session.connectionId + ":" + session.connectionRevision} connectionId={session.connectionId} revision={session.connectionRevision} model={session.executionSelection?.model} />}
                     {session && <ContextUsageIndicator key={`context:${session.id}`} usage={contextUsage.sessionId === session.id ? contextUsage.usage : null} connected={connection === "connected"} mcpActivity={mcpActivity} onDetailOpenChange={setContextDetailsOpen} />}
@@ -2212,7 +2206,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                   </Button>
                 </div>
                 {agentNotice?.sessionId === session?.id && agentNotice?.text && <InlineError message={agentNotice.text} />}
-                {autonomyNotice?.sessionId === session?.id && autonomyNotice?.text && <InlineError message={autonomyNotice.text} />}
               </InputGroupAddon>
             </InputGroup>
           </form>

@@ -56,10 +56,9 @@ export class TaskControls {
         || fingerprint(attempt.executor) !== fingerprint(this.store.provider)) return;
       const session = await this.manager.getSession(sessionId);
       if (!session || session.taskExecutionId !== attempt.executionId || !session.taskContext) return;
-      await this.policies.setMode(task.ref.id, attempt.executionId, session.autonomy ?? "normal");
       const root = await this.policies.get(task.rootTaskRef.id, session.createdBy);
       if (root.stopRequested) return;
-      const reason = this.policies.budgetReason(root) ?? (root.paused ? "owner_pause" : root.modePaused || session.autonomy === "normal" ? "mode" : null);
+      const reason = this.policies.budgetReason(root) ?? (root.paused ? "owner_pause" : null);
       const key = "runtime-control:" + attempt.executionId;
       let control = await this.store.readJournal<Control>(key);
       if (reason && (!control || control.state === "resumed")) {

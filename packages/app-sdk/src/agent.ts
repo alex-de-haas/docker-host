@@ -49,6 +49,7 @@ export type AgentConfiguration = {
   connection: { id: string; revision: Revision };
   instructions?: AgentInstruction[]; systemPrompt?: { mode: "append"; text: string };
   skills?: AgentSkillSelection[]; nativeTools?: "provider_default" | "none";
+  /** Legacy provider configuration, sent only to providers advertising configuration.approval-mode. */
   approvalMode?: "normal" | "autonomous";
   predictions?: { enabled: boolean };
   subagents?: { enabled: boolean; maxConcurrency?: number };

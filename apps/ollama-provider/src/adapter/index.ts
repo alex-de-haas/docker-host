@@ -75,7 +75,7 @@ export class OllamaHarnessAdapter implements HarnessAdapter {
     return this.client.models();
   }
   start(options: HarnessStartOptions): HarnessRun {
-    if (options.restrictedHost && (options.autonomy === "autonomous" || options.subagents?.enabled === true))
+    if (options.restrictedHost && options.subagents?.enabled === true)
       throw new Error("This execution profile requires a qualified native writer scope.");
     return new OllamaRun(this.config, this.client, options);
   }
@@ -662,11 +662,7 @@ class OllamaRun implements HarnessRun {
         expectedHash = preview.result.sha256;
       }
       const approvedRevision = this.revision;
-      const requiresApproval = remote
-        ? !this.options.isAutoAllowed?.(displayName)
-        : ["apply_patch", "run_command"].includes(name) &&
-          this.options.autonomy !== "autonomous";
-      if (requiresApproval) {
+      if (remote && !this.options.isAutoAllowed?.(displayName)) {
         const answer = await this.decision(
           "approval",
           {

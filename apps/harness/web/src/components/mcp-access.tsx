@@ -63,7 +63,7 @@ function hasDraftConflict(previous: Draft, draft: Draft, next: Draft): boolean {
 }
 function ModeSelect({ value, label, disabled, change, inherit }: { value: Choice | "mixed"; label: string; disabled?: boolean; change: (value: Mode) => void; inherit?: () => void }) {
   return <Select value={value} disabled={disabled} onValueChange={v => v === "inherit" ? inherit?.() : change(v as Mode)}><SelectTrigger aria-label={label}><SelectValue /></SelectTrigger>
-    <SelectContent><SelectGroup>{(inherit || value === "inherit") && <SelectItem value="inherit" disabled={!inherit}>Follow session mode</SelectItem>}{value === "mixed" && <SelectItem value="mixed" disabled>Mixed</SelectItem>}<SelectItem value="ask">Ask</SelectItem><SelectItem value="run">Do not ask</SelectItem></SelectGroup></SelectContent></Select>;
+    <SelectContent><SelectGroup>{(inherit || value === "inherit") && <SelectItem value="inherit" disabled={!inherit}>Use default</SelectItem>}{value === "mixed" && <SelectItem value="mixed" disabled>Mixed</SelectItem>}<SelectItem value="ask">Ask</SelectItem><SelectItem value="run">Do not ask</SelectItem></SelectGroup></SelectContent></Select>;
 }
 
 export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: boolean; error: string | null; status: string | null;
@@ -133,9 +133,13 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
     finally { setLoading(false); }
   };
   const mode = (catalog: ToolCatalog, tool: string): Choice => {
-    const rule = draft.rules[keyOf(catalog.provider, tool)], fallback = draft.defaults[catalog.provider];
-    if (isChatWorkflowProvider(catalog.provider)) return !rule || rule.mode === "disabled" ? "inherit" : rule.identity === catalog.identity ? rule.mode : "ask";
-    return rule?.identity === catalog.identity && rule.mode !== "disabled" ? rule.mode : fallback?.identity === catalog.identity ? fallback.mode : "ask";
+    const rule = draft.rules[keyOf(catalog.provider, tool)];
+    if (!rule || rule.mode === "disabled") return "inherit";
+    return rule.identity === catalog.identity ? rule.mode : "ask";
+  };
+  const groupMode = (catalog: ToolCatalog, tool: string): Choice => {
+    const choice = mode(catalog, tool), fallback = draft.defaults[catalog.provider];
+    return choice === "inherit" && fallback?.identity === catalog.identity ? fallback.mode : choice;
   };
   const locallyDisabled = (catalog: ToolCatalog, tool: string) => localPolicy(catalog.provider) &&
     draft.rules[keyOf(catalog.provider, tool)]?.mode === "disabled";
@@ -218,17 +222,17 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
   const groups = mcpGroups(entries, catalogs);
   const coreAccess = draft.access["hosty:core"];
   const enabled = entries.filter(p => (draft.access[p.appId]?.enabled ?? p.offered) && catalogs.some(c => c.provider === p.appId));
-  const allModes = enabled.flatMap(p => { const c = catalogs.find(c => c.provider === p.appId)!; return c.tools.filter(t => !draft.access[p.appId]?.denied.includes(t.name) && !locallyDisabled(c, t.name)).map(t => mode(c, t.name)); });
+  const allModes = enabled.flatMap(p => { const c = catalogs.find(c => c.provider === p.appId)!; return c.tools.filter(t => !draft.access[p.appId]?.denied.includes(t.name) && !locallyDisabled(c, t.name)).map(t => groupMode(c, t.name)); });
   return <FieldGroup>
     <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2"><h2 className="text-lg font-semibold tracking-[-0.01em]">MCP & tools</h2>
-      <Popover><PopoverTrigger asChild><Button variant="ghost" size="icon" aria-label="About new tools"><Info /></Button></PopoverTrigger><PopoverContent>New Core tools require approval. Tools you explicitly disable remain disabled. Application access follows your Core settings.</PopoverContent></Popover></div>
+      <Popover><PopoverTrigger asChild><Button variant="ghost" size="icon" aria-label="About new tools"><Info /></Button></PopoverTrigger><PopoverContent>New Core tools require approval. Application tools inherit their provider default. Select Ask to review each call to a tool.</PopoverContent></Popover></div>
       <Button variant="outline" disabled={busy || loading} onClick={() => void refresh()}><RefreshCw data-icon="inline-start" />{loading ? "Loading…" : "Refresh tools"}</Button></div>
     {loading && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><HostyLoader label={null} className="size-4" />Loading tools…</p>}
     {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
     {base.discovery !== "ok" && <Alert><AlertDescription>Core is unavailable. Existing access choices are unchanged.</AlertDescription></Alert>}
     <p className="text-sm text-muted-foreground">Task, subagent, and profile and skill rules apply to the next provider turn. General Core and application tool connections keep their supported live updates.</p>
     <Field orientation="horizontal"><FieldLabel>All enabled tools</FieldLabel><ModeSelect label="Approval for all enabled tools" disabled={busy || loading || !enabled.length}
-      value={new Set(allModes).size > 1 ? "mixed" : allModes[0] ?? "ask"} change={value => bulk(enabled.map(p => p.appId), value)} /></Field>
+      value={new Set(allModes).size > 1 ? "mixed" : allModes[0] ?? "inherit"} change={value => bulk(enabled.map(p => p.appId), value)} /></Field>
     {groups.map(group => <section key={group.title} aria-label={group.title} className="flex flex-col gap-3">
       <div className="flex items-center gap-3"><h3 className="text-sm font-semibold">{group.title}</h3>
         {group.title === "Hosty tools" && coreAccess && <Checkbox aria-label="Allow Hosty tools" disabled={busy || loading}
@@ -239,7 +243,7 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
       const { provider, catalog, tools } = row;
       const id = provider.appId, access = draft.access[id] ?? { enabled: true, denied: [] };
       const permitted = tools.filter(t => access.enabled && !access.denied.includes(t.name) && (!catalog || !locallyDisabled(catalog, t.name)));
-      const modes = catalog ? permitted.map(t => mode(catalog, t.name)) : [];
+      const modes = catalog ? permitted.map(t => groupMode(catalog, t.name)) : [];
 
       return <Collapsible key={row.id} className="p-4"><div className="flex flex-wrap items-center gap-3">
         {!localPolicy(id) && <Checkbox aria-label={`Allow ${row.title}`} disabled={busy || loading || row.feature && (!access.enabled || !catalog)}
@@ -250,7 +254,7 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
         <CollapsibleTrigger asChild><Button variant="ghost" className="min-w-0 flex-1 justify-start"><ChevronDown data-icon="inline-start" /><span className="truncate">{row.title}</span><span className="ml-auto">{catalog ? `${permitted.length}/${tools.length}` : "—"}</span></Button></CollapsibleTrigger>
         <ModeSelect label={`Approval for ${row.title}`} disabled={busy || loading || !access.enabled || !catalog || !permitted.length}
           inherit={isChatWorkflowProvider(id) && catalog ? () => sectionMode(catalog, tools, "inherit") : undefined}
-          value={new Set(modes).size > 1 ? "mixed" : modes[0] ?? draft.defaults[id]?.mode ?? "ask"} change={value => row.feature && catalog ? sectionMode(catalog, tools, value) : bulk([id], value)} />
+          value={new Set(modes).size > 1 ? "mixed" : modes[0] ?? "inherit"} change={value => row.feature && catalog ? sectionMode(catalog, tools, value) : bulk([id], value)} />
       </div><CollapsibleContent className="pt-4"><FieldSet disabled={busy || loading}><FieldLegend className="sr-only">{row.title} tools</FieldLegend><FieldGroup>
         {!catalog && !loading && <p className="text-sm text-muted-foreground">{provider.running ? "Refresh tools to load the unavailable catalog. Saved choices are preserved." : "Start this application to preview its tools. Saved choices are preserved."}</p>}
         {catalog && tools.map(tool => <Field key={tool.name} orientation="responsive"><div className="flex min-w-0 flex-1 items-start gap-3">
@@ -264,13 +268,8 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
             }} />
           <div className="min-w-0"><FieldLabel htmlFor={`tool-${id}-${tool.name}`}>{tool.name}</FieldLabel><p className="text-sm text-muted-foreground">{tool.description}</p></div></div>
           <ModeSelect label={`Approval for ${tool.name}`} disabled={!access.enabled || access.denied.includes(tool.name) || locallyDisabled(catalog, tool.name)} value={mode(catalog, tool.name)}
-            inherit={isChatWorkflowProvider(id) ? () => sectionMode(catalog, [tool], "inherit") : undefined}
-            change={value => {
-              if (isChatWorkflowProvider(id)) { sectionMode(catalog, [tool], value); return; }
-              const rules = { ...draft.rules }, key = keyOf(id, tool.name);
-              if (value === (draft.defaults[id]?.mode ?? "ask")) delete rules[key]; else rules[key] = { identity: catalog.identity, mode: value };
-              change({ ...draft, rules });
-            }} /></Field>)}
+            inherit={() => sectionMode(catalog, [tool], "inherit")}
+            change={value => sectionMode(catalog, [tool], value)} /></Field>)}
 
       </FieldGroup></FieldSet></CollapsibleContent></Collapsible>;
     })}</div>}</section>)}

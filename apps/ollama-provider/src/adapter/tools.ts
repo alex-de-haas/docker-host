@@ -49,7 +49,7 @@ export const LOCAL_TOOLS: OllamaTool[] = [
   ],
   [
     "apply_patch",
-    "Replace one exact occurrence of old_text in a workspace file with new_text. Empty old_text creates a new file only. Changes require policy approval.",
+    "Replace one exact occurrence of old_text in a workspace file with new_text. Empty old_text creates a new file only.",
     object({ path: file, old_text: text, new_text: text }, [
       "path",
       "old_text",
@@ -58,7 +58,7 @@ export const LOCAL_TOOLS: OllamaTool[] = [
   ],
   [
     "run_command",
-    "Run a shell command in the selected workspace. State what it does; commands require policy approval. Commands are foreground tasks; background services and detached processes are unsupported.",
+    "Run a shell command in the selected workspace. Describe what the command does. Commands are foreground tasks; background services and detached processes are unsupported.",
     object(
       {
         command: { ...text, minLength: 1, maxLength: 8000 },

@@ -354,11 +354,11 @@ it("freezes a new chat's reviewed agent choices across an uncertain delivery", a
   });
   await act(async () => root.render(<FeedbackInbox />)); await click("Address all");
   await choose("Agent profile", "No profile · custom settings"); await choose("Agent / provider", "Claude account · claude");
-  await choose("Model", "Fast model"); await choose("Reasoning effort", "High"); await choose("Autonomy", "Autonomous");
+  await choose("Model", "Fast model"); await choose("Reasoning effort", "High");
   expect(writes()).toHaveLength(0);
   await click("Send to chat");
   expect(JSON.parse(writes()[0]![1]!.body as string)).toMatchObject({ sessionId: null, profileId: null, connectionId: "claude",
-    executionSelection: { model: "fast", reasoningEffort: "high" }, autonomy: "autonomous" });
+    executionSelection: { model: "fast", reasoningEffort: "high" } });
   expect(document.querySelector<HTMLFieldSetElement>("fieldset")!.disabled).toBe(true);
   await click("Retry same request");
   expect(writes()).toHaveLength(2); expect(writes()[1]).toEqual(writes()[0]);
@@ -368,16 +368,16 @@ it("uses profile revisions and omits new-chat settings for an existing destinati
   const original = vi.mocked(call).getMockImplementation()!;
   vi.mocked(call).mockImplementation(async (url, init) => init?.method === "POST" ? Response.json({ state: "accepted" }) : original(url, init));
   await act(async () => root.render(<FeedbackInbox />)); await click("Address all");
-  await choose("Agent profile", "Reviewer"); await choose("Autonomy", "Autonomous");
+  await choose("Agent profile", "Reviewer");
   expect(combobox("Model").disabled).toBe(true);
   await click("Send to chat");
   const body = JSON.parse(writes()[0]![1]!.body as string);
-  expect(body).toMatchObject({ profileId: "reviewer", profileRevision: 3, autonomy: "autonomous" });
+  expect(body).toMatchObject({ profileId: "reviewer", profileRevision: 3 });
   expect(body).not.toHaveProperty("executionSelection");
   await click("Address all"); await choose("Agent profile", "Reviewer");
   await choose("Workspace", "Workspace"); await choose("Chat", "Existing chat");
   expect(combobox("Autonomy")).toBeNull();
-  expect(document.querySelector('[role="dialog"]')!.textContent).toContain("current agent, reasoning and autonomy");
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain("current agent and reasoning");
   await click("Send to chat");
   const existing = JSON.parse(writes()[1]![1]!.body as string);
   expect(existing.sessionId).toBe("chat"); expect(existing).not.toHaveProperty("profileId"); expect(existing).not.toHaveProperty("autonomy");
@@ -428,10 +428,10 @@ it("reuses a chosen native chat for later batches and refreshes its busy state w
     return Response.json({ reports, dispatches: [] });
   });
   await act(async () => root.render(<FeedbackInbox />)); await click("Address all");
-  await choose("Agent profile", "Reviewer"); await choose("Autonomy", "Autonomous");
+  await choose("Agent profile", "Reviewer");
   await choose("Workspace", "Workspace"); await choose("Chat", "Native chat");
   expect(combobox("Agent profile")).toBeNull();
-  expect(document.querySelector('[role="dialog"]')!.textContent).toContain("current agent, reasoning and autonomy");
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain("current agent and reasoning");
   await editText("Additional instructions", "First batch instruction"); await click("Send to chat");
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   vi.mocked(listSessions).mockResolvedValue([native("running")]);
@@ -514,18 +514,18 @@ it("requires review of a selected profile that changed while refreshing choices"
   expect(combobox("Reasoning effort").textContent).toBe("Low");
 });
 
-it("reviews remembered manual model, effort and autonomy before creating a feedback chat", async () => {
-  const defaults = { models: { codex: { model: "fast", reasoningEffort: "high" } }, autonomy: "autonomous" as const };
+it("reviews remembered manual model and effort before creating a feedback chat", async () => {
+  const defaults = { models: { codex: { model: "fast", reasoningEffort: "high" } } };
   vi.mocked(loadBrowserAgentDefaults).mockResolvedValue(defaults);
   await act(async () => root.render(<FeedbackInbox />)); await click("Address all");
   expect(combobox("Model").textContent).toBe("Fast model");
   expect(combobox("Reasoning effort").textContent).toBe("High");
-  expect(combobox("Autonomy").textContent).toBe("Autonomous");
+  expect(combobox("Autonomy")).toBeNull();
   expect(writes()).toHaveLength(0);
   const original = vi.mocked(call).getMockImplementation()!;
   vi.mocked(call).mockImplementation(async (url, init) => init?.method === "POST" ? Response.json({ state: "accepted" }) : original(url, init));
-  await choose("Autonomy", "Normal"); await click("Send to chat");
-  expect(JSON.parse(writes()[0]![1]!.body as string)).toMatchObject({ browserDefaults: defaults, autonomy: "normal" });
+  await click("Send to chat");
+  expect(JSON.parse(writes()[0]![1]!.body as string)).toMatchObject({ browserDefaults: defaults });
 });
 
 const openDetails = async (name: string) => act(async () => [...element.querySelectorAll("button")].find(b => b.textContent?.startsWith(name))!.click());

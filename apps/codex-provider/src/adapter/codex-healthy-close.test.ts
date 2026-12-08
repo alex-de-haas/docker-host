@@ -14,7 +14,7 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   for (const action of cleanup.splice(0).reverse()) await action();
-  delete process.env.HOSTY_HARNESS_CODEX_COMMAND; delete process.env.HOSTY_TEST_CODEX_DENIAL_MODE;
+  delete process.env.HOSTY_HARNESS_CODEX_COMMAND;
 });
 const request = (input = "Hello"): WorkerRunRequest => {
   const id = randomUUID(); return { conversationId: id,
@@ -92,17 +92,16 @@ it("keeps usage-storage-failure shutdown fully closed to native callbacks", asyn
   expect((await f.journal.load(f.id)).receipt.effects).toEqual({ "known-call": "started" });
 });
 
-it("drains the real Codex pending-approval terminal into its durable journal on healthy shutdown", async () => {
+it("drains the real Codex file-change terminal into its durable journal on healthy shutdown", async () => {
   process.env.HOSTY_HARNESS_CODEX_COMMAND = path.join(import.meta.dirname, "../../test/fake-codex-server.mjs");
-  process.env.HOSTY_TEST_CODEX_DENIAL_MODE = "delayed";
   const directory = await mkdtemp(path.join(os.tmpdir(), "hosty-real-codex-close-"));
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
   const adapter = new CodexHarnessAdapter({ dataDir: directory, isolated: true });
   // This unit owns no account. Exercise the actual CLI protocol without its separate login probe.
   vi.spyOn(adapter, "probe").mockResolvedValue({ available: true });
   const f = await fixture(adapter);
-  await start(f, "write");
-  await vi.waitFor(async () => expect((await f.journal.load(f.id)).receipt.pending?.some(frame => frame.event.type === "approval_request")).toBe(true));
+  await start(f, "write-shutdown");
+  await vi.waitFor(async () => expect(Object.keys((await f.journal.load(f.id)).receipt.effects ?? {})).toHaveLength(1), { timeout: 8000 });
   const before = await f.journal.load(f.id), effect = Object.keys(before.receipt.effects ?? {});
   expect(effect).toHaveLength(1);
   await f.engine.close();

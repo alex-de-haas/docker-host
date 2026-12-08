@@ -111,9 +111,9 @@ try {
   await panel.getByText('Memory child final answer.', { exact: true }).waitFor();
   assert.equal(await panel.getByText('Child stream remains attributed.', { exact: true }).count(), 0);
   assert.equal(await panel.getByText('Root waits for three research children.', { exact: true }).count(), 0);
-  append({ type: 'approval_request', approvalId: 'child-approval', toolName: 'Write', input: { file_path: '/tmp/test-only.md', content: 'Fixture' }, title: 'Child requests a test edit', providerSource: source('delegation') });
-  await page.getByText('Child requests a test edit', { exact: true }).waitFor();
-  assert.equal(await panel.getByText('Child requests a test edit', { exact: true }).count(), 0);
+  append({ type: 'approval_request', approvalId: 'child-approval', toolName: 'mcp__fixture__edit_note', input: { note: 'Fixture' }, title: 'Child requests the edit_note tool', providerSource: source('delegation') });
+  await page.getByText('Child requests the edit_note tool', { exact: true }).waitFor();
+  assert.equal(await panel.getByText('Child requests the edit_note tool', { exact: true }).count(), 0);
   await page.getByText('From Delegation research', { exact: true }).waitFor();
   append({ type: 'approval_decision', approvalId: 'child-approval', decision: 'deny', providerSource: source('delegation') });
   await children.click();

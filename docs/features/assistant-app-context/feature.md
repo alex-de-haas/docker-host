@@ -1,6 +1,6 @@
 ---
 created: 2026-09-16
-updated: 2026-10-26
+updated: 2026-12-08
 summary: Administrators and session-bound agents manage up to 16 descriptive app associations independently of source preparation and execution grants.
 components: [apps/harness, apps/shell]
 ---
@@ -71,8 +71,7 @@ Fresh metadata failures are reported by `snapshot.resolution` without hiding a c
 Harness resolves the chat from the session-key route and revalidates its current Hosty app
 identity, administrator role and owning user before reading or mutating metadata. Model-supplied
 actor, chat and URL arguments are rejected. The same Ask / Run unprompted / Disabled broker used
-by the other workspace tools applies. Autonomous runs enabled context tools without an extra
-attachment approval; disabled tools remain unavailable.
+by the other workspace tools applies. Enabled context tools follow their configured MCP rule. Disabled tools remain unavailable.
 
 Mutation arguments and outcomes persist atomically with the selection. Exact request replay
 returns `replayed: true`, the original `outcome` and a separately resolved `current` selection.
@@ -202,7 +201,7 @@ associations rather than implementing another session binding mechanism.
   atomic validation, bounded search, outage removal, no-op revisions, concurrent edits, exact
   replay after manual removal and restart, and durable event recovery before/after journal writes.
 - Real local MCP transport tests cover Claude/Codex configuration, all three tool modes in
-  Normal/Autonomous, session-key substitution and disconnect. Mutation tests revalidate current
+  explicit and inherited tool rules, session-key substitution and disconnect. Mutation tests revalidate current
   identity and tool policy immediately before the write.
 - Picker tests preserve pending edits across agent revisions and require review before the
   rebased selection is saved. Managed multi-user acceptance covers preparation from an empty

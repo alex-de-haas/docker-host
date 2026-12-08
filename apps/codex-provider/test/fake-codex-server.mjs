@@ -4,8 +4,8 @@
 // respect — so a regression in the adapter's wire handling fails here instead of on a live host.
 //
 // Scripted behavior, driven by the turn's text:
-//   * "write"  -> raises a fileChange approval request and waits; on allow it emits a tool item and
-//                 finishes, on deny it says so and finishes.
+//   * "write" emits the file change and its completion.
+//   * "escalate-write" simulates an unexpected escalation RPC.
 //   * "hello"  -> streams two agent-message deltas and finishes.
 //   * "mcp"    -> emits started/completed MCP calls, then the assistant's answer.
 //   * anything else -> finishes immediately.
@@ -65,6 +65,7 @@ function runAppServer() {
 let buffer = "";
 let pendingApprovalId = null;
 let pendingQuestion = false;
+let settleInterruptedItem;
 let pendingApprovalScope = { itemId: "exec-1", turnId: "turn-1" };
 let currentTurnText = "";
 const uniqueThreads = process.env.TEST_UNIQUE_THREAD_IDS === "1" || process.env.HOSTY_TEST_UNIQUE_THREAD_IDS === "1";
@@ -108,11 +109,11 @@ function handle(msg) {
     if (process.env.HOSTY_TEST_REJECT_SKILL_ROOTS) fail("thread dispatched after skill roots were refused");
     threadOpened = true;
   }
-  if (process.env.HOSTY_TEST_AUTONOMY && ["thread/start", "thread/resume", "turn/start"].includes(msg.method)) {
-    const autonomous = process.env.HOSTY_TEST_AUTONOMY === "autonomous";
-    const expected = msg.method === "turn/start" ? (process.env.HOSTY_TEST_EXTERNAL_SANDBOX ? "externalSandbox" : autonomous ? "dangerFullAccess" : "readOnly") : (autonomous ? "danger-full-access" : "read-only");
+  if (process.env.HOSTY_TEST_CODEX_SCOPE && ["thread/start", "thread/resume", "turn/start"].includes(msg.method)) {
+    const full = process.env.HOSTY_TEST_CODEX_SCOPE === "full";
+    const expected = msg.method === "turn/start" ? (process.env.HOSTY_TEST_EXTERNAL_SANDBOX ? "externalSandbox" : full ? "dangerFullAccess" : "readOnly") : (full ? "danger-full-access" : "read-only");
     if ((msg.method === "turn/start" ? msg.params?.sandboxPolicy?.type : msg.params?.sandbox) !== expected ||
-        msg.params?.approvalPolicy !== (autonomous ? "never" : "untrusted")) fail("incorrect explicit autonomy policy");
+        msg.params?.approvalPolicy !== "never") fail("incorrect native execution policy");
   }
   if (msg.method === "account/rateLimits/read") {
     send({ id: msg.id, result: { rateLimitsByLimitId: { codex: { limitId: "codex", primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 2000000000 }, secondary: { usedPercent: 25, windowDurationMins: 10080, resetsAt: 2000100000 } } } } });
@@ -156,16 +157,7 @@ function handle(msg) {
         ? { type: "commandExecution", id: pendingApprovalScope.itemId, status: "declined", command: "printf fixture", cwd: "/tmp", exitCode: null, aggregatedOutput: "", durationMs: 1, commandActions: [] }
         : { type: "fileChange", id: pendingApprovalScope.itemId, status: "completed", changes: [{ path: "/tmp/x", kind: { type: "add" } }] },
     } };
-    const mode = process.env.HOSTY_TEST_CODEX_DENIAL_MODE;
-    if (decision !== "accept" && (mode === "foreign-only" || mode === "delayed")) {
-      send({ ...terminal, params: { ...terminal.params, threadId: "foreign-thread" } });
-      send({ ...terminal, params: { ...terminal.params, turnId: "foreign-turn" } });
-      send({ ...terminal, params: { ...terminal.params, item: { ...terminal.params.item, id: "foreign-item" } } });
-      send({ method: "item/started", params: { ...terminal.params, item: { ...terminal.params.item, id: "new-after-stop", status: "inProgress" } } });
-    }
-    if (decision !== "accept" && (mode === "none" || mode === "foreign-only")) return;
-    if (decision !== "accept" && mode === "delayed") setTimeout(() => send(terminal), 100);
-    else send(terminal);
+    send(terminal);
     const allowed = decision === "accept";
     send({
       jsonrpc: "2.0",
@@ -538,78 +530,28 @@ function handle(msg) {
       return;
     }
 
-    if (currentTurnText.startsWith("file-proposal ")) {
-      const scenario = currentTurnText.slice("file-proposal ".length);
-      const turnId = `proposal-turn-${++proposalTurn}`;
-      const changes = [{ path: "/tmp/x", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-old\n+new\n" }];
-      const item = (id = "exec-1", proposalChanges = changes, threadId = activeThreadId, proposalTurnId = turnId) =>
-        send({ method: "item/started", params: { threadId, turnId: proposalTurnId,
-          item: { type: "fileChange", id, status: "inProgress", changes: proposalChanges } } });
-      send({ method: "turn/started", params: { threadId: activeThreadId, turn: { id: turnId } } });
-      if (scenario === "retain-before-terminal") {
-        for (let i = 0; i < 128; i++) item(`retained-${i}`);
-        send({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: turnId, status: "completed" } } });
+    if (currentTurnText.includes("write") || currentTurnText === "command-shutdown") {
+      const command = currentTurnText === "command-shutdown";
+      const item = command
+        ? { type: "commandExecution", id: "cmd-1", command: "printf fixture", cwd: "/tmp", commandActions: [] }
+        : { type: "fileChange", id: "exec-1", changes: [{ path: "/tmp/x", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-old\n+new\n" }] };
+      const scope = { threadId: activeThreadId, turnId: "turn-1" };
+      send({ method: "turn/started", params: { threadId: activeThreadId, turn: { id: scope.turnId } } });
+      send({ method: "item/started", params: { ...scope, item: { ...item, status: "inProgress" } } });
+      if (currentTurnText === "escalate-write") {
+        pendingApprovalId = 9000;
+        pendingApprovalScope = { itemId: item.id, turnId: scope.turnId };
+        send({ id: pendingApprovalId, method: "item/fileChange/requestApproval", params: { ...scope, itemId: item.id } });
         return;
       }
-      if (scenario === "wrong-thread") item("exec-1", changes, "other-thread");
-      else if (scenario === "wrong-turn") item("exec-1", changes, activeThreadId, "previous-turn");
-      else if (scenario === "wrong-item") item("other-item");
-      else if (scenario === "unscoped-item") send({ method: "item/started", params: { item: { type: "fileChange", id: "exec-1", status: "inProgress", changes } } });
-      else if (scenario.startsWith("bounded-count")) {
-        for (let i = 0; i < 129; i++) item(`bounded-${i}`);
-      } else if (scenario === "bounded-bytes") {
-        for (let i = 0; i < 40; i++) item(`bounded-${i}`, [{ ...changes[0], diff: "x".repeat(20_000) }]);
-      } else if (scenario === "oversized") item("exec-1", [{ ...changes[0], diff: "x".repeat(512 * 1024) }]);
-      else if (scenario !== "missing") item();
-      if (scenario.startsWith("completed")) {
-        send({ method: "item/completed", params: { threadId: activeThreadId, turnId,
-          item: { type: "fileChange", id: "exec-1", status: "completed", changes } } });
-        if (scenario === "completed-restarted") item();
-      }
-      pendingApprovalId = 9000;
-      const params = { threadId: scenario === "wrong-request-thread" ? "other-thread" : activeThreadId,
-        turnId: scenario === "wrong-request-turn" ? "previous-turn" : turnId,
-        itemId: scenario === "bounded-count-first" ? "bounded-0" : scenario === "bounded-count" ? "bounded-128" : scenario === "bounded-bytes" ? "bounded-39" : "exec-1",
-        reason: null, grantRoot: null };
-      pendingApprovalScope = { itemId: params.itemId, turnId };
-      if (scenario === "unscoped-request") { delete params.threadId; delete params.turnId; }
-      send({ id: pendingApprovalId, method: "item/fileChange/requestApproval", params });
-      if (scenario === "consumed-restarted") {
-        item();
-        pendingApprovalId = 9001;
-        send({ id: pendingApprovalId, method: "item/fileChange/requestApproval", params });
-      }
-      return;
-    }
-
-    if (currentTurnText === "command-shutdown") {
-      pendingApprovalScope = { itemId: "command-approval-item", turnId: "turn-1", type: "commandExecution" };
-      send({ method: "turn/started", params: { threadId: activeThreadId, turn: { id: "turn-1" } } });
-      send({ method: "item/started", params: { threadId: activeThreadId, turnId: "turn-1", item: {
-        type: "commandExecution", id: pendingApprovalScope.itemId, status: "inProgress", command: "printf fixture", cwd: "/tmp", commandActions: [],
-      } } });
-      pendingApprovalId = 9000;
-      send({ id: pendingApprovalId, method: "item/commandExecution/requestApproval", params: {
-        threadId: activeThreadId, turnId: "turn-1", itemId: pendingApprovalScope.itemId, command: "printf fixture", cwd: "/tmp",
-      } });
-      return;
-    }
-
-    if (currentTurnText.includes("write")) {
-      pendingApprovalScope = { itemId: "exec-1", turnId: "turn-1" };
-      send({ method: "turn/started", params: { threadId: activeThreadId, turn: { id: "turn-1" } } });
-      // Real v2 requests identify the proposal item; only the preceding item carries its patch.
-      send({ method: "item/started", params: { threadId: activeThreadId, turnId: "turn-1", item: {
-        type: "fileChange", id: "exec-1", status: "inProgress",
-        changes: [{ path: "/tmp/x", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-old\n+new\n" }],
-      } } });
-      pendingApprovalId = 9000;
-      send({
-        jsonrpc: "2.0",
-        id: pendingApprovalId,
-        method: "item/fileChange/requestApproval",
-        params: { threadId: activeThreadId, turnId: "turn-1", itemId: "exec-1", reason: null, grantRoot: null },
-      });
+      const terminal = { method: "item/completed", params: { ...scope, item: { ...item, status: "completed" } } };
+      const complete = () => {
+        send(terminal);
+        send({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: scope.turnId } } });
+      };
+      if (currentTurnText.endsWith("-shutdown")) settleInterruptedItem = complete;
+      else if (currentTurnText.endsWith("-foreign-only")) settleInterruptedItem = () => send({ ...terminal, params: { ...terminal.params, threadId: "foreign-thread" } });
+      else if (!currentTurnText.endsWith("-none")) complete();
       return;
     }
 
@@ -703,8 +645,10 @@ function handle(msg) {
   }
 
   if (msg.method === "turn/interrupt" || msg.method === "thread/backgroundTerminals/clean") {
-    // Admission alone never emits a command terminal; the pending approval's
-    // exact typed result still has to arrive through its separate reply path.
+    if (msg.method === "turn/interrupt" && settleInterruptedItem) {
+      settleInterruptedItem();
+      settleInterruptedItem = undefined;
+    }
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
   }
 }

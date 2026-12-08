@@ -125,7 +125,7 @@ describe("a session's workspace", () => {
   /** A started session — parked on an approval when asked, which is the state abandonment sweeps. */
   async function start(options: { parked?: boolean } = {}): Promise<string> {
     const record = await manager.createSession({ createdBy: "user_admin" });
-    await manager.postMessage(record.id, options.parked ? "write a file" : "hello", "seed-credential");
+    await manager.postMessage(record.id, options.parked ? "reviewtool" : "hello", "seed-credential");
     if (options.parked) {
       await vi.waitFor(async () => {
         expect((await store.readRecord(record.id))?.status).toBe("awaiting_approval");

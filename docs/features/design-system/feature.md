@@ -1,6 +1,6 @@
 ---
 created: 2026-10-21
-updated: 2026-11-25
+updated: 2026-12-08
 summary: Shared web tokens, local fonts and scoped SDK chrome, with Shell, Harness, Marketplace and Telemetry adoption and an in-place credential grid.
 components: [apps/core, apps/shell, apps/desktop, apps/harness, apps/marketplace, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, packages/app-sdk, shared/web]
 ---
@@ -410,8 +410,7 @@ PR cards collapse to two lines and expand to review chips, segmented CI, observa
 and exact review actions. Current open PR icons carry CI color, running checks use Info blue,
 merged is violet and drafts/closed/stale evidence are neutral. Historical summaries stay labelled
 as cached. CI checks expand in place on phones. Approval cards retain one-time allow and supported
-optional denial reasons; the autonomy menu explains each mode without adding grants or repeating
-its description below the composer. The conversation header omits idle status and places other
+optional denial reasons. The conversation header omits idle status and places other
 activity badges before a compact read-only execution icon. The Local/Docker label and explanation
 remain in its keyboard-accessible tooltip and accessible name. Local
 carries a host-access warning based
@@ -661,7 +660,7 @@ tokens wrap inside a selectable monospace block. Error and success messages use 
   Harness composers at desktop and narrow widths. Keep token counts, percentages, unavailable and
   missing-limit states accessible in its tooltip; verify keyboard access, session isolation,
   replay and existing composer actions. Verify the header's factual Local/Docker badge and its
-  permissions explanation, with autonomy details retained in the mode menu and no duplicate footer.
+  permissions explanation.
 - Verify runtime-app Logs deep links and both Dashboard entries, readiness and update-notification
   actions select the capability-gated tab without a modal. Cover retained drafts, selected-only
   reads/Refresh, per-service and aggregate output, empty/errors, scope/exit aborts and logs-only

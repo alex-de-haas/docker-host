@@ -1,6 +1,6 @@
 ---
 created: 2026-12-05
-updated: 2026-12-05
+updated: 2026-12-08
 summary: Harness administrators independently grant agents access to exact connections and reviewed saved profiles.
 components: [apps/core, apps/harness]
 ---
@@ -15,7 +15,7 @@ A granted profile can launch on its pinned connection even while the direct conn
 
 Discover the Harness interface with `agent_session_providers`, then send its qualified reference as `input.provider` to `agent_session_launch_options`. The response contains the selectable `profiles` and `connections`. The older `agent_session_profiles` operation returns the same approved profiles.
 
-For `start_session`, send that same Harness reference, the opening `prompt` and a fresh `requestId`. Supply either `profileId` and `profileRevision` or `direct: { connectionId, bindingRevision }` using the returned values. Core mediates discovery and start through the installed agent-session interface. Direct launch requires that interface to advertise `session.launch-options`. Harness admits a separate Normal chat with the exact reviewed selection. The caller can replay the original request and input to recover its receipt. A new admission checks current grants before dispatch. The caller observes the run through `agent_run_get` and reads the reply through `history_read`.
+For `start_session`, send that same Harness reference, the opening `prompt` and a fresh `requestId`. Supply either `profileId` and `profileRevision` or `direct: { connectionId, bindingRevision }` using the returned values. Core mediates discovery and start through the installed agent-session interface. Direct launch requires that interface to advertise `session.launch-options`. Harness opens a separate chat with the exact reviewed selection. Its available native commands run autonomously, and MCP tools follow the operator's invocation rules. The caller can replay the original request and input to recover its receipt. A new admission checks current grants before dispatch. The caller observes the run through `agent_run_get` and reads the reply through `history_read`.
 
 ## Testing Expectations
 

@@ -54,7 +54,7 @@ const schemas: Record<string, ReturnType<typeof object>> = {
     items: object({ id: text(100), header: text(100), question: text(4000), isOther: { type: "boolean" },
       options: { type: "array", maxItems: 8, items: object({ label: text(500), description: text(2000) }, ["label", "description"]) } }, ["id", "header", "question"]) } }, ["requestId", "reason", "questions"]),
   "task-adopt": object({ requestId, title: text(200), markdown: text(32000), resources, review,
-    selectionRevision: counter, contextRevision: counter, autonomyRevision: counter }, ["requestId", "title", "markdown", "resources", "selectionRevision", "contextRevision", "autonomyRevision"]),
+    selectionRevision: counter, contextRevision: counter, autonomyRevision: counter }, ["requestId", "title", "markdown", "resources", "selectionRevision", "contextRevision"]),
   "task-prepare-executor": object({ requestId, directoryRevision: counter, option: object({ id: text(200), revision }, ["id", "revision"]),
     name: text(100), rationale: text(2000), instructions: text(32000), skillIds: { type: "array", items: text(200), maxItems: 64 } }, ["requestId", "directoryRevision"]),
   "task-delegate": object({ requestId, expectedGraphRevision: revision, title: text(200), markdown: text(32000), resources, selection,
@@ -88,13 +88,13 @@ const descriptions: Record<string, string> = {
   "task-result": "Report successful completion only after required work, child review and verification. Set completed=true to attest success. Never report an unfinished blocker here. Then finish the turn.",
   "task-fail": "Report an unsuccessful terminal attempt with diagnostic evidence, then finish. This leaves the task Blocked, not Done. For missing human input use task_request_input instead so the same attempt can continue.",
   "task-request-input": "Request mandatory human information or setup intervention for this task through Decisions. Supply stable question IDs and a reason; never request secrets. After the durable acknowledgement, yield immediately without task_result or polling. The same task resumes after the answer; recheck setup prerequisites against real state. Use native nonblocking questions only for optional clarification.",
-  "task-adopt": "Start task work from chat by creating or recovering one root and adopting this same session. Read session revisions with task_execution_get first. Normal mode requires the owner's Decisions approval; never launch children before admission.",
+  "task-adopt": "Start task work from chat by creating or recovering one root and adopting this same session. Read session revisions with task_execution_get first. Launch children after admission.",
   "task-prepare-executor": "Choose a saved option at the current directory revision. Only when no profile fits, supply name, rationale, instructions and installed skillIds for a one-off child. It inherits this session's connection/model; no catalog profile is created.",
   "task-delegate": "Create and arm a direct child under this admitted task with the chosen selection and rationale. Dependencies require accepted results; every child has a fresh session and delegator review. Unknown write scope is exclusive.",
   "task-wait": "Register a durable wait for direct child outcomes. Include each observed child taskRevision to avoid replaying known results; task revisions remain monotonic across execution attempts. If pending, yield the turn immediately: Worker parks it and resumes the same context after a relevant result or failure, without polling.",
   "task-plan": "Save a versioned execution plan for this root without altering its admitted objective. Use expectedRevision 0 for the first plan.",
   "task-bind-workspace": "Select or prepare the root's optional authorized workspace. All descendant and retained sessions share its association. This grants no lifecycle or publication authority.",
-  "task-execution-get": "Read this session's task binding, root plan, limits and bounded child results. Before adoption, read the current session revisions and mode.",
+  "task-execution-get": "Read this session's task binding, root plan, limits and bounded child results. Before adoption, read the current session revisions.",
 };
 /** Fixed business tools only. Their schemas grant no native, Core MCP or source authority. */
 const knownTools = [...AGENT_SESSION_WORKFLOW_TOOLS, ...AGENT_SUBAGENT_WORKFLOW_TOOLS, ...AGENT_PROFILE_MANAGEMENT_WORKFLOW_TOOLS];

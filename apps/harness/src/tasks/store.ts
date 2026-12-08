@@ -2,6 +2,7 @@ import { sameProviderRef } from "../../shared/provider-reference.js";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { syncDirectory } from "../persistence.js";
 import { ProviderError } from "@hosty-sdk/app/providers";
 import { taskExecutionTerminal, taskStatuses, taskReferenceKey, type TaskAction, type TaskActor,
   type TaskCreate, type TaskEdit, type TaskInput, type TaskRecord, type TaskProviderRef,
@@ -150,7 +151,7 @@ export class TaskStore {
       const h = await open(temp, "wx", 0o600);
       try { await h.writeFile(JSON.stringify(s)); await h.sync(); } finally { await h.close(); }
       await rename(temp, this.file);
-      const dir = await open(path.dirname(this.file), "r"); try { await dir.sync(); } finally { await dir.close(); }
+      await syncDirectory(path.dirname(this.file));
     } finally { await rm(temp, { force: true }); }
     for (const listener of this.listeners) { try { listener(); } catch { /* A subscriber cannot undo a durable commit. */ } }
   }

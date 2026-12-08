@@ -265,7 +265,7 @@ export function FeedbackInbox({ workspaceId, sessionId, running, disabled = fals
         { value: "", label: "New chat" }, ...targetSessions.map(session => ({ value: session.id, label: (session.title ?? "Untitled chat") + (isBusy(session.status) ? " · busy" : "") })),
       ]} /></label>
       {!targetChat ? <FeedbackAgentSettings value={agentConfig} onChange={setAgentConfig} onReadyChange={setAgentReady} onDefaultsChange={onBrowserDefaults} disabled={busy || uncertain} />
-        : <p className="text-sm text-muted-foreground">Uses this chat’s current agent, reasoning and autonomy settings.</p>}
+        : <p className="text-sm text-muted-foreground">Uses this chat’s current agent and reasoning settings.</p>}
       <Button variant="outline" size="sm" disabled={busy || uncertain} onClick={() => {
         void call("/feedback").then(response => response.json() as Promise<FeedbackCollection>).then(fresh => {
           setData(fresh); setReview(previous => previous && { ...previous, reports: previous.reports.flatMap(old => {

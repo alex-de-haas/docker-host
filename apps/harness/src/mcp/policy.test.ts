@@ -16,13 +16,13 @@ beforeEach(async () => {
 });
 afterEach(async () => { policy.close(); vi.resetAllMocks(); await rm(dir, { recursive: true, force: true }); });
 const call = (id = "1", signal = new AbortController().signal) => policy.authorize("session", "app", "install-1", id, "merge", { head: "abc" }, signal);
-it("migrates only read-only tools once and does not grant new tools or reinstallations", async () => {
+it("migrates only read-only tools once and invalidates explicit rules at reinstallation", async () => {
   await settings.update({ mcpAutoAllow: { app: true }, mcpPolicyMigrated: [] });
   await policy.catalog("app", "install-1", [read, write]);
   expect(await policy.mode("app", "install-1", "read")).toBe("run");
-  expect(await policy.mode("app", "install-1", "merge")).toBe("ask");
+  expect(await policy.mode("app", "install-1", "merge")).toBe("run");
   await policy.catalog("app", "install-1", [read, write, { name: "new", annotations: { readOnlyHint: true } }]);
-  expect(await policy.mode("app", "install-1", "new")).toBe("ask");
+  expect(await policy.mode("app", "install-1", "new")).toBe("run");
   await policy.update({ [ruleKey("app", "merge")]: { identity: "install-1", mode: "run" } });
   await policy.catalog("app", "install-2", [read, write]);
   expect(await policy.mode("app", "install-2", "merge")).toBe("ask");
@@ -39,6 +39,7 @@ it("runs a write unprompted, audits it and refuses replay with the same RPC iden
   await expect(call()).rejects.toThrow("already received");
 });
 it("asks once, binds approval to the session, and dispatches only after allow", async () => {
+  await policy.update({ [ruleKey("app", "merge")]: { identity: "install-1", mode: "ask" } });
   const pending = call();
   await vi.waitFor(() => expect(notify).toHaveBeenCalled());
   const id = notify.mock.calls[0]![1].approvalId;
@@ -55,12 +56,14 @@ it("disabled tools are absent and refuse stale direct calls", async () => {
 });
 it("rechecks disabling while an approval is pending", async () => {
   await policy.catalog("app", "install-1", [write]);
+  await policy.update({ [ruleKey("app", "merge")]: { identity: "install-1", mode: "ask" } });
   const pending = call(); const refused = expect(pending).rejects.toThrow("disabled");
   await vi.waitFor(() => expect(notify).toHaveBeenCalled());
   await policy.update({ [ruleKey("app", "merge")]: { identity: "install-1", mode: "disabled" } });
   policy.resolve("session", notify.mock.calls[0]![1].approvalId, true); await refused;
 });
 it("expires, cancels and closes pending requests without dispatch", async () => {
+  await policy.update({ [ruleKey("app", "merge")]: { identity: "install-1", mode: "ask" } });
   await expect(call()).rejects.toThrow("expired");
   const abort = new AbortController(); const second = call("2", abort.signal); const refused = expect(second).rejects.toThrow();
   await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(2)); abort.abort(); await refused;
@@ -108,6 +111,7 @@ it("scopes RPC replay checks to the native client lifetime and invalidates old d
 it("hands off only the issued review while canceling sibling guards and pending approvals", async () => {
   await policy.catalog("app", "install-1", [write, { name: "pending" }]);
   await policy.update({ [ruleKey("app", "merge")]: { identity: "install-1", mode: "run" } });
+  await policy.update({ [ruleKey("app", "pending")]: { identity: "install-1", mode: "ask" } });
   const retained = await call("retained"), sibling = await call("sibling");
   const pending = policy.authorize("session", "app", "install-1", "pending", "pending", {}, new AbortController().signal);
   const refused = expect(pending).rejects.toThrow("denied");
@@ -163,16 +167,16 @@ it("observes cancellation that occurs while the retained provider check awaits",
   policy.cancel("session", "app"); release(); await refused;
 });
 
-it("autonomy skips Ask only for the selected session and still rechecks Disabled and revocation", async () => {
-  let autonomous = true;
-  policy.close();
-  policy = new McpToolPolicy(settings, notify, settled, 200, id => autonomous && id === "session");
-  await policy.catalog("app", "install-1", [write]);
+it("runs inherited policy without prompting and rechecks explicit rules at dispatch", async () => {
   const guard = await call();
   expect(notify).not.toHaveBeenCalled();
-  autonomous = false;
+  await settings.update({ mcpDefaults: { app: { identity: "install-1", mode: "ask" } } });
   await expect(guard()).rejects.toThrow("policy changed");
-  autonomous = true;
+  const pending = call("bulk-ask");
+  await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+  policy.resolve("session", notify.mock.calls[0]![1].approvalId, true);
+  await (await pending)();
+  notify.mockClear();
   await policy.update({ [ruleKey("app", "merge")]: { identity: "install-1", mode: "disabled" } });
   await expect(call("2")).rejects.toThrow("disabled");
   await expect(guard()).rejects.toThrow("policy changed");
@@ -185,6 +189,8 @@ it("autonomy skips Ask only for the selected session and still rechecks Disabled
 
 it("revokes an app without cancelling development approval or clearing its replay guard", async () => {
   await policy.catalog("development", "v1", [write]);
+  await policy.update({ [ruleKey("app", "merge")]: { identity: "install-1", mode: "ask" },
+    [ruleKey("development", "merge")]: { identity: "v1", mode: "ask" } });
   const app = call().catch(error => error);
   const development = policy.authorize("session", "development", "v1", "1", "merge", {}, new AbortController().signal);
   await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(2));
@@ -222,9 +228,9 @@ it("enforces local development exclusions while refusing local app-access exclus
 });
 
 
-it.each([false, true])("honors explicit Delete Ask, Run and Disabled with autonomy=%s", async autonomous => {
+it("honors explicit Delete Ask, Run and Disabled", async () => {
   policy.close();
-  policy = new McpToolPolicy(settings, notify, settled, 1000, () => autonomous);
+  policy = new McpToolPolicy(settings, notify, settled, 1000);
   const tool = { name: "delete_workspace", annotations: { readOnlyHint: false, destructiveHint: true } };
   await policy.catalog("hosty:development", "v1", [tool]);
   const key = ruleKey("hosty:development", tool.name);

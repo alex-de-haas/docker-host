@@ -20,6 +20,8 @@ it("gates real local MCP calls once and refuses a disabled mutation before invoc
   const entry = mcp.config("session", origin)["hosty-workspaces"] as { url: string; headers: Record<string, string> };
   const call = (id: number) => fetch(entry.url, { method: "POST", headers: { ...entry.headers, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "pr_merge", arguments: { expectedHead: "abc" } } }) });
   try {
+    await policy.catalog(DEVELOPMENT_PROVIDER, DEVELOPMENT_IDENTITY, developmentTools());
+    await policy.update({ [ruleKey(DEVELOPMENT_PROVIDER, "pr_merge")]: { identity: DEVELOPMENT_IDENTITY, mode: "ask" } });
     const pending = call(1); const id = await ready;
     expect(invoked).toBe(0); expect(policy.resolve("session", id, true)).toBe(true);
     expect((await (await pending).json() as { result: { isError?: boolean } }).result.isError).toBeUndefined(); expect(invoked).toBe(1);

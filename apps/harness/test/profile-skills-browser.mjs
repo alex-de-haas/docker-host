@@ -52,7 +52,7 @@ try {
   await api("/agent-launch-access", { kind: "connections", id: binding.id, bindingRevision: binding.bindingRevision, enabled: true }, "PUT");
   const before = await api("/profiles");
   const catalog = await api("/skills");
-  const manager = await api("/sessions", { title: "Profile authoring", profileId: null, connectionId: config.connectionId, autonomy: "autonomous" });
+  const manager = await api("/sessions", { title: "Profile authoring", profileId: null, connectionId: config.connectionId });
   await openChat(manager.id);
   await turn(manager.id, "recommend", "I recommend fixture-review from the selected repository.");
   assert.deepEqual(await api("/profiles"), before);

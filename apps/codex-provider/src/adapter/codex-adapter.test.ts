@@ -44,7 +44,7 @@ describe("codex harness adapter", () => {
     run = null;
     delete process.env.HOSTY_HARNESS_CODEX_COMMAND;
     delete process.env.HOSTY_FAKE_CODEX_REJECT_RESUME;
-    delete process.env.HOSTY_TEST_AUTONOMY;
+    delete process.env.HOSTY_TEST_CODEX_SCOPE;
     delete process.env.HOSTY_TEST_PREDICTION_VERSION;
     delete process.env.HOSTY_TEST_EXTERNAL_SANDBOX;
     delete process.env.HOSTY_TEST_CONTEXT_CATALOG;
@@ -52,15 +52,14 @@ describe("codex harness adapter", () => {
     delete process.env.HOSTY_TEST_REJECT_SKILL_ROOTS;
     delete process.env.HOSTY_TEST_STALLED_CODEX_RPC;
     delete process.env.HOSTY_TEST_CODEX_RPC_RECEIPT;
-    delete process.env.HOSTY_TEST_CODEX_DENIAL_MODE;
   });
 
   it("refuses unrestricted resource-less starts and rejects native escalation on the restricted host", async () => {
     const adapter = new CodexHarnessAdapter({ dataDir: authDir });
     const options = { sessionId: "restricted", cwd: process.cwd(), restrictedHost: true as const, onEvent: (event: HarnessEvent) => events.push(event) };
-    expect(() => adapter.start({ ...options, autonomy: "autonomous" })).toThrow(/qualified native writer/);
+    expect(() => adapter.start({ ...options, subagents: { enabled: true } })).toThrow(/qualified native writer/);
     run = adapter.start(options);
-    run.send("write");
+    run.send("escalate-write");
     await waitFor(() => events.find(event => event.type === "result" || event.type === "error"), "denied restricted native approval");
     expect(events.some(event => event.type === "approval_request")).toBe(false);
     expect(events.some(event => event.type === "result")).toBe(true);
@@ -158,7 +157,7 @@ describe("codex harness adapter", () => {
   it("bounds a polite interrupt acknowledgement independently from confirmed SDK stop", async () => {
     const marker = path.join(mkdtempSync(path.join(authDir, "interrupt-")), "receipt.json");
     process.env.HOSTY_TEST_STALLED_CODEX_RPC = "turn/interrupt"; process.env.HOSTY_TEST_CODEX_RPC_RECEIPT = marker;
-    start().send("write"); await waitReal(() => events.some(event => event.type === "approval_request"));
+    start().send("question-native"); await waitReal(() => events.some(event => event.type === "question_request"));
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {}); let interrupted = false;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const pending = run!.interrupt().then(() => { interrupted = true; }); await waitReal(() => existsSync(marker));
@@ -168,23 +167,21 @@ describe("codex harness adapter", () => {
     vi.useRealTimers(); await run!.stopAndWait!(); warning.mockRestore();
   });
 
-  it.each(["write", "command-shutdown"])("drains the exact proposed %s terminal after shutdown denial before killing the real peer", async input => {
-    process.env.HOSTY_TEST_CODEX_DENIAL_MODE = "delayed";
-    start().send(input); await waitReal(() => events.some(event => event.type === "approval_request"));
+  it.each(["write-shutdown", "command-shutdown"])("drains the exact running %s terminal during shutdown before killing the real peer", async input => {
+    start().send(input); await waitReal(() => events.some(event => event.type === "native_effect" && event.state === "started"));
     const started = events.find(event => event.type === "native_effect" && event.state === "started");
     expect(started).toBeDefined();
     const before = events.length;
+    await run!.stop();
     await run!.stopAndWait!();
     const stopping = events.slice(before);
     expect(stopping).toEqual([expect.objectContaining({ type: "native_effect", state: "settled", id: started?.type === "native_effect" ? started.id : "missing" })]);
-    // A denied proposal is not an executed file change. Foreign/new frames and root
-    // completion after shutdown cannot become transcript or exit evidence.
+    // Late transcript frames and root completion cannot become exit evidence.
     expect(stopping.some(event => event.type === "tool_use" || event.type === "result" || event.type === "approval_request")).toBe(false);
   });
 
   it.each(["none", "foreign-only"])("keeps the proposed effect unresolved when shutdown has %s terminal evidence", async mode => {
-    process.env.HOSTY_TEST_CODEX_DENIAL_MODE = mode;
-    start().send("write"); await waitReal(() => events.some(event => event.type === "approval_request"));
+    start().send(`write-${mode}`); await waitReal(() => events.some(event => event.type === "native_effect" && event.state === "started"));
     const before = events.length, began = Date.now();
     await run!.stopAndWait!();
     expect(Date.now() - began).toBeLessThan(4000);
@@ -200,8 +197,8 @@ describe("codex harness adapter", () => {
     await run!.stopAndWait!();
   });
 
-  it("does not apply the RPC acknowledgement deadline to an admitted turn awaiting approval", async () => {
-    start().send("write"); await waitReal(() => events.some(event => event.type === "approval_request"));
+  it("does not apply the RPC acknowledgement deadline to an admitted turn awaiting a question response", async () => {
+    start().send("question-native"); await waitReal(() => events.some(event => event.type === "question_request"));
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); await vi.advanceTimersByTimeAsync(120_000);
     expect(events.some(event => event.type === "error" || event.type === "result")).toBe(false);
     vi.useRealTimers(); await run!.stopAndWait!();
@@ -375,11 +372,11 @@ describe("codex harness adapter", () => {
     expect(events.filter(e => e.type === "tool_use")).toHaveLength(2);
   });
 
-  it.each(["normal", "autonomous"] as const)("applies %s policy on new and resumed threads and turns", async autonomy => {
-    process.env.HOSTY_TEST_AUTONOMY = autonomy;
+  it.each([false, true])("applies the execution policy on new and resumed threads and turns (restricted %s)", async restrictedHost => {
+    process.env.HOSTY_TEST_CODEX_SCOPE = restrictedHost ? "restricted" : "full";
     for (const resumeHarnessSessionId of [undefined, "existing-native-thread"]) {
       events = [];
-      run = new CodexHarnessAdapter({ dataDir: authDir }).start({ sessionId: "s1", cwd: process.cwd(), autonomy, resumeHarnessSessionId, onEvent: e => events.push(e) });
+      run = new CodexHarnessAdapter({ dataDir: authDir }).start({ sessionId: "s1", cwd: process.cwd(), restrictedHost: restrictedHost || undefined, resumeHarnessSessionId, onEvent: e => events.push(e) });
       run.send("hello");
       await waitFor(() => events.find(e => e.type === "result"), "turn under selected policy");
       expect(events.some(e => e.type === "error" || e.type === "approval_request")).toBe(false);
@@ -387,11 +384,11 @@ describe("codex harness adapter", () => {
     }
   });
 
-  it.each(["normal", "autonomous"] as const)("preserves the native Local sandbox and %s approvals through the tracked transport", async autonomy => {
-    process.env.HOSTY_TEST_AUTONOMY = autonomy;
+  it.each([false, true])("preserves the execution policy through tracked transport (restricted %s)", async restrictedHost => {
+    process.env.HOSTY_TEST_CODEX_SCOPE = restrictedHost ? "restricted" : "full";
     for (const resumeHarnessSessionId of [undefined, "existing-native-thread"]) {
       events = [];
-      run = new CodexHarnessAdapter({ dataDir: authDir }).start({ sessionId: "docker", cwd: process.cwd(), autonomy,
+      run = new CodexHarnessAdapter({ dataDir: authDir }).start({ sessionId: "docker", cwd: process.cwd(), restrictedHost: restrictedHost || undefined,
         resumeHarnessSessionId, onEvent: e => events.push(e),
         processTransport: { spawn: (command, args, options) => spawn(command, args, { ...options, stdio: ["pipe", "pipe", "pipe"] }) } });
       run.send("hello");
@@ -573,89 +570,18 @@ describe("codex harness adapter", () => {
     expect(events.some((event) => event.type === "error")).toBe(false);
   });
 
-  it("pauses on an approval request and executes only after allow", async () => {
-    const active = start();
-    await waitFor(() => events.find((candidate) => candidate.type === "harness_session"), "handshake");
-    active.send("please write the file");
-
-    const approval = await waitFor(
-      () => events.find((candidate) => candidate.type === "approval_request"),
-      "approval_request",
-    );
-    expect(approval).toMatchObject({ toolName: "FileChange", input: {
-      changes: [{ path: "/tmp/x", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-old\n+new\n" }],
-      grantRoot: null, reason: null,
-    } });
-    // Nothing ran while the approval was pending.
-    expect(events.some((event) => event.type === "tool_use")).toBe(false);
-
-    expect(active.resolveApproval(approval.approvalId, "allow")).toBe(true);
-    await waitFor(() => events.find((candidate) => candidate.type === "result"), "result after allow");
+  it("receives an ordinary file change without issuing an approval", async () => {
+    start().send("write");
+    await waitFor(() => events.find(event => event.type === "result"), "completed write");
     expect(events.find(event => event.type === "tool_use" && event.toolName === "FileChange")).toMatchObject({ cwd: process.cwd() });
-    expect(events.some((event) => event.type === "tool_use")).toBe(true);
-    expect(events.some((event) => event.type === "assistant_text" && event.text === "written")).toBe(true);
+    expect(events.some(event => event.type === "approval_request")).toBe(false);
   });
 
-  it.each(["missing", "wrong-thread", "wrong-turn", "wrong-item", "unscoped-item",
-    "wrong-request-turn", "unscoped-request", "completed", "completed-restarted", "oversized", "bounded-count", "bounded-bytes"])(
-    "does not attach an unavailable or mismatched file proposal (%s)", async scenario => {
-      const active = start();
-      await waitFor(() => events.find(event => event.type === "harness_session"), "handshake");
-      active.send(`file-proposal ${scenario}`);
-      const approval = await waitFor(() => events.find(event => event.type === "approval_request"), "file approval");
-      expect(approval).toMatchObject({ toolName: "FileChange", input: { changes: null } });
-      expect(active.resolveApproval(approval.approvalId, "deny")).toBe(true);
-      await waitFor(() => events.find(event => event.type === "result"), "denied turn completion");
-    });
-
-  it("does not reuse a consumed proposal after a duplicate item start", async () => {
-    const active = start();
-    await waitFor(() => events.find(event => event.type === "harness_session"), "handshake");
-    active.send("file-proposal consumed-restarted");
-    const approvals = await waitFor(() => {
-      const pending = events.filter(event => event.type === "approval_request");
-      return pending.length === 2 ? pending : null;
-    }, "two native requests");
-    expect(approvals[0]).toMatchObject({ input: { changes: [{ path: "/tmp/x" }] } });
-    expect(approvals[1]).toMatchObject({ input: { changes: null } });
-  });
-
-  it("retains earlier bounded proposals without evicting them for later items", async () => {
-    const active = start();
-    await waitFor(() => events.find(event => event.type === "harness_session"), "handshake");
-    active.send("file-proposal bounded-count-first");
-    const approval = await waitFor(() => events.find(event => event.type === "approval_request"), "bounded file approval");
-    expect(approval).toMatchObject({ input: { changes: [{ path: "/tmp/x", diff: "@@ -1 +1 @@\n-old\n+new\n" }] } });
-    expect(active.resolveApproval(approval.approvalId, "deny")).toBe(true);
-  });
-
-  it("clears the retained proposal budget between native turns", async () => {
-    const active = start();
-    await waitFor(() => events.find(event => event.type === "harness_session"), "handshake");
-    active.send("file-proposal retain-before-terminal");
-    await waitFor(() => events.find(event => event.type === "result"), "first turn completion");
-    active.send("file-proposal next-turn");
-    const approval = await waitFor(() => events.find(event => event.type === "approval_request"), "next turn approval");
-    expect(approval).toMatchObject({ input: { changes: [{ path: "/tmp/x", diff: "@@ -1 +1 @@\n-old\n+new\n" }] } });
-    expect(active.resolveApproval(approval.approvalId, "deny")).toBe(true);
-  });
-
-  it("denies without executing and reports an unknown approval id", async () => {
-    const active = start();
-    await waitFor(() => events.find((candidate) => candidate.type === "harness_session"), "handshake");
-    active.send("write something");
-
-    const approval = await waitFor(
-      () => events.find((candidate) => candidate.type === "approval_request"),
-      "approval_request",
-    );
-    expect(active.resolveApproval(approval.approvalId, "deny")).toBe(true);
-
-    await waitFor(() => events.find((candidate) => candidate.type === "result"), "result after deny");
-    expect(events.some((event) => event.type === "tool_use")).toBe(false);
-    expect(events.some((event) => event.type === "assistant_text" && event.text === "skipped")).toBe(true);
-    // A second decision on the same approval is not accepted.
-    expect(active.resolveApproval(approval.approvalId, "allow")).toBe(false);
+  it("declines an unexpected native escalation without a card or an executed file change", async () => {
+    start().send("escalate-write");
+    await waitFor(() => events.find(event => event.type === "result"), "refused escalation");
+    expect(events.some(event => event.type === "tool_use" || event.type === "approval_request")).toBe(false);
+    expect(events.some(event => event.type === "assistant_text" && event.text === "skipped")).toBe(true);
   });
 
   it("surfaces a harness error when the process dies mid-session", async () => {
@@ -680,7 +606,7 @@ describe("codex binary resolution", () => {
   afterEach(() => {
     delete process.env.HOSTY_HARNESS_CODEX_COMMAND;
     delete process.env.HOSTY_FAKE_CODEX_REJECT_RESUME;
-    delete process.env.HOSTY_TEST_AUTONOMY;
+    delete process.env.HOSTY_TEST_CODEX_SCOPE;
     delete process.env.HOSTY_TEST_PREDICTION_VERSION;
     delete process.env.HOSTY_TEST_EXTERNAL_SANDBOX;
     delete process.env.HOSTY_TEST_CONTEXT_CATALOG;
@@ -697,7 +623,7 @@ describe("codex binary resolution", () => {
     const resolved = resolveCodexCommand();
     // The pin is what the adapter's protocol handling and tests were written against; falling back
     // to a PATH install is allowed, but on a workspace with the dependency installed it must win.
-    expect(resolved).toContain("@openai/codex");
+    expect(resolved.split(path.sep).join("/")).toContain("@openai/codex");
     expect(isNodeEntry(resolved)).toBe(true);
   });
 });
@@ -713,7 +639,7 @@ describe("codex auth modes", () => {
   afterEach(() => {
     delete process.env.HOSTY_HARNESS_CODEX_COMMAND;
     delete process.env.HOSTY_FAKE_CODEX_REJECT_RESUME;
-    delete process.env.HOSTY_TEST_AUTONOMY;
+    delete process.env.HOSTY_TEST_CODEX_SCOPE;
     delete process.env.HOSTY_TEST_PREDICTION_VERSION;
     delete process.env.HOSTY_TEST_EXTERNAL_SANDBOX;
     delete process.env.HOSTY_TEST_CONTEXT_CATALOG;
@@ -764,7 +690,7 @@ describe("codex auth modes", () => {
   });
 
   it("does not prefix the reason when the default Codex home is used", async () => {
-    const availability = await new CodexHarnessAdapter({ dataDir: dir }).probe();
+    const availability = await new CodexHarnessAdapter({ dataDir: dir, isolated: true }).probe();
     expect(availability.reason).toContain("codex login");
     expect(availability.reason).not.toContain("CODEX_HOME=");
   });

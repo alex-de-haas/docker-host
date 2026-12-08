@@ -7,6 +7,7 @@ import path from "node:path";
 import { SessionStore } from "./store.js";
 import { SessionManager } from "./manager.js";
 import { DevelopmentClient, type DevelopmentAction } from "./development.js";
+import { SettingsStore } from "../settings/store.js";
 import { ProviderDirectory } from "../settings/providers.js";
 import { AuditReporter } from "../audit.js";
 import { AppContextError } from "./app-context.js";
@@ -19,7 +20,7 @@ const tree = { id: "a".repeat(64), path: "/owned/worktree", state: "active", app
 const adapter: HarnessAdapter = { name: "recording", capabilities: { questions: false, appMcp: true, liveReconfigure: true, autoAllow: false, denyReason: false },
   probe: async () => ({ available: true }), start: options => { starts.push(options); return { send: text => sent.push(text), stop: async () => {}, stopAndWait: async () => {}, finishSuggestions: async () => {}, interrupt: async () => {}, setMcpServers: async () => true, resolveApproval: () => false, resolveQuestion: () => false }; } };
 let directory: ProviderDirectory;
-const build = (proxy: McpProxy | null = null, _legacyExecution: unknown = null, harness = adapter) => new SessionManager(store, harness, new AuditReporter(null, null, "hosty.harness"), dir, null, directory, null, proxy, "http://127.0.0.1:3400", null, null, client, null, undefined);
+const build = (proxy: McpProxy | null = null, _legacyExecution: unknown = null, harness = adapter, settings: SettingsStore | null = null) => new SessionManager(store, harness, new AuditReporter(null, null, "hosty.harness"), dir, settings, directory, null, proxy, "http://127.0.0.1:3400", null, null, client, null, undefined);
 beforeEach(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), "hosty-development-test-")); store = new SessionStore(dir, path.join(dir, "cache"));
   directory = new ProviderDirectory(null, null, "hosty.harness"); vi.spyOn(directory, "readApps").mockResolvedValue([{ id: "notes", displayName: "Notes", runtimeState: "stopped" }]);
@@ -128,7 +129,7 @@ describe("development session coordination", () => {
     await manager.shutdown(); manager = build();
     const resumed = await manager.newBuildingSession("admin", "token", { ...input, browserDefaults: { ownerId: "admin", autonomy: "normal" } });
     expect(resumed.id).toBe(original.id);
-    expect(resumed.autonomy).toBe("autonomous");
+    expect(resumed.autonomy).toBeUndefined();
     expect(resumed.developmentWorkspaces).toEqual([tree]);
     expect(await store.listRecords()).toHaveLength(1);
     const calls = vi.mocked(client.call).mock.calls.length;
@@ -509,9 +510,11 @@ describe("development session coordination", () => {
 });
 
 it("binds shared MCP approvals to the session owner and persists denial after restart", async () => {
+  await manager.shutdown(); manager = build(null, null, adapter, new SettingsStore(dir));
   const record = await manager.createSession({ createdBy: "admin", appIds: ["notes"] });
   await manager.postMessage(record.id, "edit", "credential");
   await manager.mcpPolicy.catalog("hosty:development", "v1", [{ name: "pr_merge" }]);
+  await manager.mcpPolicy.update({ [JSON.stringify(["hosty:development", "pr_merge"])]: { identity: "v1", mode: "ask" } });
   const pending = manager.mcpPolicy.authorize(record.id, "hosty:development", "v1", "request", "pr_merge", { expectedHead: "abc" }, new AbortController().signal).catch(error => error);
   const event = await vi.waitFor(async () => {
     const approval = (await store.readEvents(record.id)).find(e => e.type === "approval_request");
@@ -794,7 +797,7 @@ describe("shared workspace session boundaries", () => {
     const recovered = await manager.newWorkspaceSession("member", "member-token", { ...input, browserDefaults: { ownerId: "member", autonomy: "normal" } });
     expect(recovered.id).toBe(initial.id);
     expect(recovered.appIds).toEqual(["notes"]);
-    expect(recovered.autonomy).toBe("autonomous");
+    expect(recovered.autonomy).toBeUndefined();
     expect(recovered.workspaceAssociation).toEqual({ id: workspaceId, revision: 3 });
     expect(await store.listRecords()).toHaveLength(1);
     expect(starts).toHaveLength(0); expect(sent).toHaveLength(0);
@@ -1129,7 +1132,6 @@ it.each(["source_unsupported", "source_unavailable", "workspace_forbidden", "ins
 it.each(["activation-apply", "execution-select"] as const)("reuses confirmed Local task exit for reviewed %s", async action => {
   const executionId = randomUUID();
   const record = await manager.createSession({ createdBy: "admin", appIds: ["notes"], taskExecutionId: executionId });
-  await manager.setAutonomy(record.id, "autonomous", "admin");
   await manager.workspaceAction(record.id, "prepare", { appId: "notes" }, "token", "admin");
   await manager.postMessage(record.id, "work", "token", [], { taskDispatch: true, clientRequestId: executionId, actorUserId: "admin" });
   const input = { workspaceId: tree.id, requestId: randomUUID(), selection: { coreSelected: false }, planDigest: "review" };
@@ -1217,6 +1219,7 @@ it("retains the canonical Core transport across deferred native handover", async
 });
 
 it("retains a real policy review until queued canonical completion has passed native exit", async () => {
+  await manager.shutdown(); manager = build(null, null, adapter, new SettingsStore(dir));
   const bound = { ...tree, workspaceId: "b".repeat(64) };
   vi.mocked(client.call).mockImplementation(async (_id, _token, action) => action === "list" ? { workspaces: [bound] } : bound);
   const record = await manager.createSession({ createdBy: "admin", appIds: ["notes"] });
@@ -1225,7 +1228,7 @@ it("retains a real policy review until queued canonical completion has passed na
   const command = { requestId: "101c0a25-5a4f-41c3-a551-1fb43a4174d0", expectedRevision: 0 };
   const input = { input: { workspaceId: bound.workspaceId, input: command } };
   await manager.mcpPolicy.catalog("hosty:core", "core-installation", [{ name: "workflow_complete", inputSchema: { type: "object" } }]);
-  await manager.mcpPolicy.update({ [JSON.stringify(["hosty:core", "workflow_complete"])]: { identity: "core-installation", mode: "run" } });
+  await manager.mcpPolicy.update({ [JSON.stringify(["hosty:core", "workflow_complete"])]: { identity: "core-installation", mode: "ask" } });
   const review = manager.mcpPolicy.authorize(record.id, "hosty:core", "core-installation", "reviewed-completion", "workflow_complete", input, new AbortController().signal);
   await vi.waitFor(async () => expect((await store.readRecord(record.id))!.mcpPendingApprovals).toHaveLength(1));
   const approval = (await store.readRecord(record.id))!.mcpPendingApprovals![0]!;
@@ -1255,7 +1258,6 @@ describe("deferred canonical review with a registered Core proxy", () => {
       ["activation-return", "execution-select", "workflow-complete"].includes(action) ? original(id, token, action, input)
         : action === "list" ? { workspaces: [bound] } : bound);
     const record = await manager.createSession({ createdBy: "admin", appIds: ["notes"] });
-    await manager.setAutonomy(record.id, "autonomous", "admin");
     await manager.workspaceAction(record.id, "prepare", { appId: "notes" }, "token", "admin");
     await manager.postMessage(record.id, "work", "token", [], { promptSuggestions: answer?.suggestions });
     if (answer) expect(starts.at(-1)?.promptSuggestions).toBe(answer.suggestions);
@@ -1347,7 +1349,6 @@ describe("deferred operations at task boundaries", () => {
     const bound = { ...tree, workspaceId: "b".repeat(64) };
     vi.mocked(client.call).mockImplementation(async (_id, _token, action) => action === "list" ? { workspaces: [bound] } : bound);
     const record = await manager.createSession({ createdBy: "admin", appIds: ["notes"] });
-    await manager.setAutonomy(record.id, "autonomous", "admin");
     await manager.workspaceAction(record.id, "prepare", { appId: "notes" }, "token", "admin");
     await manager.postMessage(record.id, "work", "token", [], { promptSuggestions: true });
     proxy.register(record.id, [{ appId: "hosty:core", url: "http://core.test/api/mcp" }]);

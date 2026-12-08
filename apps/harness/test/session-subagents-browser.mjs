@@ -38,7 +38,7 @@ try {
   for (const profile of launch.profiles.filter(row => row.name.startsWith("Family fixture ")))
     await api("/agent-launch-access", { kind: "profiles", id: profile.id, profileRevision: profile.revision,
       bindingRevision: profile.binding.bindingRevision, enabled: true }, "PUT");
-  const parent = await api("/sessions", { title: "Profile handoff", profileId: null, connectionId: config.connectionId, autonomy: "autonomous" });
+  const parent = await api("/sessions", { title: "Profile handoff", profileId: null, connectionId: config.connectionId });
   const url = new URL(config.link);
   url.searchParams.set("session", parent.id);
   url.searchParams.set("hosty_launch", "standalone");
