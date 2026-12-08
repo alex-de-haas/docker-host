@@ -85,3 +85,20 @@ test('SDK source consumers are selected without inventing a build dependency', (
   assert.ok(!npmInputs('@haas/hosty-documents').includes('@openai/codex'));
   assert.ok(npmInputs('@hosty/codex-provider').includes('@openai/codex'));
 });
+
+test('SDK CI configuration is owned by the workspace plugin and preserves the npm build and tests', () => {
+  const { groups, tasks, dependencies, projects } = select('scripts/nx-workspace-inputs.mjs');
+  const sdk = '@hosty-sdk/app';
+  assert.ok(groups.node.includes(sdk));
+  assert.deepEqual(dependencies[sdk + ':pr'].map(dependency => dependency.id).sort(), [sdk + ':test', sdk + ':verify-overlay']);
+  assert.deepEqual(dependencies[sdk + ':verify-overlay'].map(dependency => dependency.id), [sdk + ':build']);
+  const { targets } = projects[sdk].data;
+  for (const script of ['test', 'build']) {
+    assert.ok(tasks[sdk + ':' + script]);
+    assert.equal(targets[script].executor, 'nx:run-script');
+    assert.equal(targets[script].options.script, script);
+    assert.equal(targets[script].cache, true);
+  }
+  assert.deepEqual(targets.build.outputs, ['{projectRoot}/dist']);
+  assert.equal(targets['verify-overlay'].options.command, 'node packages/app-sdk/scripts/check-overlay-upgrade.mjs');
+});

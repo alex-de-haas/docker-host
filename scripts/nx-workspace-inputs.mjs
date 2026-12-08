@@ -3,6 +3,40 @@ import { join } from 'node:path';
 
 const manifest = path => readFile(path, 'utf8').then(JSON.parse);
 
+// Keep CI target definitions outside the independently versioned npm SDK package.
+const sdkInputs = ['nodeTask', '^default', '{workspaceRoot}/scripts/nx-workspace-inputs.mjs'];
+const sdkProject = {
+  tags: ['pr:node'],
+  targets: {
+    test: {
+      executor: 'nx:run-script',
+      options: { script: 'test' },
+      cache: true,
+      inputs: sdkInputs,
+      outputs: [],
+    },
+    build: {
+      executor: 'nx:run-script',
+      options: { script: 'build' },
+      cache: true,
+      inputs: sdkInputs,
+      outputs: ['{projectRoot}/dist'],
+    },
+    'verify-overlay': {
+      command: 'node packages/app-sdk/scripts/check-overlay-upgrade.mjs',
+      cache: false,
+      inputs: sdkInputs,
+      dependsOn: ['build'],
+    },
+    pr: {
+      executor: 'nx:noop',
+      cache: false,
+      inputs: sdkInputs,
+      dependsOn: ['test', 'verify-overlay'],
+    },
+  },
+};
+
 function workspaceDependencies(pkg, localPackages) {
   const others = new Set();
   const visited = new Set();
@@ -35,7 +69,9 @@ export const createNodes = ['**/package.json', async (files, _options, { workspa
   return packages.filter(({ directory }) => fileSet.has(directory + '/package.json')).map(({ directory, pkg }) => [
     directory + '/package.json',
     { projects: { [directory]: {
-      root: directory, namedInputs: { workspaceNpm: [{ externalDependencies: workspaceDependencies(pkg, byName) }] },
+      root: directory,
+      namedInputs: { workspaceNpm: [{ externalDependencies: workspaceDependencies(pkg, byName) }] },
+      ...(directory === 'packages/app-sdk' ? sdkProject : {}),
     } } },
   ]);
 }];

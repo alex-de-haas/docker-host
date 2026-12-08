@@ -158,7 +158,7 @@ previously published releases against the evidence format under which they were 
   versions and archives. npm also aligned two existing workspace specifiers for `ws` and
   refreshed a peer marker. The changed release builder and its input format can cause a
   one-time rebuild at cutover. CI target metadata alone does not invalidate application or
-  native contexts. The npm SDK pack excludes the new project definition.
+  native contexts. The Nx workspace plugin defines SDK checks outside the published npm package.
 - Cache tests use the pinned Nx client with a fresh local cache and a removed output. They
   cover restoration, input changes, backend outages, failed tasks, PR write scope and shutdown.
   A local GitHub cache-service fixture also exercises the official toolkit v2 upload and restore.
@@ -167,12 +167,17 @@ previously published releases against the evidence format under which they were 
   host checks, digest-pinned ESP-IDF build and verification of all four OTA/recovery binaries
   passed locally.
   Published package versions and the platform/app version numbers are unchanged by this CI work.
-- All 239 local tests for the CI graph and gate, cache, release contracts, repository
+- All 240 local tests for the CI graph and gate, cache, release contracts, repository
   documentation and launchers passed. The pinned actionlint and ShellCheck, repository
   version checks and documentation index checks passed.
-- Hosted PR admission scenarios, cross-runner cold/warm measurements and the first signed
-  daily and manual promotions on the new workflows still require a published candidate.
-  No new daily or promotion result is recorded for this working copy.
+- [PR #886](https://github.com/alex-de-haas/docker-host/pull/886) exercises the new graph on
+  GitHub. Its first hosted planning job passed and selected the platform matrix for the
+  migration. Its [cold Node job](https://github.com/alex-de-haas/docker-host/actions/runs/48118863010/job/147664608903)
+  uploaded 25 Nx cache entries (54,204,295 bytes) and restored none. Total transfer time
+  was 17.8s. That job also exposed a one-second test deadline while a background preflight
+  persisted its outcome. The PR records the final required check and warm-run measurements.
+  The signed daily and its manual promotion require a protected main push and an operator
+  promotion respectively.
 
 ## Rollout and acceptance
 
