@@ -12,7 +12,8 @@ function separatesLaunches(event: AssistantEvent): boolean {
 }
 
 /** Keep each child at its launch position as later status and result events arrive. */
-export function sessionSubagentTranscript(events: AssistantEvent[], snapshot: readonly SessionSubagent[] = [], snapshotThrough = 0): AssistantEvent[] {
+export function sessionSubagentTranscript(events: AssistantEvent[], snapshot: readonly SessionSubagent[] = [],
+  snapshotThrough: number | null = 0, historyBefore: number | null = null): AssistantEvent[] {
   const rows: AssistantEvent[] = [];
   const locations = new Map<string, { group: SessionSubagent[]; index: number; seq: number }>();
   let group: SessionSubagent[] | undefined;
@@ -42,10 +43,14 @@ export function sessionSubagentTranscript(events: AssistantEvent[], snapshot: re
     }
   }
   // Keep the launch position from replay and apply a newer checkpoint if a later row is missing.
+  if (snapshotThrough === null) return rows;
   group = undefined;
   for (const child of snapshot) {
     const previous = locations.get(child.id);
-    if (!previous) insert(child, Number.MIN_SAFE_INTEGER, "");
+    if (!previous) {
+      // The child's launch can still be on an older page.
+      if (historyBefore === null) insert(child, Number.MIN_SAFE_INTEGER, "");
+    }
     else if (previous.seq <= snapshotThrough) previous.group[previous.index] = child;
   }
   return rows;

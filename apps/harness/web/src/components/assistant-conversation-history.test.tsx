@@ -139,10 +139,12 @@ it("reveals a complete long turn with its tools folded and its viewport already 
 });
 
 it("loads an older page once and resumes the same authorized conversation after switching away", async () => {
+  const child = { id: "older-child", profileId: "dev", profileName: "Developer", prompt: "Earlier assignment", status: "running" as const };
   const titles = sessions.map(session => ({ ...session, createdBy: "viewer", lastEventSeq: 1000 }));
-  vi.mocked(api.getSession).mockImplementation(async id => titles.find(session => session.id === id)!);
+  vi.mocked(api.getSession).mockImplementation(async id => ({ ...titles.find(session => session.id === id)!,
+    subagents: id === titles[0]!.id ? [{ ...child, status: "completed" }] : [] }));
   vi.mocked(api.getConversationHistoryPage).mockResolvedValue({
-    events: [textEvent("Earlier page", 898), textEvent("Already in the window", 899)], before: null,
+    events: [{ type: "session_subagent", child, seq: 897, ts: "" }, textEvent("Earlier page", 898), textEvent("Already in the window", 899)], before: null,
   });
   const switchTo = (sessionId: string) => act(async () => window.dispatchEvent(new MessageEvent("message", {
     source: window.parent, data: { type: "hosty:open-assistant-session", sessionId },
@@ -158,10 +160,11 @@ it("loads an older page once and resumes the same authorized conversation after 
   await connect();
   expect(viewport()?.textContent).toContain("Most recent message");
   expect(viewport()?.textContent).not.toContain("Earlier page");
+  expect(viewport()!.querySelector('[aria-label="Harness subagents"]')).toBeNull();
   const button = [...viewport()!.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent === "Load older messages")!;
   await act(async () => button.click());
   expect(api.getConversationHistoryPage).toHaveBeenCalledExactlyOnceWith(titles[0]!.id, 900, stream().signal);
-  expect(viewport()?.textContent).toMatch(/Earlier page.*Already in the window.*Most recent message/s);
+  expect(viewport()?.textContent).toMatch(/1 completed.*Earlier page.*Already in the window.*Most recent message/s);
   expect(viewport()?.textContent?.match(/Already in the window/g)).toHaveLength(1);
   expect(viewport()?.textContent).not.toContain("Load older messages");
 
@@ -308,6 +311,9 @@ it("waits independently for another chat and ignores the old stream's late messa
 });
 
 it("shows terminal replay failures instead of leaving the conversation in an indefinite loading state", async () => {
+  vi.mocked(api.getSession).mockResolvedValue({ ...sessions[0]!, subagents: [
+    { id: "revoked-child", profileId: "dev", profileName: "Developer", prompt: "Earlier assignment", status: "completed" },
+  ] });
   await mount(); await replay("Partial retained history", 1);
   await connect("disconnected");
   expect(loading()).not.toBeNull(); expect(viewport()).toBeNull();
@@ -317,6 +323,7 @@ it("shows terminal replay failures instead of leaving the conversation in an ind
   expect(loading()).toBeNull(); expect(viewport()).not.toBeNull();
   expect(container.textContent).toContain("The event stream ended (403)");
   expect(viewport()?.textContent).not.toContain("Partial retained history");
+  expect(viewport()!.querySelector('[aria-label="Harness subagents"]')).toBeNull();
 });
 
 

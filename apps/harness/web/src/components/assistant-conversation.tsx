@@ -152,7 +152,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   // Retain the expected message-selected session even if fetching it fails.
   const [surfaceSessionId, setSurfaceSessionId] = useState<string | null>(null);
   const [session, setSession] = useState<AssistantSession | null>(null);
-  const [subagentSnapshotThrough, setSubagentSnapshotThrough] = useState(0);
+  const [subagentSnapshotThrough, setSubagentSnapshotThrough] = useState<number | null>(null);
   const sessionSnapshot = useRef<AssistantSession | null>(null);
   const titleChanges = useRef(new Map<string, number>());
   const refreshActiveHealth = useRef<((sessionId: string) => void) | null>(null);
@@ -937,6 +937,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           history.events = [];
           historyCache.current.delete(record.id);
           setHistoryBefore(null);
+          setSubagentSnapshotThrough(null);
           setHistoryReadyFor(record.id);
         }
         suggestionsReceive(event);
@@ -1719,7 +1720,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const attachmentIndex = useMemo(() => indexAttachments(events), [events]);
   const orderedEvents = useMemo(() => orderedHistory(events), [events]);
   const nativeTranscript = useMemo(() => nativeAgentTranscript(orderedEvents, streams.children), [orderedEvents, streams.children]);
-  const sessionTranscript = useMemo(() => sessionSubagentTranscript(nativeTranscript.events, session?.subagents, subagentSnapshotThrough), [nativeTranscript.events, session?.subagents, subagentSnapshotThrough]);
+  const sessionTranscript = useMemo(() => sessionSubagentTranscript(nativeTranscript.events, session?.subagents, subagentSnapshotThrough, historyBefore),
+    [nativeTranscript.events, session?.subagents, subagentSnapshotThrough, historyBefore]);
   const admissionRequestId = session?.sourceAdmission?.clientRequestId;
   const recoveryCode = localStopIssue?.code ?? session?.storageRecovery?.code;
   const items = useMemo(() => {
