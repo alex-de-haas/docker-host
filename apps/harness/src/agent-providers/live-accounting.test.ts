@@ -76,9 +76,10 @@ it.each(["full snapshot", "earlier detail events"] as const)(
       expect(fromSummary?.run?.latestContext).toBeUndefined();
       expect(taskUsage).not.toHaveBeenCalled();
       allowRange.release();
+      // The chat's queue writes the caught-up records in order; wait until the terminal record is written too.
       await vi.waitFor(async () => {
-        expect((await f.store.readRecord(chat.id))?.providerHistoryGaps ?? []).toEqual([]);
         expect((await f.store.readHistoryRun(chat.id, runId))?.snapshot).toMatchObject({ executionUsage, latestContext });
+        expect((await f.store.readEvents(chat.id)).filter(event => event.type === "result" && event.status === "success")).toHaveLength(1);
       }, { timeout: 5000 });
       allowDuplicate.release();
       await duplicateRead.wait;
@@ -100,7 +101,7 @@ it.each(["full snapshot", "earlier detail events"] as const)(
     }
   }, 15000);
 
-it("fills a delayed history range after a newer context observation has arrived live", async () => {
+it("holds a newer live context until the delayed earlier range is written, then applies both in order", async () => {
   const f = await publicProviderFixture(true);
   const allowRange = gate(), allowLive = gate();
   try {
@@ -145,15 +146,13 @@ it("fills a delayed history range after a newer context observation has arrived 
 
     await vi.waitFor(() => expect(range).toHaveBeenCalledWith("before-live-context", sessionId, epoch, 1, 3), { timeout: 5000 });
     allowLive.release();
-    await vi.waitFor(async () => {
-      expect((await f.store.readProviderExecution(chat.id))?.run).toMatchObject({ latestContext, lastSequence: context.sequence });
-      expect((await f.store.readRecord(chat.id))?.providerHistoryGaps).toMatchObject([{ from: 1, to: 3 }]);
-    }, { timeout: 5000 });
+    // The newer live context waits behind the held range of the same chat.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect((await f.store.readProviderExecution(chat.id))?.run?.latestContext).toBeUndefined();
 
     allowRange.release();
     await vi.waitFor(async () => {
       const record = await f.store.readRecord(chat.id);
-      expect(record?.providerHistoryGaps ?? []).toEqual([]);
       expect(record?.providerHistoryContact).toBeUndefined();
       expect((await f.store.readProviderExecution(chat.id))?.run).toMatchObject({
         state: "running", lastSequence: context.sequence, cursor: "cursor-" + context.sequence, latestContext, executionUsage,

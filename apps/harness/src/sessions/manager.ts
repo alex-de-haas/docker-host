@@ -1,4 +1,4 @@
-import { sameProviderRef } from "../../shared/provider-reference.js";
+import { providerIdentityParts, sameProviderRef } from "../../shared/provider-reference.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { taskReferenceKey } from "@hosty-sdk/app/tasks";
 import { TASK_ORCHESTRATION_GUIDE, taskActions } from "../tasks/tools.js";
@@ -43,7 +43,7 @@ import type { HarnessAdapter, HarnessEvent, HarnessRun } from "../harness/adapte
 import { sanitizeCommandResult } from "../harness/command-result.js";
 import { sanitizeToolResult, shouldRetainToolOutput } from "../harness/tool-result.js";
 import { workingActivity, type SessionActivity, type HarnessActivity } from "../harness/activity.js";
-import { SessionStorageError, latestUserPromptAt, messageRequestId, type MessageReceipt, type StoredMessageReceipt, type SessionRecord, type SessionStatus, type SessionStore, type StoredEvent } from "./store.js";
+import { PROVIDER_TRANSCRIPT_VERSION, SessionStorageError, latestUserPromptAt, messageRequestId, type MessageReceipt, type StoredMessageReceipt, type SessionRecord, type SessionStatus, type SessionStore, type StoredEvent } from "./store.js";
 import type { FeedbackMessageReference } from "../feedback/presentation.js";
 import type { AuditReporter } from "../audit.js";
 import type { SettingsStore } from "../settings/store.js";
@@ -59,7 +59,7 @@ import { AGENT_CAPABILITIES, AGENT_PROFILE_MANAGEMENT_WORKFLOW_TOOLS, AGENT_SUBA
 import type { MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import { SessionRemovals } from "./removals.js";
 import { CoreAgentBackend } from "../agent-providers/core.js";
-import { ProviderHistoryFeeds, type HistoryContactIssue, type ProviderHistoryGap } from "../agent-providers/history.js";
+import { ProviderHistoryFeeds, type DeliveryDraft, type HistoryContactIssue, type HistoryReceipt } from "../agent-providers/history.js";
 import type { AgentHistoryObservation, AgentHistorySessionState, AgentProviderRef } from "@hosty-sdk/app/agent";
 import { agentSelectionId } from "../agent-providers/directory.js";
 import { AgentLaunchAccess, type DirectLaunch } from "../agent-providers/launch-access.js";
@@ -122,7 +122,10 @@ export interface SessionListener {
   (event: StoredEvent): void;
 }
 
+/** Provider content records that change only the transcript, never the chat record. */
+const TRANSCRIPT_ONLY_EVENTS = new Set(["assistant_text", "tool_use", "tool_result", "command_result", "provider_history_order", "native_agent_details", "native_agent_status", "notice"]);
 type HistoryPosition = { sessionId: string; epoch: string; archiveGeneration?: string; position: number };
+type CompletedDraft = { kind: "message" | "tool"; agentId: string; id: string; text: string };
 function historyTranscriptRunId(record: SessionRecord, provider: AgentProviderRef, sessionId: string, runId: string): string {
   const changes = record.contextChanges ?? [];
   const index = changes.findIndex(change => change.previousSessionId === sessionId && sameProviderRef(change.previousProvider, provider));
@@ -328,7 +331,10 @@ export class SessionManager {
   private historyIndex?: Promise<void>;
   private historyIndexIncomplete = false;
   private readonly providerFiles = new Map<string, Array<{ name: string; path: string }>>();
-  private readonly importingPosition = new AsyncLocalStorage<{ chatId: string; runId: string; position: HistoryPosition; replayed: boolean }>();
+  private readonly importingPosition = new AsyncLocalStorage<{
+    chatId: string; runId: string; position: HistoryPosition; replayed: boolean;
+    draft?: CompletedDraft;
+  }>();
   private readonly providerProjectedIds = new Map<string, Set<string>>();
   private readonly providerAgentStatuses = new Map<string, Map<string, NativeAgentStatusEvent>>();
   private readonly operations = new Map<string, Promise<unknown>>();
@@ -429,15 +435,19 @@ export class SessionManager {
     private readonly agentBackend: CoreAgentBackend | null = null,
   ) {
     store.setRemovalFence(id => !!this.removals.read(id));
-    if (agentBackend) this.historyFeeds = new ProviderHistoryFeeds(store, agentBackend,
-      (id, provider, fact) => this.serialize(id, () => this.importInstallationObservation(id, provider, fact)),
-      (id, issue) => this.updateProviderContact(id, issue), id => {
+    if (agentBackend) this.historyFeeds = new ProviderHistoryFeeds(store, agentBackend, {
+      importItem: (id, provider, fact) => this.serialize(id, () => this.importInstallationObservation(id, provider, fact)),
+      fragment: (id, provider, draft, offset, text) => this.forwardProviderFragment(id, provider, draft, offset, text),
+      unavailable: (id, provider, scope) => this.serialize(id, () => this.recordUnavailableHistory(id, provider, scope)),
+      contact: (id, issue) => this.updateProviderContact(id, issue),
+      unsupported: id => {
         const session = this.live.get(id);
         const handle = session?.run;
         if (!session?.record.providerRetirement && handle instanceof ProviderHarnessRun) handle.onInstallationHistoryUnsupported();
-      }, (id, gaps) => this.updateProviderGaps(id, gaps),
-      (id, provider, summary) => this.serialize(id, () => this.applyHistoryState(id, provider, summary)),
-      (id, provider, signal) => this.observeAttemptStatus(id, provider, signal));
+      },
+      state: (id, provider, summary) => this.serialize(id, () => this.applyHistoryState(id, provider, summary)),
+      observeStatus: (id, provider, signal) => this.observeAttemptStatus(id, provider, signal),
+    });
     this.launchAccess = new AgentLaunchAccess(store.preferencesDir, this.connections, this.profiles);
     this.subagents = new SessionSubagents(store, {
       parent: id => this.getSession(id),
@@ -554,7 +564,7 @@ export class SessionManager {
     const makeClient = (actor: typeof authority) => backend.client(selection.provider, actor, workspaceConversation(session.record),
       capabilities => { coreCapabilities = capabilities; }, async (request, reference) => {
         // Reissue exactly these authorized bytes when the response is lost, even after a restart.
-        if (!await this.store.withTranscript(options.sessionId, db => db.authorize(request, reference, selection.provider)))
+        if (!await this.store.authorizeCommand(options.sessionId, request, reference, selection.provider))
           throw new AppContextError(409, "admission_closed", "The conversation can no longer admit this run.");
       });
     const client = makeClient(authority);
@@ -876,13 +886,13 @@ export class SessionManager {
         const context = await this.providerContext(state.selection, { sessionId: id, cwd: this.workDir, onEvent: () => {} });
         for (const prepared of Object.values(state.mutations ?? {})) {
           signal.throwIfAborted();
-          let binding = await this.store.withTranscript(id, db => db.authorization(prepared));
+          let binding = await this.store.commandAuthorization(id, prepared);
           if (!binding && prepared.operation === "runs.start" && session.record.sourceAdmission?.clientRequestId
             && !this.isSourceAdmissionInFlight(session.record) && !session.record.taskDispatch && !session.record.taskExecutionId) {
             try {
               binding = await this.agentBackend!.recoverStartAuthorization(provider, prepared, session.record.createdBy, signal);
               const recovered = binding;
-              await this.store.withTranscript(id, db => db.authorize(recovered.request, recovered.reference, provider));
+              await this.store.authorizeCommand(id, recovered.request, recovered.reference, provider);
             } catch (error) {
               if (error instanceof AgentApiError && (error.code === "original_authorization_not_found" || [401, 403].includes(error.status))) {
                 session.record.sourceAdmission.needsAuthority = true;
@@ -922,7 +932,7 @@ export class SessionManager {
             }
           }
           if (!receipt && prepared.runId && ["runs.respond", "runs.control", "runs.cancel"].includes(prepared.operation)) {
-            const start = await this.store.withTranscript(id, db => db.admission(prepared.runId!));
+            const start = await this.store.runAdmission(id, prepared.runId!);
             if (start) try {
               const observer = new ProviderExecution(this.agentBackend!.cleanupClient(provider, start), state, context.persistence);
               receipt = await observer.readControl(prepared, projectDecision);
@@ -947,7 +957,7 @@ export class SessionManager {
       }).catch(() => {});
     const runId = state.runId;
     if (!runId || state.run?.stopConfirmed && !session.record.sourceAdmission) return;
-    const reference = await this.store.withTranscript(id, db => db.admission(runId));
+    const reference = await this.store.runAdmission(id, runId);
     if (!reference) return;
     try {
       const snapshot = await this.agentBackend.cleanupClient(provider, reference).run(runId, { signal });
@@ -1014,19 +1024,6 @@ export class SessionManager {
     }
   }
 
-  private updateProviderGaps(id: string, gaps: ProviderHistoryGap[]): Promise<void> {
-    return this.serialize(id, async () => {
-      const record = this.live.get(id)?.record ?? await this.store.readRecord(id);
-      if (!record || JSON.stringify(record.providerHistoryGaps ?? []) === JSON.stringify(gaps)) return;
-      const previous = record.providerHistoryGaps;
-      record.providerHistoryGaps = gaps.length ? gaps : undefined;
-      try { await this.store.saveProviderHistoryGaps(id, record.providerHistoryGaps); }
-      catch (error) { record.providerHistoryGaps = previous; throw error; }
-      const live = this.live.get(id);
-      if (live) this.fanOut(live, { type: "provider_history_gaps", seq: record.lastEventSeq,
-        ts: new Date().toISOString(), gaps });
-    });
-  }
 
   private async applyHistoryState(id: string, provider: AgentProviderRef, summary: AgentHistorySessionState): Promise<void> {
     const { snapshot } = summary, state = this.providerStates.get(id);
@@ -1036,13 +1033,67 @@ export class SessionManager {
       item: { kind: "snapshot", snapshot }, cursor: snapshot.cursor, replayed: true }, undefined, true);
   }
 
+  /** One positioned completion can supply its draft to both projections of that import. */
+  private assembled(chatId: string, runId: string, kind: "message" | "tool", item: { id: string; source?: AgentSource }): string | undefined {
+    const importing = this.importingPosition.getStore(), draft = importing?.draft;
+    if (importing?.chatId === chatId && importing.runId === runId && draft?.kind === kind && draft.id === item.id && draft.agentId === (item.source?.agentId ?? "root"))
+      return draft.text;
+  }
+
   /** Import is serialized with operator actions on the original chat; it never creates a chat. */
-  private async importInstallationObservation(id: string, provider: AgentProviderRef, fact: AgentHistoryObservation & { replayed?: boolean; recoveryGeneration?: string }): Promise<void> {
-    const position = fact.sessionPosition !== undefined && fact.epoch
-      ? { sessionId: fact.sessionId, epoch: fact.epoch, position: fact.sessionPosition, archiveGeneration: fact.recoveryGeneration } : undefined;
-    if (position) return this.importingPosition.run({ chatId: id, runId: fact.runId, position, replayed: fact.replayed === true },
-      () => this.importProviderFact(id, provider, fact, position));
-    return this.importProviderFact(id, provider, fact);
+  private async importInstallationObservation(id: string, provider: AgentProviderRef, fact: HistoryReceipt): Promise<void> {
+    if (fact.sessionPosition === undefined || !fact.epoch) return this.importProviderFact(id, provider, fact);
+    const position = { sessionId: fact.sessionId, epoch: fact.epoch, position: fact.sessionPosition, archiveGeneration: fact.recoveryGeneration };
+    const event = fact.item.kind === "event" ? fact.item.event : undefined;
+    const kind = event?.type === "message.completed" ? "message" : event?.type === "tool.completed" ? "tool" : undefined;
+    const draft: CompletedDraft | undefined = event && kind && fact.assembled !== undefined
+      ? { kind, agentId: event.source.agentId, id: String(kind === "message" ? event.data.messageId : event.data.toolCallId), text: fact.assembled } : undefined;
+    const importing = { chatId: id, runId: fact.runId, position, replayed: fact.replayed === true, draft };
+    try { await this.importingPosition.run(importing, () => this.importProviderFact(id, provider, fact, position)); }
+    finally { importing.draft = undefined; }
+  }
+
+  /** The live text of a message or tool output that is still streaming. It is shown, never written. */
+  private providerDraftEvent(session: LiveSession, provider: AgentProviderRef, draft: DeliveryDraft, offset: number, text: string): StoredEvent | undefined {
+    const { record } = session, fact = draft.fact;
+    if (fact.item.kind !== "event" || record.createdBy !== fact.userId) return;
+    const { type, data, source, sequence, occurredAt } = fact.item.event;
+    const tool = type === "tool.output" || type === "tool.completed";
+    const runId = historyTranscriptRunId(record, provider, fact.sessionId, fact.runId), state = this.providerStates.get(record.id);
+    const current = state?.run?.ref.id === fact.runId && state.run.generation === fact.generation && state.sessionId === fact.sessionId
+      && sameProviderRef(state.run.ref.provider, provider) ? state.run : undefined;
+    const toolUseId = tool ? transcriptToolId(runId, source, String(data.toolCallId)) : undefined;
+    if (toolUseId) {
+      // Output may omit the name, and a bounded snapshot may omit an already written invocation.
+      const name = typeof data.name === "string" && data.name !== "unknown" ? data.name : session.toolOutputCalls?.get(toolUseId)
+        ?? current?.tools?.find(item => item.id === data.toolCallId && (item.source?.agentId ?? "root") === source.agentId)?.name;
+      if (!name || name === "unknown" || !shouldRetainToolOutput(name)) return;
+    }
+    const snapshot = current ?? { ref: { id: fact.runId, provider }, generation: fact.generation, agents: [], messages: [], tools: [] } as unknown as AgentRunSnapshot;
+    const target = tool ? runId + ":output:" + source.agentId + ":" + String(data.toolCallId)
+      : runId + ":message:" + source.agentId + ":" + String(data.messageId);
+    return { seq: record.lastEventSeq, ts: occurredAt, type: "provider_fragment", transient: true, target, offset, text, sourceSequence: sequence,
+      ...(toolUseId ? { toolUseId } : {}),
+      providerSource: providerTranscriptSource(snapshot, source, runId) };
+  }
+
+  private forwardProviderFragment(id: string, provider: AgentProviderRef, draft: DeliveryDraft, offset: number, text: string): void {
+    const live = this.live.get(id);
+    if (!live || !live.listeners.size || live.record.providerRetirement || this.removals.read(id)) return;
+    const event = this.providerDraftEvent(live, provider, draft, offset, text);
+    if (event) this.fanOut(live, event);
+  }
+
+  /** The provider no longer retains this interval. Record that once instead of a gap that never closes. */
+  private async recordUnavailableHistory(id: string, provider: AgentProviderRef, scope: { sessionId: string; epoch: string }): Promise<void> {
+    if (this.removals.read(id)) return;
+    const session = await this.requireLive(id);
+    const key = `unavailable:${JSON.stringify([providerIdentityParts(provider), scope.sessionId, scope.epoch])}`;
+    const seen = this.providerProjectedIds.get(id) ?? projectedIds(await this.store.readEvents(id));
+    this.providerProjectedIds.set(id, seen);
+    if (seen.has(key)) return;
+    await this.append(session.record.id, { type: "notice", message: "Some earlier events are unavailable in the provider's retained history.", providerEventId: key });
+    seen.add(key);
   }
 
   private async importProviderFact(id: string, provider: AgentProviderRef, fact: AgentHistoryObservation & { replayed?: boolean }, position?: HistoryPosition, stateOnly = false): Promise<void> {
@@ -1184,8 +1235,9 @@ export class SessionManager {
         if (position && original && !seen.has(positionKey(identity, position))) {
           const key = positionKey(identity, position);
           // Recover display content clipped by the summary. Status-only completions carry no replacement.
-          const content = event.type === "assistant_text" && typeof specific.data.text === "string" ? { messageText: event.text }
-            : event.type === "tool_result" && typeof specific.data.output === "string"
+          const assembled = this.importingPosition.getStore()?.draft;
+          const content = event.type === "assistant_text" && (typeof specific.data.text === "string" || assembled?.kind === "message") ? { messageText: event.text }
+            : event.type === "tool_result" && (typeof specific.data.output === "string" || assembled?.kind === "tool")
               ? { toolOutput: event.output, toolOutputTruncated: event.truncated === true } : {};
           await this.append(id, { type: "provider_history_order", target: identity, providerEventId: key, providerHistoryPosition: position, ...content });
           seen.add(key);
@@ -1197,19 +1249,6 @@ export class SessionManager {
         providerEventId: identity, providerGeneration: snapshot.generation });
       seen.add(identity);
     };
-    const messageBoundary = specific?.type === "message.started" && specific.data.text === "" ? "start"
-      : specific?.type === "message.completed" && specific.data.text === undefined ? "complete" : undefined;
-    if (specific && position && (specific.type === "message.delta" || specific.type === "tool.output" || messageBoundary)) {
-      const { type, data, source, sequence } = specific;
-      const tool = type === "tool.output";
-      const target = tool ? runId + ":output:" + source.agentId + ":" + String(data.toolCallId)
-        : runId + ":message:" + source.agentId + ":" + String(data.messageId);
-      if (!tool || typeof data.name === "string" && data.name !== "unknown" && shouldRetainToolOutput(data.name)) {
-        await append("fragment:" + sequence, { type: "provider_fragment", target, sourceSequence: sequence,
-          text: String(tool ? data.output ?? "" : data.text ?? ""), ...(messageBoundary ? { messageBoundary } : {}),
-          ...(tool ? { toolUseId: transcriptToolId(runId, source, String(data.toolCallId)) } : {}) }, source);
-      }
-    }
     for (const { source, key, event } of nativeAgentDetails(item)) await append(key, event, source);
     if (item.kind === "snapshot" || item.event.type === "run.updated" || item.event.type === "agent.updated") {
       for (const agent of snapshot.agents ?? []) if (agent.parentAgentId !== undefined
@@ -1222,14 +1261,14 @@ export class SessionManager {
     }
     for (const msg of historyMessages(projection)) if (msg.role === "assistant" && (msg.state === "complete" || msg.state === "interrupted"))
       await append(`message:${msg.source?.agentId ?? "root"}:${msg.id}${msg.state === "interrupted" ? ":interrupted" : ""}`,
-        { type: "assistant_text", text: msg.text, ...(msg.state === "interrupted" ? { incomplete: true } : {}) }, msg.source);
+        { type: "assistant_text", text: this.assembled(id, snapshot.ref.id, "message", msg) ?? msg.text, ...(msg.state === "interrupted" ? { incomplete: true } : {}) }, msg.source);
     for (const tool of projection.tools) {
       const key = (tool.source?.agentId ?? "root") + ":" + tool.id, toolUseId = transcriptToolId(runId, tool.source, tool.id);
       if (!specific || specific.type === "tool.started") await append("tool:" + key, { type: "tool_use", toolUseId, toolName: tool.name, input: tool.input }, tool.source);
       const outcome = !specific && tool.state === "running" && (snapshot.stopConfirmed || snapshot.phase === "interrupted") ? "unknown" : tool.state;
       if (outcome !== "running" && tool.name !== "unknown" && shouldRetainToolOutput(tool.name) && (outcome !== "unknown"
         || !["completed", "failed", "cancelled"].some(status => seen.has(`${runId}:output:${key}:${status}`)))) {
-        const result = sanitizeToolResult({ type: "tool_result", toolUseId, status: outcome, output: tool.output ?? "", ...(tool.truncated ? { truncated: true as const } : {}) });
+        const result = sanitizeToolResult({ type: "tool_result", toolUseId, status: outcome, output: this.assembled(id, snapshot.ref.id, "tool", tool) ?? tool.output ?? "", ...(tool.truncated ? { truncated: true as const } : {}) });
         if (result) await append(`output:${key}:${outcome}`, result, tool.source);
       }
       if (tool.command) {
@@ -1391,7 +1430,7 @@ export class SessionManager {
         }
         for (const message of (history ? historyMessages(projection) : projection.messages)) if (message.role === "assistant" && ["complete", "interrupted"].includes(message.state))
           await append(`message:${message.source?.agentId ?? "root"}:${message.id}${message.state === "interrupted" ? ":interrupted" : ""}`,
-            { type: "assistant_text", text: message.text, ...(message.state === "interrupted" ? { incomplete: true } : {}) }, undefined, message.source);
+            { type: "assistant_text", text: this.assembled(id, projection.snapshot.ref.id, "message", message) ?? message.text, ...(message.state === "interrupted" ? { incomplete: true } : {}) }, undefined, message.source);
         for (const tool of projection.tools) {
           const barrier = session.record.taskBarrier;
           if (barrier?.state === "armed" && barrier.runId === projection.snapshot.ref.id && tool.state === "completed"
@@ -1405,7 +1444,7 @@ export class SessionManager {
           const outcome = history && tool.state === "running" && (projection.snapshot.stopConfirmed || projection.snapshot.phase === "interrupted") ? "unknown" : tool.state;
           if (outcome !== "running" && tool.name !== "unknown" && (history || tool.output !== undefined) && (outcome !== "unknown"
             || !["completed", "failed", "cancelled"].some(status => seen.has(`${displayRunId}:output:${toolKey}:${status}`)))) await append(`output:${toolKey}:${outcome}`,
-            { type: "tool_result", toolUseId, status: outcome, output: tool.output ?? "", ...(tool.truncated ? { truncated: true as const } : {}) }, tool.name, tool.source);
+            { type: "tool_result", toolUseId, status: outcome, output: this.assembled(id, projection.snapshot.ref.id, "tool", tool) ?? tool.output ?? "", ...(tool.truncated ? { truncated: true as const } : {}) }, tool.name, tool.source);
           if (tool.command) {
             const prior = priorCommandTools?.get(toolUseId);
             const lateCommand = tool.command.status !== "unknown" && prior?.name === tool.name
@@ -1756,7 +1795,8 @@ export class SessionManager {
       const providers = new Map<string, AgentProviderRef>();
       const { records, unavailableIds } = await this.store.listRecordInventory();
       for (const record of records) {
-        if (!record.selection) continue;
+        // A chat in a previous storage format is never opened, so it receives no provider history.
+        if (!record.selection || record.storageRecovery?.code === "session_format_unsupported") continue;
         // The transcript, command sidecar and independently persisted record may fail separately.
         let state = record.providerExecution;
         try { state = await this.store.readProviderExecution(record.id) ?? state; }
@@ -3166,7 +3206,7 @@ export class SessionManager {
       const now = new Date().toISOString();
       const title = normalizeTitle(input.title);
       const record: SessionRecord = {
-        ...(this.connections?.remote ? { agentConsumerVersion: 2 as const } : {}),
+        ...(this.connections?.remote ? { agentConsumerVersion: PROVIDER_TRANSCRIPT_VERSION } : {}),
         ...(this.profiles || input.taskConfiguration ? { agentProfile: selectedProfile, profileLocked: !!input.taskExecutionId } : {}),
         ...(input.taskConfiguration ? { taskConfiguration: { id: input.taskConfiguration.selection.id, revision: input.taskConfiguration.selection.revision, rationale: input.taskConfiguration.rationale } } : {}),
         ...(selectedProfile ? { executionSelection: { model: selectedProfile.model, reasoningEffort: selectedProfile.reasoningEffort } } : executionSelection ? { executionSelection } : {}),
@@ -3492,7 +3532,7 @@ export class SessionManager {
     Object.assign(next, binding, { providerLocked: true, executionSelection: model, selectionRevision: automaticResume ? input.expectedRevision : input.expectedRevision + 1,
       updatedAt: ts, status: "idle", providerExecution: state, harnessSessionId: state.sessionId });
     delete next.agentRunId; delete next.providerObservedRunId; delete next.providerStopProof;
-    delete next.providerHistoryGaps; delete next.providerHistoryContact; delete next.providerStatusContact; delete next.parkedQuestionRun; delete next.decisionRunIds;
+    delete next.providerHistoryContact; delete next.providerStatusContact; delete next.parkedQuestionRun; delete next.decisionRunIds;
     delete next.mcpPendingApprovals; delete next.providerUploads;
     next.decisionGeneration = (record.decisionGeneration ?? 0) + 1;
     const head = next.messageQueue?.entries[0];
@@ -3878,7 +3918,7 @@ export class SessionManager {
       if (accepted) return accepted.owner === owner;
       const record = this.live.get(id)?.record ?? await this.store.readRecord(id);
       if (!record || record.createdBy !== owner) return false;
-      const origins = await this.store.withTranscript(id, db => db.deliveryOrigins());
+      const origins = await this.store.deliveryOrigins(id);
       this.removals.accept(id, owner, requestId, origins);
       const session = this.live.get(id);
       if (session) {
@@ -4019,6 +4059,9 @@ export class SessionManager {
       }
 
       if (record.createdBy !== deletedBy) throw new AppContextError(404, "session_not_found", "Session not found.");
+      // A chat in a previous storage format cannot be opened. Erase its local data only;
+      // its provider keeps any native context it still retains.
+      if (record.storageRecovery?.code === "session_format_unsupported") return this.removeSessionRecord(record, deletedBy);
       const live = await this.requireLive(id);
       record = live.record;
       if (credential) live.workspaceCredential = credential;
@@ -4278,7 +4321,7 @@ export class SessionManager {
       const cancelling = !observedStop && (outcome === "cancelled" || outcome === "abandoned");
       const retained = session.record.providerExecution;
       const runId = retained?.runId;
-      const admission = cancelling && runId ? await this.store.withTranscript(session.record.id, db => db.admission(runId)) : undefined;
+      const admission = cancelling && runId ? await this.store.runAdmission(session.record.id, runId) : undefined;
       if (admission && runId && retained && this.agentBackend) {
         const client = this.agentBackend.cleanupClient(retained.selection.provider, admission);
         // Preserve a natural terminal result which the chat has not observed. Stop can also
@@ -5543,19 +5586,31 @@ export class SessionManager {
       throw error;
     }
     const lastReplayed = replay.length > 0 ? replay[replay.length - 1]!.seq : afterSeq;
-    const tail = buffered.filter((event) => event.seq > lastReplayed);
+    // Buffered fragments are already contained in the draft snapshot taken in this same tick.
+    const tail = buffered.filter((event) => event.seq > lastReplayed && !(event.type === "provider_fragment" && event.transient));
+    const drafts = this.providerDrafts(session);
     passthrough = true;
     // Finish with authoritative state even for legacy records whose status was live-only,
     // or when the caller already has every persisted event.
     const status: StoredEvent = {
       seq: session.record.lastEventSeq, ts: session.record.updatedAt,
-      type: "session_status", status: session.record.status, providerHistoryContact: session.record.providerHistoryContact ?? null, providerStatusContact: session.record.providerStatusContact ?? null, providerHistoryGaps: session.record.providerHistoryGaps ?? [],
+      type: "session_status", status: session.record.status, providerHistoryContact: session.record.providerHistoryContact ?? null, providerStatusContact: session.record.providerStatusContact ?? null,
       replayAfter: lastReplayed,
     };
     // Historical statuses still close old approval cards, but only the final snapshot describes
     // current controls and signals replay readiness. Keep the flag out of the durable journal.
     const history = [...replay, ...tail].map(event => event.type === "session_status" ? { ...event, historical: true } : event);
-    return { replay: [...(window ? [window] : []), ...history, this.activityEvent(session), this.suggestionEvent(session), this.queueEvent(session), status], unsubscribe: () => session.listeners.delete(wrapped) };
+    return { replay: [...(window ? [window] : []), ...history, ...drafts, this.activityEvent(session), this.suggestionEvent(session), this.queueEvent(session), status], unsubscribe: () => session.listeners.delete(wrapped) };
+  }
+
+  /** Every message or tool output of this chat that is still streaming, with its complete text so far. */
+  private providerDrafts(session: LiveSession): StoredEvent[] {
+    const provider = this.providerStates.get(session.record.id)?.selection.provider;
+    if (!provider || !this.historyFeeds) return [];
+    return this.historyFeeds.drafts(session.record.id).flatMap(draft => {
+      const event = this.providerDraftEvent(session, provider, draft, 0, draft.text);
+      return event ? [event] : [];
+    });
   }
 
   async shutdown(): Promise<void> {
@@ -5588,6 +5643,8 @@ export class SessionManager {
     }
 
     await Promise.all([draining, historyClosed]);
+    // Derived projections trail the source; let them catch up before their stores close.
+    await this.store.settleObservers();
     this.removalStore?.close();
     this.observations.close();
   }
@@ -5674,7 +5731,7 @@ export class SessionManager {
     const existing = this.live.get(id);
     if (existing) {
       if (existing.record.storageRecovery) throw new SessionStorageError(id, existing.record.storageRecovery.code, existing.record.storageRecovery.message);
-      if (this.connections?.remote && existing.record.agentConsumerVersion !== 2)
+      if (this.connections?.remote && existing.record.agentConsumerVersion !== PROVIDER_TRANSCRIPT_VERSION)
         throw new ConnectionError(409, "provider_cutover_required", "Legacy conversation history cannot be imported or resumed. Complete the documented clean provider cutover.");
       await this.reconcileSourceAdmission(existing.record);
       await this.reconcileRuntime(existing.record);
@@ -5698,7 +5755,7 @@ export class SessionManager {
     }
 
     if (record.storageRecovery) throw new SessionStorageError(id, record.storageRecovery.code, record.storageRecovery.message);
-    if (this.connections?.remote && record.agentConsumerVersion !== 2)
+    if (this.connections?.remote && record.agentConsumerVersion !== PROVIDER_TRANSCRIPT_VERSION)
       throw new ConnectionError(409, "provider_cutover_required", "Legacy conversation history cannot be imported or resumed. Complete the documented clean provider cutover.");
     await this.hydrateProviderState(record);
     const loaded = this.live.get(id);
@@ -6009,7 +6066,8 @@ export class SessionManager {
       session.record.lastEventSeq = Math.max(session.record.lastEventSeq, event.seq);
       if (typeof event.lastUserPromptAt === "string")
         session.record.lastUserPromptAt = latestUserPromptAt(session.record.lastUserPromptAt, event.lastUserPromptAt);
-      await this.store.saveRecord(session.record);
+      // The transcript tail is authoritative for the sequence. Content-only records change nothing else in the record.
+      if (!TRANSCRIPT_ONLY_EVENTS.has(event.type) || typeof event.lastUserPromptAt === "string") await this.store.saveRecord(session.record);
       this.fanOut(session, event, session.record.lastUserPromptAt !== previousPromptTime);
       if (typeof event.providerEventId === "string" && event.providerHistoryPosition)
         this.providerProjectedIds.get(id)?.add(positionKey(event.providerEventId, event.providerHistoryPosition as HistoryPosition));

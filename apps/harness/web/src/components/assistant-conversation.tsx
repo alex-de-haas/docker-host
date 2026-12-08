@@ -92,7 +92,6 @@ import {
   streamEvents,
   type AssistantEvent,
   type AssistantSession,
-  type ProviderHistoryGap,
   type HarnessHealth,
   type StreamConnection,
 } from "@/lib/assistant-api";
@@ -139,14 +138,6 @@ function isExecutionSettled(record: AssistantSession) {
     && record.workerRecovery?.state !== "pending";
 }
 
-function HistoryGapMarker({ gap }: { gap: ProviderHistoryGap }) {
-  const count = gap.to - gap.from + 1;
-  return <p role="status" data-history-gap-from={gap.from} data-history-gap-to={gap.to}
-    className="px-2 py-1 text-sm text-muted-foreground">
-    {gap.unavailable ? "History unavailable" : "Syncing history"} · {count} {count === 1 ? "record" : "records"}{gap.unavailable ? "" : " remaining"}
-  </p>;
-}
-
 export function AssistantConversation({ fullPage = false }: { fullPage?: boolean }) {
   const ui = useHostyUi();
   const [health, setHealth] = useState<HarnessHealth | null>(null);
@@ -163,7 +154,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const [surfaceSessionId, setSurfaceSessionId] = useState<string | null>(null);
   const [session, setSession] = useState<AssistantSession | null>(null);
   const [subagentSnapshotThrough, setSubagentSnapshotThrough] = useState(0);
-  const [historyGaps, setHistoryGaps] = useState<ProviderHistoryGap[]>([]);
   const sessionSnapshot = useRef<AssistantSession | null>(null);
   const titleChanges = useRef(new Map<string, number>());
   const refreshActiveHealth = useRef<((sessionId: string) => void) | null>(null);
@@ -860,7 +850,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     setSession(record);
     sessionSnapshot.current = record;
     if (isExecutionSettled(record)) setStopFailure(value => value?.sessionId === record.id ? undefined : value);
-    setHistoryGaps(record.providerHistoryGaps ?? []);
     setSubagentSnapshotThrough(record.lastEventSeq ?? 0);
     setHealth(null);
     setError(null);
@@ -971,10 +960,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
             return next;
           });
         }
-        if (event.type === "provider_history_gaps") {
-          setHistoryGaps(event.gaps as ProviderHistoryGap[]);
-          return;
-        }
         if (event.type === "session_message_queue") return;
         if (event.type === "session_suggestion") return;
         if (event.type === "context_usage") {
@@ -994,7 +979,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           setStreams(emptyTranscriptStreams());
           setActivity(null);
           if (event.seq > (record.lastEventSeq ?? 0)) {
-            setHistoryGaps([]);
             setContextNotice({ sessionId: record.id, seq: event.seq });
             if (refreshForEvent(event)) {
               settingsRefresh.request();
@@ -1071,7 +1055,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           if (event.historical === true || event.seq < (sessionSnapshot.current?.lastEventSeq ?? 0)) return;
           const value = String(event.status ?? "idle");
           const previousStatus = sessionSnapshot.current?.status;
-          if (Array.isArray(event.providerHistoryGaps)) setHistoryGaps(event.providerHistoryGaps as ProviderHistoryGap[]);
           setStatus(value);
           const applyStatus = (item: AssistantSession) => item.id === record.id ? { ...item, status: value,
             ...("providerStatusContact" in event ? { providerStatusContact: event.providerStatusContact as AssistantSession["providerStatusContact"] ?? undefined } : {}),
@@ -1734,7 +1717,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   // Which message each uploaded file belongs to, so a claimed file is drawn under its message and
   // nowhere else.
   const attachmentIndex = useMemo(() => indexAttachments(events), [events]);
-  const orderedEvents = useMemo(() => orderedHistory(events, historyGaps), [events, historyGaps]);
+  const orderedEvents = useMemo(() => orderedHistory(events), [events]);
   const nativeTranscript = useMemo(() => nativeAgentTranscript(orderedEvents, streams.children), [orderedEvents, streams.children]);
   const sessionTranscript = useMemo(() => sessionSubagentTranscript(nativeTranscript.events, session?.subagents, subagentSnapshotThrough), [nativeTranscript.events, session?.subagents, subagentSnapshotThrough]);
   const admissionRequestId = session?.sourceAdmission?.clientRequestId;
@@ -1950,10 +1933,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                   {items.map((item) => item.kind === "activity" ? (
                     <MessageScrollerItem key={item.key} messageId={item.key}>
                       <ToolActivity events={item.events} appNames={appNames} reviewContext={transcriptReviewContext} commandResults={item.commandResults} toolResults={item.toolResults} approvals={item.approvals} />
-                    </MessageScrollerItem>
-                  ) : item.event.type === "provider_history_gap" ? (
-                    <MessageScrollerItem key={item.key} messageId={item.key}>
-                      <HistoryGapMarker gap={item.event.gap as ProviderHistoryGap} />
                     </MessageScrollerItem>
                   ) : item.event.type === "session_subagent_group" && item.event.subagents?.length ? (
                     <MessageScrollerItem key={`children-${item.event.subagents[0]!.id}`} messageId={`children-${item.event.subagents[0]!.id}`}>

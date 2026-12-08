@@ -1,4 +1,4 @@
-import { readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { ProviderError } from "@hosty-sdk/app/providers";
@@ -76,10 +76,33 @@ export class HistoryStorage {
   readonly root: string;
   private pending: Promise<unknown> = Promise.resolve();
   private sealed = false;
+  // The last state this single writer read or published. Partitions are reread only after a failure.
+  // Valid only while every file it was read from keeps the same size and modification time.
+  private cached?: { state: HistoryState; files: Map<string, string> };
   readonly snapshotRoot: string;
   constructor(dataDir: string, cacheRoot?: string | null) {
     this.root = path.join(dataDir, "conversation-history-v2");
     this.snapshotRoot = cacheRoot ? path.join(cacheRoot, "history-query-pages") : this.root;
+  }
+  private async generations(state: HistoryState): Promise<Map<string, string> | undefined> {
+    const files = [path.join(this.root, "manifest.json"), ...Object.values(state.partitions ?? {}).map(partition => this.partitionPath(partition))];
+    const result = new Map<string, string>();
+    try { for (const file of files) { const info = await stat(file, { bigint: true }); result.set(file, `${info.size}:${info.mtimeNs}:${info.ino}`); } }
+    catch { return undefined; }
+    return result;
+  }
+  private async unchanged(files: Map<string, string>): Promise<boolean> {
+    try {
+      for (const [file, generation] of files) {
+        const info = await stat(file, { bigint: true });
+        if (`${info.size}:${info.mtimeNs}:${info.ino}` !== generation) return false;
+      }
+      return true;
+    } catch { return false; }
+  }
+  private async remember(state: HistoryState): Promise<void> {
+    const files = state.unavailable?.length ? undefined : await this.generations(state);
+    this.cached = files ? { state: structuredClone(state), files } : undefined;
   }
   private partitionPath(partition: Partition): string { return path.join(this.root, "partitions", `${partition.hash}.json`); }
   private async loadManifest(): Promise<Manifest> {
@@ -106,6 +129,8 @@ export class HistoryStorage {
     catch { return recovery(); }
   }
   async read(): Promise<HistoryState> {
+    if (this.cached && await this.unchanged(this.cached.files)) return structuredClone(this.cached.state);
+    this.cached = undefined;
     const { data } = await this.loadManifest();
     const state: HistoryState = { version: 1, ...data, conversations: {}, unavailable: [] };
     for (const [id, partition] of Object.entries(data.partitions)) {
@@ -118,9 +143,11 @@ export class HistoryStorage {
         state.conversations[id] = value.conversation;
       } catch { state.unavailable!.push(id); }
     }
+    await this.remember(state);
     return state;
   }
   async write(state: HistoryState): Promise<void> {
+    this.cached = undefined;
     if (this.sealed) return recovery();
     await durableMkdir(path.join(this.root, "partitions"));
     const partitions: Record<string, Partition> = {};
@@ -139,6 +166,7 @@ export class HistoryStorage {
     try { await durableWriteFile(path.join(this.root, "manifest.json"), serialized); }
     catch (error) { if (isUncertainWrite(error)) this.sealed = true; return recovery(); }
     state.partitions = partitions;
+    await this.remember(state);
     // Unreferenced generations are no longer readable. Remove obsolete transcript copies after commit.
     const directory = path.join(this.root, "partitions"), retained = new Set(Object.values(partitions).map(ref => `${ref.hash}.json`));
     try {

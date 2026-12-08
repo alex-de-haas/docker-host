@@ -177,7 +177,7 @@ it("admits one of two conflicting share revisions and treats decimal null option
 
 it("checks current attachment disclosure and file revision, refuses links and bounds source ranges", async () => {
   const { writeFile, symlink, unlink } = await import("node:fs/promises");
-  history.close(); sessions = new SessionStore(root, path.join(root, "cache")); history = new HistoryService(sessions, provider, () => now);
+  await sessions.settleObservers(); history.close(); sessions = new SessionStore(root, path.join(root, "cache")); history = new HistoryService(sessions, provider, () => now);
   await sessions.ensureWorkspace(record.id);
   const file = sessions.attachmentPath(record.id, "private.txt")!; await writeFile(file, "attachment text");
   const current = await history.get(owner, { entry: entry(1) });
@@ -230,7 +230,7 @@ it("returns an explicit rescan after a retained change gap instead of pretending
     key: provider.key, operation: "exports.snapshot", resourceIds: [], export: { grantId: "approved", revision: "1", ownerUserId: owner.userId, provider, conversationIds: null } };
   const snapshot = await history.export(invocation, { scope: invocation.export }, false);
   if (!("changeCursor" in snapshot)) throw new Error("Missing snapshot");
-  await event(3, "user_message", { text: "later" }); now += 8 * 86400000;
+  await event(3, "user_message", { text: "later" }); await sessions.settleObservers(); now += 8 * 86400000;
   await expect(history.export(invocation, { scope: invocation.export, cursor: snapshot.changeCursor }, true)).rejects.toMatchObject({ code: "rescan_required" });
 });
 
@@ -380,7 +380,7 @@ it("deletes a corrupt shard using its trusted monotonic revision and revokes acc
 
 
 it("marks missing admitted attachment identity as recovery instead of resolving a recreated cache file", async () => {
-  history.close(); sessions = new SessionStore(root, path.join(root, "cache")); history = new HistoryService(sessions, provider, () => now);
+  await sessions.settleObservers(); history.close(); sessions = new SessionStore(root, path.join(root, "cache")); history = new HistoryService(sessions, provider, () => now);
   await sessions.ensureWorkspace(record.id);
   const recreated = sessions.attachmentPath(record.id, "original.txt")!; await writeFile(recreated, "different recreated cache bytes");
   const before = await history.storage.read();

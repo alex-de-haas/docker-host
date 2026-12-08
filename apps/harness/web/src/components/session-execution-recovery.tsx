@@ -34,7 +34,8 @@ export function SessionExecutionRecovery({ sessionId, refreshKey, blocker, stopI
   return <div className="shrink-0 px-3 py-2">
     <Alert aria-label="Execution status" role="status" variant="warning">
       <TriangleAlert aria-hidden />
-      <AlertTitle>{stopIssue ? "Waiting for stop confirmation" : issue.code?.startsWith("session_storage") ? "Conversation storage unavailable" : "Waiting for message confirmation"}</AlertTitle>
+      <AlertTitle>{stopIssue ? "Waiting for stop confirmation" : issue.code === "session_format_unsupported" ? "Previous storage format"
+        : issue.code?.startsWith("session_storage") ? "Conversation storage unavailable" : "Waiting for message confirmation"}</AlertTitle>
       <AlertDescription>{(failure ?? issue.message).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 500)}</AlertDescription>
       <AlertAction>{authorize ? <Button type="button" size="sm" disabled={authorizing} onClick={async () => {
         setAuthorizing(true); setFailure(undefined);

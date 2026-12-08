@@ -5,7 +5,7 @@ import { SessionStore } from "../sessions/store.js";
 import { CoreAgentBackend } from "./core.js";
 import { publicProviderFixture } from "./test-fixture.js";
 
-it("keeps a live completion ahead of a delayed state page and reports only confirmed history loss", async () => {
+it("writes earlier records before a live completion while the state page is delayed and reports only confirmed history loss", async () => {
   const f = await publicProviderFixture(true);
   let returnState!: () => void, readingState!: () => void;
   const stateGate = new Promise<void>(resolve => { returnState = resolve; });
@@ -61,12 +61,11 @@ it("keeps a live completion ahead of a delayed state page and reports only confi
       expect(transcript.filter(e => e.type === "assistant_text" && e.text === "Finished during catch-up")).toHaveLength(1);
       expect(transcript.filter(e => e.type === "result" && e.status === "success")).toHaveLength(1);
     };
+    // The live terminal waits for the earlier interval, which its own position reveals; the state page is not needed.
     await vi.waitFor(outcome, { timeout: 8000 });
-    expect((await events()).filter(e => e.type === "notice")).toEqual([]);
-    expect((await events()).filter(e => e.type === "tool_result")).toEqual([expect.objectContaining({ output: fullOutput.slice(0, 8192), truncated: true })]);
+    expect((await events()).filter(e => e.type === "tool_result")).toEqual([expect.objectContaining({ output: fullOutput })]);
     returnState();
     await vi.waitFor(async () => {
-      expect((await f.store.readRecord(chat.id))?.providerHistoryGaps ?? []).toEqual([]);
       expect((await events()).filter(e => e.type === "notice").map(e => e.providerEventId))
         .toEqual([runId + ":source-history-incomplete"]);
     }, { timeout: 8000 });
@@ -83,7 +82,7 @@ it("keeps a live completion ahead of a delayed state page and reports only confi
   } finally { returnState(); await f.close(); vi.restoreAllMocks(); }
 }, 30000);
 
-it("recovers terminal lifecycle behind a newer live message after restarting the consumer", async () => {
+it("recovers terminal lifecycle before a newer live message in provider order and keeps it across a consumer restart", async () => {
   const f = await publicProviderFixture(true);
   try {
     const chat = await f.manager.createSession({ createdBy: f.owner });
@@ -119,8 +118,10 @@ it("recovers terminal lifecycle behind a newer live message after restarting the
       };
     });
     await vi.waitFor(async () => {
-      expect((await f.store.readProviderExecution(chat.id))?.run).toMatchObject({ state: "running", lastSequence: late.sequence });
-      expect((await f.store.readEvents(chat.id)).filter(e => e.text === "Late evidence")).toHaveLength(1);
+      const log = await f.store.readEvents(chat.id);
+      expect(log.filter(e => e.text === "Late evidence")).toHaveLength(1);
+      // The earlier terminal record is written first even though the live record arrived first.
+      expect(log.findIndex(e => e.text === "Final answer")).toBeLessThan(log.findIndex(e => e.text === "Late evidence"));
     }, { timeout: 8000 });
     await f.manager.shutdown();
     const reopened = f.makeManager();

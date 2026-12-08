@@ -1,7 +1,7 @@
 ---
 created: 2026-11-12
-updated: 2026-11-24
-summary: Per-conversation storage commits accepted Harness input before dispatch and isolates damaged history without replaying uncertain execution.
+updated: 2026-12-08
+summary: Per-conversation append-only storage keeps finalized provider records in order, streams drafts from memory and isolates damaged history without replaying execution.
 components: [apps/harness]
 ---
 
@@ -9,14 +9,16 @@ components: [apps/harness]
 
 ## Importing Provider Results
 
-Harness resumes a background subscription for each selected provider installation that supports
-installation history. A server restart begins catch-up using its app identity, including while every
-owner is signed out. Each observation carries a qualified run, session and generation. Harness
-looks up the durable association, writes the result to the originating conversation and then saves
-the provider cursor. When a chat cannot accept a result, Harness saves the authorized
-observation in a durable inbox for that chat and continues serving other chats. Recovery retries
-the stored observations in order. If the chat record itself cannot identify the destination,
-Harness can reread retained provider history once the binding becomes available.
+Harness resumes one live subscription for each selected provider installation that supports
+`installation-history.live`. A server restart begins catch-up using its app identity, including while
+every owner is signed out. Each observation carries a qualified run, session and generation. Harness
+looks up the durable association and hands the observation to the originating chat's own queue.
+Every chat has exactly one queue and one writer, so a slow or failing chat delays only itself. The
+stream pauses reading only when the whole instance has a very large backlog. A record that cannot be
+written stays first in its chat's queue and is retried with backoff while the chat reports the
+problem; other chats continue. A stream paused on a full backlog resumes when its feed stops or
+Harness shuts down. If the chat record itself cannot identify the destination, Harness
+can reread retained provider history once the binding becomes available.
 
 The subscription expects a heartbeat at least once a minute, even during long
 model operations. On loss of contact the chat shows its last observed state and offers Refresh.
@@ -31,24 +33,47 @@ shows when the run was last observed. Missing legacy evidence stays visible as a
 [provider history contract](../agent-provider-interface/feature.md#installation-history-delivery)
 describes retention, paging and stream authorization.
 
-With a provider that advertises `installation-history.live`, Harness opens the live subscription
-first. At its ready boundary it reads each owned session's state and durable head. Incoming live
-messages are visible while independent HTTP requests fill older gaps. A late state response or an
-older run's record cannot move the current execution backwards. A retryable HTTP error while
-reading state or a range leaves live delivery active. If a run summary supplied shortened text or
-tool output, the original durable event fills in the existing transcript entry when it arrives.
-Harness tracks the lifecycle separately from later message and control events. Recovered usage
-and context update their own checkpoints, including when the terminal state arrived first.
-An earlier usage or transcript event can fill a gap after a newer context observation
-has arrived. Replay preserves the newest context and the run watermark.
+Harness opens the live subscription first. At its ready boundary it reads each owned session's
+state and durable head, and each bound chat catches up to that head in position order. Records of
+one provider session are applied strictly in position order. A live record whose position is past
+the next expected one first reads the missing interval from the provider; later records of that
+chat wait in memory until the interval is written, while other chats continue. A newly bound chat
+needs no reconnect: its first positioned record reveals any earlier gap. A range the provider no
+longer retains is recorded once as a transcript notice and skipped. A late state response or an
+older run's record cannot move the current execution backwards. A temporary range error retries
+quietly; if the stream itself is gone, the next ready boundary catches up instead. If a run summary
+supplied shortened text or tool output, the original durable event fills in the existing transcript
+entry when it arrives. Harness tracks the lifecycle separately from later message and control
+events. Recovered usage and context update their own checkpoints, including when the terminal state
+arrived first. Replay preserves the newest context and the run watermark.
 
-For each bound chat, Harness stores the inclusive intervals it has applied. It commits transcript
-entries under stable source identities before recording coverage. Retrying after a crash can repeat
-the request without duplicating the message. Each reconnect subtracts all stored intervals from
-the confirmed head. For example, a chat with 1–140 and 181–185 at head 210 requests 141–180 and
-186–210 separately. Record 211 can appear while both requests are outstanding. Each gap has its
-own marker and remaining count in source order. Explicitly unavailable ranges retain a marker.
-Legacy providers keep the ordered history path.
+Each chat saves the provider position it has fully handled in `delivery.json`, about every ten
+seconds and at shutdown, and acknowledges that position to the provider only after saving it. The
+saved position never passes the first record of a message that is still streaming, even when later
+records of other agents are already written. After a restart the chat resumes only after its saved
+position, so the provider, which retains everything unacknowledged, supplies the records written
+since the last save again together with any unfinished draft. Repeated records are recognized by
+their stable source identities, so a retry cannot duplicate a message. Positions belong to one
+archive generation: when the provider's archive is replaced, the stream starts a new generation and
+each chat reads that generation from its beginning. Pending catch-up requests and live records
+that need a range from the replaced archive yield to the new generation's catch-up. Drafts and
+acknowledgements belong to the generation that produced them. The stream saves its ancestry cursor
+at most every five seconds and uses it to verify the provider archive on reconnect. Damaged ancestry
+starts a fresh generation.
+
+## Streaming Output
+
+`message.delta` and `tool.output` observations are never written. The chat's queue keeps one
+in-memory draft per message or tool output and forwards each fragment immediately to open browser
+streams as a transient `provider_fragment` with the draft target and its character offset. A
+finalized record is written once: a completed message, a completed tool, a decision, a status or
+another non-fragment fact. For a completion without text or output, Harness writes the assembled
+draft to the transcript separately from the size-limited public event. It also recovers the full
+content when an earlier snapshot already supplied a shortened record. When a run reaches its
+terminal state, Harness drops its drafts and takes any interrupted text from the run summary.
+The acknowledged position never passes the first record of a message that is
+still streaming. When a tool output fragment omits its name, Harness looks up the invocation to
+decide whether to show the output to live and reconnecting subscribers.
 
 An explicit Stop first reads the exact provider run. When that read finds a confirmed success or
 failure, Harness records the final answer, available tool results and the original outcome. Stop
@@ -57,8 +82,14 @@ successfully while the operator's broader task still needs an external action or
 
 ## Source And Acceptance
 
-Canonical conversations remain in `sessions/<id>/record.json` and `events.ndjson`.
-Writes use unique temporary files, complete writes and file sync before atomic
+A provider-backed conversation (consumer version 3) keeps `sessions/<id>/record.json`, an
+append-only `transcript.ndjson` with one finalized record per line, `receipts.json` with its
+exactly-once provider command authorizations, admissions and delivery origins, and `delivery.json`
+with its handled provider positions. Commands are rare, so `receipts.json` is replaced whole when
+one is authorized. Content-only provider records (messages, tool calls and results, command results,
+agent details, content recovery and notices) append to the transcript without rewriting
+`record.json`; the transcript tail is authoritative for the sequence. Local conversations keep
+`events.ndjson`. Writes use unique temporary files, complete writes and file sync before atomic
 replacement. Appends are flushed before publication. Parent directories are
 flushed where Node supports it; Windows file sync precedes replacement and bounded
 sharing-violation retries. This relies on successful OS/filesystem/device flush
@@ -102,19 +133,26 @@ Settings, profiles and per-user suggestion preferences used during message admis
 use the same flushed replacement primitive, so their unsynced writes cannot leave
 a partial configuration file that blocks later messages.
 
-Source commits settle before derived observers run. A history projection failure
-is retained as a bounded diagnostic and retried on later reconciliation; it does
-not convert a committed message into a rejected save.
+Source commits settle before derived observers run, and the writer never waits for them. Each
+observer handles one chat at a time; changes that arrive while it runs coalesce into its next pass.
+The conversation-history projection waits half a second before a pass. A deletion runs its
+observers immediately and its caller waits for them, so erased content leaves the projection before
+the deletion returns. Shutdown waits for all pending passes. A history projection failure is
+retained as a bounded diagnostic and retried on later reconciliation; it does not convert a
+committed message into a rejected save. Reads of the history API still reconcile the current source.
 
-The saved range indicator updates independently from transcript indexing. Backfill defers
-derived history indexing until the provider page settles, including the committed prefix of an
-interrupted page. The inbox commits each source record and tracks its delivery receipt in the
-original order. Live source changes and access checks retain immediate reconciliation.
+Hot checks are answered from memory: the removal fence keeps each receipt it read until it changes
+it, the store remembers verified deletion markers it owns, and parsed transcripts of recently used
+chats are cached by their exact physical generation and follow the store's own appends.
 
 ## Opening Long Conversations
 
 Harness opens the latest bounded window of the local transcript. The opening stream also
-includes outstanding decisions and the applicable context if they precede the window. An
+includes outstanding decisions and the applicable context if they precede the window, followed by
+every draft that is still streaming, each restated with its complete text from offset 0. The drafts
+are captured in the same turn that attaches the live listener, so later fragments continue exactly
+after them. The browser joins fragments by offset, ignores a part it already shows and replaces a
+draft when the finalized record with the same target arrives. An
 authenticated page read loads older messages on scroll or request. The client joins pages by
 their durable sequence and keeps the reading position during a prepend. Returning to a
 recently viewed chat resumes from an applied cursor retained in memory for the same owner.
@@ -132,7 +170,9 @@ individual conversation projections. `manifest.json` contains checksummed
 partition references, trusted owner/revision/ACL metadata, global share receipts
 and the monotonic change stream. It contains no transcript payloads. Changed
 partitions are flushed before one atomic manifest publication; healthy unchanged
-partitions are reused.
+partitions are reused. The single writer keeps the state it last read or published and reuses it
+while the manifest and every partition keep their size, modification time and identity; any change
+or failed publication rereads them.
 
 Sharing receipts retain global `(principal, user, requestId)` identity across
 conversations. Share mutation, ACL metadata and its replay result publish in the
@@ -152,8 +192,9 @@ authority migration or old-binary downgrade path.
 Journal reads validate sequence identity and distinguish absent data from corrupt
 or inaccessible evidence. A complete last event without a newline remains valid.
 A proven incomplete terminal append is preserved as recovery evidence before
-repair; another append cannot concatenate with it. Interior damage or conflicting
-sequences require recovery instead of silently dropping messages. The next event
+repair; another append cannot concatenate with it. A provider record lost with such a tail is read
+again from the provider, because the chat resumes after its newest complete record. Interior damage
+or conflicting sequences require recovery instead of silently dropping messages. The next event
 uses reconciled durable high water even if the record checkpoint lagged behind
 the journal when the process stopped. Only one exactly identified pending context
 event may explain a checkpoint one sequence ahead of the journal; an outbox does
@@ -165,6 +206,13 @@ reuse it after a generation check; confirmed appends advance it only after the
 flush and expected file identity/size checks. A changed or missing file, torn
 tail, corruption, uncertain write or deletion invalidates the proof. Actual
 history reads still parse and validate the complete retained transcript.
+
+A removal accepted while a record read is in flight hides the transcript from that read; the read
+reports the conversation as absent instead of sealing it as damaged.
+
+Chats in the previous SQLite-backed consumer format (version 2) are not opened or imported.
+They are listed with a `session_format_unsupported` storage notice and receive no provider history.
+Delete erases their local data only; their provider keeps any native context it still retains.
 
 Source deletion first commits an identity-only tombstone outside the removed
 conversation directory. A stale restored directory or delayed callback cannot
@@ -216,6 +264,24 @@ payloads are removed from active projections/snapshots and obsolete partition
 generations; rejected or uncertain writes retain bounded recovery evidence rather
 than becoming a second live source.
 
+## Delivery Measurements On 2026-12-07
+
+Measured in a Linux Node 24 container whose temporary data directory was a Windows NTFS bind
+mount through Docker Desktop, the storage used by the production Harness container on that host.
+The scenario used the public provider fixture with live installation history: a chat with 150
+earlier records, 200 streamed message fragments shown to an open subscriber, then 300 provider
+records (100 messages with two fragments each) produced while Harness was stopped and caught up
+after restart.
+
+| Scenario | 0.114.1 | 0.115.0 |
+| --- | --- | --- |
+| 200 fragments visible to an open chat | 54.8 s (4 per second) | 0.08 s (about 2,600 per second) |
+| Catch-up of 100 messages after restart | 158.7 s (0.6 per second) | 2.3 s (about 44 per second) |
+
+Both versions ran one after the other with no other load on the disk. In 0.115.0 the remaining
+catch-up time is mostly the synced append of each finalized message and other small file reads on
+the bind mount.
+
 ## Verification On 2026-11-12
 
 Verified in a registered local Core workspace on macOS ARM64 with Node 24.18.0,
@@ -252,25 +318,27 @@ parent-directory sync is explicitly omitted. The optional heavyweight `tasks`
 integration suite is not selected. Core/CLI fixture builds retain the existing
 ILCompiler advisory/analyzer warnings and complete without errors.
 
-## Live Recovery Verification On 2026-11-19
-
-A managed child Core ran the production Harness build, a local provider with a scripted native
-peer, and three open browser chats across two password-authenticated users. Two Harness stops
-left two separate ranges outstanding in one chat. Both owners received new messages while repair
-was held. Releasing the later range cleared only its marker. After both repairs, each transcript
-contained its ten tagged messages in source order, including one copy of each deliberately
-redelivered event. Both owners' requests for the other owner's chats were denied.
-
 ## Testing Expectations
 
 - Run `HOSTY_LIVE_HISTORY_ACCEPTANCE=1 npm run test:integration -- agent-providers` with Chrome
   and Playwright. Use two signed-in owners and three chats. Interrupt delivery twice, including a
-  Harness restart, keep both repair ranges pending, deliver a new message and close the later gap
-  first. Check each owner's visible messages, marker positions, order and unique fact identities.
-- Reopen the store after interruption between transcript and coverage writes. Retry overlapping
-  pages, test an older state arriving after a newer update, and preserve explicit unavailable ranges.
-- Hold a range with usage and transcript events until a newer context event arrives live. Verify
-  the range fills the gap, preserves the newer context and run watermark, and starts no new run.
+  Harness restart, and hold the first chat's ranges. The other chats show a new live message at once;
+  the first chat shows it only after its held range, in order. Check order, unique fact identities,
+  that no fragment is written and ownership isolation.
+- Deliver a live record past the next expected position: the chat reads the missing interval first
+  and writes it in order, while another chat keeps delivering. Record an unavailable range once.
+- Stream fragments to an open and a late subscriber: offsets join exactly, a reconnect restates the
+  draft and the finalized record replaces it. A text-less completion receives the assembled draft.
+  The acknowledged position never passes the first record of a message that is still streaming.
+- Restart while a message streams and another agent's record is already written: resume from the
+  saved position, rebuild the draft and write the message once. Restart after an interrupted
+  transcript tail without duplicates. Replace an archive during a range read with another range
+  and a live record queued. The new archive supplies the catch-up boundary and subsequent live
+  records arrive in order, even when the new archive reuses a session, epoch and message ID.
+- Fill the instance backlog with a failing chat and stop a feed and Harness without hanging.
+- Hold a range with usage and transcript events while a newer context event arrives live. The newer
+  context waits, then both apply in order and no new run starts.
+- List a chat in the previous storage format as unsupported, deliver no history to it and erase it.
 
 - Damage the execution metadata or root record of one conversation and deliver a later result to
   a different owner. The healthy chat receives its final answer immediately. Repair the damaged

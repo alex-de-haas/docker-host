@@ -21,15 +21,24 @@ describe("transcript activity", () => {
       .toEqual([[1, "Full message", undefined], [2, "Full output", undefined]]);
   });
 
-  it("inserts separate recovery markers between disjoint ranges without hiding the new message", () => {
+  it("orders recovered records by provider position", () => {
     const scope = { sessionId: "s", epoch: "archive" };
     const msg = (seq: number, position: number) => event(seq, "assistant_text", {
       text: String(position), providerSource: { runId: "run" }, providerHistoryPosition: { ...scope, position },
     });
-    const events = [msg(1, 140), msg(2, 185), msg(3, 211)];
-    const gaps = [{ ...scope, from: 141, to: 180 }, { ...scope, from: 186, to: 210 }];
-    expect(orderedHistory(events, gaps).map(e => e.text ?? e.gap)).toEqual(["140", gaps[0], "185", gaps[1], "211"]);
-    expect(orderedHistory([...events, msg(4, 210), msg(5, 180)], []).map(e => e.text)).toEqual(["140", "180", "185", "210", "211"]);
+    expect(orderedHistory([msg(1, 140), msg(2, 185), msg(3, 211), msg(4, 210), msg(5, 180)]).map(e => e.text)).toEqual(["140", "180", "185", "210", "211"]);
+  });
+
+  it("joins live fragments by offset, restates the draft after a reconnect and yields to the finalized message", () => {
+    const fragment = (seq: number, offset: number, text: string) => event(seq, "provider_fragment", { target: "r:message:root:m", transient: true, offset, text });
+    const shown = (events: AssistantEvent[]) => orderedHistory(events).map(row => [row.type, row.text, row.incomplete]);
+    const live = [event(1, "user_message", { text: "hi" }), fragment(1, 0, "Hel"), fragment(1, 3, "lo")];
+    expect(shown(live)).toEqual([["user_message", "hi", undefined], ["assistant_text", "Hello", true]]);
+    // A reconnect snapshot restates the whole draft from offset 0; a repeated fragment adds nothing.
+    const reconnected = [...live, fragment(1, 0, "Hello wo"), fragment(1, 5, " wo"), fragment(1, 8, "rld")];
+    expect(shown(reconnected)).toEqual([["user_message", "hi", undefined], ["assistant_text", "Hello world", true]]);
+    const final = [...reconnected, event(2, "assistant_text", { providerEventId: "r:message:root:m", text: "Hello world!" })];
+    expect(shown(final)).toEqual([["user_message", "hi", undefined], ["assistant_text", "Hello world!", undefined]]);
   });
 
   it("groups calls without hiding approvals, questions or answer prose", () => {

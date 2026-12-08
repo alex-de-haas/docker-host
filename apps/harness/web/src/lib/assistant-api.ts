@@ -29,11 +29,9 @@ export type AssistantQuestion = {
   options: Array<{ id?: string; label: string; description: string; preview?: string }>;
 };
 
-export type ProviderHistoryGap = { sessionId: string; epoch: string; archiveGeneration?: string; from: number; to: number; unavailable?: boolean };
 export type AssistantSession = {
   parentSessionId?: string;
   subagents?: SessionSubagent[];
-  providerHistoryGaps?: ProviderHistoryGap[];
   providerStatusContact?: { runId: string; observedAt: string; reason: "unavailable" | "denied" | "invalid" };
   providerHistoryContact?: { runId: string; observedAt: string; reason: "denied" | "invalid" | "unavailable" };
   workerRun?: { id: string; sequence: number; generation?: string };
@@ -279,7 +277,7 @@ export async function getConversationHistoryPage(sessionId: string, before: numb
 }
 
 const TRANSIENT_CONVERSATION_EVENTS = new Set([
-  "conversation_history_window", "provider_history_gaps", "session_activity", "session_suggestion", "session_message_queue", "assistant_delta",
+  "conversation_history_window", "session_activity", "session_suggestion", "session_message_queue", "assistant_delta",
 ]);
 
 export function conversationEventCursor(event: AssistantEvent): number {

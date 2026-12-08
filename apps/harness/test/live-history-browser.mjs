@@ -123,24 +123,14 @@ async function lifecycle(action, session) {
     catch { return false; }
   }, "healthy Harness after restart");
 }
-const marker = chat => chat.page.locator("[data-history-gap-from][data-history-gap-to]");
 const visible = async (chat, text) => chat.page.getByText(text, { exact: true }).waitFor({ state: "visible", timeout: 50_000 });
+const shownCount = (chat, text) => chat.page.getByText(text, { exact: true }).count();
 const rows = async chat => chat.page.evaluate(() =>
   Array.from(document.querySelectorAll("p")).map(row => row.textContent).filter(t => t.startsWith("GAP-CHECK-")));
-const gapsIn = chat => marker(chat).evaluateAll(entries => entries.map(e => [Number(e.dataset.historyGapFrom), Number(e.dataset.historyGapTo)]));
-async function awaitGaps(chat, count, accept = () => true) {
-  try {
-    return await eventually(async () => {
-      const gaps = await gapsIn(chat);
-      return gaps.length === count && accept(gaps) && gaps;
-    }, `${count} visible gaps in ${chat.key}`);
-  } catch (error) {
-    const current = await json(await chat.owner.context.request.get(sessionUrl(chat.id)));
-    console.error("Visible ranges", await gapsIn(chat), "backend ranges", current.providerHistoryGaps,
-      "page", new URL(chat.page.url()).pathname, "visibility", await chat.page.evaluate(() => document.visibilityState),
-      "stream responses", chat.streamStatuses);
-    throw error;
-  }
+/** A record behind a held range of the same chat stays hidden; it appears only after the range, in order. */
+async function heldBack(chat, text) {
+  await wait(3000);
+  assert.equal(await shownCount(chat, text), 0, text + " must wait for the earlier range of its chat");
 }
 const ordinal = (chat, label) => archive.prepare(
   "SELECT ordinal FROM history_facts WHERE session=? AND json_extract(body,'$.item.event.data.text')=?"
@@ -219,44 +209,32 @@ try {
   for (const chat of chats) await emit(chat, ["OLD-1", "OLD-2", "OLD-3", "OLD-4"]);
   // The provider also journals periodic usage. Let the page covering OLD-1 through, then hold
   // later pages regardless of how many usage samples landed during the restart.
-  const old1 = ordinal(first, "OLD-1"), old2 = ordinal(first, "OLD-2"), old4 = ordinal(first, "OLD-4");
+  const old1 = ordinal(first, "OLD-1");
   await policy({ [first.providerSession]: { pageSize: 2, hold: [[old1 + 1, Number.MAX_SAFE_INTEGER]] } });
   await lifecycle("start", first);
-  const [firstGap] = await awaitGaps(first, 1, ([[lo, hi]]) => lo > old1 && lo <= old2 && hi >= old4);
   await visible(first, first.texts.find(t => t.endsWith("-OLD-1")));
-  console.log("PASS: partially recovered first range", JSON.stringify(firstGap));
+  await heldBack(first, first.texts.find(t => t.endsWith("-OLD-2")));
+  console.log("PASS: partially recovered first range is written in order");
   for (const chat of chats) {
-    const [message] = await emit(chat, ["LIVE-ONE-DUPLICATE"]);
-    await visible(chat, message);
-    assert.equal(await chat.page.getByText(message, { exact: true }).count(), 1);
+    const [message] = await emit(chat, ["LIVE-ONE"]);
+    if (chat === first) await heldBack(chat, message);
+    else { await visible(chat, message); assert.equal(await shownCount(chat, message), 1); }
   }
-  assert.equal(await marker(first).count(), 1);
+  console.log("PASS: other chats render a new live message while the first chat holds it behind its range");
+  await policy({});
+  for (const label of ["OLD-2", "OLD-3", "OLD-4", "LIVE-ONE"]) await visible(first, first.texts.find(t => t.endsWith("-" + label)));
+  assert.deepEqual(await rows(first), first.texts, "the held live message follows the recovered range");
   await lifecycle("stop", first);
   await policy({ [first.providerSession]: { hold: [[1, Number.MAX_SAFE_INTEGER]] } });
   for (const chat of chats) await emit(chat, ["OLD-5", "OLD-6"]);
   await lifecycle("start", first);
-  const old5 = ordinal(first, "OLD-5"), old6 = ordinal(first, "OLD-6");
-  const expectedGaps = await awaitGaps(first, 2, ([earlier, [lo, hi]]) =>
-    earlier[0] === firstGap[0] && earlier[1] === firstGap[1] && lo > ordinal(first, "LIVE-ONE-DUPLICATE") && lo <= old5 && hi >= old6);
   for (const chat of chats) {
-    const [message] = await emit(chat, ["LIVE-TWO-DUPLICATE"]);
-    await visible(chat, message);
-    assert.equal(await chat.page.getByText(message, { exact: true }).count(), 1);
+    const [message] = await emit(chat, ["LIVE-TWO"]);
+    if (chat === first) { await heldBack(chat, message); assert.equal(await shownCount(chat, chat.texts.find(t => t.endsWith("-OLD-5"))), 0); }
+    else { await visible(chat, message); assert.equal(await shownCount(chat, message), 1); }
   }
-  assert.deepEqual(await awaitGaps(first, 2), expectedGaps);
-  const visibleTimeline = await first.page.locator("p").evaluateAll(entries => entries.map(row =>
-    row.hasAttribute("data-history-gap-from") ? "gap:" + row.dataset.historyGapFrom : row.textContent));
-  const timelineOrder = [first.texts[0], "gap:" + expectedGaps[0][0], first.texts.find(t => t.endsWith("LIVE-ONE-DUPLICATE")),
-    "gap:" + expectedGaps[1][0], first.texts.at(-1)].map(text => visibleTimeline.indexOf(text));
-  assert.ok(timelineOrder.every((index, i) => index >= 0 && (i === 0 || index > timelineOrder[i - 1])),
-    "each gap is displayed between the corresponding live messages");
-  console.log("PASS: two visible historical gaps", JSON.stringify(expectedGaps), "while all three open chats render new live messages");
-  await policy({ [first.providerSession]: { hold: [expectedGaps[0]] } });
-  assert.deepEqual(await awaitGaps(first, 1), [expectedGaps[0]]);
-  await visible(first, first.texts.find(t => t.endsWith("OLD-6")));
   await policy({});
   for (const chat of chats) {
-    await awaitGaps(chat, 0);
     const [final] = await emit(chat, ["FINAL"], true);
     await visible(chat, final);
     assert.deepEqual(await rows(chat), chat.texts, "original order and exactly one copy in each chat");
@@ -267,14 +245,14 @@ try {
       return latest.providerExecution?.run?.stopConfirmed && latest.providerExecution.run;
     }, "final provider state");
     assert.equal(run.state, "succeeded");
-    const db = new DatabaseSync(path.join(config.root, "apps", config.app, "data", "execution-v2", "sessions", chat.id, "chat.sqlite"), { readOnly: true });
-    let events;
-    try { events = db.prepare("SELECT body FROM transcript ORDER BY seq").all().map(row => JSON.parse(row.body)); } finally { db.close(); }
+    const transcript = path.join(config.root, "apps", config.app, "data", "execution-v2", "sessions", chat.id, "transcript.ndjson");
+    const events = (await readFile(transcript, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
+    assert.equal(events.filter(event => event.type === "provider_fragment").length, 0, "streaming fragments are never written");
     const persisted = events
       .filter(event => event.type === "assistant_text" && event.text?.startsWith("GAP-CHECK-")).map(event => event.text);
-    assert.deepEqual(persisted.sort(), [...chat.texts].sort(), "exactly one durable copy of each message for its chat owner");
+    assert.deepEqual(persisted, chat.texts, "exactly one durable copy of each message, in provider order");
   }
-  console.log("PASS: later range recovered first, then full ordered transcripts with no duplicates, terminal state, and ownership isolation for two signed-in users and three chats");
+  console.log("PASS: held ranges recovered before later live messages, ordered transcripts with no duplicates, terminal state, and ownership isolation for two signed-in users and three chats");
   const working = [];
   for (let index = 0; index < 3; index++) working.push(await openChat(alice));
   await verifyAttemptViews(working);

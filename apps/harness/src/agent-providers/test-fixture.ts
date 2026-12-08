@@ -158,6 +158,40 @@ export async function publicProviderFixture(installationHistory = false, impleme
     }
     if (route === "/history/events" && behavior.legacyHistoryRoute)
       return error("unsupported_operation", "Use a declared agent v1 operation.", 422);
+    // Live installation history: a ready boundary, then positioned records; states and ranges read the same feed.
+    const decoded = () => history.map((frame, index) => ({ ...JSON.parse(new TextDecoder().decode(frame).split("data: ")[1]!), cursor: "feed-" + (index + 1) }));
+    if (["/history/live", "/history/states", "/history/range"].includes(route) && (behavior.legacyHistoryRoute || !installationHistory))
+      return error("unsupported_operation", "Use a declared agent v1 operation.", 422);
+    if (["/history/live", "/history/states", "/history/range"].includes(route)
+      && new Headers(init?.headers).get("authorization") !== "Bearer installation-read-only") return error("permission_denied", "Wrong authority.", 403);
+    if (route === "/history/live") {
+      if (behavior.rejectHistoryStream) return error("unavailable", "The provider stream is unavailable.", 503);
+      if (expireHistoricalCursor && url.searchParams.has("after")) { expireHistoricalCursor = false; return error("history_cursor_invalid", "Cursor expired.", 410); }
+      let stream!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({ start(controller) {
+        stream = controller; historyStreams.add(stream);
+        stream.enqueue(new TextEncoder().encode(`event: ready\ndata: ${JSON.stringify({ through: "feed-" + Math.max(1, history.length) })}\n\n`));
+        init?.signal?.addEventListener("abort", () => { if (historyStreams.delete(stream)) stream.close(); }, { once: true });
+      }, cancel() { historyStreams.delete(stream); } });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    }
+    if (route === "/history/states") {
+      const after = url.searchParams.get("afterSession") ?? "", records = decoded();
+      const sessionIds = [...historyPositions.keys()].filter(id => id > after).sort();
+      return json({ through: url.searchParams.get("through") ?? "feed-" + Math.max(1, history.length), nextSession: null, sessions: sessionIds.flatMap(sessionId => {
+        const latest = records.findLast(record => record.sessionId === sessionId), snapshot = latest && runs.get(latest.runId);
+        return latest && snapshot ? [{ sessionId, userId: latest.userId, principalId: latest.principalId, epoch: "fixture-" + sessionId,
+          head: historyPositions.get(sessionId)!, snapshot: structuredClone(snapshot) }] : [];
+      }) });
+    }
+    if (route === "/history/range") {
+      const sessionId = url.searchParams.get("sessionId")!, from = Number(url.searchParams.get("from")), to = Number(url.searchParams.get("to"));
+      const limit = Number(url.searchParams.get("limit") ?? "100");
+      const observations = decoded().filter(record => record.sessionId === sessionId && record.sessionPosition >= from && record.sessionPosition <= Math.min(to, from + limit - 1));
+      if (!observations.length) return error("history_range_unavailable", "The range is no longer retained.", 410);
+      const next = from + observations.length;
+      return json({ observations, nextPosition: next <= to ? next : null });
+    }
     if (route === "/history/events" && installationHistory) {
       if (new Headers(init?.headers).get("authorization") !== "Bearer installation-read-only") return error("permission_denied", "Wrong authority.", 403);
       const after = Number((url.searchParams.get("after") ?? "feed-0").slice(5));

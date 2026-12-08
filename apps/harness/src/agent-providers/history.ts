@@ -1,40 +1,32 @@
 import { providerIdentityParts } from "../../shared/provider-reference.js";
 import { createHash } from "node:crypto";
-import { readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { AgentApiError, type AgentHistoryObservation, type AgentHistorySessionState, type AgentProviderRef } from "@hosty-sdk/app/agent";
-import { agentReplayCursor } from "@hosty-sdk/app/agent/server";
-import { durableMkdir, durableWriteFile, syncDirectory } from "../persistence.js";
+import { AgentApiError, type AgentHistorySessionState, type AgentProviderRef } from "@hosty-sdk/app/agent";
+import { durableMkdir } from "../persistence.js";
 import type { CoreAgentBackend } from "./core.js";
 import type { SessionStore } from "../sessions/store.js";
-import { ProviderHistoryInbox } from "./history-inbox.js";
-import { ProviderHistoryCoverage, type ProviderHistoryGap } from "./history-coverage.js";
+import { ChatDelivery, type DeliveryDraft, type HistoryReceipt } from "./chat-delivery.js";
 import { followLiveHistory } from "./live-history.js";
 
-export type { ProviderHistoryGap } from "./history-coverage.js";
+export type { HistoryReceipt, DeliveryDraft } from "./chat-delivery.js";
 
 export type HistoryContactIssue = "denied" | "invalid" | "unavailable";
 const providerKey = (p: AgentProviderRef) => JSON.stringify(providerIdentityParts(p));
-type InstallationFeed = { stop: AbortController; ready: Promise<boolean>; attempted: Promise<boolean>; done: Promise<void>; supported?: boolean; liveRanges?: boolean; retry?: AbortController };
+type InstallationFeed = { stop: AbortController; ready: Promise<boolean>; attempted: Promise<boolean>; done: Promise<void>; supported?: boolean; retry?: AbortController };
 
-async function readCheckpoint(filename: string): Promise<{ cursor: string; incomplete?: string[] } | undefined> {
-  let raw: string;
-  try { raw = await readFile(filename, "utf8"); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-  try {
-    const saved = JSON.parse(raw);
-    if (saved?.version === 1 && typeof saved.cursor === "string" && agentReplayCursor(saved.cursor)
-      && (saved.incomplete === undefined || Array.isArray(saved.incomplete) && saved.incomplete.every((id: unknown) => typeof id === "string")))
-      return saved;
-  } catch { /* A malformed checkpoint can be rebuilt from retained provider history. */ }
-  await rename(filename, filename + ".invalid");
-  await syncDirectory(path.dirname(filename));
-  console.warn("[provider-history]", { stage: "checkpoint", reason: "invalid", recovery: "replay" });
-}
+export type ProviderHistoryHost = {
+  /** Write a finalized provider fact into its chat. */
+  importItem(id: string, provider: AgentProviderRef, fact: HistoryReceipt): Promise<void>;
+  /** Forward a streaming fragment to open browser streams of the chat. */
+  fragment(id: string, provider: AgentProviderRef, draft: DeliveryDraft, offset: number, text: string): void;
+  /** Note that the provider no longer retains part of this chat's history. */
+  unavailable(id: string, provider: AgentProviderRef, scope: { sessionId: string; epoch: string }, from: number, to: number): Promise<void>;
+  contact(id: string, issue: HistoryContactIssue | null): Promise<void>;
+  unsupported(id: string): void;
+  state?(id: string, provider: AgentProviderRef, state: AgentHistorySessionState): Promise<void>;
+  observeStatus?(id: string, provider: AgentProviderRef, signal: AbortSignal): Promise<void>;
+};
 
 /** Installation authority imports observations only into previously bound, owner-matching chats. */
 export class ProviderHistoryFeeds {
@@ -42,26 +34,22 @@ export class ProviderHistoryFeeds {
   private readonly current = new Map<string, { key: string; sessionId: string }>();
   private readonly feeds = new Map<string, InstallationFeed>();
   private readonly shutdown = new AbortController();
-
-  private readonly inbox: ProviderHistoryInbox;
-  private readonly coverage: ProviderHistoryCoverage;
+  readonly delivery: ChatDelivery;
   private readonly incomplete = new Set<string>();
   private readonly transport = new Map<string, HistoryContactIssue | null>();
-  constructor(private readonly store: SessionStore, private readonly backend: CoreAgentBackend,
-    importItem: (id: string, provider: AgentProviderRef, fact: AgentHistoryObservation & { replayed?: boolean }) => Promise<void>,
-    private readonly contact: (id: string, issue: HistoryContactIssue | null) => Promise<void>,
-    private readonly unsupported: (id: string) => void,
-    gaps: (id: string, gaps: ProviderHistoryGap[]) => Promise<void> = async () => {},
-    private readonly state: (id: string, provider: AgentProviderRef, state: AgentHistorySessionState) => Promise<void> = async () => {},
-    private readonly observeStatus: (id: string, provider: AgentProviderRef, signal: AbortSignal) => Promise<void> = async () => {}) {
-    this.coverage = new ProviderHistoryCoverage(store, gaps, (id, provider, sessionId) => {
-      const binding = this.current.get(id);
-      return binding?.key === providerKey(provider) && binding.sessionId === sessionId;
-    });
-    this.inbox = new ProviderHistoryInbox(store, this.shutdown.signal,
-      (id, provider, fact) => this.coverage.accept(id, provider, fact, () => importItem(id, provider, fact)), async (id, failed) => {
-      const binding = this.current.get(id);
-      if (binding) await contact(id, failed ? "invalid" : this.transport.get(binding.key) ?? null);
+  private readonly blocked = new Set<string>();
+
+  constructor(private readonly store: SessionStore, private readonly backend: CoreAgentBackend, private readonly host: ProviderHistoryHost) {
+    this.delivery = new ChatDelivery({
+      importFact: (id, provider, fact) => host.importItem(id, provider, fact),
+      fragment: (id, provider, draft, offset, text) => host.fragment(id, provider, draft, offset, text),
+      unavailable: (id, provider, scope, from, to) => host.unavailable(id, provider, scope, from, to),
+      resumePosition: (id, provider, sessionId, epoch, generation) => store.providerResumePosition(id, provider, sessionId, epoch, generation),
+      blocked: async (id, failed) => {
+        if (failed) this.blocked.add(id); else this.blocked.delete(id);
+        const binding = this.current.get(id);
+        if (binding) await host.contact(id, failed ? "invalid" : this.transport.get(binding.key) ?? null);
+      },
     });
   }
 
@@ -72,29 +60,29 @@ export class ProviderHistoryFeeds {
     if (repaired) for (const feed of this.feeds.values()) feed.retry?.abort();
   }
 
+  /** Streaming drafts of a chat that have not been finalized yet. */
+  drafts(id: string): DeliveryDraft[] { return this.delivery.drafts(id); }
+
   bind(provider: AgentProviderRef, sessionId: string, chatId: string, owner: string, historical = false): void {
     const key = providerKey(provider);
     if (!historical) {
       const previous = this.current.get(chatId);
       if (previous && previous.key !== key) this.removeBindings(chatId, previous.key);
-      if (previous?.key !== key || previous.sessionId !== sessionId) this.coverage.forget(chatId);
       this.current.set(chatId, { key, sessionId });
     }
     let sessions = this.bindings.get(key);
     if (!sessions) this.bindings.set(key, sessions = new Map());
     let chats = sessions.get(sessionId);
     if (!chats) sessions.set(sessionId, chats = new Map());
-    const changed = chats.get(chatId) !== owner;
+    // A newly bound chat needs no reconnect: its first positioned record reveals any earlier gap,
+    // which its own queue reads from the open stream.
     chats.set(chatId, owner);
-    const feed = this.feeds.get(key);
-    if (changed && feed?.liveRanges) feed.retry?.abort();
-    void this.inbox.resume(chatId).catch(() => {});
   }
 
   unbind(chatId: string): void {
     this.incomplete.delete(chatId);
-    this.inbox.forget(chatId);
-    this.coverage.forget(chatId);
+    this.blocked.delete(chatId);
+    this.delivery.forget(chatId);
     this.current.delete(chatId);
     this.removeBindings(chatId);
   }
@@ -123,7 +111,6 @@ export class ProviderHistoryFeeds {
     const attempted = new Promise<boolean>(resolve => { acknowledge = resolve; });
     const feed: InstallationFeed = { stop: new AbortController(), ready, attempted, done: Promise.resolve() };
     this.feeds.set(key, feed);
-    // A deleted installation binding may still be finishing its last cursor write.
     const follow = () => this.follow(provider, supported => {
       feed.supported = supported; decide(supported); acknowledge(supported);
     }, () => acknowledge(true), feed);
@@ -145,7 +132,7 @@ export class ProviderHistoryFeeds {
     return this.feeds.get(key)?.attempted ?? ready;
   }
 
-  /** Run status and inbox acknowledgement continue independently of history SSE and every browser. */
+  /** Run status and acknowledgement continue independently of history SSE and every browser. */
   private async monitorAttempts(provider: AgentProviderRef, signal: AbortSignal) {
     const key = providerKey(provider);
     while (!signal.aborted) {
@@ -154,11 +141,29 @@ export class ProviderHistoryFeeds {
       const observe = async () => {
         for (const id of pendingStatus) {
           if (signal.aborted) return;
-          await this.observeStatus(id, provider, AbortSignal.any([signal, AbortSignal.timeout(12000)])).catch(() => {});
+          await this.host.observeStatus?.(id, provider, AbortSignal.any([signal, AbortSignal.timeout(12000)])).catch(() => {});
         }
       };
       await Promise.all(Array.from({ length: Math.min(ids.length, 4) }, observe));
       await delay(10000, undefined, { signal, ref: false }).catch(() => {});
+    }
+  }
+
+  /** Persist each chat's delivered position before acknowledging it, so a restart resumes at or after it. */
+  private async saveCursors(provider: AgentProviderRef, id: string, acknowledge: boolean, signal?: AbortSignal) {
+    const key = providerKey(provider);
+    const cursors = this.delivery.cursors(id, provider).filter(cursor => cursor.through > cursor.acknowledged);
+    const unsaved = cursors.filter(cursor => cursor.through > cursor.persisted);
+    if (unsaved.length) {
+      await this.store.saveDeliveryCursors(id, unsaved.map(({ provider, sessionId, epoch, generation, through }) => ({ provider, sessionId, epoch, generation, through })));
+      for (const cursor of unsaved) this.delivery.persisted(id, provider, cursor);
+    }
+    if (!acknowledge) return;
+    for (const cursor of cursors) {
+      const { sessionId, epoch, through } = cursor;
+      if (!this.delivery.current(cursor) || !this.bindings.get(key)?.get(sessionId)?.has(id)) continue;
+      await this.backend.acknowledgeHistory(provider, { sessionId, epoch, through }, AbortSignal.any([signal ?? this.shutdown.signal, AbortSignal.timeout(15000)]));
+      this.delivery.acknowledged(id, provider, cursor);
     }
   }
 
@@ -168,15 +173,8 @@ export class ProviderHistoryFeeds {
       const bound = new Set([...this.bindings.get(key)?.values() ?? []].flatMap(chats => [...chats.keys()]));
       for (const id of bound) {
         if (signal.aborted) return;
-        try {
-          await this.inbox.resume(id);
-          const receipts = await this.store.withTranscript(id, db => db.acknowledgements(provider));
-          for (const receipt of receipts ?? []) {
-            if (!this.bindings.get(key)?.get(receipt.sessionId)?.has(id)) continue;
-            await this.backend.acknowledgeHistory(provider, receipt, AbortSignal.any([signal, AbortSignal.timeout(15000)]));
-            await this.store.withTranscript(id, db => db.acknowledged(provider, receipt));
-          }
-        } catch { /* Unacknowledged work stays durable across service and provider restarts. */ }
+        try { await this.saveCursors(provider, id, true, signal); }
+        catch { /* The provider keeps unacknowledged history; the next pass repeats the acknowledgement. */ }
       }
       await delay(10000, undefined, { signal, ref: false }).catch(() => {});
     }
@@ -186,8 +184,8 @@ export class ProviderHistoryFeeds {
     this.transport.set(key, issue);
     for (const [id, binding] of this.current) {
       if (binding.key !== key) continue;
-      if (!issue && this.inbox.isBlocked(id)) continue;
-      await this.contact(id, issue).catch(() => {});
+      if (!issue && this.blocked.has(id)) continue;
+      await this.host.contact(id, issue).catch(() => {});
     }
   }
 
@@ -202,72 +200,41 @@ export class ProviderHistoryFeeds {
     const signal = AbortSignal.any([this.shutdown.signal, feed.stop.signal]), key = providerKey(provider);
     const directory = path.join(this.store.dataDir, "provider-history");
     const filename = path.join(directory, createHash("sha256").update(key).digest("hex") + ".json");
-    let failures = 0, knownSupported = false, resetCursor = false;
+    let failures = 0, knownSupported = false;
     while (!signal.aborted) {
       const retry = feed.retry = new AbortController();
       const attempt = AbortSignal.any([signal, retry.signal]);
       const started = Date.now();
-      let cursor: string | undefined, stage = "checkpoint", failed = false;
+      let stage = "subscribe", failed = false;
       try {
-        const saved = await readCheckpoint(filename);
-        if (saved) {
-          // Revisit retained facts after formerly unreadable binding metadata becomes available.
-          if (saved.incomplete?.some(id => !this.incomplete.has(id))) resetCursor = true;
-          cursor = resetCursor ? undefined : saved.cursor; knownSupported = true;
-        }
         await durableMkdir(directory);
-        stage = "subscribe";
-        const supported = () => { knownSupported = true; decide(true); };
         const grant = await this.backend.historyOptions(provider, attempt);
-        try {
-          await followLiveHistory(this.backend, provider, filename + ".live", attempt, this.coverage, {
-            match: (session, owner) => this.match(key, session, owner),
-            bindings: () => [...this.bindings.get(key) ?? []].flatMap(([sessionId, chats]) =>
-              [...chats].map(([id, userId]) => ({ id, sessionId, userId }))),
-            invalid: async (id, sessionId) => {
-              const binding = this.current.get(id);
-              if (binding?.key === key && binding.sessionId === sessionId) await this.contact(id, "invalid").catch(() => {});
-            },
-            ready: async () => { feed.liveRanges = true; supported(); failures = 0; await this.report(key, null); },
-            receive: (id, observation) => this.inbox.deliver(id, provider, observation),
-            backfillPage: (id, receive) => this.store.withHistoryBackfillPage(id, receive),
-            state: (id, state) => this.state(id, provider, state),
-          }, grant);
-        } catch (error) {
-          if (!(error instanceof AgentApiError && error.code === "history_live_unsupported")) throw error;
-          feed.liveRanges = false;
-        }
-        for await (const observation of this.backend.history(provider, cursor, attempt, supported, () => this.report(key, null), grant)) {
-          supported();
-          signal.throwIfAborted(); stage = "import";
-          const id = this.match(key, observation.sessionId, observation.userId);
-          if (id) await this.inbox.deliver(id, provider, observation);
-          signal.throwIfAborted();
-          if (!observation.sessionPosition && observation.item.kind === "event" && ["message.delta", "tool.output"].includes(observation.item.event.type)) continue;
-          await durableWriteFile(filename, JSON.stringify({ version: 1, cursor: observation.cursor, ...(this.incomplete.size ? { incomplete: [...this.incomplete] } : {}) }));
-          failures = 0; resetCursor = false; stage = "subscribe";
-        }
-        if (!attempt.aborted) throw new AgentApiError("stream_closed", "The provider closed its installation history stream.", 503, true);
+        await followLiveHistory(this.backend, provider, filename + ".live", attempt, this.delivery, {
+          match: (session, owner) => this.match(key, session, owner),
+          invalid: async (id, sessionId) => {
+            const binding = this.current.get(id);
+            if (binding?.key === key && binding.sessionId === sessionId) await this.host.contact(id, "invalid").catch(() => {});
+          },
+          ready: async () => { knownSupported = true; feed.supported = true; decide(true); failures = 0; stage = "import"; await this.report(key, null); },
+          state: (id, state) => this.host.state?.(id, provider, state) ?? Promise.resolve(),
+        }, grant);
       } catch (error) {
         if (signal.aborted) break;
         if (retry.signal.aborted) continue;
         failed = true;
-        if (error instanceof AgentApiError && error.code === "history_unsupported") {
+        if (error instanceof AgentApiError && (error.code === "history_unsupported" || error.code === "history_live_unsupported")) {
           const wasFollowing = feed.supported === true;
           this.transport.delete(key);
           decide(false);
           if (wasFollowing) {
-            for (const [id, binding] of this.current) if (binding.key === key) this.unsupported(id);
+            for (const [id, binding] of this.current) if (binding.key === key) this.host.unsupported(id);
           }
           return;
         }
-        if (error instanceof AgentApiError && error.status === 410 && cursor && !resetCursor) {
-          resetCursor = true; continue;
-        }
         const issue = error instanceof AgentApiError && [401, 403].includes(error.status) ? "denied"
-          : stage === "import" || stage === "checkpoint" || error instanceof AgentApiError && /invalid|budget/.test(error.code) ? "invalid" : "unavailable";
+          : stage === "import" || error instanceof AgentApiError && /invalid|budget/.test(error.code) ? "invalid" : "unavailable";
         // Keep a new binding waiting for a definitive capability result. A temporary failure
-        // followed by an explicit legacy response must still start its per-run observer.
+        // followed by an explicit unsupported response must still start its per-run observer.
         if (knownSupported) decide(true);
         else unavailable();
         if (failures === 0) console.warn("[provider-history]", { stage, reason: issue, durationMs: Date.now() - started, retry: "scheduled" });
@@ -280,8 +247,12 @@ export class ProviderHistoryFeeds {
 
   async close(): Promise<void> {
     this.shutdown.abort();
+    // Wake a stream paused on the delivery backlog first; otherwise its feed could never finish.
+    this.delivery.stop();
     await Promise.all([...this.feeds.values()].map(feed => feed.done));
-    await this.inbox.wait();
+    await this.delivery.close();
+    // Keep the delivered positions so the next start resumes after them.
+    for (const { id, cursor } of this.delivery.unsaved())
+      await this.store.saveDeliveryCursors(id, [cursor]).catch(() => {});
   }
 }
-

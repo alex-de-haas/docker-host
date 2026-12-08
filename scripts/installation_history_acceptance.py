@@ -59,8 +59,8 @@ def check(context, app, app_origin, link, timed):
             return {key: json.loads(body) for key, body in db.execute(
                 'SELECT id,body FROM execution_runs WHERE session=?', (session_id,))}
     def transcript(chat_id):
-        with closing(sqlite3.connect((folder / chat_id / 'chat.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
-            return [json.loads(body) for body, in db.execute('SELECT body FROM transcript ORDER BY seq')]
+        path = folder / chat_id / 'transcript.ndjson'
+        return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()] if path.exists() else []
     prepared = {}
     release = threading.Event()
 

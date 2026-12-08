@@ -1,97 +1,89 @@
 import { afterEach, expect, it } from "vitest";
-import { DatabaseSync } from "node:sqlite";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ChatTranscript } from "./chat-transcript.js";
-import type { HistoryReceipt } from "../agent-providers/history-coverage.js";
+import type { AgentAuthorizationRequest } from "@hosty-sdk/app/agent";
+import { PROVIDER_TRANSCRIPT_VERSION, SessionStore, type SessionRecord } from "./store.js";
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 const provider = { appId: "a", installationId: "i", key: "k" };
-const observation = (sessionPosition: number): HistoryReceipt => ({ sessionPosition, sessionId: "chat", epoch: "e", cursor: "c" + sessionPosition,
-  principalId: "owner", userId: "owner", runId: "run", generation: "g", item: { kind: "event", cursor: "r" + sessionPosition, event: { schemaVersion: "agent-event.1",
-    runId: "run", generation: "g", occurredAt: "2026-11-25T00:00:00Z", sequence: String(sessionPosition), revision: "1",
-    type: "message.delta", data: { text: "token" + sessionPosition }, source: { agentId: "root" } } } });
-async function create() {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "hosty-chat-")); dirs.push(dir);
-  const file = path.join(dir, "chat.sqlite"), chat = new ChatTranscript(file); chat.create(); return { chat, file };
+const createdAt = "2026-12-07T00:00:00.000Z";
+
+async function chat(version: SessionRecord["agentConsumerVersion"] = PROVIDER_TRANSCRIPT_VERSION) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hosty-chat-")); dirs.push(root);
+  const store = new SessionStore(root), id = "chat";
+  await store.createSession({ id, createdBy: "owner", status: "idle", title: null, context: null, harnessSessionId: null,
+    createdAt, updatedAt: createdAt, lastEventSeq: 0, agentConsumerVersion: version });
+  return { root, store, id, file: path.join(root, "sessions", id, "transcript.ndjson") };
 }
+const position = (n: number) => ({ sessionId: "provider-session", epoch: "e", position: n });
 
-it("acknowledges only a contiguous durable prefix, including sparse delivery, restart, lost receipt and duplicates", async () => {
-  const { chat, file } = await create();
-  chat.projected(chat.receive(provider, observation(3))!);
-  expect(chat.acknowledgements(provider)).toEqual([]);
-  chat.receive(provider, observation(1));
-  const reopened = new ChatTranscript(file);
-  expect(reopened.pending().map(i => i.ordinal)).toEqual([1]);
-  const first = reopened.acknowledgements(provider)[0]!;
-  expect(first.through).toBe(1);
-  expect(reopened.acknowledgements({ ...provider, implementationId: "another" })).toEqual([]);
-  reopened.receive(provider, observation(2));
-  expect(reopened.acknowledgements(provider)[0]?.through).toBe(3);
-  reopened.acknowledged(provider, first);
-  expect(reopened.acknowledgements(provider)[0]?.through).toBe(3);
-  for (const item of reopened.pending()) reopened.projected(item);
-  expect(reopened.receive(provider, observation(3))).toBeUndefined();
-  expect(reopened.pending()).toEqual([]);
-  reopened.acknowledged(provider, { ...first, through: 3 });
-  expect(reopened.acknowledgements(provider)).toEqual([]);
+it("commits each provider command receipt once and keeps a Start's admission and delivery origin", async () => {
+  const { root, store, id } = await chat();
+  const start = { operation: "runs.start", method: "POST", path: "/sessions/s/runs", bodyHash: "b1", sessionId: "s", runId: "r1" } as AgentAuthorizationRequest;
+  expect(await store.authorizeCommand(id, start, "admission-1", provider)).toBe(true);
+  expect(await store.authorizeCommand(id, start, "admission-1", provider)).toBe(true);
+  const reopened = new SessionStore(root);
+  expect(await reopened.commandAuthorization(id, start)).toMatchObject({ reference: "admission-1", request: { runId: "r1" } });
+  expect(await reopened.runAdmission(id, "r1")).toBe("admission-1");
+  expect(await reopened.deliveryOrigins(id)).toEqual([{ runId: "r1", provider, sessionId: "s", admissionRef: "admission-1" }]);
+  const receipts = JSON.parse(await readFile(path.join(root, "sessions", id, "receipts.json"), "utf8"));
+  expect(receipts.authorizations).toHaveLength(1);
 });
 
-it("rolls back transcript intake and the delivery cursor together after a write failure", async () => {
-  const { chat, file } = await create(), sql = new DatabaseSync(file);
-  sql.exec("CREATE TRIGGER fault BEFORE UPDATE OF received ON streams BEGIN SELECT RAISE(ABORT, 'interrupted'); END"); sql.close();
-  expect(() => chat.receive(provider, observation(1))).toThrow("interrupted");
-  expect(chat.pending()).toEqual([]);
-  expect(chat.acknowledgements(provider)).toEqual([]);
-  const repaired = new DatabaseSync(file); repaired.exec("DROP TRIGGER fault"); repaired.close();
-  chat.receive(provider, observation(1));
-  expect(chat.pending()[0]?.fact).toEqual(observation(1));
-  expect(chat.acknowledgements(provider)[0]?.through).toBe(1);
+it("appends finalized records to one file and serves cached reads, pages and resumed reads", async () => {
+  const { store, id, file } = await chat();
+  for (let seq = 1; seq <= 250; seq++)
+    await store.appendEvent(id, { seq, ts: createdAt, type: "assistant_text", text: "answer " + seq, providerHistoryPosition: position(seq * 2) });
+  expect((await readFile(file, "utf8")).trim().split("\n")).toHaveLength(250);
+  const page = await store.readHistoryPage(id, null, 100);
+  expect(page.events.map(event => event.seq)).toEqual(Array.from({ length: 100 }, (_, i) => 151 + i));
+  expect(page.before).toBe(151);
+  expect((await store.readEvents(id, 248)).map(event => event.seq)).toEqual([249, 250]);
+  // A cached transcript follows its own appends.
+  await store.appendEvent(id, { seq: 251, ts: createdAt, type: "notice", message: "done" });
+  expect((await store.readEvents(id, 250)).map(event => event.type)).toEqual(["notice"]);
+  expect((await store.readRecord(id))!.lastEventSeq).toBe(251);
 });
 
-it("keeps a missing canonical chat database missing on reads and imports", async () => {
-  const { chat, file } = await create();
-  await rm(file);
-  expect(() => chat.read(0)).toThrow();
-  expect(() => chat.receive(provider, observation(1))).toThrow();
-  await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+it("preserves an interrupted last line as evidence and continues after the last complete record", async () => {
+  const { root, store, id, file } = await chat();
+  await store.appendEvent(id, { seq: 1, ts: createdAt, type: "assistant_text", text: "kept" });
+  await appendFile(file, `{"seq":2,"ts":"${createdAt}","type":"assistant_te`);
+  const reopened = new SessionStore(root);
+  expect((await reopened.readEvents(id)).map(event => event.seq)).toEqual([1]);
+  await reopened.appendEvent(id, { seq: 2, ts: createdAt, type: "assistant_text", text: "rewritten" });
+  expect((await reopened.readEvents(id)).map(event => event.text)).toEqual(["kept", "rewritten"]);
+  expect(await readdir(path.join(root, "sessions", id, "recovery"))).toHaveLength(1);
 });
 
-it("resumes a transcript after its fragments and returns the complete final at the requested cursor", async () => {
-  const { chat, file } = await create();
-  const target = "run:message:root:m";
-  const fragments = [["start", ""], [undefined, "exact "], [undefined, "reply"], ["complete", ""]] as const;
-  for (const [index, [messageBoundary, text]] of fragments.entries())
-    chat.append({ seq: index + 1, ts: "", type: "provider_fragment", target, sourceSequence: String(index + 1), messageBoundary, text });
-  chat.append({ seq: 5, ts: "", type: "assistant_text", providerEventId: target, text: "excerpt" });
-  expect(new ChatTranscript(file).read(4)).toMatchObject([{ seq: 5, type: "assistant_text", text: "exact reply" }]);
+it("resumes a provider session only after its saved cursor for the same archive generation", async () => {
+  const { root, store, id } = await chat();
+  const cursor = (through: number, generation = "g1") => ({ provider, sessionId: "provider-session", epoch: "e", generation, through });
+  // A written record past the saved position does not advance the resume point: a message that was
+  // still streaming before it must be read again from the provider.
+  await store.appendEvent(id, { seq: 1, ts: createdAt, type: "assistant_text", text: "a", providerHistoryPosition: position(15),
+    providerSource: { provider, runId: "run", generation: "g", agentId: "root" } });
+  expect(await store.providerResumePosition(id, provider, "provider-session", "e", "g1")).toBe(0);
+  await store.saveDeliveryCursors(id, [cursor(12)]);
+  // A cursor never moves backwards.
+  await store.saveDeliveryCursors(id, [cursor(9)]);
+  const reopened = new SessionStore(root);
+  expect(await reopened.providerResumePosition(id, provider, "provider-session", "e", "g1")).toBe(12);
+  // A restored archive starts a new generation that resumes from its beginning.
+  expect(await reopened.providerResumePosition(id, provider, "provider-session", "e", "g2")).toBe(0);
+  expect(await reopened.providerResumePosition(id, provider, "provider-session", "other-epoch", "g1")).toBe(0);
+  expect(await reopened.providerResumePosition(id, { ...provider, key: "other" }, "provider-session", "e", "g1")).toBe(0);
 });
 
-
-it("pages a large retained transcript by sequence and reconciles fragments across the window", async () => {
-  const { chat, file } = await create();
-  const db = new DatabaseSync(file);
-  const target = "run:message:root:m";
-  db.exec("BEGIN IMMEDIATE");
-  const insert = db.prepare("INSERT INTO transcript(seq,body) VALUES (?,?)");
-  for (let seq = 1; seq <= 1000; seq++) {
-    const row = seq === 1 ? { type: "provider_fragment", target, sourceSequence: "1", messageBoundary: "start", text: "" }
-      : seq === 2 ? { type: "provider_fragment", target, sourceSequence: "2", text: "The complete recorded answer" }
-        : seq === 995 ? { type: "assistant_text", providerEventId: target, text: "summary" }
-          : seq === 999 ? { type: "provider_fragment", target, sourceSequence: "3", messageBoundary: "complete", text: "" }
-            : { type: "notice", message: String(seq) };
-    insert.run(seq, JSON.stringify({ seq, ts: "", ...row }));
-  }
-  db.exec("COMMIT"); db.close();
-
-  const recent = chat.readPage(null, 5);
-  expect(recent.events.map(event => event.seq)).toEqual([996, 997, 998, 999, 1000]);
-  expect(recent.before).toBe(996);
-  const older = chat.readPage(recent.before, 5);
-  expect(older.events.map(event => event.seq)).toEqual([991, 992, 993, 994, 995]);
-  expect(older.events.at(-1)).toMatchObject({ text: "The complete recorded answer" });
-  expect(older.before).toBe(991);
-  expect(chat.readPage(2, 5)).toMatchObject({ events: [{ seq: 1 }], before: null });
+it("reports a chat in the previous storage format as unsupported without opening it", async () => {
+  const { root, id } = await chat(2);
+  await writeFile(path.join(root, "sessions", id, "chat.sqlite"), "not a database");
+  const store = new SessionStore(root), record = await store.readRecord(id);
+  expect(record?.storageRecovery).toMatchObject({ state: "required", code: "session_format_unsupported" });
+  expect(store.isUnsupportedFormat(id)).toBe(true);
+  expect(await store.authorizeCommand(id, { operation: "runs.cancel", method: "POST", path: "/x", bodyHash: "h" } as AgentAuthorizationRequest, "r", provider)).toBe(false);
+  await store.deleteSession(id);
+  expect(await store.readRecord(id)).toBeNull();
 });

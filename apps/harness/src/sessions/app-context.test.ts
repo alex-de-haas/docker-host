@@ -111,8 +111,10 @@ describe("session app context", () => {
   it("reads legacy sessions as general context and does not infer bindings from legacy prose", async () => {
     const record = await manager.createSession({ createdBy: "admin", context: { appId: "notes" } });
     delete record.appIds; delete record.appContextRevision;
+    // Stop the manager first so no derived observer reads the record while it is rewritten in place.
+    await manager.shutdown();
     await writeFile(path.join(dir, "sessions", record.id, "record.json"), JSON.stringify(record));
-    await manager.shutdown(); manager = build();
+    manager = build();
     expect(await manager.getSession(record.id)).toMatchObject({ appIds: [], appContextRevision: 0 });
     await manager.postMessage(record.id, "hello"); expect(sent[0]).toBe("hello");
   });
