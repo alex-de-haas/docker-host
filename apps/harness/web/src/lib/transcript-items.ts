@@ -113,11 +113,6 @@ export function toolResults(events: readonly AssistantEvent[]) {
   }
   return { results, matched };
 }
-/**
- * Group adjacent calls; prose, open decisions and turn boundaries always end a group. A decided
- * approval paired with its call folds into that call's row, so its card, decision and the status
- * changes around it no longer split the group.
- */
 /** Late evidence belongs before the terminal boundary in the turn that produced it. */
 function originalTurnOrder(events: AssistantEvent[]): AssistantEvent[] {
   if (!events.some(event => event.providerHistoryEarlier === true)) return events;
@@ -217,8 +212,7 @@ export function transcriptItems(events: AssistantEvent[], claimed: ReadonlySet<s
   let activity: Extract<TranscriptItem, { kind: "activity" }> | undefined;
   for (const event of events) {
     if (event.type === "command_result" && joined.matched.has(event.seq) || event.type === "tool_result" && outputs.matched.has(event.seq)) continue;
-    if (["approval_request", "approval_decision"].includes(event.type) && foldedIds.has(transcriptDecisionId(event))
-      || event.type === "session_status" && ["running", "awaiting_approval"].includes(String(event.status))) continue;
+    if (["approval_request", "approval_decision"].includes(event.type) && foldedIds.has(transcriptDecisionId(event))) continue;
     if (event.type === "tool_use") {
       if (!isListedToolUse(String(event.toolName ?? "tool"))) continue;
       if (!activity) { activity = { kind: "activity", key: `activity-${event.seq}`, events: [], commandResults: {}, toolResults: {}, approvals: {} }; items.push(activity); }
@@ -229,9 +223,10 @@ export function transcriptItems(events: AssistantEvent[], claimed: ReadonlySet<s
       if (approval) activity.approvals[event.seq] = approval;
       continue;
     }
-    activity = undefined;
     const visible = event.type === "attachment_added" ? !claimed.has(String(event.name ?? ""))
       : ["provider_history_gap", "native_agent_group", "session_subagent_group", "subagent_assignment", "user_message", "assistant_text", "prompt_suggestion_created", "app_context_changed", "approval_request", "question_request", "notice", "error", "command_result", "tool_result"].includes(event.type);
+    // Historical pages also contain metadata that the live stream handles outside the transcript.
+    if (visible || turnBoundary(event) || ["approval_decision", "question_answered", "question_cancelled"].includes(event.type)) activity = undefined;
     if (visible) items.push({ kind: "event", key: `event-${event.seq}`, event });
   }
   return items;

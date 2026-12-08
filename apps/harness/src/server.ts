@@ -14,7 +14,7 @@ import { TaskService } from "./tasks/service.js";
 import { isSkillManagementRoute, manageSkills, migrateSkillSelection, validSkillIds } from "./skills.js";
 import { createHash } from "node:crypto";
 import { EventStreamTransport } from "./event-stream-transport.js";
-import { MAX_TRANSCRIPT_PAGE_SIZE } from "./sessions/chat-transcript.js";
+import { MAX_TRANSCRIPT_PAGE_SIZE, parseTranscriptWindow } from "./sessions/chat-transcript.js";
 import type { ConnectionService } from "./connections/service.js";
 import { WorkerError } from "./runtime/errors.js";
 import { createHostySessionResponse } from "@hosty-sdk/app/session/server";
@@ -1148,9 +1148,9 @@ async function streamEvents(
   tokenExpSeconds: number,
 ): Promise<void> {
   const afterSeq = Number.parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
-  const recent = positiveCursor(url.searchParams.get("recent"));
-  if (url.searchParams.has("recent") && (afterSeq !== 0 || recent === undefined || recent > MAX_TRANSCRIPT_PAGE_SIZE))
-    throw new AppContextError(400, "event_stream_invalid", "The recent history window requires an initial stream cursor and a valid page size.");
+  const recent = parseTranscriptWindow(url.searchParams.get("recent"));
+  if (url.searchParams.has("recent") && (afterSeq !== 0 || recent === undefined))
+    throw new AppContextError(400, "event_stream_invalid", "The history window requires an initial stream cursor and a valid page size or turn selector.");
   let closed = false;
   let unsubscribe: (() => void) | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;

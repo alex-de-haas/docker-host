@@ -4,6 +4,7 @@ import type { AgentAuthorizationRequest, AgentProviderRef } from "@hosty-sdk/app
 
 export const MAX_TRANSCRIPT_PAGE_SIZE = 200;
 const TRANSCRIPT_PAGE_BYTES = 2 * 1024 * 1024;
+export type TranscriptWindow = number | "turn";
 export type TranscriptPage = { events: StoredEvent[]; before: number | null };
 export type OpeningHistory = {
   approvalIds: ReadonlySet<string>;
@@ -15,28 +16,58 @@ export type OpeningHistory = {
   includeContextChange: boolean;
 };
 
-export function boundedTranscriptPage(newestFirst: Iterable<StoredEvent>, limit: number): TranscriptPage {
-  const events: StoredEvent[] = [];
-  let bytes = 0, before: number | null = null;
-  for (const event of newestFirst) {
-    const size = Buffer.byteLength(JSON.stringify(event));
-    if (events.length && (events.length >= limit || bytes + size > TRANSCRIPT_PAGE_BYTES)) {
-      before = events.at(-1)!.seq;
-      break;
-    }
-    events.push(event); bytes += size;
-  }
-  return { events: events.reverse(), before };
+export function parseTranscriptWindow(value?: string | null): TranscriptWindow | undefined {
+  if (value === "turn") return value;
+  if (value && /^[1-9]\d{0,2}$/.test(value) && Number(value) <= MAX_TRANSCRIPT_PAGE_SIZE) return Number(value);
 }
 
-/** A recent window also carries the context and still-pending controls that precede it. */
-export function openingTranscriptEvents(newestFirst: Iterable<StoredEvent>, recent: StoredEvent[], options: OpeningHistory): StoredEvent[] {
+export function isUserPrompt(event: StoredEvent): boolean {
+  if (event.type !== "user_message") return false;
+  if (typeof event.lastUserPromptAt === "string" || event.queuedPrompt === true) return true;
+  // Older journals also represented coordinator continuations as user messages.
+  return !event.feedback && event.text !== "Continue the task with its saved child results."
+    && event.text !== "Continue with the saved answer.";
+}
+
+export function transcriptPage(events: readonly StoredEvent[], window: TranscriptWindow, before: number | null = null, opening?: OpeningHistory): TranscriptPage {
+  const end = before === null ? events.length : events.findLastIndex(event => event.seq < before) + 1;
+  let start = end;
+  if (window === "turn") {
+    for (let i = end - 1; i >= 0; i--) {
+      const event = events[i]!;
+      if (event.type === "subagent_assignment" || isUserPrompt(event)) { start = i; break; }
+    }
+  }
+  if (start === end) {
+    const limit = window === "turn" ? 100 : window;
+    let bytes = 0;
+    while (start > 0 && end - start < limit) {
+      const size = Buffer.byteLength(JSON.stringify(events[start - 1]));
+      if (start < end && bytes + size > TRANSCRIPT_PAGE_BYTES) break;
+      bytes += size;
+      start--;
+    }
+  }
+  const recent = events.slice(start, end);
+  return {
+    events: opening && start > 0 ? openingTranscriptEvents(events, start, recent, opening) : recent,
+    before: start > 0 ? recent[0]!.seq : null,
+  };
+}
+
+/** A recent window also carries earlier attachment metadata, context and still-pending controls. */
+function openingTranscriptEvents(events: readonly StoredEvent[], start: number, recent: StoredEvent[], options: OpeningHistory): StoredEvent[] {
   const approvals = new Set(options.approvalIds), questions = new Set(options.questionIds), waits = new Set(options.decisionWaitIds);
+  const attachments = new Set<string>();
+  for (const event of recent) if (event.type === "user_message" && Array.isArray(event.attachments)) {
+    for (const name of event.attachments) if (typeof name === "string") attachments.add(name);
+  }
   let awaitingApproval = options.awaitingApproval && !approvals.size;
   let awaitingQuestion = options.awaitingQuestion && !questions.size && !waits.size;
   let usage = options.includeContextUsage, context = options.includeContextChange;
   const decided = new Set<string>(), support: StoredEvent[] = [];
   const consider = (event: StoredEvent) => {
+    if (event.type === "attachment_added" && typeof event.name === "string") return attachments.delete(event.name);
     if (event.type === "context_usage" && usage) {
       usage = false;
       return true;
@@ -70,10 +101,12 @@ export function openingTranscriptEvents(newestFirst: Iterable<StoredEvent>, rece
     return false;
   };
   for (let i = recent.length - 1; i >= 0; i--) consider(recent[i]!);
-  if (!usage && !context && !awaitingApproval && !awaitingQuestion && !approvals.size && !questions.size && !waits.size) return recent;
-  for (const event of newestFirst) {
+  const needsSupport = () => usage || context || awaitingApproval || awaitingQuestion || approvals.size || questions.size || waits.size || attachments.size;
+  if (!needsSupport()) return recent;
+  for (let i = start - 1; i >= 0; i--) {
+    const event = events[i]!;
     if (consider(event)) support.push(event);
-    if (!usage && !context && !awaitingApproval && !awaitingQuestion && !approvals.size && !questions.size && !waits.size) break;
+    if (!needsSupport()) break;
   }
   return [...support.reverse(), ...recent];
 }
