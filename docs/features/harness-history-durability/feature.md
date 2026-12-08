@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-12-07
+updated: 2026-12-08
 summary: Per-conversation append-only storage keeps finalized provider records in order, streams drafts from memory and isolates damaged history without replaying execution.
 components: [apps/harness]
 ---
@@ -55,9 +55,11 @@ position, so the provider, which retains everything unacknowledged, supplies the
 since the last save again together with any unfinished draft. Repeated records are recognized by
 their stable source identities, so a retry cannot duplicate a message. Positions belong to one
 archive generation: when the provider's archive is replaced, the stream starts a new generation and
-each chat reads that generation from its beginning instead of trusting the earlier frontier. The
-stream's ancestry cursor only verifies the provider archive on reconnect; it is saved at most every
-five seconds. Damaged ancestry starts a fresh generation.
+each chat reads that generation from its beginning. Pending catch-up requests and live records
+that need a range from the replaced archive yield to the new generation's catch-up. Drafts and
+acknowledgements belong to the generation that produced them. The stream saves its ancestry cursor
+at most every five seconds and uses it to verify the provider archive on reconnect. Damaged ancestry
+starts a fresh generation.
 
 ## Streaming Output
 
@@ -65,11 +67,13 @@ five seconds. Damaged ancestry starts a fresh generation.
 in-memory draft per message or tool output and forwards each fragment immediately to open browser
 streams as a transient `provider_fragment` with the draft target and its character offset. A
 finalized record is written once: a completed message, a completed tool, a decision, a status or
-another non-fragment fact. A completion without text, used for a final message larger than one
-public event, receives the assembled draft. A completed tool without output receives its draft
-output. Drafts of a run are dropped when the run reaches its terminal state; the run summary supplies
-any interrupted text. The acknowledged position never passes the first record of a message that is
-still streaming. Tool output is forwarded only for named tools whose output Harness retains.
+another non-fragment fact. For a completion without text or output, Harness writes the assembled
+draft to the transcript separately from the size-limited public event. It also recovers the full
+content when an earlier snapshot already supplied a shortened record. When a run reaches its
+terminal state, Harness drops its drafts and takes any interrupted text from the run summary.
+The acknowledged position never passes the first record of a message that is
+still streaming. When a tool output fragment omits its name, Harness looks up the invocation to
+decide whether to show the output to live and reconnecting subscribers.
 
 An explicit Stop first reads the exact provider run. When that read finds a confirmed success or
 failure, Harness records the final answer, available tool results and the original outcome. Stop
@@ -328,7 +332,9 @@ ILCompiler advisory/analyzer warnings and complete without errors.
   The acknowledged position never passes the first record of a message that is still streaming.
 - Restart while a message streams and another agent's record is already written: resume from the
   saved position, rebuild the draft and write the message once. Restart after an interrupted
-  transcript tail without duplicates. A replaced archive generation reads from its beginning.
+  transcript tail without duplicates. Replace an archive during a range read with another range
+  and a live record queued. The new archive supplies the catch-up boundary and subsequent live
+  records arrive in order, even when the new archive reuses a session, epoch and message ID.
 - Fill the instance backlog with a failing chat and stop a feed and Harness without hanging.
 - Hold a range with usage and transcript events while a newer context event arrives live. The newer
   context waits, then both apply in order and no new run starts.

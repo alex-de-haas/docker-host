@@ -2,8 +2,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { AgentApiError, type AgentHistoryObservation, type AgentProviderRef } from "@hosty-sdk/app/agent";
 import { providerIdentityParts } from "../../shared/provider-reference.js";
 
-/** A provider history observation as delivered to one chat. */
-export type HistoryReceipt = AgentHistoryObservation & { replayed?: boolean; recoveryGeneration?: string };
+/** A provider history observation as delivered to one chat. A text-less completion carries its
+ * assembled draft separately so the validated public event stays within its size limit. */
+export type HistoryReceipt = AgentHistoryObservation & { replayed?: boolean; recoveryGeneration?: string; assembled?: string };
 /** A handled position belongs to one provider session, epoch and archive generation. */
 export type DeliveryCursor = { provider: AgentProviderRef; sessionId: string; epoch: string; generation: string; through: number };
 export type DeliveryAck = { sessionId: string; epoch: string; through: number };
@@ -51,7 +52,9 @@ const terminal = (fact: HistoryReceipt) => {
 
 type Job = { kind: "fact"; provider: AgentProviderRef; fact: HistoryReceipt }
   | { kind: "catchUp"; provider: AgentProviderRef; sessionId: string; epoch: string; generation: string; head: number; through: string };
-type Stream = { provider: AgentProviderRef; sessionId: string; epoch: string; generation: string; received: number; persisted: number; acknowledged: number };
+type Stream = Omit<DeliveryCursor, "through"> & {
+  received: number; persisted: number; acknowledged: number; drafts: Map<string, DeliveryDraft>;
+};
 
 class RetryableDelivery extends Error {}
 
@@ -59,7 +62,6 @@ class RetryableDelivery extends Error {}
 class ChatLane {
   readonly jobs: Job[] = [];
   readonly streams = new Map<string, Stream>();
-  readonly drafts = new Map<string, DeliveryDraft>();
   private running?: Promise<void>;
   private failed = false;
 
@@ -107,7 +109,7 @@ class ChatLane {
     let stream = this.streams.get(key);
     if (!stream) {
       const resumed = await this.feeds.host.resumePosition(this.id, provider, sessionId, epoch, generation);
-      stream = this.streams.get(key) ?? { provider, sessionId, epoch, generation, received: resumed, persisted: resumed, acknowledged: 0 };
+      stream = this.streams.get(key) ?? { provider, sessionId, epoch, generation, received: resumed, persisted: resumed, acknowledged: 0, drafts: new Map() };
       for (const [other, previous] of this.streams)
         if (previous.sessionId === sessionId && previous.epoch === epoch && previous.generation !== generation
           && streamKey(previous.provider, sessionId, epoch, generation) === key) this.streams.delete(other);
@@ -128,15 +130,21 @@ class ChatLane {
       await this.feeds.host.importFact(this.id, provider, fact);
       return;
     }
-    const stream = await this.stream(provider, fact.sessionId, fact.epoch, fact.recoveryGeneration ?? this.feeds.generation(provider) ?? "");
+    const stream = await this.stream(provider, fact.sessionId, fact.epoch, fact.recoveryGeneration ?? "");
     if (position <= stream.received) return;
     // Newer records of this chat wait until the missing interval is written in order.
-    if (position > stream.received + 1) await this.fill(stream, provider, stream.received + 1, position - 1, fact.cursor);
+    if (position > stream.received + 1) {
+      const filled = await this.fill(stream, provider, stream.received + 1, position - 1, fact.cursor);
+      if (!filled) return;
+    }
     if (position <= stream.received) return;
     await this.apply(stream, provider, fact);
   }
 
-  private async fill(stream: Stream, provider: AgentProviderRef, from: number, to: number, through: string) {
+  /** A replacement archive supplies its own catch-up boundary. A live fact waiting on the old
+   * range must also yield to that catch-up, since its gap can no longer be filled in order. */
+  private async fill(stream: Stream, provider: AgentProviderRef, from: number, to: number, through: string): Promise<boolean> {
+    if (!this.feeds.current(stream)) return false;
     const read = this.feeds.reader(provider);
     if (!read) throw new RetryableDelivery("No provider history stream is open.");
     let next = from;
@@ -144,16 +152,18 @@ class ChatLane {
       let page: Awaited<ReturnType<HistoryRangeReader>>;
       try { page = await read(through, stream.sessionId, stream.epoch, next, to); }
       catch (error) {
+        if (!this.feeds.current(stream)) return false;
         if (error instanceof AgentApiError && error.status === 410 && error.code === "history_range_unavailable") {
           await this.feeds.host.unavailable(this.id, provider, { sessionId: stream.sessionId, epoch: stream.epoch }, next, to);
           stream.received = Math.max(stream.received, to);
-          return;
+          return true;
         }
         if (error instanceof TypeError || error instanceof Error && error.name === "TimeoutError" || error instanceof AgentApiError && error.retryable)
           throw new RetryableDelivery(error.message, { cause: error });
         throw error;
       }
       for (const observation of page.observations) {
+        if (!this.feeds.current(stream)) return false;
         if (observation.sessionId !== stream.sessionId || observation.epoch !== stream.epoch)
           throw new AgentApiError("history_owner_invalid", "Range history changed its destination.", 502);
         const position = observation.sessionPosition ?? 0;
@@ -161,47 +171,47 @@ class ChatLane {
         if (position !== stream.received + 1) throw new AgentApiError("history_range_invalid", "Range history skipped a position.", 502);
         await this.apply(stream, provider, { ...observation, replayed: true, recoveryGeneration: stream.generation });
       }
+      if (!this.feeds.current(stream)) return false;
       if (page.nextPosition === null) break;
       next = Math.max(page.nextPosition, stream.received + 1);
     }
+    return !this.feeds.closed;
   }
 
   private async apply(stream: Stream, provider: AgentProviderRef, fact: HistoryReceipt) {
     const position = fact.sessionPosition!, key = draftKey(fact);
     if (fact.item.kind === "event" && fragmentKinds.has(fact.item.event.type) && key) {
       const event = fact.item.event, text = String(event.type === "message.delta" ? event.data.text ?? "" : event.data.output ?? "");
-      let draft = this.drafts.get(key);
-      if (!draft) this.drafts.set(key, draft = { key, fact, text: "", firstPosition: position });
+      let draft = stream.drafts.get(key);
+      if (!draft) stream.drafts.set(key, draft = { key, fact, text: "", firstPosition: position });
       const offset = draft.text.length;
       draft.text += text;
       stream.received = position;
-      this.feeds.host.fragment(this.id, provider, draft, offset, text);
+      if (this.feeds.current(stream)) this.feeds.host.fragment(this.id, provider, draft, offset, text);
       return;
     }
     if (fact.item.kind === "event" && key) {
-      const event = fact.item.event, draft = this.drafts.get(key);
+      const event = fact.item.event, draft = stream.drafts.get(key);
       if (event.type === "message.started") {
         // An oversized final message restarts its text as ordered parts under the same message ID.
-        if (event.data.text === "") this.drafts.set(key, { key, fact, text: "", firstPosition: draft?.firstPosition ?? position });
+        if (event.data.text === "") stream.drafts.set(key, { key, fact, text: "", firstPosition: draft?.firstPosition ?? position });
       } else if (event.type === "message.completed" || event.type === "tool.completed") {
         const field = event.type === "message.completed" ? "text" : "output";
-        if (draft && event.data[field] === undefined)
-          fact = { ...fact, item: { ...fact.item, event: { ...event, data: { ...event.data, [field]: draft.text } } } };
+        if (draft && event.data[field] === undefined) fact = { ...fact, assembled: draft.text };
       }
     }
     await this.feeds.host.importFact(this.id, provider, fact);
     stream.received = position;
     if (fact.item.kind === "event" && key && (fact.item.event.type === "message.completed" || fact.item.event.type === "tool.completed"))
-      this.drafts.delete(key);
-    if (terminal(fact)) for (const [draftKey, draft] of this.drafts) if (draft.fact.runId === fact.runId) this.drafts.delete(draftKey);
+      stream.drafts.delete(key);
+    if (terminal(fact)) for (const [draftKey, draft] of stream.drafts) if (draft.fact.runId === fact.runId) stream.drafts.delete(draftKey);
   }
 
   /** The durable delivery position never passes the first fragment of a message that is still streaming. */
   through(stream: Stream): number {
     let through = stream.received;
-    for (const draft of this.drafts.values())
-      if (draft.firstPosition !== undefined && draft.fact.sessionId === stream.sessionId && draft.fact.epoch === stream.epoch)
-        through = Math.min(through, draft.firstPosition - 1);
+    for (const draft of stream.drafts.values())
+      if (draft.firstPosition !== undefined) through = Math.min(through, draft.firstPosition - 1);
     return through;
   }
 }
@@ -238,10 +248,15 @@ export class ChatDelivery {
   }
   reader(provider: AgentProviderRef): HistoryRangeReader | undefined { return this.readers.get(JSON.stringify(providerIdentityParts(provider))); }
   generation(provider: AgentProviderRef): string | undefined { return this.generations.get(JSON.stringify(providerIdentityParts(provider))); }
+  current(cursor: Pick<DeliveryCursor, "provider" | "generation">): boolean {
+    return cursor.generation === (this.generation(cursor.provider) ?? "");
+  }
 
   /** Queue one live observation. Reading the stream pauses only when the whole instance is far behind;
    * the pause ends when the backlog drains, delivery stops or the caller's stream is aborted. */
   async receive(id: string, provider: AgentProviderRef, fact: HistoryReceipt, signal?: AbortSignal): Promise<void> {
+    if (fact.recoveryGeneration === undefined && fact.sessionPosition !== undefined)
+      fact = { ...fact, recoveryGeneration: this.generation(provider) ?? "" };
     while (this.queued >= MAX_QUEUED && !this.closed) {
       signal?.throwIfAborted();
       this.drained ??= (() => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; })();
@@ -270,13 +285,15 @@ export class ChatDelivery {
     if (this.queued < MAX_QUEUED / 2 && this.drained) { this.drained.resolve(); this.drained = undefined; }
   }
 
-  drafts(id: string): DeliveryDraft[] { return [...this.lanes.get(id)?.drafts.values() ?? []]; }
+  drafts(id: string): DeliveryDraft[] {
+    return [...this.lanes.get(id)?.streams.values() ?? []].filter(stream => this.current(stream)).flatMap(stream => [...stream.drafts.values()]);
+  }
 
   /** Positions that can be persisted and acknowledged for this chat's provider sessions. */
   cursors(id: string, provider: AgentProviderRef): (DeliveryCursor & { persisted: number; acknowledged: number })[] {
     const lane = this.lanes.get(id), key = JSON.stringify(providerIdentityParts(provider));
     if (!lane) return [];
-    return [...lane.streams.values()].filter(stream => JSON.stringify(providerIdentityParts(stream.provider)) === key)
+    return [...lane.streams.values()].filter(stream => this.current(stream) && JSON.stringify(providerIdentityParts(stream.provider)) === key)
       .map(stream => ({ provider: stream.provider, sessionId: stream.sessionId, epoch: stream.epoch, generation: stream.generation,
         through: lane.through(stream), persisted: stream.persisted, acknowledged: stream.acknowledged }));
   }

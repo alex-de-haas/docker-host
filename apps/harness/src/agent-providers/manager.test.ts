@@ -178,6 +178,44 @@ describe("SessionManager public provider integration", () => {
     expect(transcript.filter(event => event.type === "assistant_text").map(event => event.text)).toContain("Hello world");
   });
 
+  it("writes a full-size assembled message without exceeding the public event limit and keeps delivering", async () => {
+    const f = await publicProviderFixture(true); fixtures.push(f);
+    const record = await chat(f), runId = f.starts[0]!.runId;
+    await vi.waitFor(() => expect(f.activeHistoryStreams()).toBe(1));
+    // Each part fits one public event; the whole message does not.
+    const half = "a".repeat(524_000), expected = half + half + "z".repeat(512);
+    f.emit(runId, "message.started", { messageId: "large", text: "" });
+    f.emit(runId, "message.delta", { messageId: "large", text: half });
+    f.emit(runId, "message.delta", { messageId: "large", text: half + "z".repeat(512) });
+    f.update(runId, { messages: [{ id: "large", role: "assistant", state: "complete", text: "Clipped" }], coverage: { messages: "truncated", tools: "complete" } });
+    await vi.waitFor(async () => expect((await f.store.readEvents(record.id)).some(event => event.text === "Clipped")).toBe(true), { timeout: 5000 });
+    f.emit(runId, "message.completed", { messageId: "large" });
+    f.complete(runId, "After the large message");
+    await vi.waitFor(async () => expect((await f.store.readRecord(record.id))?.status).toBe("idle"), { timeout: 10000 });
+    const texts = (await f.store.readEvents(record.id)).filter(event => event.type === "assistant_text").map(event => String(event.text));
+    expect(texts.some(text => text === expected)).toBe(true);
+    expect(texts).toContain("After the large message");
+  }, 30000);
+
+  it("streams output of a tool whose output events omit its name", async () => {
+    const f = await publicProviderFixture(true); fixtures.push(f);
+    const record = await chat(f), runId = f.starts[0]!.runId;
+    await vi.waitFor(() => expect(f.activeHistoryStreams()).toBe(1));
+    const live: { type: string; transient?: unknown; toolUseId?: unknown; text?: unknown }[] = [];
+    const { unsubscribe } = await f.manager.subscribe(record.id, 0, event => live.push(event));
+    f.emit(runId, "tool.started", { toolCallId: "cmd", name: "Bash", input: { command: "ls" } });
+    f.update(runId, { tools: [], coverage: { messages: "complete", tools: "truncated" } });
+    f.emit(runId, "tool.output", { toolCallId: "cmd", output: "file-a listing" });
+    await vi.waitFor(() => expect(live.filter(event => event.type === "provider_fragment" && event.transient === true))
+      .toEqual([expect.objectContaining({ text: "file-a listing", toolUseId: expect.any(String) })]), { timeout: 5000 });
+    unsubscribe();
+    const reopened = await f.manager.subscribe(record.id, 0, () => {});
+    expect(reopened.replay.filter(event => event.type === "provider_fragment")).toEqual([
+      expect.objectContaining({ text: "file-a listing", offset: 0, toolUseId: expect.any(String) }),
+    ]);
+    reopened.unsubscribe();
+  });
+
   it("lists a chat in the previous storage format as unsupported, keeps it out of history delivery and deletes it locally", async () => {
     const f = await publicProviderFixture(true); fixtures.push(f);
     const old = await chat(f), current = await chat(f);

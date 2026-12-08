@@ -161,7 +161,7 @@ export class ProviderHistoryFeeds {
     if (!acknowledge) return;
     for (const cursor of cursors) {
       const { sessionId, epoch, through } = cursor;
-      if (!this.bindings.get(key)?.get(sessionId)?.has(id)) continue;
+      if (!this.delivery.current(cursor) || !this.bindings.get(key)?.get(sessionId)?.has(id)) continue;
       await this.backend.acknowledgeHistory(provider, { sessionId, epoch, through }, AbortSignal.any([signal ?? this.shutdown.signal, AbortSignal.timeout(15000)]));
       this.delivery.acknowledged(id, provider, cursor);
     }

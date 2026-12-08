@@ -126,7 +126,9 @@ it("keeps streaming text in memory and writes the message once with its assemble
   await delivery.receive(id, provider, event(primary, 5, "message.completed", { messageId: "answer" }));
   await delivery.idle(id);
   const completed = destination.written.get(id)!.at(-1)!;
-  expect(completed.item.kind === "event" && completed.item.event.data.text).toBe("Hello");
+  // The validated public event stays text-less; the assembled draft travels beside it.
+  expect(completed.item.kind === "event" && completed.item.event.data.text).toBeUndefined();
+  expect(completed.assembled).toBe("Hello");
   expect(delivery.drafts(id)).toEqual([]);
   expect(delivery.cursors(id, provider).map(cursor => cursor.through)).toEqual([5]);
   await delivery.close();
@@ -193,6 +195,45 @@ it("reads a restored archive generation from its beginning instead of trusting t
     .toEqual([["archive-1", 1], ["archive-1", 2], ["archive-1", 3], ["archive-2", 1], ["archive-2", 2]]);
   expect(delivery.cursors(id, provider).map(cursor => [cursor.generation, cursor.through])).toEqual([["archive-2", 2]]);
   await delivery.close();
+});
+
+it("replaces pending catch-up and live gap reads when a provider restores its archive", async () => {
+  const destination = host(), blocked = vi.fn(destination.value.blocked);
+  const delivery = new ChatDelivery({ ...destination.value, blocked }), id = primary.sessionId;
+  const reading = gate(), release = gate(), restoredReads: string[] = [];
+  delivery.attach(provider, async () => {
+    reading.open();
+    await release.promise;
+    throw new AgentApiError("history_cursor_invalid", "The archive was replaced.", 410);
+  }, "old");
+  try {
+    await delivery.receive(id, provider, event(primary, 1, "message.delta", { messageId: "m-1", text: "old draft" }));
+    await delivery.idle(id);
+    delivery.catchUp(id, provider, id, epoch, 4, "old-boundary");
+    await reading.promise;
+    delivery.catchUp(id, provider, id, epoch, 5, "old-queued-boundary");
+    await delivery.receive(id, provider, record(primary, 7));
+    delivery.attach(provider, async (through, _session, _epoch, from, to) => {
+      restoredReads.push(through);
+      if (through !== "new-boundary") throw new AgentApiError("history_cursor_invalid", "Obsolete boundary.", 410);
+      expect([from, to]).toEqual([1, 2]);
+      return { observations: [event(primary, 1, "message.completed", { messageId: "m-1" }), record(primary, 2)], nextPosition: null };
+    }, "new");
+    expect(delivery.drafts(id)).toEqual([]);
+    expect(delivery.cursors(id, provider)).toEqual([]);
+    delivery.catchUp(id, provider, id, epoch, 2, "new-boundary");
+    await delivery.receive(id, provider, { ...record(primary, 3), recoveryGeneration: "new" });
+    release.open();
+    await vi.waitFor(() => expect(destination.positions(id)).toEqual([1, 2, 3]));
+    expect(destination.written.get(id)!.map(fact => fact.recoveryGeneration)).toEqual(["new", "new", "new"]);
+    expect(destination.written.get(id)![0]!.assembled).toBeUndefined();
+    expect(restoredReads).toEqual(["new-boundary"]);
+    expect(blocked).not.toHaveBeenCalled();
+    expect(destination.notices).toEqual([]);
+  } finally {
+    release.open();
+    await delivery.close();
+  }
 });
 
 it("lets a stream paused on a full backlog stop with its feed or with delivery shutdown", async () => {

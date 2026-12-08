@@ -59,7 +59,7 @@ import { AGENT_CAPABILITIES, AGENT_PROFILE_MANAGEMENT_WORKFLOW_TOOLS, AGENT_SUBA
 import type { MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import { SessionRemovals } from "./removals.js";
 import { CoreAgentBackend } from "../agent-providers/core.js";
-import { ProviderHistoryFeeds, type DeliveryDraft, type HistoryContactIssue } from "../agent-providers/history.js";
+import { ProviderHistoryFeeds, type DeliveryDraft, type HistoryContactIssue, type HistoryReceipt } from "../agent-providers/history.js";
 import type { AgentHistoryObservation, AgentHistorySessionState, AgentProviderRef } from "@hosty-sdk/app/agent";
 import { agentSelectionId } from "../agent-providers/directory.js";
 import { AgentLaunchAccess, type DirectLaunch } from "../agent-providers/launch-access.js";
@@ -125,6 +125,7 @@ export interface SessionListener {
 /** Provider content records that change only the transcript, never the chat record. */
 const TRANSCRIPT_ONLY_EVENTS = new Set(["assistant_text", "tool_use", "tool_result", "command_result", "provider_history_order", "native_agent_details", "native_agent_status", "notice"]);
 type HistoryPosition = { sessionId: string; epoch: string; archiveGeneration?: string; position: number };
+type CompletedDraft = { kind: "message" | "tool"; agentId: string; id: string; text: string };
 function historyTranscriptRunId(record: SessionRecord, provider: AgentProviderRef, sessionId: string, runId: string): string {
   const changes = record.contextChanges ?? [];
   const index = changes.findIndex(change => change.previousSessionId === sessionId && sameProviderRef(change.previousProvider, provider));
@@ -330,7 +331,10 @@ export class SessionManager {
   private historyIndex?: Promise<void>;
   private historyIndexIncomplete = false;
   private readonly providerFiles = new Map<string, Array<{ name: string; path: string }>>();
-  private readonly importingPosition = new AsyncLocalStorage<{ chatId: string; runId: string; position: HistoryPosition; replayed: boolean }>();
+  private readonly importingPosition = new AsyncLocalStorage<{
+    chatId: string; runId: string; position: HistoryPosition; replayed: boolean;
+    draft?: CompletedDraft;
+  }>();
   private readonly providerProjectedIds = new Map<string, Set<string>>();
   private readonly providerAgentStatuses = new Map<string, Map<string, NativeAgentStatusEvent>>();
   private readonly operations = new Map<string, Promise<unknown>>();
@@ -1029,36 +1033,54 @@ export class SessionManager {
       item: { kind: "snapshot", snapshot }, cursor: snapshot.cursor, replayed: true }, undefined, true);
   }
 
+  /** One positioned completion can supply its draft to both projections of that import. */
+  private assembled(chatId: string, runId: string, kind: "message" | "tool", item: { id: string; source?: AgentSource }): string | undefined {
+    const importing = this.importingPosition.getStore(), draft = importing?.draft;
+    if (importing?.chatId === chatId && importing.runId === runId && draft?.kind === kind && draft.id === item.id && draft.agentId === (item.source?.agentId ?? "root"))
+      return draft.text;
+  }
+
   /** Import is serialized with operator actions on the original chat; it never creates a chat. */
-  private async importInstallationObservation(id: string, provider: AgentProviderRef, fact: AgentHistoryObservation & { replayed?: boolean; recoveryGeneration?: string }): Promise<void> {
-    const position = fact.sessionPosition !== undefined && fact.epoch
-      ? { sessionId: fact.sessionId, epoch: fact.epoch, position: fact.sessionPosition, archiveGeneration: fact.recoveryGeneration } : undefined;
-    if (position) return this.importingPosition.run({ chatId: id, runId: fact.runId, position, replayed: fact.replayed === true },
-      () => this.importProviderFact(id, provider, fact, position));
-    return this.importProviderFact(id, provider, fact);
+  private async importInstallationObservation(id: string, provider: AgentProviderRef, fact: HistoryReceipt): Promise<void> {
+    if (fact.sessionPosition === undefined || !fact.epoch) return this.importProviderFact(id, provider, fact);
+    const position = { sessionId: fact.sessionId, epoch: fact.epoch, position: fact.sessionPosition, archiveGeneration: fact.recoveryGeneration };
+    const event = fact.item.kind === "event" ? fact.item.event : undefined;
+    const kind = event?.type === "message.completed" ? "message" : event?.type === "tool.completed" ? "tool" : undefined;
+    const draft: CompletedDraft | undefined = event && kind && fact.assembled !== undefined
+      ? { kind, agentId: event.source.agentId, id: String(kind === "message" ? event.data.messageId : event.data.toolCallId), text: fact.assembled } : undefined;
+    const importing = { chatId: id, runId: fact.runId, position, replayed: fact.replayed === true, draft };
+    try { await this.importingPosition.run(importing, () => this.importProviderFact(id, provider, fact, position)); }
+    finally { importing.draft = undefined; }
   }
 
   /** The live text of a message or tool output that is still streaming. It is shown, never written. */
-  private providerDraftEvent(record: SessionRecord, provider: AgentProviderRef, draft: DeliveryDraft, offset: number, text: string): StoredEvent | undefined {
-    const fact = draft.fact;
+  private providerDraftEvent(session: LiveSession, provider: AgentProviderRef, draft: DeliveryDraft, offset: number, text: string): StoredEvent | undefined {
+    const { record } = session, fact = draft.fact;
     if (fact.item.kind !== "event" || record.createdBy !== fact.userId) return;
     const { type, data, source, sequence, occurredAt } = fact.item.event;
     const tool = type === "tool.output" || type === "tool.completed";
-    if (tool && !(typeof data.name === "string" && data.name !== "unknown" && shouldRetainToolOutput(data.name))) return;
     const runId = historyTranscriptRunId(record, provider, fact.sessionId, fact.runId), state = this.providerStates.get(record.id);
-    const snapshot = state?.run?.ref.id === fact.runId ? state.run
-      : { ref: { id: fact.runId, provider }, generation: fact.generation, agents: [], messages: [], tools: [] } as unknown as AgentRunSnapshot;
+    const current = state?.run?.ref.id === fact.runId && state.run.generation === fact.generation && state.sessionId === fact.sessionId
+      && sameProviderRef(state.run.ref.provider, provider) ? state.run : undefined;
+    const toolUseId = tool ? transcriptToolId(runId, source, String(data.toolCallId)) : undefined;
+    if (toolUseId) {
+      // Output may omit the name, and a bounded snapshot may omit an already written invocation.
+      const name = typeof data.name === "string" && data.name !== "unknown" ? data.name : session.toolOutputCalls?.get(toolUseId)
+        ?? current?.tools?.find(item => item.id === data.toolCallId && (item.source?.agentId ?? "root") === source.agentId)?.name;
+      if (!name || name === "unknown" || !shouldRetainToolOutput(name)) return;
+    }
+    const snapshot = current ?? { ref: { id: fact.runId, provider }, generation: fact.generation, agents: [], messages: [], tools: [] } as unknown as AgentRunSnapshot;
     const target = tool ? runId + ":output:" + source.agentId + ":" + String(data.toolCallId)
       : runId + ":message:" + source.agentId + ":" + String(data.messageId);
     return { seq: record.lastEventSeq, ts: occurredAt, type: "provider_fragment", transient: true, target, offset, text, sourceSequence: sequence,
-      ...(tool ? { toolUseId: transcriptToolId(runId, source, String(data.toolCallId)) } : {}),
+      ...(toolUseId ? { toolUseId } : {}),
       providerSource: providerTranscriptSource(snapshot, source, runId) };
   }
 
   private forwardProviderFragment(id: string, provider: AgentProviderRef, draft: DeliveryDraft, offset: number, text: string): void {
     const live = this.live.get(id);
     if (!live || !live.listeners.size || live.record.providerRetirement || this.removals.read(id)) return;
-    const event = this.providerDraftEvent(live.record, provider, draft, offset, text);
+    const event = this.providerDraftEvent(live, provider, draft, offset, text);
     if (event) this.fanOut(live, event);
   }
 
@@ -1213,8 +1235,9 @@ export class SessionManager {
         if (position && original && !seen.has(positionKey(identity, position))) {
           const key = positionKey(identity, position);
           // Recover display content clipped by the summary. Status-only completions carry no replacement.
-          const content = event.type === "assistant_text" && typeof specific.data.text === "string" ? { messageText: event.text }
-            : event.type === "tool_result" && typeof specific.data.output === "string"
+          const assembled = this.importingPosition.getStore()?.draft;
+          const content = event.type === "assistant_text" && (typeof specific.data.text === "string" || assembled?.kind === "message") ? { messageText: event.text }
+            : event.type === "tool_result" && (typeof specific.data.output === "string" || assembled?.kind === "tool")
               ? { toolOutput: event.output, toolOutputTruncated: event.truncated === true } : {};
           await this.append(id, { type: "provider_history_order", target: identity, providerEventId: key, providerHistoryPosition: position, ...content });
           seen.add(key);
@@ -1238,14 +1261,14 @@ export class SessionManager {
     }
     for (const msg of historyMessages(projection)) if (msg.role === "assistant" && (msg.state === "complete" || msg.state === "interrupted"))
       await append(`message:${msg.source?.agentId ?? "root"}:${msg.id}${msg.state === "interrupted" ? ":interrupted" : ""}`,
-        { type: "assistant_text", text: msg.text, ...(msg.state === "interrupted" ? { incomplete: true } : {}) }, msg.source);
+        { type: "assistant_text", text: this.assembled(id, snapshot.ref.id, "message", msg) ?? msg.text, ...(msg.state === "interrupted" ? { incomplete: true } : {}) }, msg.source);
     for (const tool of projection.tools) {
       const key = (tool.source?.agentId ?? "root") + ":" + tool.id, toolUseId = transcriptToolId(runId, tool.source, tool.id);
       if (!specific || specific.type === "tool.started") await append("tool:" + key, { type: "tool_use", toolUseId, toolName: tool.name, input: tool.input }, tool.source);
       const outcome = !specific && tool.state === "running" && (snapshot.stopConfirmed || snapshot.phase === "interrupted") ? "unknown" : tool.state;
       if (outcome !== "running" && tool.name !== "unknown" && shouldRetainToolOutput(tool.name) && (outcome !== "unknown"
         || !["completed", "failed", "cancelled"].some(status => seen.has(`${runId}:output:${key}:${status}`)))) {
-        const result = sanitizeToolResult({ type: "tool_result", toolUseId, status: outcome, output: tool.output ?? "", ...(tool.truncated ? { truncated: true as const } : {}) });
+        const result = sanitizeToolResult({ type: "tool_result", toolUseId, status: outcome, output: this.assembled(id, snapshot.ref.id, "tool", tool) ?? tool.output ?? "", ...(tool.truncated ? { truncated: true as const } : {}) });
         if (result) await append(`output:${key}:${outcome}`, result, tool.source);
       }
       if (tool.command) {
@@ -1407,7 +1430,7 @@ export class SessionManager {
         }
         for (const message of (history ? historyMessages(projection) : projection.messages)) if (message.role === "assistant" && ["complete", "interrupted"].includes(message.state))
           await append(`message:${message.source?.agentId ?? "root"}:${message.id}${message.state === "interrupted" ? ":interrupted" : ""}`,
-            { type: "assistant_text", text: message.text, ...(message.state === "interrupted" ? { incomplete: true } : {}) }, undefined, message.source);
+            { type: "assistant_text", text: this.assembled(id, projection.snapshot.ref.id, "message", message) ?? message.text, ...(message.state === "interrupted" ? { incomplete: true } : {}) }, undefined, message.source);
         for (const tool of projection.tools) {
           const barrier = session.record.taskBarrier;
           if (barrier?.state === "armed" && barrier.runId === projection.snapshot.ref.id && tool.state === "completed"
@@ -1421,7 +1444,7 @@ export class SessionManager {
           const outcome = history && tool.state === "running" && (projection.snapshot.stopConfirmed || projection.snapshot.phase === "interrupted") ? "unknown" : tool.state;
           if (outcome !== "running" && tool.name !== "unknown" && (history || tool.output !== undefined) && (outcome !== "unknown"
             || !["completed", "failed", "cancelled"].some(status => seen.has(`${displayRunId}:output:${toolKey}:${status}`)))) await append(`output:${toolKey}:${outcome}`,
-            { type: "tool_result", toolUseId, status: outcome, output: tool.output ?? "", ...(tool.truncated ? { truncated: true as const } : {}) }, tool.name, tool.source);
+            { type: "tool_result", toolUseId, status: outcome, output: this.assembled(id, projection.snapshot.ref.id, "tool", tool) ?? tool.output ?? "", ...(tool.truncated ? { truncated: true as const } : {}) }, tool.name, tool.source);
           if (tool.command) {
             const prior = priorCommandTools?.get(toolUseId);
             const lateCommand = tool.command.status !== "unknown" && prior?.name === tool.name
@@ -5585,7 +5608,7 @@ export class SessionManager {
     const provider = this.providerStates.get(session.record.id)?.selection.provider;
     if (!provider || !this.historyFeeds) return [];
     return this.historyFeeds.drafts(session.record.id).flatMap(draft => {
-      const event = this.providerDraftEvent(session.record, provider, draft, 0, draft.text);
+      const event = this.providerDraftEvent(session, provider, draft, 0, draft.text);
       return event ? [event] : [];
     });
   }
