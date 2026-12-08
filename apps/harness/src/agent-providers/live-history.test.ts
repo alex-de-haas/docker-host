@@ -48,8 +48,8 @@ function host(resume: Record<string, number> = {}) {
   const value: ChatDeliveryHost = {
     importFact: async (id, _provider, fact) => {
       const list = written.get(id) ?? [];
-      // A repeated position must never reach the writer twice.
-      expect(list.some(item => item.sessionPosition === fact.sessionPosition)).toBe(false);
+      // A repeated position of the same archive generation must never reach the writer twice.
+      expect(list.some(item => item.sessionPosition === fact.sessionPosition && item.recoveryGeneration === fact.recoveryGeneration)).toBe(false);
       list.push(fact); written.set(id, list);
     },
     fragment: (id, _provider, _draft, offset, text) => { shown.push({ id, offset, text }); },
@@ -173,3 +173,42 @@ it("retries a failing record in its own chat without delaying another chat", asy
   expect(blocked).toEqual([["primary", true], ["primary", false]]);
   await delivery.close();
 }, 10000);
+
+it("reads a restored archive generation from its beginning instead of trusting the earlier frontier", async () => {
+  const destination = host(), delivery = new ChatDelivery(destination.value), id = "primary";
+  const reads: Array<[number, number]> = [];
+  const reader = async (_through: string, _session: string, _epoch: string, from: number, to: number) => {
+    reads.push([from, to]);
+    return { observations: Array.from({ length: to - from + 1 }, (_, i) => record(primary, from + i)), nextPosition: null };
+  };
+  delivery.attach(provider, reader, "archive-1");
+  for (const n of [1, 2, 3]) await delivery.receive(id, provider, { ...record(primary, n), recoveryGeneration: "archive-1" });
+  await delivery.idle(id);
+  // The provider restored an archive that reuses the session and epoch; the stream starts a new generation.
+  delivery.attach(provider, reader, "archive-2");
+  await delivery.receive(id, provider, { ...record(primary, 2), recoveryGeneration: "archive-2" });
+  await delivery.idle(id);
+  expect(reads).toEqual([[1, 1]]);
+  expect(destination.written.get(id)!.map(fact => [fact.recoveryGeneration, fact.sessionPosition]))
+    .toEqual([["archive-1", 1], ["archive-1", 2], ["archive-1", 3], ["archive-2", 1], ["archive-2", 2]]);
+  expect(delivery.cursors(id, provider).map(cursor => [cursor.generation, cursor.through])).toEqual([["archive-2", 2]]);
+  await delivery.close();
+});
+
+it("lets a stream paused on a full backlog stop with its feed or with delivery shutdown", async () => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const destination = host();
+  const delivery = new ChatDelivery({ ...destination.value, importFact: async () => { await held; } });
+  // One failing chat fills the instance backlog.
+  for (let n = 1; n <= 20_000; n++) await delivery.receive("primary", provider, record(primary, n));
+  const feed = new AbortController();
+  const paused = delivery.receive("secondary", provider, record(chats[1]!, 1), feed.signal);
+  const unsignalled = delivery.receive("separate", provider, record(chats[2]!, 1));
+  feed.abort(new Error("feed stopped"));
+  await expect(paused).rejects.toThrow("feed stopped");
+  delivery.stop();
+  await expect(unsignalled).resolves.toBeUndefined();
+  release();
+  await delivery.close();
+}, 20000);

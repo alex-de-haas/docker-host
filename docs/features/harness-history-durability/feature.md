@@ -16,7 +16,8 @@ looks up the durable association and hands the observation to the originating ch
 Every chat has exactly one queue and one writer, so a slow or failing chat delays only itself. The
 stream pauses reading only when the whole instance has a very large backlog. A record that cannot be
 written stays first in its chat's queue and is retried with backoff while the chat reports the
-problem; other chats continue. If the chat record itself cannot identify the destination, Harness
+problem; other chats continue. A stream paused on a full backlog resumes when its feed stops or
+Harness shuts down. If the chat record itself cannot identify the destination, Harness
 can reread retained provider history once the binding becomes available.
 
 The subscription expects a heartbeat at least once a minute, even during long
@@ -47,12 +48,16 @@ events. Recovered usage and context update their own checkpoints, including when
 arrived first. Replay preserves the newest context and the run watermark.
 
 Each chat saves the provider position it has fully handled in `delivery.json`, about every ten
-seconds and at shutdown, and acknowledges that position to the provider only after saving it. After
-a restart the chat resumes after the later of that saved position and the newest written record of
-the same provider session and epoch. Repeated records are recognized by position and by their
-stable source identities, so a retry cannot duplicate a message. The stream's ancestry cursor only
-verifies the provider archive on reconnect; it is saved at most every five seconds. Damaged
-ancestry starts a fresh generation.
+seconds and at shutdown, and acknowledges that position to the provider only after saving it. The
+saved position never passes the first record of a message that is still streaming, even when later
+records of other agents are already written. After a restart the chat resumes only after its saved
+position, so the provider, which retains everything unacknowledged, supplies the records written
+since the last save again together with any unfinished draft. Repeated records are recognized by
+their stable source identities, so a retry cannot duplicate a message. Positions belong to one
+archive generation: when the provider's archive is replaced, the stream starts a new generation and
+each chat reads that generation from its beginning instead of trusting the earlier frontier. The
+stream's ancestry cursor only verifies the provider archive on reconnect; it is saved at most every
+five seconds. Damaged ancestry starts a fresh generation.
 
 ## Streaming Output
 
@@ -321,8 +326,10 @@ ILCompiler advisory/analyzer warnings and complete without errors.
 - Stream fragments to an open and a late subscriber: offsets join exactly, a reconnect restates the
   draft and the finalized record replaces it. A text-less completion receives the assembled draft.
   The acknowledged position never passes the first record of a message that is still streaming.
-- Restart after saving a delivery position and after an interrupted transcript tail; resume after
-  the later of the saved position and the newest written record without duplicates.
+- Restart while a message streams and another agent's record is already written: resume from the
+  saved position, rebuild the draft and write the message once. Restart after an interrupted
+  transcript tail without duplicates. A replaced archive generation reads from its beginning.
+- Fill the instance backlog with a failing chat and stop a feed and Harness without hanging.
 - Hold a range with usage and transcript events while a newer context event arrives live. The newer
   context waits, then both apply in order and no new run starts.
 - List a chat in the previous storage format as unsupported, deliver no history to it and erase it.

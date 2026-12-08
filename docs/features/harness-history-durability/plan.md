@@ -138,9 +138,10 @@ Diff against [feature.md](feature.md):
 
 ## Implementation notes
 
-- The handled position is saved per chat in `delivery.json` (about every ten seconds and at
-  shutdown) instead of on every transcript line. A restart resumes after the later of that position
-  and the newest written record of the provider session.
+- The handled position is saved per chat and archive generation in `delivery.json` (about every
+  ten seconds and at shutdown) instead of on every transcript line. A restart resumes only after that
+  position, which never passes an open draft; records written since the last save are read again and
+  deduplicated by identity.
 - Position ordering in the browser stays: a state summary at the ready boundary can write a run's
   final text before the catch-up writes its earlier records, and the provider position restores
   their order. Content recovery records stay for clipped summaries.

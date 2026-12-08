@@ -58,18 +58,23 @@ it("preserves an interrupted last line as evidence and continues after the last 
   expect(await readdir(path.join(root, "sessions", id, "recovery"))).toHaveLength(1);
 });
 
-it("resumes a provider session after its saved cursor or its newest written record", async () => {
+it("resumes a provider session only after its saved cursor for the same archive generation", async () => {
   const { root, store, id } = await chat();
-  await store.appendEvent(id, { seq: 1, ts: createdAt, type: "assistant_text", text: "a", providerHistoryPosition: position(7),
+  const cursor = (through: number, generation = "g1") => ({ provider, sessionId: "provider-session", epoch: "e", generation, through });
+  // A written record past the saved position does not advance the resume point: a message that was
+  // still streaming before it must be read again from the provider.
+  await store.appendEvent(id, { seq: 1, ts: createdAt, type: "assistant_text", text: "a", providerHistoryPosition: position(15),
     providerSource: { provider, runId: "run", generation: "g", agentId: "root" } });
-  expect(await store.providerResumePosition(id, provider, "provider-session", "e")).toBe(7);
-  await store.saveDeliveryCursors(id, [{ provider, sessionId: "provider-session", epoch: "e", through: 12 }]);
+  expect(await store.providerResumePosition(id, provider, "provider-session", "e", "g1")).toBe(0);
+  await store.saveDeliveryCursors(id, [cursor(12)]);
   // A cursor never moves backwards.
-  await store.saveDeliveryCursors(id, [{ provider, sessionId: "provider-session", epoch: "e", through: 9 }]);
+  await store.saveDeliveryCursors(id, [cursor(9)]);
   const reopened = new SessionStore(root);
-  expect(await reopened.providerResumePosition(id, provider, "provider-session", "e")).toBe(12);
-  expect(await reopened.providerResumePosition(id, provider, "provider-session", "other-epoch")).toBe(0);
-  expect(await reopened.providerResumePosition(id, { ...provider, key: "other" }, "provider-session", "e")).toBe(0);
+  expect(await reopened.providerResumePosition(id, provider, "provider-session", "e", "g1")).toBe(12);
+  // A restored archive starts a new generation that resumes from its beginning.
+  expect(await reopened.providerResumePosition(id, provider, "provider-session", "e", "g2")).toBe(0);
+  expect(await reopened.providerResumePosition(id, provider, "provider-session", "other-epoch", "g1")).toBe(0);
+  expect(await reopened.providerResumePosition(id, { ...provider, key: "other" }, "provider-session", "e", "g1")).toBe(0);
 });
 
 it("reports a chat in the previous storage format as unsupported without opening it", async () => {

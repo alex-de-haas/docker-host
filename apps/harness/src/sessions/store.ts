@@ -289,7 +289,9 @@ function utf8StringPosition(text: string): boolean {
 /** Provider-backed chats store finalized records in transcript.ndjson. */
 export const PROVIDER_TRANSCRIPT_VERSION = 3 as const;
 const UNSUPPORTED_FORMAT = "This conversation uses a previous Harness storage format and can no longer be opened. Delete it to release its storage.";
-export type DeliveryCursorRecord = { provider: AgentProviderRef; sessionId: string; epoch: string; through: number };
+export type DeliveryCursorRecord = { provider: AgentProviderRef; sessionId: string; epoch: string; generation: string; through: number };
+const cursorKey = (cursor: Omit<DeliveryCursorRecord, "through">) =>
+  JSON.stringify([providerIdentityParts(cursor.provider), cursor.sessionId, cursor.epoch, cursor.generation]);
 type ObserverState = { delayMs: number; failures: Set<string>; lanes: Map<string, { again: boolean; urgent: boolean; done: Promise<void> }> };
 
 export class SessionStore {
@@ -639,30 +641,22 @@ export class SessionStore {
       const saved = await this.readDeliveryCursors(id);
       let changed = false;
       for (const cursor of cursors) {
-        const key = JSON.stringify([providerIdentityParts(cursor.provider), cursor.sessionId, cursor.epoch]);
-        const existing = saved.find(item => JSON.stringify([providerIdentityParts(item.provider), item.sessionId, item.epoch]) === key);
+        const key = cursorKey(cursor);
+        const existing = saved.find(item => cursorKey(item) === key);
         if (!existing) { saved.push({ ...cursor }); changed = true; }
         else if (cursor.through > existing.through) { existing.through = cursor.through; changed = true; }
       }
       if (changed) await durableWriteFile(this.deliveryFile(id), JSON.stringify({ version: 1, cursors: saved }));
     }, true);
   }
-  /** Resume after the saved cursor or the newest written record of this provider session, whichever is later. */
-  async providerResumePosition(id: string, provider: AgentProviderRef, sessionId: string, epoch: string): Promise<number> {
+  /** Resume after the saved handled position of this provider session and archive generation. That position never
+   * passes a message that was still streaming, and the provider retains every unacknowledged record after it, so a
+   * restart rereads at most the records written since the last save; their stable identities prevent duplicates. */
+  async providerResumePosition(id: string, provider: AgentProviderRef, sessionId: string, epoch: string, generation: string): Promise<number> {
     return this.serialize(id, async () => {
       if (await this.deleted(id)) return 0;
-      const key = JSON.stringify(providerIdentityParts(provider));
-      let position = 0;
-      for (const cursor of await this.readDeliveryCursors(id))
-        if (cursor.sessionId === sessionId && cursor.epoch === epoch && JSON.stringify(providerIdentityParts(cursor.provider)) === key)
-          position = Math.max(position, cursor.through);
-      for (const event of await this.transcriptEvents(id)) {
-        const at = event.providerHistoryPosition as { sessionId?: string; epoch?: string; position?: number } | undefined;
-        const source = (event.providerSource as { provider?: AgentProviderRef } | undefined)?.provider;
-        if (at?.sessionId === sessionId && at.epoch === epoch && Number.isSafeInteger(at.position) && (!source || sameProviderRef(source, provider)))
-          position = Math.max(position, at.position!);
-      }
-      return position;
+      const key = cursorKey({ provider, sessionId, epoch, generation });
+      return (await this.readDeliveryCursors(id)).find(cursor => cursorKey(cursor) === key)?.through ?? 0;
     });
   }
   commandAuthorization(id: string, request: AgentAuthorizationRequest) { return this.receipts(id, receipts => commandAuthorization(receipts, request)); }

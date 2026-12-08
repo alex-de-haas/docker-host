@@ -44,7 +44,7 @@ export class ProviderHistoryFeeds {
       importFact: (id, provider, fact) => host.importItem(id, provider, fact),
       fragment: (id, provider, draft, offset, text) => host.fragment(id, provider, draft, offset, text),
       unavailable: (id, provider, scope, from, to) => host.unavailable(id, provider, scope, from, to),
-      resumePosition: (id, provider, sessionId, epoch) => store.providerResumePosition(id, provider, sessionId, epoch),
+      resumePosition: (id, provider, sessionId, epoch, generation) => store.providerResumePosition(id, provider, sessionId, epoch, generation),
       blocked: async (id, failed) => {
         if (failed) this.blocked.add(id); else this.blocked.delete(id);
         const binding = this.current.get(id);
@@ -155,14 +155,15 @@ export class ProviderHistoryFeeds {
     const cursors = this.delivery.cursors(id, provider).filter(cursor => cursor.through > cursor.acknowledged);
     const unsaved = cursors.filter(cursor => cursor.through > cursor.persisted);
     if (unsaved.length) {
-      await this.store.saveDeliveryCursors(id, unsaved.map(({ provider, sessionId, epoch, through }) => ({ provider, sessionId, epoch, through })));
+      await this.store.saveDeliveryCursors(id, unsaved.map(({ provider, sessionId, epoch, generation, through }) => ({ provider, sessionId, epoch, generation, through })));
       for (const cursor of unsaved) this.delivery.persisted(id, provider, cursor);
     }
     if (!acknowledge) return;
-    for (const { sessionId, epoch, through } of cursors) {
+    for (const cursor of cursors) {
+      const { sessionId, epoch, through } = cursor;
       if (!this.bindings.get(key)?.get(sessionId)?.has(id)) continue;
       await this.backend.acknowledgeHistory(provider, { sessionId, epoch, through }, AbortSignal.any([signal ?? this.shutdown.signal, AbortSignal.timeout(15000)]));
-      this.delivery.acknowledged(id, provider, { sessionId, epoch, through });
+      this.delivery.acknowledged(id, provider, cursor);
     }
   }
 
@@ -246,6 +247,8 @@ export class ProviderHistoryFeeds {
 
   async close(): Promise<void> {
     this.shutdown.abort();
+    // Wake a stream paused on the delivery backlog first; otherwise its feed could never finish.
+    this.delivery.stop();
     await Promise.all([...this.feeds.values()].map(feed => feed.done));
     await this.delivery.close();
     // Keep the delivered positions so the next start resumes after them.

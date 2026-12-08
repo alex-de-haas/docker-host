@@ -94,7 +94,7 @@ export async function followLiveHistory(backend: CoreAgentBackend, provider: Age
       if (observation.sessionPosition !== undefined && observation.epoch) { ancestry.cursor = observation.cursor; saveAncestry(); }
       const id = bindings.match(observation.sessionId, observation.userId);
       if (!id) continue;
-      await delivery.receive(id, provider, { ...observation, recoveryGeneration: ancestry.generation });
+      await delivery.receive(id, provider, { ...observation, recoveryGeneration: ancestry.generation }, combined);
     }
     throw new AgentApiError("stream_closed", "The provider closed its live history stream.", 503, true);
   } catch (error) {
