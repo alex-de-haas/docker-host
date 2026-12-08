@@ -1,6 +1,6 @@
 {
   "name": "@hosty/ollama-provider",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -15,7 +15,7 @@
   "dependencies": {
     "@hosty/agent-provider-runtime": "*",
     "@hosty-sdk/app": "*",
-    "undici": "^8.12.4",
+    "undici": "^8.14.1",
     "@modelcontextprotocol/sdk": "1.32.2"
   },
   "devDependencies": {
