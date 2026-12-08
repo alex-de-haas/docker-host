@@ -45,6 +45,7 @@ import { sanitizeToolResult, shouldRetainToolOutput } from "../harness/tool-resu
 import { workingActivity, type SessionActivity, type HarnessActivity } from "../harness/activity.js";
 import { PROVIDER_TRANSCRIPT_VERSION, SessionStorageError, latestUserPromptAt, messageRequestId, type MessageReceipt, type StoredMessageReceipt, type SessionRecord, type SessionStatus, type SessionStore, type StoredEvent } from "./store.js";
 import type { FeedbackMessageReference } from "../feedback/presentation.js";
+import type { TranscriptWindow } from "./chat-transcript.js";
 import type { AuditReporter } from "../audit.js";
 import type { SettingsStore } from "../settings/store.js";
 import { CORE_PROVIDER_ID, type McpProvider, type ProviderDirectory } from "../settings/providers.js";
@@ -4762,6 +4763,7 @@ export class SessionManager {
         const messageEventSeq = previousInput?.seq ?? await this.append(id, {
           type: context.subagentInput === "result" ? "subagent_continuation" : context.subagentInput === "assignment" ? "subagent_assignment" : "user_message",
           ...(context.subagentInput ? {} : { lastUserPromptAt: submittedAt }),
+          ...(context.queueEntryId ? { queuedPrompt: true } : {}),
           ...(clientRequestId ? { clientRequestId } : {}),
           ...(feedback ? { feedback } : {}),
           executionSelection: session.record.executionSelection ?? { model: null, reasoningEffort: null },
@@ -5536,7 +5538,7 @@ export class SessionManager {
     id: string,
     afterSeq: number,
     listener: SessionListener,
-    recent?: number,
+    recent?: TranscriptWindow,
   ): Promise<{ replay: StoredEvent[]; unsubscribe: () => void }> {
     const session = await this.requireLive(id);
     await this.serialize(id, async () => {

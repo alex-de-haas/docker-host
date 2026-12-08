@@ -99,7 +99,7 @@ function heldResponse(events: unknown[] = [], status = 200) {
   return { response: new Response(body, { status }), body, cancel, close: () => { try { source.close(); } catch {} } };
 }
 
-it("resumes a bounded opening from delivered events even when the status checkpoint is ahead", async () => {
+it("resumes the latest turn from delivered events even when the status checkpoint is ahead", async () => {
   vi.useFakeTimers();
   const controller = new AbortController();
   const first = heldResponse([
@@ -111,14 +111,35 @@ it("resumes a bounded opening from delivered events even when the status checkpo
   const second = heldResponse([{ type: "assistant_text", seq: 801, text: "delivered on resume" }]);
   vi.mocked(openEventStream).mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
   const seen: AssistantEvent[] = [];
-  const task = streamEvents("session", event => seen.push(event), controller.signal, undefined, { after: 0, recent: 100 });
+  const task = streamEvents("session", event => seen.push(event), controller.signal, undefined, { after: 0, recent: "turn" });
   try {
     await vi.advanceTimersByTimeAsync(0);
-    expect(vi.mocked(openEventStream).mock.calls[0]?.[0]).toBe("/api/sessions/session/events?after=0&recent=100");
+    expect(vi.mocked(openEventStream).mock.calls[0]?.[0]).toBe("/api/sessions/session/events?after=0&recent=turn");
     first.close();
     await vi.advanceTimersByTimeAsync(2000);
     expect(vi.mocked(openEventStream).mock.calls[1]?.[0]).toBe("/api/sessions/session/events?after=800");
     expect(seen.at(-1)?.seq).toBe(801);
+  } finally { controller.abort(); first.close(); second.close(); await task; }
+});
+
+it("reopens the turn if interrupted while receiving its older pending decisions", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const window = { type: "conversation_history_window", before: 600, seq: 0 };
+  const decision = { type: "question_request", questionId: "question", seq: 20 };
+  const first = heldResponse([window, decision]);
+  const second = heldResponse([window, decision, { type: "user_message", text: "Last prompt", seq: 600 },
+    { type: "session_status", replayAfter: 600, status: "running", seq: 600 }]);
+  vi.mocked(openEventStream).mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
+  const seen: AssistantEvent[] = [];
+  const task = streamEvents("session", event => seen.push(event), controller.signal, undefined, { after: 0, recent: "turn" });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(seen).toEqual([window]);
+    first.close();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(vi.mocked(openEventStream).mock.calls[1]?.[0]).toBe("/api/sessions/session/events?after=0&recent=turn");
+    expect(seen.filter(event => event.seq > 0).map(event => event.type)).toEqual(["question_request", "user_message", "session_status"]);
   } finally { controller.abort(); first.close(); second.close(); await task; }
 });
 

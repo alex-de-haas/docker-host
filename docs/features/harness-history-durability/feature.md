@@ -147,13 +147,19 @@ chats are cached by their exact physical generation and follow the store's own a
 
 ## Opening Long Conversations
 
-Harness opens the latest bounded window of the local transcript. The opening stream also
-includes outstanding decisions and the applicable context if they precede the window, followed by
-every draft that is still streaming, each restated with its complete text from offset 0. The drafts
+When a user opens a chat, Harness reads their most recent prompt and the complete transcript
+after it, including tool calls, results and replies. The browser keeps the loading indicator
+visible until the opening replay is ready, then shows the transcript already positioned at
+the end. Earlier turns are available on upward scroll or through **Load older messages**.
+In child chats an assignment can start the turn. Chats with no prompt or assignment use
+the recent event window.
+
+The opening stream also supplies attachment metadata, outstanding decisions and applicable
+context that precede the prompt. After the saved events it sends the full text of every
+draft that is still streaming, starting at offset 0. The drafts
 are captured in the same turn that attaches the live listener, so later fragments continue exactly
 after them. The browser joins fragments by offset, ignores a part it already shows and replaces a
-draft when the finalized record with the same target arrives. An
-authenticated page read loads older messages on scroll or request. The client joins pages by
+draft when the finalized record with the same target arrives. The client joins older pages by
 their durable sequence and keeps the reading position during a prepend. Returning to a
 recently viewed chat resumes from an applied cursor retained in memory for the same owner.
 The server authorizes each stream and page, and current session status is delivered separately

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AgentAuthorizationRequest } from "@hosty-sdk/app/agent";
 import { PROVIDER_TRANSCRIPT_VERSION, SessionStore, type SessionRecord } from "./store.js";
+import { transcriptPage } from "./chat-transcript.js";
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -18,6 +19,32 @@ async function chat(version: SessionRecord["agentConsumerVersion"] = PROVIDER_TR
   return { root, store, id, file: path.join(root, "sessions", id, "transcript.ndjson") };
 }
 const position = (n: number) => ({ sessionId: "provider-session", epoch: "e", position: n });
+
+it("opens the whole latest prompt past both page limits and keeps automatic continuations in its turn", () => {
+  const prompt = { seq: 3, ts: createdAt, type: "user_message", text: "Inspect this" };
+  const events = [
+    { ...prompt, seq: 1, text: "Previous prompt" }, { ...prompt, seq: 2, type: "assistant_text" }, prompt,
+    ...Array.from({ length: 205 }, (_, i) => ({ ...prompt, seq: i + 4, type: "tool_use" })),
+    { ...prompt, seq: 209, text: "Continue the task with its saved child results." },
+    { ...prompt, seq: 210, type: "subagent_continuation" },
+    { ...prompt, seq: 211, type: "tool_result", output: "x".repeat(2 * 1024 * 1024) },
+  ];
+  const page = transcriptPage(events, "turn");
+  expect(page.before).toBe(prompt.seq);
+  expect(page.events.map(event => event.seq)).toEqual(events.slice(2).map(event => event.seq));
+  expect(transcriptPage(events, 100).events.map(event => event.seq)).toEqual([211]);
+});
+
+it("recognizes queued prompts and child assignments, with a bounded fallback before any prompt", () => {
+  const message = { seq: 1, ts: createdAt, type: "user_message", text: "Continue with the saved answer." };
+  const assignment = { ...message, type: "subagent_assignment" };
+  const queued = { ...message, seq: 2, lastUserPromptAt: null, queuedPrompt: true };
+  expect(transcriptPage([assignment, queued], "turn")).toEqual({ events: [queued], before: 2 });
+  const synthetic = { ...message, seq: 2 };
+  expect(transcriptPage([assignment, synthetic], "turn")).toEqual({ events: [assignment, synthetic], before: null });
+  const noPrompt = Array.from({ length: 105 }, (_, i) => ({ ...message, type: "notice", seq: i + 1 }));
+  expect(transcriptPage(noPrompt, "turn")).toEqual(transcriptPage(noPrompt, 100));
+});
 
 it("commits each provider command receipt once and keeps a Start's admission and delivery origin", async () => {
   const { root, store, id } = await chat();

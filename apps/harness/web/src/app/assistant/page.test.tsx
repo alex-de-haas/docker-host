@@ -613,7 +613,7 @@ it.each(["deleted", "retained", "unavailable", "route missing"])("reconciles a l
   localStorage.setItem("hosty.assistant.draft.other-session", "Other retained draft");
   await renderDeletion();
   expect(api.streamEvents).toHaveBeenCalledTimes(1);
-  expect(api.streamEvents).toHaveBeenCalledWith(record.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function), { after: 0, recent: 100 });
+  expect(api.streamEvents).toHaveBeenCalledWith(record.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function), { after: 0, recent: "turn" });
   const missing = new api.AssistantApiError("session_not_found", "Session not found.", 404);
   vi.mocked(api.getSession).mockResolvedValue(other);
   if (outcome === "deleted") vi.mocked(api.getSession).mockRejectedValue(missing);
@@ -1342,7 +1342,7 @@ it.each(["/chats", "/development"])("preserves the compact assistant's independe
   window.history.replaceState({}, "", "/assistant");
   await render();
   expect(input().value).toBe("Compact retained draft");
-  expect(api.streamEvents).toHaveBeenLastCalledWith(compact.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function), { after: 0, recent: 100 });
+  expect(api.streamEvents).toHaveBeenLastCalledWith(compact.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function), { after: 0, recent: "turn" });
   expect(api.createSession).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
 });
 
