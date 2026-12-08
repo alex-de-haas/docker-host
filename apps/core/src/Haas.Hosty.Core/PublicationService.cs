@@ -219,6 +219,23 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
             if (r!.Url is not null) await workspaces.AddPublicationReferenceAsync(id, owner, r.Url, ct);
             return ProjectSession(r, owner);
         }
+        if (r is not null)
+        {
+            // An older Core may have journaled the commit failure only in the workspace.
+            var failedCommit = r.Operations.FirstOrDefault(o =>
+                o is { Kind: "commit", State: "pending" } && HasFailedWorkspaceCommit(w, r.Owner, o));
+            if (failedCommit is not null)
+            {
+                if (validateCaller is not null) await validateCaller(ct);
+                var diagnostic = CommitFailed();
+                var settled = failedCommit with { State = "failed", Error = diagnostic.Message, ErrorCode = diagnostic.Code };
+                r = r with { Operations = r.Operations.Select(o => o.Id == settled.Id ? settled : o).ToArray() };
+                await Save(r);
+                if (previous?.Id == settled.Id) previous = settled;
+            }
+            if (previous is { Kind: "commit", State: "failed" } && HasFailedWorkspaceCommit(w, r.Owner, previous))
+                throw CommitFailed();
+        }
         if (r?.Operations.Any(o => o.Id != input.RequestId && o.State == "pending") == true) throw new PublicationException("operation_pending", "Recover the previous operation with its original request ID first.");
         if (r is null)
         {
@@ -305,16 +322,15 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
                 var contributors = input.Contributors ?? [];
                 if (contributors.Length > 20 || contributors.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 300 || v.Any(char.IsControl) || !v.Contains('<') || !v.EndsWith('>')))
                     throw new PublicationException("attribution_invalid", "Supply recorded contributor names and no-reply emails.");
-                var message = input.Message ?? "";
-                foreach (var contributor in contributors)
-                    if (!message.Split('\n').Any(line => line.Trim().Equals("Co-Authored-By: " + contributor, StringComparison.OrdinalIgnoreCase)))
-                        message += "\n\nCo-Authored-By: " + contributor;
+                op = op with { Author = identity };
                 record = record with { Contributors = record.Contributors.Concat(contributors).Distinct().ToArray(),
-                    Operations = record.Operations.Select(o => o.Id == input.RequestId ? o with { Author = identity } : o).ToArray() };
+                    Operations = record.Operations.Select(o => o.Id == input.RequestId ? op : o).ToArray() };
                 await Save(record);
-                var committed = await workspaces.CommandAsync(id, owner, "commit", new(input.RequestId, input.ExpectedHead, message, input.Paths, identity.Name, identity.Email, ReviewId: input.ReviewId), ct);
+                var committed = await workspaces.CommandAsync(id, owner, "commit", CommitCommand(input, identity), ct);
                 if (committed.Operations.LastOrDefault(o => o.Id == input.RequestId)?.State != "succeeded")
-                    throw new PublicationException("commit_uncertain", "Inspect the workspace commit operation before retrying.");
+                    throw HasFailedWorkspaceCommit(committed, record.Owner, op)
+                        ? CommitFailed()
+                        : new PublicationException("commit_uncertain", "Inspect the workspace commit operation before retrying.");
             }
             else if (kind == "push")
             {
@@ -434,6 +450,12 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
             // Preserve pending intent: an HTTP error may follow a successful push, fork or PR mutation.
             var definiteFailure = ex is PublicationException pe && pe.Code is not ("publication_provider_unavailable" or "publication_push_uncertain" or "publication_merge_uncertain" or "publication_fork_unavailable" or "publication_commit_uncertain");
             var diagnostic = ex as PublicationException;
+            if (kind == "commit" && ex is AppLifecycleException &&
+                await HasFailedWorkspaceCommitAsync(id, owner, record, input.RequestId))
+            {
+                definiteFailure = true;
+                diagnostic = CommitFailed();
+            }
             record = record with { Operations = record.Operations.Select(o => o.Id == input.RequestId ? o with {
                 State = definiteFailure ? "failed" : "pending",
                 ErrorCode = diagnostic?.SafeDiagnostic == true ? diagnostic.Code : null,
@@ -448,6 +470,41 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
         if (validateCaller is not null) await validateCaller(ct);
         return ProjectSession(observed, owner);
     }, ct);
+    private static WorkspaceCommand CommitCommand(PublicationCommand input, PublicationIdentity identity)
+    {
+        var message = input.Message ?? "";
+        foreach (var contributor in input.Contributors ?? [])
+            if (!message.Split('\n').Any(line => line.Trim().Equals("Co-Authored-By: " + contributor, StringComparison.OrdinalIgnoreCase)))
+                message += "\n\nCo-Authored-By: " + contributor;
+        return new(input.RequestId, input.ExpectedHead, message, input.Paths, identity.Name, identity.Email, ReviewId: input.ReviewId);
+    }
+
+    private static bool HasFailedWorkspaceCommit(DevelopmentWorkspace workspace, WorkspaceOwner publicationOwner, PublicationOperation operation)
+    {
+        var receipt = workspace.Operations.FirstOrDefault(o => o.Id == operation.Id);
+        return receipt is { Kind: "commit", State: "failed", ResultHead: null, Actor: { } actor } &&
+            actor.SameIdentity(operation.Actor ?? publicationOwner) &&
+            operation.Author is { } author &&
+            receipt.Fingerprint == DevelopmentWorkspaceService.Hash(CoreJson.Text(CommitCommand(operation.Input, author)));
+    }
+
+    private async Task<bool> HasFailedWorkspaceCommitAsync(string id, WorkspaceOwner actor, PublicationRecord record, string requestId)
+    {
+        try
+        {
+            var operation = record.Operations.First(o => o.Id == requestId);
+            return HasFailedWorkspaceCommit(await workspaces.Read(id, actor, CancellationToken.None), record.Owner, operation);
+        }
+        catch (Exception ex) when (ex is AppLifecycleException or IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Unavailable evidence cannot settle an operation or replace its original error.
+            return false;
+        }
+    }
+
+    private static PublicationException CommitFailed() => new("commit_failed",
+        "The workspace commit failed. Inspect its receipt and use a new request ID after addressing the failure.", safeDiagnostic: true);
+
     private static void RequireHead(DevelopmentWorkspace w, PublicationCommand input)
     {
         if (w.State != "active" || w.Observation is not { State: "ok", Conflict: false, Local: { Files.Count: 0, Truncated: false } } || string.IsNullOrEmpty(input.ExpectedHead) || w.Observation.Head != input.ExpectedHead)
