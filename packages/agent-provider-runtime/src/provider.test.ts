@@ -33,6 +33,23 @@ async function fixture(capacity = 4, sessionId: string = randomUUID()) {
   await controller.createSession(sessionId, create, JSON.stringify(create), actor);
   return { dir, store, authority, connections, controller, driver, sessionId };
 }
+it("requires a fresh configuration before launching native tools for a legacy Normal session", async () => {
+  const { controller, driver } = await fixture();
+  const sessionId = randomUUID();
+  const oldCreate = { configuration: { ...configuration, approvalMode: "normal" as const } };
+  await controller.createSession(sessionId, oldCreate, JSON.stringify(oldCreate), actor);
+  const start = input("1");
+  await expect(controller.startRun(sessionId, randomUUID(), start, JSON.stringify(start), actor))
+    .rejects.toMatchObject({ code: "unsupported_capability" });
+  expect(driver.start).not.toHaveBeenCalled();
+
+  const change = { requestId: randomUUID(), expectedSessionRevision: "1", configuration };
+  const session = await controller.configureSession(sessionId, change, JSON.stringify(change), actor);
+  const updated = { ...input(session.revision), configurationRevision: session.configurationRevision };
+  await controller.startRun(sessionId, randomUUID(), updated, JSON.stringify(updated), actor);
+  expect(driver.start).toHaveBeenCalledOnce();
+});
+
 describe("attempt command interleavings", () => {
   // The small reference machine has two durable facts: first submission and monotonic stop intent.
   // Duplicates include lost HTTP replies, and each step uses a newly reopened provider database.
@@ -389,8 +406,13 @@ async function asyncQuestion(f: Awaited<ReturnType<typeof fixture>>) {
   return { id, snapshot, response };
 }
 describe("durable next-turn decisions", () => {
-  it("reserves its own run and requires fresh explicit admission rather than replaying history", async () => {
+  it.each([undefined, "normal"] as const)("reserves its own run and requires fresh admission for an answer with stored policy %s", async legacyMode => {
     const f = await fixture(), q = await asyncQuestion(f);
+    if (legacyMode) {
+      const session = await f.store.load(f.sessionId);
+      session.configurations["1"]!.configuration.approvalMode = legacyMode;
+      await f.store.save(session);
+    }
     const receipt = await f.controller.respond(q.id, q.response, JSON.stringify(q.response), actor);
     expect(receipt.continuation?.state).toBe("awaiting_authorization"); expect(f.driver.start).toHaveBeenCalledTimes(1);
     const runId = receipt.continuation!.run.id, reserved = await f.controller.snapshot(runId);

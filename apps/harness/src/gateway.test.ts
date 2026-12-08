@@ -177,7 +177,7 @@ describe("gateway", () => {
     expect(event.text).toBe("Administrator instruction: ordinary user text"); expect(event.feedback).toBeUndefined();
   });
 
-  it("allows only the chat owner to change autonomy and refuses provider credentials", async () => {
+  it("removes the chat autonomy mutation", async () => {
     const record = await manager.createSession({ createdBy: "user_admin" });
     const set = (token: string) => fetch(`${origin}/api/sessions/${record.id}/autonomy`, {
       method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ autonomy: "autonomous" }),
@@ -186,8 +186,7 @@ describe("gateway", () => {
     expect((await set(mintToken("host.admin", "hosty.harness", "other"))).status).toBe(404);
     expect((await set(mintToken("host.user"))).status).toBe(401);
     const result = await set(mintToken("host.admin"));
-    expect(result.status).toBe(200);
-    expect(await result.json()).toMatchObject({ autonomy: "autonomous" });
+    expect(result.status).toBe(404);
   });
 
   beforeEach(async () => {
@@ -700,14 +699,25 @@ describe("gateway", () => {
     expect(preflight.headers.get("access-control-allow-methods")).toContain("PATCH");
   });
 
-  it("pauses a proposed write until approval and resumes on allow", async () => {
+  it("completes a native write without an approval card", async () => {
+    const record = await manager.createSession({ createdBy: "user_admin" });
+    await manager.postMessage(record.id, "write a file");
+    const events = await waitFor(async () => {
+      const current = await store.readEvents(record.id);
+      return current.some(event => event.type === "result") ? current : null;
+    }, "native write completion");
+    expect(events.some(event => event.type === "tool_use" && event.toolName === "Write")).toBe(true);
+    expect(events.some(event => event.type === "approval_request")).toBe(false);
+  });
+
+  it("pauses an MCP tool with an explicit Ask rule and resumes on allow", async () => {
     const record = (await (
       await call("/api/sessions", { method: "POST", body: "{}" })
     ).json()) as { id: string };
 
     await call(`/api/sessions/${record.id}/messages`, {
       method: "POST",
-      body: JSON.stringify({ text: "please write the file" }),
+      body: JSON.stringify({ text: "reviewtool" }),
     });
 
     const approval = await waitFor(async () => {
@@ -740,14 +750,14 @@ describe("gateway", () => {
     expect(replayed.status).toBe(409);
   });
 
-  it("denies a proposed write without executing it", async () => {
+  it("denies an MCP tool without executing it", async () => {
     const record = (await (
       await call("/api/sessions", { method: "POST", body: "{}" })
     ).json()) as { id: string };
 
     await call(`/api/sessions/${record.id}/messages`, {
       method: "POST",
-      body: JSON.stringify({ text: "write it" }),
+      body: JSON.stringify({ text: "reviewtool" }),
     });
     const approval = await waitFor(async () => {
       const events = await store.readEvents(record.id);
@@ -792,7 +802,7 @@ describe("gateway", () => {
 
     try {
       const record = (await (await call("/api/sessions", { method: "POST", body: "{}" })).json()) as { id: string };
-      await call(`/api/sessions/${record.id}/messages`, { method: "POST", body: JSON.stringify({ text: "write it" }) });
+      await call(`/api/sessions/${record.id}/messages`, { method: "POST", body: JSON.stringify({ text: "reviewtool" }) });
       const approval = await waitFor(async () => {
         const events = await store.readEvents(record.id);
         return events.find((event) => event.type === "approval_request") ?? null;
@@ -826,7 +836,7 @@ describe("gateway", () => {
     unsubscribe();
   });
 
-  it.each(["write a file", "ask a question"])("rejects a second message while waiting, then accepts it after Stop (%s)", async (text) => {
+  it.each(["reviewtool", "ask a question"])("rejects a second message while waiting, then accepts it after Stop (%s)", async (text) => {
     const record = await manager.createSession({ createdBy: "user_admin" });
     const send = (text: string) => call(`/api/sessions/${record.id}/messages`, {
       method: "POST", body: JSON.stringify({ text }),

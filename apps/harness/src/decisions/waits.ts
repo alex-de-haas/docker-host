@@ -17,11 +17,11 @@ export type DecisionWait = {
   continuation?: DecisionContinue; withdrawal?: DecisionWithdraw;
   invalidateRequested?: boolean; deleteRequested?: boolean; contentRemovedAt?: string; resumeRequested?: boolean; cancellationSettled?: boolean; resumedRunId?: string; error?: string; reason?: string; answeredEvent?: boolean;
 };
-export function decisionSnapshot(record: SessionRecord): string {
+export function decisionSnapshot(record: SessionRecord, legacyMode = record.autonomy): string {
   return hash([record.createdBy, record.harnessKind, record.connectionId, record.connectionRevision, record.connectionIdentity,
     record.harnessSessionId, record.instructionSnapshot, record.skillIds, record.executionSelection, record.selectionRevision ?? 0,
     record.providerExecution?.selection, record.providerExecution?.session?.configurationDigest,
-    record.autonomy, record.appIds, record.appContextRevision ?? 0, record.taskExecutionId, record.taskDecisionReference, record.taskWorkspace]);
+    legacyMode, record.appIds, record.appContextRevision ?? 0, record.taskExecutionId, record.taskDecisionReference, record.taskWorkspace]);
 }
 export const waitId = (sessionId: string, questionId: string): string => hash([sessionId, questionId]);
 function hash(value: unknown): string { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }

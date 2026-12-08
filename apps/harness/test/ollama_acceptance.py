@@ -190,13 +190,11 @@ def check(context, app_origin, client, call, timed):
                 ('read_file', {'path':'ollama-acceptance.txt'}),
                 ('run_command', {'command':'node -e "process.stdout.write(\'verified command\')"'}),
                 ('ask_user', {'question':'Which check?', 'options':['Quick','Full']}),
-                ('apply_patch', {'path':'denied.txt','old_text':'','new_text':'forbidden'}),
-                ('read_file', {'path':'denied.txt'}),
+                ('read_file', {'path':'missing.txt'}),
                 ('discover_tools', {'query':'list_apps'}),
                 ('mcp_list', {}),
-
             ]
-            message = {'role':'assistant','content':'Verified completion' if turn <= 9 else 'Verified continuation'}
+            message = {'role':'assistant','content':'Verified completion' if turn <= len(actions) + 1 else 'Verified continuation'}
             if turn <= len(actions):
                 name, arguments = actions[turn - 1]
                 if name == 'mcp_list':
@@ -234,13 +232,14 @@ def check(context, app_origin, client, call, timed):
                 events.append(event)
                 if event.get('type') == 'error': raise AssertionError('Ollama run failed: '+event.get('message',''))
                 if event.get('type') == 'approval_request':
+                    assert core_tool and event.get('toolName') == core_tool['server']+': list_apps', 'Unexpected approval for a native or unconfigured tool'
                     approvals += 1
                     if ttl_enabled and not ttl_observation and matches_core_approval(event, core_tool):
                         held_snapshot = _wait_pending_approval(lambda: read('/sessions/'+session)['providerExecution']['run'],
                             expected_run, event, core_tool, wait_for, say)
                         held_approval = event
                         break
-                    post('/sessions/'+session+'/approvals/'+event['approvalId'], {'decision':'deny' if event.get('input',{}).get('path') == 'denied.txt' else 'allow'})
+                    post('/sessions/'+session+'/approvals/'+event['approvalId'], {'decision':'allow'})
                 if event.get('type') == 'question_request':
                     # Questions now continue through their shared, revisioned Decisions record.
                     snapshot, pending = _wait_pending_question(lambda: read('/sessions/'+session)['providerExecution']['run'],
@@ -346,7 +345,7 @@ def check(context, app_origin, client, call, timed):
         tree = post('/sessions/'+chat['id']+'/workspaces', {'action':'prepare','appId':app_id,'requestId':str(uuid.uuid4()),'name':'Ollama coding acceptance'})
         assert tree.get('path') and tree.get('id'), 'Expected a registered Core worktree'
         post('/sessions/'+chat['id']+'/messages', {'text':'Create the fixture file, read it and run the check.','clientRequestId':str(uuid.uuid4())})
-        sequence, events = complete(chat['id'], expected_approvals=4)
+        sequence, events = complete(chat['id'], expected_approvals=1)
         assert any(e.get('type') == 'assistant_text' and e.get('text') == 'Verified completion' for e in events), 'Completed answer must enter the durable transcript'
         assert any(e.get('type') == 'command_result' and e.get('exitCode') == 0 for e in events)
         assert any(e.get('type') == 'tool_result' and 'verified adapter' in e.get('output','') for e in events)
@@ -365,7 +364,7 @@ def check(context, app_origin, client, call, timed):
         assert any(t['server'] == core_tool['server'] and t['name'] == 'list_apps' and t['inclusion'] == 'loaded'
                    for t in observations[-1]['mcp']['tools'])
         say('PASS: Ollama context metadata follows actual requests, with local estimates and separate available definitions')
-        say('PASS: Ollama discovery, approvals, patch/read/command, question answer, denied write and scoped MCP receipts')
+        say('PASS: Ollama patch/read/command completed autonomously, the question was answered and Core list_apps required explicit approval')
         if ttl_enabled:
             assert ttl_observation, 'The opt-in TTL scenario must actually hold the configured Core approval'
             say('PASS: Harness reconnect replays the original run, completed Core tool receipt and authoritative native-stop proof after MCP TTL expiry')

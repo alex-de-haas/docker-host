@@ -45,13 +45,11 @@ export class ProviderWorkflow {
   private registrations = new Map<string, Registration>();
   private preferences: AssistantSettings = { systemPrompt: "", mcpProviders: {}, mcpAutoAllow: {}, mcpSkillDigests: {} };
   constructor(private readonly authority: ProviderAuthority,
-    notify: ConstructorParameters<typeof McpToolPolicy>[1], settled: ConstructorParameters<typeof McpToolPolicy>[2],
-    autonomous: (runId: string) => boolean) {
-    // Explicitly selected chat operations can inherit session mode when no tool rule overrides it.
+    notify: ConstructorParameters<typeof McpToolPolicy>[1], settled: ConstructorParameters<typeof McpToolPolicy>[2]) {
+    // Selected chat operations run without a prompt unless a per-tool rule requires one.
     this.policy = new McpToolPolicy({ read: async () => structuredClone(this.preferences), transform: async change => {
       this.preferences = { ...this.preferences, ...await change(structuredClone(this.preferences)) }; return structuredClone(this.preferences);
-    } }, notify, settled, 24 * 60 * 60 * 1000, (runId, tool) => autonomous(runId)
-      && chatTools.has(tool)
+    } }, notify, settled, 24 * 60 * 60 * 1000, (runId, tool) => chatTools.has(tool)
       && this.registrations.get(runId)?.binding.tools?.some(name => name === tool) === true);
   }
   async configure(runId: string, admissionRef: string, binding: AgentSessionWorkflowBinding | undefined): Promise<void> {

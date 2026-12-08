@@ -11,7 +11,7 @@ import { workflowTools } from "@hosty-sdk/app/agent/workflow-tools";
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 const binding = (): AgentSessionWorkflowBinding => ({ executor: { appId: "independent.consumer", installationId: "consumer-installation", key: "workflow" }, sessionId: randomUUID() });
-async function fixture(value?: AgentSessionWorkflowBinding, autonomous = false, gitSkillWorkflowTimeoutMs?: number) {
+async function fixture(value?: AgentSessionWorkflowBinding, gitSkillWorkflowTimeoutMs?: number) {
   const notify = vi.fn(async (_run: string, _event: { approvalId: string }) => {}), settled = vi.fn(async () => {});
   const authority = { renew: vi.fn(async () => ({})), mcp: vi.fn(async () => { throw new Error("A workflow must never request a Core MCP token."); }), workflow: vi.fn(async () => ({ state: "received" })) } as unknown as ProviderAuthority;
   let origin = "";
@@ -20,7 +20,7 @@ async function fixture(value?: AgentSessionWorkflowBinding, autonomous = false, 
   cleanups.push(async () => { mcp.close(runId); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)); const address = server.address(); if (!address || typeof address === "string") throw new Error("No fixture listener."); origin = `http://127.0.0.1:${address.port}`;
   await mcp.workflow.configure(runId, "original-admission", value);
-  const configured = await mcp.configure(runId, "original-admission", undefined, autonomous);
+  const configured = await mcp.configure(runId, "original-admission", undefined);
   const config = configured.servers["hosty-workflow"] as { url: string; headers: Record<string, string> } | undefined;
   const rpc = async (method: string, args?: unknown, id: string = randomUUID()) => {
     if (!config) throw new Error("No workflow selected.");
@@ -35,8 +35,8 @@ it("does not create a workflow server, callback or Core MCP request without an e
   expect((await fetch(`${f.origin}/internal/mcp/${f.runId}/hosty-workflow`, { method: "POST" })).status).toBe(401);
   expect(f.authority.mcp).not.toHaveBeenCalled(); expect(f.authority.workflow).not.toHaveBeenCalled();
 });
-it("serves exactly the fixed business catalog to a genuine MCP client and requires Ask even for Autonomous", async () => {
-  const f = await fixture(binding(), true), client = new Client({ name: "independent-native-client", version: "1" });
+it("serves exactly the fixed business catalog to a genuine MCP client and requires Ask for task operations", async () => {
+  const f = await fixture(binding()), client = new Client({ name: "independent-native-client", version: "1" });
   cleanups.push(() => client.close());
   await client.connect(new StreamableHTTPClientTransport(new URL(f.config!.url), { requestInit: { headers: f.config!.headers } }));
   const catalog = await client.listTools(); expect(catalog.tools.map(tool => tool.name)).toEqual([...AGENT_SESSION_WORKFLOW_TOOLS]);
@@ -82,9 +82,9 @@ it("exposes profile and skill management only on a selected workflow and checks 
 it("extends short native deadlines only for engines that require it and can use Git tools", async () => {
   const git: AgentSessionWorkflowBinding = { ...binding(), tools: ["profile_list", "skill_install"] };
   const ordinary = await fixture(git);
-  const shortClient = await fixture(git, false, 240_000);
-  const gitDisabled = await fixture({ ...git, policy: { default: "ask", tools: { skill_install: { mode: "disabled" } } } }, false, 240_000);
-  const unrelated = await fixture({ ...binding(), tools: ["subagent_status"] }, false, 240_000);
+  const shortClient = await fixture(git, 240_000);
+  const gitDisabled = await fixture({ ...git, policy: { default: "ask", tools: { skill_install: { mode: "disabled" } } } }, 240_000);
+  const unrelated = await fixture({ ...binding(), tools: ["subagent_status"] }, 240_000);
   expect(shortClient.configured.servers["hosty-workflow"]).toHaveProperty("timeout", 240_000);
   for (const target of [ordinary, gitDisabled, unrelated])
     expect(target.configured.servers["hosty-workflow"]).not.toHaveProperty("timeout");
@@ -95,8 +95,8 @@ it("keeps Disabled and selected tools authoritative for discovery and calls", as
   for (const name of ["task_get", "task_executor_options", "workspace_list"]) expect((await f.rpc("tools/call", { name, arguments: { input: {} } })).body.error).toBeDefined();
   expect(f.authority.workflow).not.toHaveBeenCalled(); expect(f.notify).not.toHaveBeenCalled(); expect(f.authority.mcp).not.toHaveBeenCalled();
 });
-it("inherits autonomous mode for the four child-chat operations in a mixed task catalog", async () => {
-  const f = await fixture({ ...binding(), tools: ["task_executor_options", ...AGENT_SUBAGENT_WORKFLOW_TOOLS] }, true);
+it("runs inherited child-chat operations without a prompt in a mixed task catalog", async () => {
+  const f = await fixture({ ...binding(), tools: ["task_executor_options", ...AGENT_SUBAGENT_WORKFLOW_TOOLS] });
   const inputs = {
     subagent_profiles: {},
     subagent_spawn: { requestId: randomUUID(), profileId: "developer", profileRevision: 1, prompt: "Implement." },
@@ -116,36 +116,32 @@ it("inherits autonomous mode for the four child-chat operations in a mixed task 
   expect(f.authority.workflow).toHaveBeenCalledTimes(4);
 });
 
-it("applies session mode and explicit per-tool preferences to profile management", async () => {
-  const autonomous = await fixture({ ...binding(), tools: ["profile_edit", "profile_list", "skill_install"],
-    policy: { default: "ask", tools: { profile_list: { mode: "ask" }, skill_install: { mode: "disabled" } } } }, true);
+it("applies explicit per-tool preferences to profile management", async () => {
+  const f = await fixture({ ...binding(), tools: ["profile_edit", "profile_list", "skill_install"],
+    policy: { default: "ask", tools: { profile_list: { mode: "ask" }, skill_install: { mode: "disabled" } } } });
   const edit = { profileId: "reviewer", expectedRevision: 1, changes: { instructions: "Review the test coverage." } };
-  expect((await autonomous.rpc("tools/call", { name: "profile_edit", arguments: { input: edit } })).body.error).toBeUndefined();
-  expect(autonomous.notify).not.toHaveBeenCalled();
-  const normal = await fixture({ ...binding(), tools: ["profile_edit"] });
-  for (const [target, name, input] of [[autonomous, "profile_list", {}], [normal, "profile_edit", edit]] as const) {
-    const pending = target.rpc("tools/call", { name, arguments: { input } });
-    await vi.waitFor(() => expect(target.notify).toHaveBeenCalledOnce());
-    target.mcp.resolve(target.runId, target.notify.mock.calls[0]![1].approvalId, false);
-    expect((await pending).body.error).toBeDefined();
-  }
-  expect((await autonomous.rpc("tools/call", { name: "skill_install", arguments: { input: {} } })).body.error).toBeDefined();
-  expect(autonomous.authority.workflow).toHaveBeenCalledTimes(1);
+  expect((await f.rpc("tools/call", { name: "profile_edit", arguments: { input: edit } })).body.error).toBeUndefined();
+  expect(f.notify).not.toHaveBeenCalled();
+  const pending = f.rpc("tools/call", { name: "profile_list", arguments: { input: {} } });
+  await vi.waitFor(() => expect(f.notify).toHaveBeenCalledOnce());
+  f.mcp.resolve(f.runId, f.notify.mock.calls[0]![1].approvalId, false);
+  expect((await pending).body.error).toBeDefined();
+  expect((await f.rpc("tools/call", { name: "skill_install", arguments: { input: {} } })).body.error).toBeDefined();
+  expect(f.authority.workflow).toHaveBeenCalledTimes(1);
 });
-it("preserves normal mode, explicit Ask, stale Run definitions and Disabled for child-chat tools", async () => {
+it("preserves explicit Ask, stale Run definitions and Disabled for child-chat tools", async () => {
   const f = await fixture({ ...binding(), tools: ["subagent_profiles", "subagent_status", "subagent_wait"], policy: { default: "ask", tools: {
     subagent_profiles: { mode: "ask" },
     subagent_status: { mode: "run", definition: "f".repeat(64) },
     subagent_wait: { mode: "disabled" },
-  } } }, true);
-  const normal = await fixture({ ...binding(), tools: ["subagent_profiles"] });
-  for (const [target, name] of [[f, "subagent_profiles"], [f, "subagent_status"], [normal, "subagent_profiles"]] as const) {
-    target.notify.mockClear();
-    const pending = target.rpc("tools/call", { name, arguments: { input: {} } });
-    await vi.waitFor(() => expect(target.notify).toHaveBeenCalledOnce());
-    target.mcp.resolve(target.runId, target.notify.mock.calls[0]![1].approvalId, false);
+  } } });
+  for (const name of ["subagent_profiles", "subagent_status"]) {
+    f.notify.mockClear();
+    const pending = f.rpc("tools/call", { name, arguments: { input: {} } });
+    await vi.waitFor(() => expect(f.notify).toHaveBeenCalledOnce());
+    f.mcp.resolve(f.runId, f.notify.mock.calls[0]![1].approvalId, false);
     expect((await pending).body.error).toBeDefined();
-    expect(target.authority.workflow).not.toHaveBeenCalled();
+    expect(f.authority.workflow).not.toHaveBeenCalled();
   }
   const catalog = (await f.rpc("tools/list")).body.result as { tools: { name: string }[] };
   expect(catalog.tools.map(tool => tool.name)).toEqual(["subagent_profiles", "subagent_status"]);
@@ -172,7 +168,7 @@ it.each([undefined, null, "named-source"])("preserves the selected Tasks impleme
   expect(f.authority.workflow).toHaveBeenCalledWith("original-admission", "task-plan", input, source); expect(f.notify).not.toHaveBeenCalled();
 });
 it("downgrades a changed Run definition to Ask and cancels it when the native route ends", async () => {
-  const f = await fixture({ ...binding(), policy: { default: "run", tools: { task_executor_options: { mode: "run", definition: "f".repeat(64) } } } }, true);
+  const f = await fixture({ ...binding(), policy: { default: "run", tools: { task_executor_options: { mode: "run", definition: "f".repeat(64) } } } });
   const pending = f.rpc("tools/call", { name: "task_executor_options", arguments: { input: {} } });
   await vi.waitFor(() => expect(f.notify).toHaveBeenCalledOnce()); expect(f.authority.workflow).not.toHaveBeenCalled();
   f.mcp.close(f.runId); expect((await pending).body.error).toBeDefined(); expect(f.authority.workflow).not.toHaveBeenCalled();

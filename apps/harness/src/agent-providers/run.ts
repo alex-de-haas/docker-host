@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { PROVIDER_SYSTEM_PROMPT } from "../sessions/host-prompt.js";
 import { workflowCapabilities } from "./subagent-workflow.js";
 import { AGENT_CAPABILITIES, AgentApiError, type AgentConfiguration, type AgentMcpSelection, type AgentPendingDecision,
   type AgentRunInput, type AgentRunSnapshot, type AgentResponseInput, type AgentControlReceipt, type AgentSessionWorkflowBinding } from "@hosty-sdk/app/agent";
@@ -62,7 +63,6 @@ export class ProviderHarnessRun implements HarnessRun {
     const execution = this.execution = new ProviderExecution(context.admissionClient ?? context.client, context.state, context.persistence);
     await this.requireWorkflowCapability(context.workflow, context.negotiatedCapabilities);
     const configuration: AgentConfiguration = { ...structuredClone(context.configuration),
-      ...(this.options.autonomy !== undefined ? { approvalMode: this.options.autonomy } : {}),
       ...(this.options.promptSuggestions !== undefined ? { predictions: { enabled: this.options.promptSuggestions } } : {}) };
     for (const request of Object.values(context.state.mutations ?? {})) if (["runs.respond", "runs.cancel", "runs.control"].includes(request.operation)) {
       try { await execution.readControl(request); }
@@ -78,7 +78,7 @@ export class ProviderHarnessRun implements HarnessRun {
     }
     const creations = pending.filter(request => request.operation === "sessions.create");
     if (creations.length) {
-      if (creations.length !== 1 || configurationKey(JSON.parse(creations[0]!.body).configuration) !== configurationKey(configuration))
+      if (creations.length !== 1 || !matchesPreparedConfiguration(creations[0]!.body, configuration))
         throw new AgentApiError("configuration_unknown", "Reconcile the original session configuration before changing it.", 409);
       await execution.reconcileMutation(creations[0]!);
     } else if (!context.state.session) await execution.create(configuration);
@@ -90,7 +90,7 @@ export class ProviderHarnessRun implements HarnessRun {
       throw new AgentApiError("native_context_missing", "The previous native context is unavailable. Choose a new context before sending again.", 409);
     const configurations = Object.values(context.state.mutations ?? {}).filter(request => request.operation === "sessions.configure");
     if (configurations.length) {
-      if (configurations.length !== 1 || configurationKey(JSON.parse(configurations[0]!.body).configuration) !== configurationKey(configuration))
+      if (configurations.length !== 1 || !matchesPreparedConfiguration(configurations[0]!.body, configuration))
         throw new AgentApiError("configuration_unknown", "Reconcile the original configuration change before requesting another policy.", 409);
       session = await execution.reconcileMutation(configurations[0]!) as typeof session;
     }
@@ -481,6 +481,21 @@ export class ProviderHarnessRun implements HarnessRun {
     clearTimeout(this.retryTimer);
     this.execution?.detach();
   }
+}
+
+// A pre-upgrade configuration mutation can still be outstanding when native policy stops
+// being selectable. Recover its exact bytes before configuring the next turn.
+function matchesPreparedConfiguration(body: string, requested: AgentConfiguration): boolean {
+  const prior: AgentConfiguration = JSON.parse(body).configuration;
+  if (prior.approvalMode !== undefined) {
+    if (requested.approvalMode !== "normal") prior.approvalMode = requested.approvalMode;
+    // The host-authored runtime instructions also changed in this upgrade. Preserve comparisons
+    // of operator instructions, skill selection and all other fields in the immutable request.
+    const oldRuntime = prior.instructions?.find(block => block.text.startsWith("# Hosty assistant through an independent provider\n\n"));
+    const runtime = requested.instructions?.find(block => block.text.startsWith(PROVIDER_SYSTEM_PROMPT));
+    if (oldRuntime && runtime && oldRuntime.id === runtime.id) oldRuntime.text = runtime.text;
+  }
+  return configurationKey(prior) === configurationKey(requested);
 }
 
 /** Object member order is not a policy change; instruction/skill array order remains significant. */

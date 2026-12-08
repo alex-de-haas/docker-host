@@ -76,6 +76,22 @@ it.each([
   expect(f.starts).toHaveLength(1);
 });
 
+it("pins a legacy provider's bulk Ask rule to verified tools and excludes an unverified target", async () => {
+  const { f, manager, settings, providers } = await fixture();
+  f.capabilities.capabilities.push("configuration.approval-mode");
+  const provider = providers.core()!;
+  await settings.update({ mcpDefaults: { [provider.appId]: { identity: provider.policyIdentity!, mode: "ask" } } });
+  const start = async () => {
+    const record = await manager.createSession({ createdBy: f.owner });
+    await manager.postMessage(record.id, "Use available tools", f.credential, [], { actorUserId: f.owner, clientRequestId: randomUUID() });
+    return f.starts.at(-1)!.input.mcp!.targets!;
+  };
+  expect(await start()).toEqual([]);
+  await manager.mcpPolicy.catalog(provider.appId, provider.policyIdentity!, [{ name: "get_host_status" }, { name: "list_apps" }]);
+  expect(await start()).toMatchObject([{ target: { kind: "core" }, tools: ["get_host_status", "list_apps"], policy: { default: "ask",
+    tools: { get_host_status: { mode: "ask" }, list_apps: { mode: "ask" } } } }]);
+});
+
 it.each([false, true])("negotiates ordinary child chats independently of the task grant (%s)", async permission => {
   const { f, manager, state, record, input, invocation, taskAction } = await admitted({ subagents: true, permission });
   const binding = state.lastRunInput!.workflow!;
@@ -418,10 +434,9 @@ it("checks fresh workflow support again before configuring or starting another t
   const { f, manager, store, record, state } = await admitted({ enabled: false });
   f.complete(state.runId!);
   await vi.waitFor(async () => expect((await store.readRecord(record.id))!.status).toBe("idle"));
-  await manager.setAutonomy(record.id, "autonomous", f.owner);
   f.capabilities.capabilities = f.capabilities.capabilities.filter(value => value !== AGENT_CAPABILITIES.consumerWorkflow);
   const before = f.requests.length;
-  await expect(manager.postMessage(record.id, "Continue with changed approval settings", f.credential, [], { actorUserId: f.owner, clientRequestId: randomUUID() }))
+  await expect(manager.postMessage(record.id, "Continue after the provider changed", f.credential, [], { actorUserId: f.owner, clientRequestId: randomUUID() }))
     .rejects.toMatchObject({ code: "workflow_provider_unsupported", status: 422 });
   expect(f.starts).toHaveLength(1); expect(f.sessions.size).toBe(1);
   expect(f.requests.slice(before).some(request => request.path.includes("/configurations/") || request.method === "PUT" && /\/sessions\/[^/]+$/.test(request.path))).toBe(false);

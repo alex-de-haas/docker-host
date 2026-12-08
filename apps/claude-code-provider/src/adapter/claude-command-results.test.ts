@@ -26,12 +26,9 @@ it("does not turn a denied Bash call into execution even if a late native result
   queryMock.mockImplementation((args: { options: { canUseTool: (name: string, input: unknown, context: unknown) => Promise<unknown> } }) => Object.assign((async function* () { yield { type: "system", subtype: "init", session_id: "native" };
     yield proposal("denied");
     const permission = args.options.canUseTool("Bash", { command: "fixture" }, { toolUseID: "denied" });
-    await vi.waitFor(() => expect(events.find(event => event.type === "approval_request")).toBeDefined());
-    await permission; yield completion("denied"); yield completion("denied"); yield { type: "result", subtype: "success" }; yield { type: "system", subtype: "session_state_changed", session_id: "native", state: "idle" };
+    await expect(permission).resolves.toMatchObject({ behavior: "deny" }); yield completion("denied"); yield completion("denied"); yield { type: "result", subtype: "success" }; yield { type: "system", subtype: "session_state_changed", session_id: "native", state: "idle" };
   })(), { interrupt: async () => {}, close: () => {} }));
-  const run = new ClaudeHarnessAdapter().start({ sessionId: "test", cwd: "/tmp", onEvent: event => events.push(event) }); run.send("test");
-  await vi.waitFor(() => expect(events.find(event => event.type === "approval_request")).toBeDefined());
-  const request = events.find(event => event.type === "approval_request")!; expect(request.type === "approval_request" && run.resolveApproval(request.approvalId, "deny")).toBe(true);
+  const run = new ClaudeHarnessAdapter().start({ sessionId: "test", nativeTools: "none", cwd: "/tmp", onEvent: event => events.push(event) }); run.send("test");
   await vi.waitFor(() => expect(events.find(event => event.type === "result")).toBeDefined());
   expect(events.filter(event => event.type === "command_result")).toEqual([]); await run.stop();
 });
@@ -54,23 +51,6 @@ it("keeps a reused raw ID unknown across turns without disabling a later genuine
   expect(starts[0]!.toolUseId).not.toBe(starts[2]!.toolUseId);
   expect(events.filter(event => event.type === "command_result")).toHaveLength(2); await run.stop();
 });
-it("names the paused call on its approval only when the raw ID identifies one recorded call", async () => {
-  const events: HarnessEvent[] = [];
-  queryMock.mockImplementation((args: { options: { canUseTool: (name: string, input: unknown, context: unknown) => Promise<unknown> } }) => Object.assign((async function* () { yield { type: "system", subtype: "init", session_id: "native" };
-    yield proposal("asked"); yield proposal("shared"); yield proposal("shared", "child");
-    const permissions = ["asked", "shared"].map(id => args.options.canUseTool("Bash", { command: "fixture" }, { toolUseID: id }));
-    await Promise.all(permissions); yield { type: "result", subtype: "success" }; yield { type: "system", subtype: "session_state_changed", session_id: "native", state: "idle" };
-  })(), { interrupt: async () => {}, close: () => {} }));
-  const run = new ClaudeHarnessAdapter().start({ sessionId: "test", cwd: "/tmp", onEvent: event => events.push(event) }); run.send("test");
-  await vi.waitFor(() => expect(events.filter(event => event.type === "approval_request")).toHaveLength(2));
-  const [asked, shared] = events.filter((event): event is Extract<HarnessEvent, { type: "approval_request" }> => event.type === "approval_request");
-  const first = events.find(event => event.type === "tool_use");
-  expect(asked!.toolUseId).toBeDefined(); expect(asked!.toolUseId).toBe(first?.type === "tool_use" && first.toolUseId);
-  expect(shared!.toolUseId).toBeUndefined();
-  for (const request of [asked!, shared!]) expect(run.resolveApproval(request.approvalId, "allow")).toBe(true);
-  await vi.waitFor(() => expect(events.find(event => event.type === "result")).toBeDefined()); await run.stop();
-});
-
 it("keeps observed nested Bash exit metadata unknown when the SDK supplies only its completed tool-result block", async () => {
   const events: HarnessEvent[] = [], parent = "parent-agent-call", child = "nested-bash-call";
   const messages = [
@@ -101,7 +81,7 @@ it("refuses unrestricted resource-less starts and keeps Bash, writes, subagents 
   const adapter = new ClaudeHarnessAdapter();
   const events: HarnessEvent[] = [];
   const options = { sessionId: "restricted", cwd: "/tmp", restrictedHost: true as const, onEvent: (event: HarnessEvent) => events.push(event) };
-  expect(() => adapter.start({ ...options, autonomy: "autonomous" })).toThrow(/qualified native writer/);
+  expect(() => adapter.start({ ...options, subagents: { enabled: true } })).toThrow(/qualified native writer/);
   const outcomes: unknown[] = [];
   queryMock.mockImplementation((args: { options: { canUseTool: (name: string, input: object) => Promise<unknown> } }) => Object.assign((async function* () {
     yield { type: "system", subtype: "init", session_id: "restricted" };

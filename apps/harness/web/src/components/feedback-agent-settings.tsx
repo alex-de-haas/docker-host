@@ -13,7 +13,6 @@ export type FeedbackAgentConfig = {
   profileRevision?: number;
   connectionId?: string;
   executionSelection?: { model: string | null; reasoningEffort: string | null };
-  autonomy?: "normal" | "autonomous";
   browserDefaults?: BrowserAgentDefaults;
 };
 
@@ -64,7 +63,7 @@ export function FeedbackAgentSettings({ value, onChange, disabled, onReadyChange
   const ready = !!directory && !error && !!catalog && !unavailable && !profileChanged;
   useEffect(() => { onReadyChange(ready); }, [ready, onReadyChange]);
   const manual = (executionSelection: NonNullable<FeedbackAgentConfig["executionSelection"]>) => onChange({
-    profileId: null, connectionId, executionSelection, autonomy: value.autonomy, browserDefaults: value.browserDefaults,
+    profileId: null, connectionId, executionSelection, browserDefaults: value.browserDefaults,
   });
   return <fieldset className="min-w-0 space-y-3" disabled={disabled}>
     <legend className="mb-2 text-sm font-medium">New chat settings</legend>
@@ -72,7 +71,7 @@ export function FeedbackAgentSettings({ value, onChange, disabled, onReadyChange
       value={value.profileId === undefined ? "default" : value.profileId === null ? "custom" : profileOption(value.profileId)} disabled={disabled || !directory}
       onValueChange={choice => {
         const chosen = directory?.profiles.profiles.find(p => profileOption(p.id) === choice);
-        onChange({ autonomy: value.autonomy, browserDefaults: value.browserDefaults, ...(choice === "default" ? {} : { profileId: chosen?.id ?? null, ...(chosen ? { profileRevision: chosen.revision } : {}) }) });
+        onChange({ browserDefaults: value.browserDefaults, ...(choice === "default" ? {} : { profileId: chosen?.id ?? null, ...(chosen ? { profileRevision: chosen.revision } : {}) }) });
       }} options={[
         { value: "default", label: `Default profile${directory?.profiles.defaultId ? ` · ${directory.profiles.profiles.find(p => p.id === directory.profiles.defaultId)?.name ?? "Unavailable"}` : " · No profile"}` },
         { value: "custom", label: "No profile · custom settings" },
@@ -81,7 +80,7 @@ export function FeedbackAgentSettings({ value, onChange, disabled, onReadyChange
       ]} /></div>
     <div className="grid min-w-0 gap-1 text-sm"><span>Agent / provider</span><FeedbackSelect label="Agent / provider" className={selectClass}
       value={connectionId} disabled={disabled || !directory || !!profile} onValueChange={connectionId => onChange({ profileId: null, connectionId,
-        autonomy: value.autonomy, browserDefaults: value.browserDefaults })} options={[
+        browserDefaults: value.browserDefaults })} options={[
         ...(!connectionId ? [{ value: "", label: "Choose an agent connection" }] : []),
         ...(connectionId && directory && !connection ? [{ value: connectionId, label: `${connectionId} · unavailable`, disabled: true }] : []),
         ...(directory?.connections.map(connection => ({ value: connection.id, label: `${connection.name} · ${connection.kind}${connection.available ? "" : " · unavailable"}`, disabled: !connection.available })) ?? []),
@@ -107,10 +106,6 @@ export function FeedbackAgentSettings({ value, onChange, disabled, onReadyChange
     {profileChanged && <div className="space-y-2"><p role="alert" className="text-xs">This profile changed. Review its current settings before sending.</p><Button type="button" variant="outline" size="sm"
       onClick={() => onChange({ ...value, profileRevision: profile.revision })}>Use updated profile</Button></div>}
     {model && !model.efforts.length && <p className="text-xs text-muted-foreground">This model does not offer reasoning levels.</p>}
-    <div className="grid min-w-0 gap-1 text-sm"><span>Autonomy</span><FeedbackSelect label="Autonomy" className={selectClass} value={value.autonomy ?? value.browserDefaults?.autonomy ?? "normal"}
-      disabled={disabled} onValueChange={autonomy => onChange({ ...value, autonomy: autonomy as "normal" | "autonomous" })}
-      options={[{ value: "normal", label: "Normal" }, { value: "autonomous", label: "Autonomous" }]} /></div>
-    <p className="text-xs text-muted-foreground">{(value.autonomy ?? value.browserDefaults?.autonomy) === "autonomous" ? "Commands, file changes and enabled tools can run without approval. Disabled tools stay disabled." : "Use tool rules; ask for other actions."}</p>
     {!directory && !error && <p role="status" className="text-xs">Loading agent choices…</p>}
     {directory && !catalog && !catalogError && connectionId && <p role="status" className="text-xs">Loading models…</p>}
     {directory && unavailable && <p role="alert" className="text-xs wrap-anywhere">The selected agent configuration is unavailable. Choose an available profile, connection and model.</p>}

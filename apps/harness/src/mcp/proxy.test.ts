@@ -104,7 +104,7 @@ describe("per-session MCP proxy", () => {
     let offered: string | null = upstreamUrl + "/api/mcp", identity = "core-installation", denied: string[] = [];
     proxy = new McpProxy(async () => ({ token: "fixture-only", expiresAtMs: Date.now() + 60_000 }), undefined, async () => offered);
     proxy.identity = async () => identity; proxy.deniedTools = async () => denied;
-    const policy = new McpToolPolicy(null, async () => {}, async () => {}, 200, () => true);
+    const policy = new McpToolPolicy(null, async () => {}, async () => {}, 200);
     proxy.policy = policy;
     vi.spyOn(policy, "discover").mockImplementation(async (provider, observedIdentity) => policy.catalog(provider, observedIdentity,
       [{ name: "workspace_activation", inputSchema: { type: "object" } }]));

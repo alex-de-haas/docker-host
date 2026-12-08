@@ -82,7 +82,7 @@ async function fixture(options: FixtureOptions = {}) {
     if (options.reader && !options.noNativeHandle) nativeChildren.forEach(() => spawnNative());
     return query;
   });
-  const run = new ClaudeHarnessAdapter().start({ sessionId: "consumer-session", cwd: "/unused-fixture", autonomy: "autonomous", onEvent: event => events.push(event),
+  const run = new ClaudeHarnessAdapter().start({ sessionId: "consumer-session", cwd: "/unused-fixture", onEvent: event => events.push(event),
     ...(options.reader ? { nativeHome: "/owned/native", nativeHistoryHome: { home: "/owned/history", directories: { projects: "/owned/history/projects" } },
       processTransport: { spawn: vi.fn(() => nativeChildren[nextNative++] as never), spawnTool: vi.fn(),
         ...(options.targetExit ? { waitForTargetExit: vi.fn(async () => {}) } : {}) } } : {}) });

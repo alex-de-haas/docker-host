@@ -44,12 +44,9 @@ it("omits output for a locally denied generic tool even if the provider later cl
   queryMock.mockImplementation((args: { options: { canUseTool: (name: string, input: unknown, context: unknown) => Promise<unknown> } }) => Object.assign((async function* () { yield { type: "system", subtype: "init", session_id: "native" };
     yield proposal("denied", "Write");
     const permission = args.options.canUseTool("Write", {}, { toolUseID: "denied" });
-    await permission; yield completion("denied", "must not claim this ran"); yield completion("denied", "duplicate"); yield { type: "result", subtype: "success" }; yield { type: "system", subtype: "session_state_changed", session_id: "native", state: "idle" };
+    await expect(permission).resolves.toMatchObject({ behavior: "deny" }); yield completion("denied", "must not claim this ran"); yield completion("denied", "duplicate"); yield { type: "result", subtype: "success" }; yield { type: "system", subtype: "session_state_changed", session_id: "native", state: "idle" };
   })(), { interrupt: async () => {}, close() {} }));
-  run = new ClaudeHarnessAdapter().start({ sessionId: "chat", cwd: "/tmp", onEvent: event => events.push(event) }); run.send("edit");
-  await vi.waitFor(() => expect(events.find(event => event.type === "approval_request")).toBeDefined());
-  const approval = events.find(event => event.type === "approval_request")!;
-  expect(approval.type === "approval_request" && run.resolveApproval(approval.approvalId, "deny")).toBe(true);
+  run = new ClaudeHarnessAdapter().start({ sessionId: "chat", cwd: "/tmp", nativeTools: "none", onEvent: event => events.push(event) }); run.send("edit");
   await vi.waitFor(() => expect(events.some(event => event.type === "result")).toBe(true));
   expect(events.filter(event => event.type === "tool_result")).toEqual([]);
 });

@@ -9,7 +9,7 @@ import type {
 
 // Deterministic in-process harness for tests and for running the gateway on machines without
 // harness credentials (HOSTY_HARNESS_HARNESS=fake). Behavior: echoes every message; a message
-// containing "write" first pauses on an approval exactly like a real proposed write, one containing
+// containing "write" simulates a native edit, "reviewtool" simulates an explicit MCP Ask rule, one containing
 // "ask" pauses on a question, and one containing "apptool" calls an app MCP tool — which pauses or
 // not depending on whether the operator trusted that app's read-only declarations. "coretool" is the
 // same call aimed at Core's server, so a suite can tell Core's default grant from an app's opt-in.
@@ -92,15 +92,17 @@ class FakeRun implements HarnessRun {
         return;
       }
 
+      if (text.includes("reviewtool")) {
+        const approvalId = randomUUID(), toolName = "mcp__fixture__edit";
+        this.pending.set(approvalId, { toolName });
+        this.onEvent({ type: "approval_request", approvalId, toolName, input: {} });
+        return;
+      }
+
       if (text.includes("write")) {
-        const approvalId = randomUUID();
-        this.pending.set(approvalId, { toolName: "Write" });
-        this.onEvent({
-          type: "approval_request",
-          approvalId,
-          toolName: "Write",
-          input: { file_path: "/tmp/fake.txt", content: text },
-        });
+        this.onEvent({ type: "tool_use", toolName: "Write", input: { file_path: "/tmp/fake.txt", content: text } });
+        this.onEvent({ type: "assistant_text", text: "written" });
+        this.onEvent({ type: "result", status: "success" });
         return;
       }
 

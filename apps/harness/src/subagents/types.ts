@@ -21,7 +21,6 @@ export interface ChildLaunch {
   workspace?: { id: string; revision: number };
   workspaceResolved?: boolean;
   appIds: string[];
-  autonomy: "normal" | "autonomous";
   dispatched: boolean;
   workspaceCheck?: "pending" | "complete";
 }

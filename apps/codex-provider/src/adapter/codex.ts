@@ -31,21 +31,12 @@ import type {
 import {
   REQUEST_USER_INPUT_METHOD,
   APPROVAL_METHODS,
-  APPROVAL_POLICY,
-  approvalDecision,
+  declineNativeApproval,
   CODEX_METHODS,
-  describeApproval,
   type JsonRpcMessage,
 } from "./codex-protocol.js";
 import { isNodeEntry, resolveCodexCommand } from "./codex-binary.js";
 import { authMode, ensureCodexAuth, type CodexAuthConfig } from "./codex-auth.js";
-
-// Second harness adapter (spike outcome 2026-08-09, docs/features/ai-gateway/plan.md): OpenAI Codex
-// CLI driven over `codex app-server` stdio JSON-RPC. Approvals arrive as server→client *requests*
-// with an id and block until answered — the same pause the Claude adapter gets from canUseTool.
-//
-// Fail-closed by decision: every approval request the server raises becomes a Hosty approval card;
-// nothing is auto-allowed on Codex's behalf, and "approved_for_session" is never sent.
 
 // The pinned dependency's JS entry must run under node; a bare binary (PATH install, or the test
 // stand-in with its own shebang) is spawned directly.
@@ -62,11 +53,6 @@ export class CodexHarnessAdapter implements HarnessAdapter {
   readonly name = "codex-app-server";
   // Pinned 0.162.1 supports structured questions in default mode with the explicit feature flag.
   // No live mid-turn reconfiguration: the wrapper prepares a resumed process between turns.
-  // autoAllow is false because nothing here consults the gateway's predicate: Codex raises approvals
-  // by its own sandbox rules (below), and an app tool call never passes through this adapter's hands.
-  // denyReason is false because the current `item/*` approval reply is a bare "decline" — only the
-  // legacy methods carry a rejection text — and a capability that held for some requests and not
-  // others would have the card promising delivery it cannot keep.
   readonly capabilities: HarnessCapabilities = {
     // Protocol integration exists; actual availability is learned from a native response.
     promptSuggestions: true,
@@ -156,7 +142,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
   }
 
   start(options: HarnessStartOptions): HarnessRun {
-    if (options.restrictedHost && (options.autonomy === "autonomous" || options.subagents?.enabled === true))
+    if (options.restrictedHost && options.subagents?.enabled === true)
       throw new Error("This execution profile requires a qualified native writer scope.");
     return new ReconfigurableCodexRun(options, this.auth);
   }
@@ -172,7 +158,7 @@ class ReconfigurableCodexRun implements HarnessRun {
   }
   readUsage() { return this.active.readUsage(); }
   send(text: string): void { this.active.send(text); }
-  resolveApproval(id: string, decision: "allow" | "deny", message?: string): boolean { return this.active.resolveApproval(id, decision, message); }
+  resolveApproval(): boolean { return false; }
   resolveQuestion(questionId: string, answers: Record<string, string>): boolean { return this.active.resolveQuestion(questionId, answers); }
   interrupt(): Promise<void> { return this.active.interrupt(); }
   async disableSuggestions(): Promise<void> { this.options.promptSuggestions = false; await this.active.disableSuggestions(); }
@@ -208,16 +194,6 @@ class ReconfigurableCodexRun implements HarnessRun {
 interface ShutdownItem {
   threadId: string; turnId: string; itemId: string; type: "commandExecution" | "fileChange"; effectId: string;
 }
-interface PendingApproval {
-  native?: ShutdownItem;
-  requestId: number | string;
-  source?: HarnessEventSource;
-  /** Protocol item this approval guards, so a refused item is never reported as executed. */
-  itemId: string | null;
-  /** The method that asked, which decides the decision vocabulary of the reply. */
-  method: string;
-}
-
 // These deadlines cover JSON-RPC acknowledgements, never the lifetime of an admitted model turn.
 const CODEX_RPC_ACK_TIMEOUT_MS = 30_000;
 const CODEX_INTERRUPT_ACK_TIMEOUT_MS = 2_000;
@@ -228,9 +204,8 @@ class CodexRun implements HarnessRun {
   readUsage() { return this.usageReader.refresh(); }
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly pendingRequests = new Map<number | string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
-  private readonly approvals = new Map<string, PendingApproval>();
   private readonly questions = new Map<string, { requestId: number | string; questions: import("@hosty/agent-provider-runtime/harness/adapter").HarnessQuestion[]; turnId: string }>();
-  // Items whose approval the operator refused. Codex still emits item/completed for them, so
+  // Items whose native escalation was declined. Codex still emits item/completed for them, so
   // without this the transcript would claim a refused command ran.
   private readonly deniedItems = new Set<string>();
   private readonly mcpStartupFailures = new Map<string, string>();
@@ -255,11 +230,6 @@ class CodexRun implements HarnessRun {
   private readonly commandCalls = new Map<string, { id: string; turnId: string }>();
   private readonly completedCommandCalls = new Set<string>();
   private readonly completedToolCalls = new Set<string>();
-  // File-change approval requests contain IDs, while item/started carries the proposed patch.
-  // Keep only bounded proposals for this exact active turn, then consume them before persistence.
-  private readonly fileChangeProposals = new Map<string, { threadId: string; turnId: string; changes: unknown[]; bytes: number }>();
-  private fileChangeProposalBytes = 0;
-  private readonly closedFileChangeItems = new Set<string>();
   private readonly activity = new ActivityTracker(activity => this.emit({ type: "activity", activity }));
   private stopped = false;
   private stopTask?: Promise<void>;
@@ -317,7 +287,7 @@ class CodexRun implements HarnessRun {
     this.child.stdin.on("error", () => {});
     this.child.on("error", () => {
       this.failed = true;
-      this.clearFileChangeProposals();
+
       for (const pending of this.pendingRequests.values()) pending.reject(new Error("Codex process could not start."));
       this.pendingRequests.clear();
       if (!this.stopped) this.emit({ type: "error", message: "Codex process could not start." });
@@ -333,7 +303,7 @@ class CodexRun implements HarnessRun {
     });
     this.child.on("exit", (code) => {
       this.failed = true;
-      this.clearFileChangeProposals();
+
       if (!this.stopped) {
         this.emit({ type: "error", message: `The Codex app-server exited unexpectedly (code ${code ?? "unknown"}).` });
       }
@@ -378,30 +348,8 @@ class CodexRun implements HarnessRun {
     void this.pump();
   }
 
-  resolveApproval(approvalId: string, decision: "allow" | "deny", message?: string): boolean {
-    const pending = this.approvals.get(approvalId);
-    if (!pending || this.stopped) {
-      return false;
-    }
+  resolveApproval(): boolean { return false; }
 
-    this.approvals.delete(approvalId);
-    if (decision === "deny" && pending.itemId && !pending.source) {
-      this.deniedItems.add(pending.itemId);
-      this.activity.finish(pending.itemId);
-    }
-    this.respond(pending.requestId, {
-      decision: approvalDecision(
-        pending.method,
-        decision,
-        message ??
-          "The Hosty operator refused this action. Do not attempt it another way; explain what you would have done instead.",
-      ),
-    });
-    return true;
-  }
-
-  // Never any pending question: this adapter reports questions: false, so the manager will not route
-  // one here. Present because the contract requires it, and returning false is the correct answer.
   resolveQuestion(questionId: string, answers: Record<string, string>): boolean {
     const pending = this.questions.get(questionId);
     if (!pending || this.stopped || this.failed) return false;
@@ -500,43 +448,38 @@ class CodexRun implements HarnessRun {
   async stop(): Promise<void> {
     if (this.stopTask) return this.stopTask;
     this.stopped = true;
-    this.stopTask = this.denyPendingAndStop();
+    this.stopTask = this.drainAndStop();
     return this.stopTask;
   }
 
-  private async denyPendingAndStop(): Promise<void> {
-    for (const pending of this.approvals.values()) if (pending.native && this.shutdownItems.size < 2048) {
-      this.shutdownItems.set(pending.native.effectId, pending.native);
-      this.deniedItems.add(pending.native.itemId);
-    }
+  private async drainAndStop(): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined, finished!: () => void;
     const terminals = new Promise<void>(resolve => { finished = resolve; });
     const observe = () => { if (!this.shutdownItems.size) finished(); };
     this.shutdownTerminalChanged = observe;
     const exited = () => finished(); this.child.once("exit", exited);
     try {
-      // A denial reply is not the proposed item's terminal. Keep only this exact
-      // previously observed effect namespace alive while SDK callbacks drain.
-      for (const pending of this.approvals.values()) this.respond(pending.requestId, {
-        decision: approvalDecision(pending.method, "deny", "The session was stopped."),
-      });
-      this.approvals.clear(); this.cancelQuestions(); observe();
+      this.cancelQuestions();
+      if (this.shutdownItems.size && this.threadId && this.activityTurnId && this.turnActive) {
+        // Ask the peer to stop admitted work while its exact item terminals can still settle.
+        void this.request(CODEX_METHODS.turnInterrupt, { threadId: this.threadId, turnId: this.activityTurnId },
+          CODEX_INTERRUPT_ACK_TIMEOUT_MS).catch(() => {});
+      }
+      observe();
       if (this.child.exitCode === null && this.child.signalCode === null) await Promise.race([
         terminals, new Promise<void>(resolve => { timer = setTimeout(resolve, CODEX_INTERRUPT_ACK_TIMEOUT_MS); }),
       ]);
     } finally {
       clearTimeout(timer); this.child.off("exit", exited); this.shutdownTerminalChanged = undefined;
       // Missing/malformed/foreign terminals leave their durable effects unresolved.
-      this.shutdownItems.clear(); this.clearFileChangeProposals(); this.usageReader.close();
+      this.shutdownItems.clear(); this.usageReader.close();
       if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGTERM");
     }
   }
 
   private stoppedMessage(message: JsonRpcMessage): void {
     if (message.id !== undefined && message.method) {
-      if (APPROVAL_METHODS.has(message.method)) this.respond(message.id, {
-        decision: approvalDecision(message.method, "deny", "The session was stopped."),
-      });
+      if (APPROVAL_METHODS.has(message.method)) this.respond(message.id, declineNativeApproval(message.method));
       else this.write({ jsonrpc: "2.0", id: message.id, error: { code: -32800, message: "The session was stopped." } });
       return;
     }
@@ -610,8 +553,8 @@ class CodexRun implements HarnessRun {
         cwd: this.options.cwd,
         model: this.selectedModel,
         ...(Object.keys(threadConfig).length ? { config: threadConfig } : {}),
-        sandbox: this.options.autonomy === "autonomous" ? "danger-full-access" : "read-only",
-        approvalPolicy: this.options.restrictedHost || this.options.autonomy === "autonomous" ? "never" : APPROVAL_POLICY,
+        sandbox: this.options.restrictedHost ? "read-only" : "danger-full-access",
+        approvalPolicy: "never",
       }).catch((error) => { if (this.auth.isolated || this.strictResume) throw new Error("The original native thread could not be resumed."); return null; })) as { thread?: { id?: string } } | null;
       if ((this.strictResume || this.auth.isolated || resumed) && resumed?.thread?.id !== this.options.resumeHarnessSessionId)
         throw new Error("Codex did not resume the requested thread.");
@@ -627,8 +570,8 @@ class CodexRun implements HarnessRun {
         model: this.selectedModel,
         ...(Object.keys(threadConfig).length ? { config: threadConfig } : {}),
         // Apply explicit chat policy on both initial start and every turn, including resumed threads.
-        sandbox: this.options.autonomy === "autonomous" ? "danger-full-access" : "read-only",
-        approvalPolicy: this.options.restrictedHost || this.options.autonomy === "autonomous" ? "never" : APPROVAL_POLICY,
+        sandbox: this.options.restrictedHost ? "read-only" : "danger-full-access",
+        approvalPolicy: "never",
       })) as { threadId?: string; thread?: { id?: string } };
       this.reportSelection(started);
       this.threadId = started.threadId ?? started.thread?.id ?? null;
@@ -678,8 +621,7 @@ class CodexRun implements HarnessRun {
     this.turnActive = true;
     this.commandTurn++;
     this.backgroundCleanup = null;
-    this.completedCommandCalls.clear(); this.completedToolCalls.clear();
-    this.clearFileChangeProposals();
+    this.completedCommandCalls.clear(); this.completedToolCalls.clear(); this.deniedItems.clear();
     this.activityTurnId = null;
     this.activity.reset();
     try {
@@ -692,15 +634,15 @@ class CodexRun implements HarnessRun {
         input: [{ type: "text", text }],
         model: this.selectedModel,
         effort: this.selectedEffort,
-        approvalPolicy: this.options.restrictedHost || this.options.autonomy === "autonomous" ? "never" : APPROVAL_POLICY,
+        approvalPolicy: "never",
         // A tracked local runner observes the process tree; it does not supply a filesystem or
         // network sandbox. Preserve the same explicit native policy with either spawn path.
-        sandboxPolicy: { type: this.options.autonomy === "autonomous" ? "dangerFullAccess" : "readOnly" },
+        sandboxPolicy: { type: this.options.restrictedHost ? "readOnly" : "dangerFullAccess" },
       }) as { turn?: { id?: string } };
       if (this.turnActive && !this.activityTurnId) this.activityTurnId = started.turn?.id ?? null;
     } catch (error) {
       this.turnActive = false;
-      this.clearFileChangeProposals();
+
       if (!this.stopped) {
         this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) });
       }
@@ -744,8 +686,7 @@ class CodexRun implements HarnessRun {
 
     if (this.stopped) { this.stoppedMessage(message); return; }
 
-    // Server→client request. Approvals block until answered; anything else gets a minimal reply so
-    // the harness never wedges on an unimplemented capability.
+    // Native questions can wait for answers. Escalations receive an immediate refusal.
     if (message.id !== undefined && message.method) {
       const requestParams = message.params ?? {};
       const requestSource = typeof requestParams.threadId === "string" ? this.childSources.get(requestParams.threadId) : undefined;
@@ -769,43 +710,13 @@ class CodexRun implements HarnessRun {
           this.emit({ type: "notice", message: "Codex question rejected: " + reason });
         }
       } else if (APPROVAL_METHODS.has(message.method)) {
-        if (this.options.restrictedHost) {
-          const result = message.method === "item/permissions/requestApproval" ? { permissions: {}, scope: "turn" }
-            : { decision: approvalDecision(message.method, "deny", "This host cannot contain an unrestricted native command.") };
-          this.respond(message.id, result);
-          return;
+        const { threadId, turnId, itemId } = requestParams;
+        if (!requestSource && typeof itemId === "string" && typeof threadId === "string" && typeof turnId === "string"
+          && threadId === this.threadId && turnId === this.activityTurnId && this.deniedItems.size < 2048) {
+          this.deniedItems.add(itemId);
+          this.activity.finish(itemId);
         }
-        const approvalId = randomUUID();
-        const params = message.params ?? {};
-        const proposal = message.method === "item/fileChange/requestApproval" ? this.takeFileChangeProposal(params) : undefined;
-        const proposedCommand = typeof params.itemId === "string" ? this.commandCalls.get(params.itemId) : undefined;
-        const command = proposedCommand?.turnId === params.turnId ? proposedCommand : undefined;
-        const effectId = command?.id ?? (proposal !== undefined ? commandToolUseId(this.commandRun, this.commandTurn, params.itemId, String(params.turnId)) : undefined);
-        const native: ShutdownItem | undefined = !requestSource && params.threadId === this.threadId && params.turnId === this.activityTurnId
-          && typeof params.threadId === "string" && typeof params.turnId === "string" && typeof params.itemId === "string" && effectId
-          ? { threadId: params.threadId, turnId: params.turnId, itemId: params.itemId, type: command ? "commandExecution" : "fileChange", effectId } : undefined;
-        this.approvals.set(approvalId, {
-          requestId: message.id,
-          ...(requestSource ? { source: requestSource } : {}),
-          ...(native ? { native } : {}),
-          itemId: typeof params.itemId === "string" ? params.itemId : null,
-          method: message.method,
-        });
-        const { toolName, input } = describeApproval(message.method, proposal && !Array.isArray(params.changes)
-          ? { ...params, changes: proposal } : params);
-        // A started command in this live turn already owns the identity its later tool_use carries.
-        const toolUseId = command && params.threadId === this.threadId && params.turnId === command.turnId ? command.id : undefined;
-        this.emit({
-          type: "approval_request",
-          ...(requestSource ? { source: requestSource } : {}),
-          approvalId,
-          toolName,
-          input,
-          ...(toolUseId ? { toolUseId } : {}),
-          // Codex sends its own reason for needing to escalate; the card shows it where the Claude
-          // side shows the SDK's decision reason.
-          ...(typeof params.reason === "string" && params.reason ? { reason: params.reason } : {}),
-        });
+        this.respond(message.id, declineNativeApproval(message.method));
       } else {
         this.respond(message.id, {});
       }
@@ -864,11 +775,14 @@ class CodexRun implements HarnessRun {
       const item = (params.item ?? {}) as Record<string, unknown>;
       if (!this.turnActive || typeof item.id !== "string" || this.deniedItems.has(item.id)) return;
       if (["mcpToolCall", "dynamicToolCall", "commandExecution", "fileChange", "webSearch"].includes(String(item.type))
-        && params.threadId === this.threadId && typeof params.turnId === "string" && params.turnId === this.activityTurnId) {
+        && typeof params.threadId === "string" && params.threadId === this.threadId && typeof params.turnId === "string" && params.turnId === this.activityTurnId) {
         const effectId = commandToolUseId(this.commandRun, this.commandTurn, item.id, params.turnId);
-        if (effectId) this.emit({ type: "native_effect", id: effectId, state: "started" });
+        if (effectId) {
+          if ((item.type === "fileChange" || item.type === "commandExecution") && this.shutdownItems.size < 2048)
+            this.shutdownItems.set(effectId, { threadId: params.threadId, turnId: params.turnId, itemId: item.id, type: item.type, effectId });
+          this.emit({ type: "native_effect", id: effectId, state: "started" });
+        }
       }
-      if (item.type === "fileChange") this.rememberFileChangeProposal(params, item);
       if (item.type === "commandExecution" && item.status === "inProgress" && params.threadId === this.threadId &&
           typeof params.turnId === "string" && params.turnId === this.activityTurnId && this.commandCalls.size < 2048 &&
           !this.commandCalls.has(item.id) && !this.completedCommandCalls.has(item.id)) {
@@ -931,18 +845,18 @@ class CodexRun implements HarnessRun {
       if (["mcpToolCall", "dynamicToolCall", "commandExecution", "fileChange", "webSearch"].includes(type)
         && params.threadId === this.threadId && typeof params.turnId === "string" && (params.turnId === this.activityTurnId || knownCommand) && typeof item.id === "string") {
         const effectId = knownCommand?.id ?? commandToolUseId(this.commandRun, this.commandTurn, item.id, params.turnId);
-        if (effectId) this.emit({ type: "native_effect", id: effectId,
-          state: this.deniedItems.has(item.id) || ["completed", "failed", "declined", "cancelled"].includes(String(item.status)) || type === "webSearch" ? "settled" : "unknown" });
+        if (effectId) {
+          const settled = ["completed", "failed", "declined", "cancelled"].includes(String(item.status)) || type === "webSearch";
+          if (settled && this.shutdownItems.get(effectId)?.type === type) this.shutdownItems.delete(effectId);
+          this.emit({ type: "native_effect", id: effectId, state: settled ? "settled" : "unknown" });
+        }
       }
-      if (type === "fileChange" && params.threadId === this.threadId && params.turnId === this.activityTurnId && typeof item.id === "string")
-        this.closeFileChangeProposal(item.id);
       const scopedTool = (type === "mcpToolCall" || type === "dynamicToolCall")
         && params.threadId === this.threadId && typeof params.turnId === "string"
         && params.turnId === this.activityTurnId && typeof item.id === "string";
       if (type === "mcpToolCall" || type === "dynamicToolCall") {
         const id = typeof item.id === "string" ? item.id : null;
         if (id && this.deniedItems.has(id)) {
-          this.deniedItems.delete(id);
           if (this.completedToolCalls.size < 2048) this.completedToolCalls.add(id);
           return;
         }
@@ -1000,7 +914,6 @@ class CodexRun implements HarnessRun {
         // operator their denial ran anyway.
         const itemId = typeof item.id === "string" ? item.id : null;
         if (itemId && this.deniedItems.has(itemId)) {
-          this.deniedItems.delete(itemId);
           if (type === "commandExecution") {
             this.commandCalls.delete(itemId);
             if (this.completedCommandCalls.size < 2048) this.completedCommandCalls.add(itemId);
@@ -1084,7 +997,7 @@ class CodexRun implements HarnessRun {
     await this.cleanupBackgroundCommands();
     if (this.stopped || this.failed) return;
     this.cancelQuestions(this.activityTurnId ?? undefined);
-    this.clearFileChangeProposals();
+
     this.activity.reset();
     const turn = params.turn as Record<string, unknown> | undefined;
     const usage = turn?.usage as Record<string, unknown> | undefined;
@@ -1169,44 +1082,6 @@ class CodexRun implements HarnessRun {
         ...(status === "completed" && typeof reply === "string" ? { response: reply } : {}) });
     }
     if (completed && callId) this.emit({ ...toolResult(callId, item.status === "failed" ? "failed" : item.status === "completed" ? "completed" : "unknown", `Native collaboration ${String(item.tool ?? "tool")}: ${String(item.status ?? "unknown")}.`), ...(parentSource ? { source: parentSource } : {}) });
-  }
-
-  private rememberFileChangeProposal(params: Record<string, unknown>, item: Record<string, unknown>): void {
-    if (item.status !== "inProgress" || typeof item.id !== "string" || item.id.length > 256 || !Array.isArray(item.changes)
-      || typeof params.threadId !== "string" || params.threadId !== this.threadId
-      || typeof params.turnId !== "string" || params.turnId !== this.activityTurnId
-      || this.closedFileChangeItems.has(item.id) || this.closedFileChangeItems.size >= 2048
-      || this.fileChangeProposals.has(item.id) || this.fileChangeProposals.size >= 128) return;
-    const bytes = Buffer.byteLength(JSON.stringify(item.changes));
-    // Refuse excess proposals rather than truncating a patch or evicting an earlier pending item.
-    if (bytes > 512 * 1024 - this.fileChangeProposalBytes) return;
-    this.fileChangeProposals.set(item.id, { threadId: params.threadId, turnId: params.turnId, changes: item.changes, bytes });
-    this.fileChangeProposalBytes += bytes;
-  }
-
-  private takeFileChangeProposal(params: Record<string, unknown>): unknown[] | undefined {
-    if (!this.turnActive || typeof params.itemId !== "string"
-      || typeof params.threadId !== "string" || params.threadId !== this.threadId
-      || typeof params.turnId !== "string" || params.turnId !== this.activityTurnId) return undefined;
-    const proposal = this.fileChangeProposals.get(params.itemId);
-    if (!proposal || proposal.threadId !== params.threadId || proposal.turnId !== params.turnId) return undefined;
-    this.closeFileChangeProposal(params.itemId);
-    return proposal.changes;
-  }
-
-  private closeFileChangeProposal(itemId: string): void {
-    // A duplicate item/started must not revive a completed or already-consumed proposal.
-    if (itemId.length <= 256 && this.closedFileChangeItems.size < 2048) this.closedFileChangeItems.add(itemId);
-    const proposal = this.fileChangeProposals.get(itemId);
-    if (!proposal) return;
-    this.fileChangeProposalBytes -= proposal.bytes;
-    this.fileChangeProposals.delete(itemId);
-  }
-
-  private clearFileChangeProposals(): void {
-    this.fileChangeProposals.clear();
-    this.fileChangeProposalBytes = 0;
-    this.closedFileChangeItems.clear();
   }
 
   private request(method: string, params: Record<string, unknown>, timeoutMs = CODEX_RPC_ACK_TIMEOUT_MS): Promise<unknown> {

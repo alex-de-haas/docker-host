@@ -24,6 +24,18 @@ export interface ExecutionDriver {
   releaseRetired?(runId: string): Promise<void>;
   close(): Promise<void>;
 }
+// An old client can replay a configuration mutation, but cannot start fresh work under Normal.
+// A reserved answer must resume the original question at its immutable configuration revision.
+export function requireNativeExecutionPolicy(session: SessionRecord, input: AgentRunInput, runId: string): void {
+  if (session.configurations[input.configurationRevision]?.configuration.approvalMode !== "normal") return;
+  if ("decisionResponseRef" in input.input) {
+    const { runId: source, requestId } = input.input.decisionResponseRef;
+    const control = session.runs[source]?.controls[requestId];
+    if (control?.decision?.kind === "question" && control.receipt.continuation?.run.id === runId) return;
+  }
+  throw new AgentApiError("unsupported_capability", "Select the current provider configuration to run native tools without confirmation.", 422);
+}
+
 const conflict = (message: string, code = "stale_revision"): never => { throw new AgentApiError(code, message, 409); };
 function sameRetainedAccount(previous: ConnectionBinding, current?: ConnectionBinding | null): current is ConnectionBinding {
   return !!current && previous.connectionId === current.connectionId && previous.harnessKind === current.harnessKind
@@ -209,7 +221,7 @@ export class ProviderController {
       if (this.driver.durableCommands && input.resources?.some(resource => resource.kind === "worktree"))
         this.requireCapabilities(["workspace.edit"]);
       if (this.capabilities.capabilities.includes("scope.restricted-native-tools") &&
-        (selection?.approvalMode === "autonomous" || selection?.subagents?.enabled === true))
+        selection?.subagents?.enabled === true)
         throw new AgentApiError("unsupported_capability", "This native host cannot run the requested tool configuration.", 422);
       if (session.session.activeRun) conflict("The previous execution still owns this session.", "session_busy");
       if (session.session.revision !== input.expectedSessionRevision || session.session.configurationRevision !== input.configurationRevision) conflict("The session configuration changed.");
@@ -225,6 +237,7 @@ export class ProviderController {
         const original = session.runs[old.reservedFor.runId]?.controls[old.reservedFor.requestId];
         if (original?.receipt.continuation?.state !== "awaiting_authorization") conflict("This decision continuation was superseded or admitted.", "decision_continuation_stale");
       } else if ("decisionResponseRef" in input.input) conflict("Use the provider-reserved continuation run identity.", "decision_continuation_missing");
+      requireNativeExecutionPolicy(session, input, runId);
       const occupied = this.store.occupiedSlots();
       const ownReservation = Object.values(session.runs).some(run => run.reservedFor);
       if (!ownReservation && occupied >= this.capacity) conflict("Provider capacity is occupied, including executions whose stop is unconfirmed.", "provider_busy");

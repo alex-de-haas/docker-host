@@ -71,7 +71,7 @@ it.each([false, true])("uses registry-owned durable history through the real ski
   cleanup.push(() => isolated.dispose?.() ?? Promise.resolve());
   const id = randomUUID(), generation = randomUUID(), tracked = await TrackedNativeProcesses.create(f.data, id, generation);
   cleanup.push(() => tracked.stop());
-  const run: HarnessRun = trackedAdapter(isolated, tracked).start({ sessionId: "consumer", cwd: f.cwd, autonomy: "autonomous", onEvent: event => events.push(event) });
+  const run: HarnessRun = trackedAdapter(isolated, tracked).start({ sessionId: "consumer", cwd: f.cwd, onEvent: event => events.push(event) });
   cleanup.push(() => run.stopAndWait!()); run.send("Fixture only; no inference");
   await vi.waitFor(() => expect(started).toBe(true));
   const executionHome = queryOptions.env.HOME;

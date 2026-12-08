@@ -49,7 +49,6 @@ export type AssistantSession = {
   selectionRevision?: number;
   appCreations?: { input: Record<string, unknown>; state: "pending" | "observed" | "rejected"; prompt?: string }[];
   executionMode?: "native" | "docker";
-  autonomy?: "normal" | "autonomous";
   handoffDraft?: { text: string; attachments: StoredAttachment[] };
   handoffDispatch?: { id: string; state: string; error?: string };
   id: string;
@@ -155,7 +154,7 @@ export async function refreshProviderHistory(id: string): Promise<void> {
   await call(`/sessions/${encodeURIComponent(id)}/history/refresh`, { method: "POST" });
 }
 export async function createSession(input: { profileId?: string | null; profileRevision?: number; connectionId?: string; title?: string; context?: Record<string, string>; appIds?: string[]; clientRequestId?: string;
-  executionSelection?: NonNullable<AssistantSession["executionSelection"]>; autonomy?: "normal" | "autonomous"; browserDefaults?: BrowserAgentDefaults } = {}): Promise<AssistantSession> {
+  executionSelection?: NonNullable<AssistantSession["executionSelection"]>; browserDefaults?: BrowserAgentDefaults } = {}): Promise<AssistantSession> {
   return (await call("/sessions", { method: "POST", body: JSON.stringify({ ...input, browserDefaults: input.browserDefaults ?? await loadBrowserAgentDefaults() }) })).json() as Promise<AssistantSession>;
 }
 
@@ -458,10 +457,6 @@ export interface Publication {
     reviewDecision?: string; unresolvedThreads: number; complete: boolean; checks?: { name: string; state: string }[]; error?: string };
   history: { number: number; url: string }[];
   operations: { id: string; kind: string; state: string; error?: string }[];
-}
-
-export async function setSessionAutonomy(id: string, autonomy: "normal" | "autonomous"): Promise<AssistantSession> {
-  return (await call(`/sessions/${encodeURIComponent(id)}/autonomy`, { method: "PUT", body: JSON.stringify({ autonomy }) })).json();
 }
 
 export async function dispatchAppCreation(sessionId: string, requestId: string, prompt: string): Promise<AssistantSession> {

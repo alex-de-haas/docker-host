@@ -248,7 +248,7 @@ it("never dispatches a tool from an incomplete generation", async () => {
   });
   delete partial.done;
   const f = fixture([partial]),
-    s = await start(f, { autonomy: "autonomous" });
+    s = await start(f);
   s.run.send("Work");
   await wait(s.events, "error");
   expect(s.events.some((e) => e.type === "tool_use")).toBe(false);
@@ -257,34 +257,22 @@ it("never dispatches a tool from an incomplete generation", async () => {
   });
 });
 
-// Inspection and conditional patch each launch a real owned executor process.
-// Keep the overall test budget above its two existing eight-second event waits.
-it("binds patch approval to the observed file and rejects changed content", async () => {
-  const f = fixture([
-    tool("apply_patch", {
-      path: "file.txt",
-      old_text: "before",
-      new_text: "after",
-    }),
-    answer(),
-  ]);
-  const s = await start(f);
-  await writeFile(path.join(s.root, "file.txt"), "before");
-  s.run.send("Change file");
-  await wait(s.events, "approval_request");
-  await writeFile(path.join(s.root, "file.txt"), "operator edit");
-  await allow(s.run, s.events);
-  await wait(s.events, "result");
-  expect(await readFile(path.join(s.root, "file.txt"), "utf8")).toBe(
-    "operator edit",
-  );
-  expect(s.events.find((e) => e.type === "tool_result")).toMatchObject({
-    status: "failed",
-  });
-}, 20_000);
+it("rejects a patch when the inspected file changes before execution", async () => {
+  const root = await directory(), executor = new OllamaExecutor(root);
+  cleanup.push(() => executor.close());
+  const file = path.join(root, "file.txt"), args = { path: "file.txt", old_text: "old", new_text: "new" };
+  const signal = new AbortController().signal;
+  await writeFile(file, "old");
+  const inspected = await executor.execute("inspect_patch", args, signal);
+  if (!inspected.ok || typeof inspected.result?.sha256 !== "string") throw new Error("Expected a patch source hash.");
+  await writeFile(file, "operator edit");
+  const patched = await executor.execute("apply_patch", args, signal, inspected.result.sha256);
+  expect(patched.ok).toBe(false);
+  expect(await readFile(file, "utf8")).toBe("operator edit");
+});
 
 it.each(["$$", "$&", "$`", "$'"])(
-  "preserves the approved replacement sequence %s literally",
+  "preserves the replacement sequence %s literally",
   async (sequence) => {
     const oldText = 'const value = "old";',
       newText = `const value = "${sequence}";`,
@@ -301,7 +289,7 @@ it.each(["$$", "$&", "$`", "$'"])(
     const s = await start(f);
     await writeFile(path.join(s.root, "file.js"), prefix + oldText + suffix);
     s.run.send("Replace the value");
-    await allow(s.run, s.events);
+
     await wait(s.events, "result");
     expect(await readFile(path.join(s.root, "file.js"), "utf8")).toBe(
       prefix + newText + suffix,
@@ -312,7 +300,7 @@ it.each(["$$", "$&", "$`", "$'"])(
   },
 );
 
-it("applies an approved patch, waits for an answer, and reports a failed command as failed", async () => {
+it("applies a patch without prompting, waits for an answer, and reports a failed command as failed", async () => {
   const f = fixture([
     tool("apply_patch", {
       path: "file.txt",
@@ -325,37 +313,21 @@ it("applies an approved patch, waits for an answer, and reports a failed command
   ]);
   const s = await start(f);
   s.run.send("Create and check");
-  await allow(s.run, s.events);
+
   const question = await wait(s.events, "question_request");
   if (question.type !== "question_request") throw new Error("Missing question");
   expect(
     s.run.resolveQuestion(question.questionId, { "Which check?": "Quick" }),
   ).toBe(true);
-  const request = await wait(s.events, "approval_request", 2);
-  if (request.type === "approval_request")
-    await s.run.resolveApproval(request.approvalId, "allow");
+
   await wait(s.events, "result");
   expect(await readFile(path.join(s.root, "file.txt"), "utf8")).toBe("created");
   expect(s.events.find((e) => e.type === "command_result")).toMatchObject({
     exitCode: 7,
     status: "failed",
   });
+  expect(s.events.some(e => e.type === "approval_request")).toBe(false);
   expect(f.chats[3].messages.at(-1).content).toContain('"status":"failed"');
-});
-
-it("denial never writes a file", async () => {
-  const f = fixture([
-    tool("apply_patch", { path: "denied.txt", old_text: "", new_text: "no" }),
-    answer(),
-  ]);
-  const s = await start(f);
-  s.run.send("Try");
-  await allow(s.run, s.events, "deny");
-  await wait(s.events, "result");
-  await expect(readFile(path.join(s.root, "denied.txt"))).rejects.toMatchObject(
-    { code: "ENOENT" },
-  );
-  expect(f.chats[1].messages.at(-1).content).toContain('"status":"denied"');
 });
 
 it("stops a command's background descendants before completing its tool call", async () => {
@@ -377,7 +349,7 @@ it("cancels a running command and closes its execution claim", async () => {
   const f = fixture([
     tool("run_command", { command: "echo $$ > shell.pid; sleep 120" }),
   ]);
-  const s = await start(f, { autonomy: "autonomous" });
+  const s = await start(f);
   s.run.send("Wait");
   await vi.waitFor(
     async () =>
@@ -419,7 +391,7 @@ it("loads nested instructions before proposing a mutation again", async () => {
     tool("apply_patch", args),
     answer(),
   ]);
-  const s = await start(f, { autonomy: "autonomous" });
+  const s = await start(f);
   await mkdir(path.join(s.root, "nested"));
   await writeFile(
     path.join(s.root, "nested/AGENTS.md"),
@@ -479,7 +451,7 @@ it("requires explicit reconciliation after an unknown effect and never replays t
   const f = fixture([answer()]),
     s = await start(
       f,
-      { resumeHarnessSessionId: id, autonomy: "autonomous" },
+      { resumeHarnessSessionId: id },
       root,
     );
   s.run.send("Continue");
@@ -735,11 +707,11 @@ it("retains cleanup ownership after a termination failure and retries it explici
 
 it("rejects a duplicate session writer while a decision is pending", async () => {
   const f = fixture([
-      tool("apply_patch", { path: "one.txt", old_text: "", new_text: "one" }),
+      tool("ask_user", { question: "Which check?", options: ["Quick", "Full"] }),
     ]),
     s = await start(f);
   s.run.send("Write");
-  await wait(s.events, "approval_request");
+  await wait(s.events, "question_request");
   const native = s.events.find((e) => e.type === "harness_session")!;
   if (native.type !== "harness_session") throw new Error("Missing session");
   const duplicate = await start(
@@ -794,7 +766,7 @@ it("rejects invalid tool arguments and bounds the model loop", async () => {
       new_text: "no",
     }),
   );
-  const s = await start(f, { autonomy: "autonomous" });
+  const s = await start(f);
   s.run.send("Invalid actions");
   const event = await wait(s.events, "error");
   expect(event).toMatchObject({
@@ -1118,7 +1090,7 @@ it("cancels an actual pending remote MCP request promptly during the longer huma
 it("rejects an unrestricted resource-less run and refuses model calls to tools absent from the restricted catalog", async () => {
   const f = fixture([tool("run_command", { command: "echo unexpected" }), tool("apply_patch", { path: "outside", old_text: "", new_text: "unexpected" }), answer("Done")]);
   const restricted = { restrictedHost: true as const };
-  await expect(start(f, { ...restricted, autonomy: "autonomous" })).rejects.toThrow(/qualified native writer/);
+  await expect(start(f, { ...restricted, subagents: { enabled: true } })).rejects.toThrow(/qualified native writer/);
   const s = await start(f, restricted);
   s.run.send("Fixture");
   await wait(s.events, "result");

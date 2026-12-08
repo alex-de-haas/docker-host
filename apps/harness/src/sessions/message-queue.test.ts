@@ -330,7 +330,7 @@ describe("background dispatch and receipt recovery", () => {
   it("fences settings changes between a durable claim and actual admission", async () => {
     const original = manager.postMessage.bind(manager);
     vi.spyOn(manager, "postMessage").mockImplementationOnce(async (...args) => {
-      (await manager.getSession(record.id))!.autonomyRevision = 1;
+      (await manager.getSession(record.id))!.connectionRevision = "changed";
       return original(...args);
     });
     const value = enqueue("review settings"); await liveCommand(value);

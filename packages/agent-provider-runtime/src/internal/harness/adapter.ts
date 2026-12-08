@@ -158,7 +158,6 @@ export interface HarnessStartOptions {
   reasoningEffort?: string | null;
   resource?: import("../worker/contracts.js").ResourceReference;
   processTransport?: import("../runtime/transport.js").AgentProcessTransport;
-  autonomy?: "normal" | "autonomous";
   sessionId: string;
   cwd: string;
   /** Operator-authored instructions, appended to the harness's own sources — never replacing them. */

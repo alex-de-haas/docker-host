@@ -735,7 +735,6 @@ async function route(
       clientRequestId: body.clientRequestId,
       connectionId: body.connectionId,
       executionSelection: body.executionSelection,
-      autonomy: body.autonomy,
       browserDefaults: body.browserDefaults,
     });
     sendJson(response, 200, record);
@@ -886,10 +885,6 @@ async function route(
     sendJson(response, 200, await manager.dispatchAppCreation(sessionId, body.requestId, body.prompt, actor.userId,
       await delegationCredential(request, false), actor.via === "app-session" ? readAppCredential(request) ?? undefined : undefined));
     return;
-  }
-  if (rest === "/autonomy" && method === "PUT") {
-    const body = await readJson(request);
-    sendJson(response, 200, await manager.setAutonomy(sessionId, body.autonomy, actor.userId)); return;
   }
   if (rest === "/history/refresh" && method === "POST") {
     await manager.refreshProviderHistory(sessionId, actor.userId, actor.via === "app-session" ? readAppCredential(request) ?? undefined : undefined);

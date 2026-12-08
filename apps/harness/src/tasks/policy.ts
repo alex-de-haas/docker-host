@@ -15,7 +15,7 @@ export const defaultTaskLimits: TaskLimits = {
 export type TaskRootState = {
   rootTaskRef: TaskRef; owner: string; generation: number; revision: number;
   limits: TaskLimits; limitsRevision: number; descendantCount: number;
-  modePaused?: boolean; paused: boolean; stopRequested: boolean;
+  paused: boolean; stopRequested: boolean;
   reservations: Record<string, { held: boolean; taskId: string; sequence: number; activeMs: number; usageUnknown?: boolean; segments?: Record<string, { sequence: number; activeMs: number; unknown: boolean }> }>;
 };
 type Defaults = { revision: number; values: TaskLimits };
@@ -60,16 +60,6 @@ export class TaskPolicies {
       return error("execution_active", "Confirm all retained native attempts stopped before reopening this root.");
     root.generation++; root.revision++; root.stopRequested = false; root.paused = false;
   }
-  setMode(taskId: string, executionId: string, mode: "normal" | "autonomous"): Promise<void> {
-    return this.store.transaction(s => {
-      const task = s.tasks.find(t => t.ref.id === taskId);
-      if (!task || task.coordination?.executionId !== executionId) return;
-      if (s.journal?.["mode:" + executionId] === mode) return;
-      (s.journal ??= {})["mode:" + executionId] = mode;
-      const root = this.rootIn(s, task.rootTaskRef.id);
-      if (root && !task.parentTaskRef) { root.modePaused = mode === "normal"; root.revision++; }
-    });
-  }
   child(s: TaskState, parent: TaskRecord): void {
     const root = this.rootIn(s, parent.rootTaskRef.id); if (!root) return;
     this.open(root);
@@ -88,7 +78,6 @@ export class TaskPolicies {
   }
   private open(root: TaskRootState) {
     if (root.stopRequested) return error("root_stopped", "This root has been stopped.");
-    if (root.modePaused) return error("root_paused", "The root coordinator is in Normal mode.");
     if (root.paused) return error("root_paused", "This root is paused by its owner.");
   }
   async get(id: string, owner: string): Promise<TaskRootState> {
@@ -156,7 +145,7 @@ export class TaskPolicies {
   reserveIn(s: TaskState, taskId: string, executionId: string): boolean {
       const task = s.tasks.find(t => t.ref.id === taskId); if (!task) return true;
       const root = this.rootIn(s, task.rootTaskRef.id); if (!root) return true;
-      if (root.paused || root.modePaused || root.stopRequested || s.journal?.["mode:" + executionId] === "normal" || this.budgetReason(root)) return false;
+      if (root.paused || root.stopRequested || this.budgetReason(root)) return false;
       if (root.reservations[executionId]?.held) return true;
       if (Object.values(root.reservations).filter(r => r.held).length >= root.limits.maxConcurrentExecutions) return false;
       const attempt = task.attempts.at(-1);

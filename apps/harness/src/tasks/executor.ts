@@ -91,8 +91,8 @@ export class HarnessTaskExecutor {
       // a crash between this write and the acceptance journal, including later profile deletion.
       try {
         let configuration = value.selection?.kind === "configuration" ? await this.configurations.resolve(value.selection, authority.actor.userId, checked) : undefined;
-        if (configuration?.launchMode === "adopt" && (!configuration.adoption?.approved || !configuration.sessionId))
-          return taskError("consent_required", "The conversation owner must approve this adoption.", 403);
+        if (configuration?.launchMode === "adopt" && (!configuration.adoption || configuration.adoption.approved === false || !configuration.sessionId))
+          return taskError("adoption_unavailable", "The original task adoption is unavailable.", 403);
         if (configuration?.launchMode === "adopt") {
           const original = await this.manager.getSession(configuration.sessionId!);
           if (original?.taskExecutionId && original.taskExecutionId !== id) {

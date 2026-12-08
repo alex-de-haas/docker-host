@@ -1,6 +1,6 @@
 ---
 created: 2026-09-17
-updated: 2026-11-30
+updated: 2026-12-08
 summary: Harness discovers independent local agent providers and pins qualified accounts while provider applications own credentials, native execution and history.
 components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime]
 ---
@@ -246,7 +246,7 @@ the task workflow. See the [provider contract](../agent-provider-interface/featu
 
 Workflow invocation rules are immutable for the admitted turn and apply to the next turn when
 changed. Explicit task-specific Disabled rules remain disabled, and Run requires the same tool
-definition. General Core defaults and Autonomous mode do not silently grant workflow calls.
+definition. Task workflow tools use their own admission and invocation rules.
 Current Core permissions and the original actor remain subject to revalidation on each dispatch.
 Signed workflow replies retain the original action/input UUID acknowledgement across response
 loss and consumer restart.
@@ -288,7 +288,7 @@ on the next model step without granting access. The discovery catalog supports u
 and a combined 16 MiB definition budget, with per-schema and pagination checks; excess fails
 explicitly rather than silently dropping tools.
 
-Normal mode asks before patches and commands. Decisions retain their original identities.
+Ollama runs available native patch and command tools without a confirmation step.
 Patches check the original content hash both at proposal and immediately before replacement and
 preserve replacement text literally. File tools reject workspace and symlink escapes. Newly
 encountered nested `AGENTS.md` instructions require a fresh proposal. Shell commands retain the

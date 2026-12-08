@@ -1,6 +1,6 @@
 ---
 created: 2026-10-16
-updated: 2026-11-26
+updated: 2026-12-08
 summary: Harness combines conversations and workspace groups in Sessions, with shared navigation, multi-repository details, environment previews and verified lifecycle actions.
 components: [apps/harness, apps/core, apps/shell, packages/app-sdk]
 ---
@@ -152,12 +152,8 @@ control toggles the retained details column; on narrow surfaces it opens the dia
 chat/workspace list controls live in their existing headers, without an additional page-wide
 title row when an embedded page becomes narrower. The manifest declares distinct navigation
 image assets for Sessions, Tasks, Feedback and Pull requests so Shell and Desktop use
-the same page icons. Codex file-change approval input correlates the proposed patch from the exact active native thread,
-turn and item before persistence. Retention is bounded and proposals are consumed once; stale,
-completed, oversized or unavailable proposals cannot become another approval's patch. No patch is
-truncated and approval decisions and authority are unchanged. A real Codex proposal-only check shows the
-exact path and patch before denial; denying it stops the request without executing a file change,
-leaves the worktree clean and releases the owned activity lease after confirmed Worker exit.
+the same page icons. Transcripts retain earlier native approval records and their recorded outcomes.
+New native file changes run within the provider's available tools without an approval card.
 
 Pending approvals appear in the transcript. Pending questions have a pinned Review action that
 scrolls to and focuses their card. During active work, the live activity row appears at the end of
@@ -188,8 +184,8 @@ session settings. The existing persisted event sequence also rejects older full 
 events whose millisecond timestamps tie. Status transitions persist their own event sequence, including automatic MCP recovery without
 an approval decision. Historical statuses in replay retain cancellation-card semantics but cannot
 change current controls or signal stream readiness before the authoritative snapshot. Create app
-persists its context-change time before emitting the corresponding event. Provider/autonomy events apply their settings immediately, even if reconciliation
-fails; a fetch superseded by a later settings event cannot replace that event.
+persists its context-change time before emitting the corresponding event. Provider changes update the displayed settings immediately. If a newer event arrives before the
+settings fetch completes, its values take precedence.
 Ordinary conversation rows use the same two-line layout, spacing, selection and hover states as
 workspace rows, with a chat icon, one activity indicator and a muted status/activity-time line.
 Workspace rows retain their activity counts, source and pull request facts.
@@ -248,7 +244,7 @@ red Denied/Cancelled badge; a refusal replaces any reported outcome, omits the m
 and shows its recorded reason when expanded. The collapsed section header counts denied and
 cancelled calls. Only a unique call and approval with the same identity in one recorded turn are
 paired. Other decided approvals collapse to a one-line disclosure that keeps a deny reason visible.
-The composer retains attachments, mentions, dictation and autonomy controls. Its
+The composer retains attachment, mention and dictation controls. Its
 [compact action row](../harness-composer-controls/feature.md) groups profile, provider, model and
 reasoning in one Agent settings panel and collapses its label according to composer width.
 A Core workspace closure or completed, deferred, deleting or deleted workflow hides the composer
@@ -257,14 +253,13 @@ workspace inventory. Initial inventory loading keeps the composer hidden; succes
 reads do not toggle it. A failed read or disconnect cannot reopen known fenced source. A verified
 Resume restores the composer and its retained draft and attachments. Ordinary chats remain writable
 regardless of an idle or completed agent-turn status. History and change inspection remain available.
-The autonomy menu contains each mode's explanation without repeating it below the composer.
 The right side of the conversation header hides idle status and places other session activity
 badges before the read-only Local or Docker execution icon. Its accessible label and tooltip name
 the execution mode; the tooltip explains native Harness process
 access for Local and the worker's container limits for
 Docker, without claiming OS administrator privileges or container confinement for enabled MCP tools.
 The compact [Context indicator](../harness-context-usage/feature.md) shares the action row with
-Agent settings, autonomy and provider limits in full-page and embedded chat. Its circular meter has a keyboard-accessible
+Agent settings and provider limits in full-page and embedded chat. Its circular meter has a keyboard-accessible
 shared tooltip with used/maximum tokens, percentage and observation details. Empty sessions use
 the Harness cell mark; loading uses the shared motion-aware Hosty grid mark. Working presence
 remains Info blue.

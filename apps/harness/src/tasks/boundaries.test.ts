@@ -23,7 +23,7 @@ async function task(parent?: TaskRecord) {
   t = await store.action(t.ref.id, owner, { requestId: randomUUID(), expectedRevision: t.revision, action: "ready" }, undefined, undefined, dispatch);
   const executionId = t.attempts[0]!.executionId, id = randomUUID();
   t = await store.observe(t.ref.id, executionId, { executionId, state: "running", revision: 1, stopConfirmed: false, sessionRef: { id, path: "/assistant?session=" + id }, createdAt: "now", updatedAt: "now" });
-  sessions.set(id, { id, createdBy: "owner", autonomy: "autonomous", taskExecutionId: executionId, workerRun: { id: randomUUID() },
+  sessions.set(id, { id, createdBy: "owner", taskExecutionId: executionId, workerRun: { id: randomUUID() },
     taskRun: { started: true, exitConfirmed: false }, taskContext: { taskRef: t.ref, rootTaskRef: t.rootTaskRef, parentTaskRef: t.parentTaskRef } } as SessionRecord);
   await store.writeJournal("write-scope:" + t.ref.id, { mode: "read", paths: ["src"] });
   return t;

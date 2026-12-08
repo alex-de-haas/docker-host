@@ -35,8 +35,7 @@ export class McpToolPolicy {
   constructor(private readonly settings: SettingsStore | null,
     private readonly notify: (session: string, event: { type: "approval_request"; approvalId: string; toolName: string; input: unknown }) => Promise<void>,
     private readonly settled: (session: string, id: string, tool: string, allowed: boolean, automatic: boolean) => Promise<void>,
-    private readonly timeout = 90_000,
-    private readonly autonomous: (session: string) => boolean = () => false) {}
+    private readonly timeout = 90_000) {}
   localOwner?: { appId: string; displayName: string; installationId?: string };
   get localIdentity(): string {
     const owner = this.localOwner;
@@ -133,7 +132,8 @@ export class McpToolPolicy {
     if (catalog?.identity !== identity || !current) return "ask";
     if (rule?.identity === identity && rule.definition === definition(current)) return rule.mode;
     const fallback = settings?.mcpDefaults?.[provider];
-    return fallback?.identity === identity ? fallback.mode : "ask";
+    if (rule || (fallback && fallback.identity !== identity)) return "ask";
+    return fallback?.mode ?? "run";
   }
 
   /** Validate the whole editor before its single settings-file write. */
@@ -179,24 +179,16 @@ export class McpToolPolicy {
     };
     const observedEffectiveDefinition = await effectiveDefinition();
     if (!observedDefinition || this.catalogs.get(provider)?.identity !== identity) throw new Error("Unknown or changed tool; discover tools again.");
-    const canRunAutomatically = async (effective: ToolMode) => {
-      const current = await this.settings?.read();
-      const migrated = migratedTool(current, provider, identity, tool);
-      const rule = current?.mcpToolRules?.[ruleKey(migrated?.provider ?? provider, migrated?.tool ?? tool)];
-      const explicitAsk = rule?.identity === (migrated?.identity ?? identity) && rule.mode === "ask";
-      return effective === "run" || this.autonomous(session) && !explicitAsk;
-    };
-    const automatic = await canRunAutomatically(mode);
+    const automatic = mode === "run";
     const issued: IssuedGuard = { session, scope, generation, signal };
     const dispatchGuard = async () => {
       await revalidate?.();
       const currentMode = await this.mode(provider, identity, tool);
       const currentEffectiveDefinition = await effectiveDefinition();
-      const automaticAllowed = !automatic || await canRunAutomatically(currentMode);
       const current = this.catalogs.get(provider);
       const currentTool = current?.tools.find(t => t.name === tool);
       if (signal.aborted || this.generations.get(scope) !== issued.generation || current?.identity !== identity || !currentTool || definition(currentTool) !== observedDefinition ||
-          observedEffectiveDefinition !== currentEffectiveDefinition || currentMode === "disabled" || !automaticAllowed)
+          observedEffectiveDefinition !== currentEffectiveDefinition || currentMode === "disabled" || automatic && currentMode !== "run")
         throw new Error("Tool policy changed or the request was canceled before dispatch. Retry with a new MCP request.");
     };
     const issuedGuard = () => { this.issuedGuards.set(dispatchGuard, issued); return dispatchGuard; };

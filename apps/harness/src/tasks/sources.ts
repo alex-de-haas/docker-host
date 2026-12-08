@@ -110,7 +110,6 @@ export class TaskSources {
     const task = await this.store.get(session.taskContext.taskRef.id, { userId: session.createdBy, appId: null });
     const attempt = task.attempts.find(a => a.executionId === session.taskExecutionId), dispatch = await this.store.dispatch(task.ref.id);
     if (!attempt || !dispatch) return false;
-    if (session.autonomy !== "autonomous") return false;
     const admitted = await this.beforeLaunch(attempt.request, attempt.executionId, sessionId, { taskDispatch: dispatch, actor: task.owner, scope: "", validate: async () => {} });
     if (admitted && session.taskBarrier?.state === "parked" && (await this.manager.getSession(sessionId))?.taskWorkspace)
       await this.manager.finishTaskSourceBoundary(sessionId, session.createdBy, session.taskBarrier.id);

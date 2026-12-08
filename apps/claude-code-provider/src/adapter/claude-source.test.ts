@@ -36,15 +36,15 @@ describe("Claude SDK child provenance", () => {
     expect(events.find(event => event.type === "assistant_text" && event.text === "Root continues")?.source).toBeUndefined();
     expect(events.some(event => event.type === "error")).toBe(false);
   });
-  it("uses the SDK's explicit agent identity for unlinked child permission requests", async () => {
+  it("uses the SDK's explicit agent identity for unlinked child questions", async () => {
     const events: HarnessEvent[] = [];
     run = new ClaudeHarnessAdapter({ ANTHROPIC_API_KEY: "isolated-test-placeholder" }).start({ sessionId: "logical-session", cwd: "/private/tmp", onEvent: event => events.push(event) }); run.send("Start");
     await vi.waitFor(() => expect(sdk.options?.canUseTool).toBeTypeOf("function"));
     const callback = sdk.options!.canUseTool as (tool: string, input: Record<string, unknown>, context: Record<string, unknown>) => Promise<unknown>;
-    const pending = callback("Write", { path: "example.txt" }, { toolUseID: "child-call", agentID: "explicit-agent" });
-    const event = events.find(value => value.type === "approval_request"); expect(event?.source).toEqual({ agentId: "claude-agent:explicit-agent" });
-    if (event?.type !== "approval_request") throw new Error("Expected the native pending approval");
-    run.resolveApproval(event.approvalId, "deny"); await expect(pending).resolves.toMatchObject({ behavior: "deny" });
+    const pending = callback("AskUserQuestion", { questions: [{ header: "Input", question: "Continue?", options: [] }] }, { toolUseID: "child-call", agentID: "explicit-agent" });
+    const event = events.find(value => value.type === "question_request"); expect(event?.source).toEqual({ agentId: "claude-agent:explicit-agent" });
+    if (event?.type !== "question_request") throw new Error("Expected the native question");
+    run.resolveQuestion(event.questionId, { q1: "Yes" }); await expect(pending).resolves.toMatchObject({ behavior: "allow" });
   });
   it("attributes foreground Agent output and joins a late background final answer by its exact native launch", async () => {
     const use = (id: string) => ({ type: "tool_use", id, name: "Agent", input: { prompt: "Task " + id } });

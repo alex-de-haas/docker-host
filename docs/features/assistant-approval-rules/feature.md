@@ -1,13 +1,13 @@
 ---
 created: 2026-09-29
-updated: 2026-10-29
-summary: A shared per-tool MCP policy for Claude and Codex with Ask, Run unprompted and Disabled controls.
+updated: 2026-12-08
+summary: MCP access settings, per-tool Ask and automatic invocation, and dispatch-time authorization.
 components: [apps/harness, apps/core]
 ---
 
 # Assistant MCP Approval Rules
 
-Harness owns a shared per-tool MCP policy for Claude and Codex. Its MCP access settings display the
+Harness stores MCP invocation preferences and supplies them to the selected provider. Its MCP access settings display the
 provider's complete tool catalog with **Ask**, **Run unprompted** and **Disabled** controls. The policy
 applies to writes as well as reads, including Core development/publication tools. Target access and application instruction review are available in the same Harness screen.
 The access button opens Core's administrator confirmation for this assistant only, including the
@@ -22,24 +22,24 @@ creates no execution authority: actual tool calls still require current assistan
 existing target/operation grants. No separate conversation approval is required.
 
 Rules are keyed by provider/tool and bound to installation/interface identity and tool definition.
-Complete discovery prunes removed or changed tools. Unknown/new tools ask. The first complete catalog
+A call requires a verified catalog entry. New Core operations receive an explicit Ask rule on first
+discovery. A changed tool definition invalidates its saved automatic permission. The first complete catalog
 migrates an existing read-only grant only for tools declaring readOnlyHint; later tool additions or
 reinstallations do not inherit that automatic grant. Unavailable or incomplete discovery preserves
 settings and refuses an unverified dispatch. Settings updates serialize with catalog migrations.
 
-The local proxy owns the approval pause. Disabled tools are filtered out of discovery and refused at
-call time; an explicit Ask rule creates one session-owned approval card in Normal and Autonomous modes;
-Run unprompted dispatches without a card. [Autonomous chats](../assistant-session-autonomy/feature.md)
-can automatically dispatch default Ask policy, but never override an explicit per-tool Ask selection.
-Disabled and all dispatch rechecks apply in both modes. Workspace Delete uses this same broker and
-has no second confirmation requirement in Core.
-Native Claude MCP callbacks and marked Codex proxy entries delegate their approval to this broker.
-MCP rules do not relax Core/app authority or repository protection. Native file/command policy is
-selected separately by the chat autonomy control.
-A native tool bypass is not evidence of bypassing this HTTP MCP gate.
+The provider broker filters disabled tools during discovery and rejects them at call time.
+An explicit per-tool Ask creates one approval request. A provider-wide Ask applies to tools that
+inherit it. Enabled Core and application tools otherwise run automatically. Child-chat and
+profile-management workflows also default to automatic execution. Task workflows retain their
+own invocation policy. Workspace Delete uses the same per-tool settings.
+
+Choosing Ask on an individual tool stores an explicit rule, even if its provider already asks.
+Choosing Use default removes the exception. Tool configuration applies independently of native
+commands and edits, which run without per-command confirmation. [Session autonomy](../assistant-session-autonomy/feature.md)
 
 Approval is bound to session, native-client generation, provider, RPC request identity and argument fingerprint. Another user's
-session cannot approve it. Denial, a ninety-second timeout, disconnect or session cancellation stops
+session cannot approve it. Denial, expiry, disconnect or session cancellation stops
 pending dispatch. Pending approval references are persisted; startup recovery denies them rather than
 replaying a mutation. Duplicate RPC identities are refused with instructions to inspect the outcome;
 A native client start or server reconfiguration cancels pending approvals and starts a fresh RPC
@@ -57,8 +57,9 @@ managed publication operations separately retain durable request/outcome records
 - Verify all three modes for reads and writes on real local MCP transport, no dispatch before allow,
   disabled stale calls, changed definitions, concurrent settings writes and incomplete discovery.
 - Verify cross-session/user denial, duplicate request IDs, cancellation, expiration and restart denial.
-- Verify native adapter configuration delegates only Hosty-managed proxies and leaves unrelated MCP
-  servers' approval policy unchanged in Normal mode; no Core credential appears in native process arguments.
+- Verify that enabled tools inherit their provider policy and that explicit Ask and Disabled
+  keep their behavior on new and resumed chats. Confirm native adapter execution never skips
+  the MCP dispatch check. Keep Core credentials out of native process arguments.
 - Verify settings controls remain available for both adapters and represent confirmed server policy.
 - Verify no-chat catalog refresh, direct and embedded Core review, read-only refresh after approval,
   instruction text/status and no mandatory Shell navigation.

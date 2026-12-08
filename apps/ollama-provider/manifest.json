@@ -3,7 +3,7 @@
   "id": "hosty.ollama-provider",
   "name": "Ollama Provider",
   "description": "Independent local Ollama agent execution with app-owned connections, native sessions and Hosty-authorized HTTP/SSE.",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "source": {
     "type": "git",
     "repository": "https://github.com/alex-de-haas/docker-host.git",
@@ -217,7 +217,6 @@
           "installation-history.live",
           "session.resume",
           "configuration.resume-compatible",
-          "configuration.approval-mode",
           "skills.catalog",
           "skills.exclusive-selection",
           "mcp.core",

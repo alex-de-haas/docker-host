@@ -2,6 +2,7 @@ import { providerIdentityParts, sameProviderRef } from "../../shared/provider-re
 import { AsyncLocalStorage } from "node:async_hooks";
 import { taskReferenceKey } from "@hosty-sdk/app/tasks";
 import { TASK_ORCHESTRATION_GUIDE, taskActions } from "../tasks/tools.js";
+import { matchesAdoption } from "../tasks/adoptions.js";
 import { decisionSnapshot, continuationInput, type DecisionWait } from "../decisions/waits.js";
 import type { DecisionsService } from "../decisions/service.js";
 import { ProviderClient as CoreProviderClient } from "@hosty-sdk/app/providers/server";
@@ -91,7 +92,7 @@ function isWorktreeBinding(value: unknown): value is DevelopmentWorkspace {
 }
 
 /** Browser hints are optional defaults, never an instruction to replace a profile or saved chat. */
-function browserSessionDefaults(input: unknown, ownerId: string): { connectionId?: string; autonomy?: "normal" | "autonomous"; models?: Record<string, unknown> } {
+function browserSessionDefaults(input: unknown, ownerId: string): { connectionId?: string; models?: Record<string, unknown> } {
   if (!input || typeof input !== "object" || Array.isArray(input)) return {};
   const value = input as Record<string, unknown>;
   // Identity can change between the browser's preference lookup and this creation request.
@@ -100,8 +101,7 @@ function browserSessionDefaults(input: unknown, ownerId: string): { connectionId
     && Object.keys(value.models).length <= 100 ? value.models as Record<string, unknown> : undefined;
   const connectionId = typeof value.connectionId === "string" && value.connectionId.trim().length > 0 && value.connectionId.length <= 512
     ? value.connectionId : undefined;
-  return { models, ...(connectionId ? { connectionId } : {}),
-    ...(value.autonomy === "normal" || value.autonomy === "autonomous" ? { autonomy: value.autonomy } : {}) };
+  return { models, ...(connectionId ? { connectionId } : {}) };
 }
 
 function browserModelDefault(models: Record<string, unknown> | undefined, connectionId: string): import("../agent-providers/compatibility.js").ExecutionSelection | undefined {
@@ -228,9 +228,9 @@ function workspaceConversation(record: Pick<SessionRecord, "id" | "title">) {
 
 export class SessionManager {
   feedbackAction?: (sessionId: string, action: string, input: Record<string, unknown>, credential?: string) => Promise<unknown>;
-  taskModeChanged?: (record: SessionRecord) => Promise<void>;
+
   taskUsage?: (record: SessionRecord, runId: string, usage: NonNullable<import("../agent-providers/compatibility.js").WorkerReceipt["usage"]>) => Promise<void>;
-  taskDecisionProjections?: (owner: string) => Promise<Array<{ id: string; kind: "task_mode" | "recovery"; sessionId: string; taskId?: string; title: string; createdAt: string; revision?: number; available: boolean; error?: string }>>;
+  taskDecisionProjections?: (owner: string) => Promise<Array<{ id: string; kind: "recovery"; sessionId: string; taskId?: string; title: string; createdAt: string; revision?: number; available: boolean; error?: string }>>;
   taskAction?: (sessionId: string, action: string, input: Record<string, unknown>, credential?: string, dispatchGuard?: () => Promise<void>) => Promise<unknown>;
   readonly mcpPolicy: McpToolPolicy;
   readonly developmentMcp = new DevelopmentMcp(async (id, action, input, dispatchGuard) => {
@@ -503,8 +503,8 @@ export class SessionManager {
         session.record.mcpPendingApprovals = session.record.mcpPendingApprovals?.filter(p => p.id !== approvalId);
         if (!automatic) await this.append(id, { type: "approval_decision", approvalId, toolName, decision: allowed ? "allow" : "deny" });
         if (session.record.status === "awaiting_approval" && session.pendingApprovals.size === 0) await this.setStatus(id, "running");
-        if (allowed) this.audit.report(automatic ? "ai_action_auto_allowed" : "ai_action_approved", { sessionId: id, toolName, mode: automatic ? session.record.autonomy === "autonomous" ? "autonomous" : "run" : "ask" });
-      }), 90_000, id => this.live.get(id)?.record.autonomy === "autonomous");
+        if (allowed) this.audit.report(automatic ? "ai_action_auto_allowed" : "ai_action_approved", { sessionId: id, toolName, mode: automatic ? "run" : "ask" });
+      }));
     this.developmentMcp.policy = this.mcpPolicy;
     this.developmentMcp.prepareCatalog = async id => {
       if (this.mcpPolicy.canonicalCore) return;
@@ -569,9 +569,10 @@ export class SessionManager {
       });
     const client = makeClient(authority);
     const admissionClient = openingCredential ? makeClient(async () => openingCredential) : undefined;
-    const negotiatedCapabilities = admitting && this.profiles && !session.record.taskExecutionId
+    const negotiatedCapabilities = admitting
       ? (await (admissionClient ?? client).capabilities()).capabilities : undefined;
-    const workflow = externalStart ? undefined : admitting ? await this.providerWorkflowBinding(session.record, coreCapabilities, negotiatedCapabilities) : state.lastRunInput?.workflow;
+    const workflow = externalStart ? undefined : admitting ? await this.providerWorkflowBinding(session.record, coreCapabilities,
+      this.profiles && !session.record.taskExecutionId ? negotiatedCapabilities : undefined) : state.lastRunInput?.workflow;
     if (admitting && session.record.taskExecutionId && !workflow)
       throw new AppContextError(409, "task_workflow_setup_required", "Approve Harness's optional task-executor provider permission in Core before running this task. General Core MCP access is separate.");
     if (admitting && session.record.taskExecutionId && (!workflow!.tools?.includes("task_result") || workflow!.policy?.tools?.task_result?.mode === "disabled"))
@@ -581,8 +582,16 @@ export class SessionManager {
     const acknowledged = options.instructionSources === undefined && options.systemPrompt === undefined
       ? structuredClone(state.appliedConfiguration?.value) : undefined;
     const guide = workflowGuide(workflow);
-    const configureInstructions = <T extends { text: string }>(blocks: T[]) => blocks.map(block => block.text.startsWith(PROVIDER_SYSTEM_PROMPT)
-      ? { ...block, text: [PROVIDER_SYSTEM_PROMPT, guide].filter(Boolean).join("\n\n") } : block);
+    const configureInstructions = <T extends { text: string }>(blocks: T[]) => {
+      // The runtime block precedes the operator's instructions, including in older receipts.
+      const runtime = blocks.findIndex(block => block.text.startsWith("# Hosty assistant through an independent provider\n\n"));
+      return blocks.map((block, index) => index === runtime
+        ? { ...block, text: [PROVIDER_SYSTEM_PROMPT, guide].filter(Boolean).join("\n\n") } : block);
+    };
+    if (acknowledged) delete acknowledged.approvalMode;
+    // Older providers select native policy through this optional wire capability.
+    const legacyPolicy = negotiatedCapabilities?.includes("configuration.approval-mode")
+      ? { approvalMode: negotiatedCapabilities.includes("scope.restricted-native-tools") ? "normal" as const : "autonomous" as const } : {};
     if (acknowledged?.instructions) acknowledged.instructions = configureInstructions(acknowledged.instructions);
     this.historyFeeds?.bind(selection.provider, state.sessionId, session.record.id, session.record.createdBy);
     return { client, admissionClient, state, negotiatedCapabilities, dispatchRunId: externalStart && admitting ? session.record.id : session.subagentRunId, ...(workflow ? { workflow } : {}),
@@ -600,11 +609,11 @@ export class SessionManager {
           : error instanceof AgentApiError && /invalid|identity_changed|budget/.test(error.code) ? "invalid" : "unavailable", runId);
       },
       configuration: acknowledged ? { ...structuredClone(acknowledged), connection: selection.connection,
-        approvalMode: session.record.autonomy ?? acknowledged.approvalMode ?? "normal" } : { connection: selection.connection,
+        ...legacyPolicy } : { connection: selection.connection,
         instructions: configureInstructions((options.instructionSources ?? []).map((block, index) => ({ id: `harness-${index + 1}`, text: block.text }))),
         ...(options.instructionSources?.length || !options.systemPrompt ? {} : { systemPrompt: { mode: "append" as const, text: options.systemPrompt } }),
         skills: [...new Set([...(session.record.skillIds ?? []), ...(session.record.providerPlatformContext ? [session.record.providerPlatformContext.skillId] : [])])].map(skillId => ({ skillId })),
-        approvalMode: options.autonomy ?? "normal", predictions: { enabled: options.promptSuggestions === true } },
+        ...legacyPolicy, predictions: { enabled: options.promptSuggestions === true } },
       refreshResources: previous => this.providerWorktreeResources(session, previous ?? []),
       persistence: {
         save: async value => {
@@ -629,7 +638,7 @@ export class SessionManager {
             : /\.webp$/i.test(file.name) ? "image/webp" : /\.gif$/i.test(file.name) ? "image/gif" : "application/octet-stream";
           attachments.push(await (admissionClient ?? client).uploadAttachment(upload, bytes, { name: file.name, mediaType }));
         }
-        const currentMcp = externalStart ? { targets: [] } : await this.providerMcpSelection();
+        const currentMcp = externalStart ? { targets: [] } : await this.providerMcpSelection(session, legacyPolicy.approvalMode === "autonomous");
         return { input: { text, ...(attachments.length ? { attachments } : {}) },
           selection: { model: session.record.executionSelection?.model ?? null, reasoningEffort: session.record.executionSelection?.reasoningEffort ?? null },
           resources: await this.providerWorktreeResources(session),
@@ -696,7 +705,7 @@ export class SessionManager {
     return ordered.map(tree => ({ kind: "worktree", id: tree.id, revision: String(revisions.get(tree.workspaceId)!) }));
   }
 
-  private async providerMcpSelection(): Promise<AgentMcpSelection> {
+  private async providerMcpSelection(session: LiveSession, legacyAutonomous: boolean): Promise<AgentMcpSelection> {
     const settings = await this.settings?.read(), directory = await this.providers?.read();
     const targets: NonNullable<AgentMcpSelection["targets"]> = [];
     if (settings && directory && this.providers) for (const provider of [this.providers.core(), ...directory.providers]) {
@@ -710,13 +719,29 @@ export class SessionManager {
         tools[pair[1]] = { mode, ...(mode === "run" ? { definition: rule.definition! } : {}) };
       }
       const defaults = settings.mcpDefaults?.[provider.appId];
-      const policy = { default: defaults && defaults.identity === provider.policyIdentity ? defaults.mode : "ask" as const,
+      const policy = { default: defaults ? (defaults.identity === provider.policyIdentity ? defaults.mode : "ask" as const) : "run" as const,
         autoAllowReadOnly: settings.mcpAutoAllow[provider.appId] === true, tools };
-      if (provider.appId === CORE_PROVIDER_ID) targets.push({ target: { kind: "core" }, policy });
+      let allowedTools: string[] | undefined;
+      if (legacyAutonomous && policy.default === "ask") {
+        // Old autonomous providers only pause for named Ask rules. Pin the entire tool list
+        // so tools added upstream cannot inherit unprompted execution on this connection.
+        const catalog = this.mcpPolicy.snapshot().find(entry => entry.provider === provider.appId && entry.identity === provider.policyIdentity);
+        if (!catalog || catalog.tools.length > 512) {
+          await this.append(session.record.id, { type: "notice", code: "mcp_catalog_required",
+            message: `Tools from ${provider.displayName} are unavailable on this older agent provider because its Ask policy requires a verified catalog of up to 512 tools. Refresh MCP & tools or update the agent provider.` });
+          continue;
+        }
+        allowedTools = catalog.tools.map(tool => tool.name).filter(name => tools[name]?.mode !== "disabled");
+        for (const name of Object.keys(tools)) if (!allowedTools.includes(name)) delete tools[name];
+        for (const name of allowedTools) if (!tools[name]) tools[name] = { mode: "ask" };
+        if (!allowedTools.length) continue;
+      }
+      const access = { policy, ...(allowedTools ? { tools: allowedTools } : {}) };
+      if (provider.appId === CORE_PROVIDER_ID) targets.push({ target: { kind: "core" }, ...access });
       else {
         const key = provider.interfaces[0]?.key ?? provider.declarations?.[0];
         if (!provider.installationId || !key) throw new AppContextError(409, "mcp_target_unavailable", "Refresh the selected MCP application's current installation and interface.");
-        targets.push({ target: { kind: "app", appId: provider.appId, installationId: provider.installationId, key }, policy });
+        targets.push({ target: { kind: "app", appId: provider.appId, installationId: provider.installationId, key }, ...access });
       }
     }
     return { targets };
@@ -1760,7 +1785,7 @@ export class SessionManager {
       throw new AppContextError(409, "stale_input", "The task continuation's original configuration or native checkpoint changed.");
   }
 
-  async decisionProjections(owner: string): Promise<{ items: Array<{ id: string; kind: "permission" | "recovery" | "task_mode"; revision?: number; sessionId: string; taskId?: string;
+  async decisionProjections(owner: string): Promise<{ items: Array<{ id: string; kind: "permission" | "recovery"; revision?: number; sessionId: string; taskId?: string;
     title: string; createdAt: string; event?: StoredEvent; available: boolean; error?: string }>; warnings: string[] }> {
     const items: Awaited<ReturnType<SessionManager["decisionProjections"]>>["items"] = [], warnings: string[] = [];
     for (const record of (await this.store.listRecords()).filter(record => record.createdBy === owner)) {
@@ -1964,7 +1989,7 @@ export class SessionManager {
           { connectionId: launch.binding.connectionId, connectionIdentity: launch.binding.bindingRevision });
         return launch.binding;
       },
-      profileId: launch.child.profileId, profileRevision: launch.profileRevision, appIds: launch.appIds, autonomy: launch.autonomy,
+      profileId: launch.child.profileId, profileRevision: launch.profileRevision, appIds: launch.appIds,
       title: launch.title ?? launch.child.profileName, ...(launch.workspace ? { context: { workspace: launch.workspace.id } } : {}),
     }));
     if (record.id !== childId || record.parentSessionId !== parent.id || record.createdBy !== parent.createdBy)
@@ -3111,7 +3136,6 @@ export class SessionManager {
     clientRequestId?: unknown;
     connectionId?: unknown;
     executionSelection?: unknown;
-    autonomy?: unknown;
     browserDefaults?: unknown;
     reservedHandoffId?: string;
     externalStart?: { id: string; fingerprint: string };
@@ -3122,8 +3146,6 @@ export class SessionManager {
   }): Promise<SessionRecord> {
     return this.serialize("create", async () => {
       if (input.skillIds !== undefined && !validSkillIds(input.skillIds)) throw new AppContextError(400, "skills_invalid", "Choose stable skill IDs from the Core catalog.");
-      if (input.autonomy !== undefined && input.autonomy !== "normal" && input.autonomy !== "autonomous")
-        throw new AppContextError(400, "autonomy_invalid", "Choose Normal or Autonomous.");
       let executionSelection: import("../agent-providers/compatibility.js").ExecutionSelection | undefined;
       if (input.executionSelection !== undefined) {
         const proposed = input.executionSelection;
@@ -3142,11 +3164,14 @@ export class SessionManager {
         throw new AppContextError(409, "provider_required", "External starts require provider-mediated execution.");
       if (input.externalStart && this.removalStatus(input.externalStart.id, input.createdBy))
         throw new AppContextError(410, "session_removed", "The original conversation was removed.");
-      const fingerprint = JSON.stringify({ ...(input.externalStart ? { externalStart: input.externalStart } : {}), ...(input.subagent ? { subagent: input.subagent } : {}), ...(input.taskConfiguration ? { taskConfiguration: input.taskConfiguration } : {}), ...(input.taskExecutionId ? { taskExecutionId: input.taskExecutionId } : {}), ...(input.profileId !== undefined ? { profileId: input.profileId, profileRevision: input.profileRevision } : {}), ...(input.skillIds !== undefined ? { skillIds: input.skillIds } : {}), title: normalizeTitle(input.title), context: input.context ?? null, appIds, ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}), ...(executionSelection ? { executionSelection } : {}), ...(input.autonomy !== undefined ? { autonomy: input.autonomy } : {}) });
+      const fingerprint = JSON.stringify({ ...(input.externalStart ? { externalStart: input.externalStart } : {}), ...(input.subagent ? { subagent: input.subagent } : {}), ...(input.taskConfiguration ? { taskConfiguration: input.taskConfiguration } : {}), ...(input.taskExecutionId ? { taskExecutionId: input.taskExecutionId } : {}), ...(input.profileId !== undefined ? { profileId: input.profileId, profileRevision: input.profileRevision } : {}), ...(input.skillIds !== undefined ? { skillIds: input.skillIds } : {}), title: normalizeTitle(input.title), context: input.context ?? null, appIds, ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}), ...(executionSelection ? { executionSelection } : {}) });
       if (typeof requestId === "string") {
         const existing = (await this.store.listRecords()).find(r => r.createdBy === input.createdBy && r.creationRequest?.id === requestId);
         if (existing) {
-          if (existing.creationRequest?.fingerprint !== fingerprint) throw new AppContextError(409, "creation_conflict", "This request id was already used with different session details.");
+          // Ignore the retired mode key in durable creation receipts from older clients.
+          const prior = JSON.parse(existing.creationRequest!.fingerprint);
+          delete prior.autonomy;
+          if (JSON.stringify(prior) !== fingerprint) throw new AppContextError(409, "creation_conflict", "This request id was already used with different session details.");
           return existing;
         }
       }
@@ -3154,7 +3179,7 @@ export class SessionManager {
       await validateSelection(this.providers, appIds);
       if (input.profileId !== undefined && !this.profiles) throw new AppContextError(409, "profiles_unavailable", "Profiles are unavailable.");
       if (input.connectionId !== undefined && !this.connections) throw new ConnectionError(409, "providers_unavailable", "Provider selection is unavailable.");
-      if (input.taskExecutionId && (executionSelection !== undefined || input.autonomy !== undefined))
+      if (input.taskExecutionId && executionSelection !== undefined)
         throw new AppContextError(403, "configuration_forbidden", "An admitted task keeps its prepared execution settings.");
       if (input.taskConfiguration && (!input.taskExecutionId || input.profileId !== undefined || input.taskConfiguration.scope.owner !== input.createdBy))
         throw new AppContextError(403, "configuration_forbidden", "Only an admitted task can use its prepared role.");
@@ -3202,7 +3227,6 @@ export class SessionManager {
           } catch { /* Optional browser defaults cannot prevent creating a chat when a catalog changes. */ }
         }
       }
-      const autonomy = input.autonomy ?? browserDefaults.autonomy;
       const now = new Date().toISOString();
       const title = normalizeTitle(input.title);
       const record: SessionRecord = {
@@ -3211,8 +3235,7 @@ export class SessionManager {
         ...(input.taskConfiguration ? { taskConfiguration: { id: input.taskConfiguration.selection.id, revision: input.taskConfiguration.selection.revision, rationale: input.taskConfiguration.rationale } } : {}),
         ...(selectedProfile ? { executionSelection: { model: selectedProfile.model, reasoningEffort: selectedProfile.reasoningEffort } } : executionSelection ? { executionSelection } : {}),
         skillIds: selectedProfile?.skillIds ?? input.skillIds as string[] | undefined ?? (this.profiles ? [] : (await this.settings?.read())?.skillIds),
-        ...(autonomy !== undefined ? { autonomy } : {}),
-        ...(input.taskExecutionId ? { taskExecutionId: input.taskExecutionId, autonomy: "autonomous" as const } : {}),
+        ...(input.taskExecutionId ? { taskExecutionId: input.taskExecutionId } : {}),
         retentionVersion: 1,
         executionMode: this.executionMode ?? (await this.settings?.read())?.executionMode ?? "native",
         id: input.externalStart?.id ?? input.subagent?.id ?? input.reservedHandoffId ?? randomUUID(),
@@ -3254,13 +3277,13 @@ export class SessionManager {
     });
   }
 
-  /** Atomic, replayable adoption of a parked native conversation. Only mode and task binding change. */
+  /** Atomic, replayable adoption of a parked native conversation. */
   async adoptTaskSession(config: import("../tasks/configurations.js").TaskConfiguration, input: import("@hosty-sdk/app/tasks").TaskExecutionInput,
     executionId: string, owner: string): Promise<boolean> {
     return this.serialize(config.sessionId!, async () => {
       const session = await this.requireLive(config.sessionId!), record = session.record, intent = config.adoption;
-      if (!intent || !intent.approved || config.scope.owner !== owner || record.createdBy !== owner)
-        throw new AppContextError(403, "consent_required", "Explicit owner consent is required to adopt this conversation.");
+      if (!intent || intent.approved === false || config.scope.owner !== owner || record.createdBy !== owner)
+        throw new AppContextError(403, "adoption_forbidden", "This adoption is unavailable to the conversation owner.");
       if (record.taskAdoptionApplied) {
         if (record.taskAdoptionApplied.id !== intent.id || record.taskAdoptionApplied.executionId !== executionId)
           throw new AppContextError(409, "session_task_conflict", "This conversation already belongs to another task execution.");
@@ -3271,13 +3294,10 @@ export class SessionManager {
         throw new AppContextError(409, "barrier_missing", "Recover the original adoption boundary.");
       if (barrier.state !== "parked" || record.workerRun) return false;
       if (!(barrier.checkpointSessionId ?? barrier.nativeSessionId) || record.harnessSessionId !== (barrier.checkpointSessionId ?? barrier.nativeSessionId) || record.taskExecutionId
-        || decisionSnapshot({ ...record, autonomy: "normal" }) !== intent.configurationSnapshot
-        || (record.decisionGeneration ?? 0) !== intent.cancellationGeneration
-        || (record.autonomyRevision ?? 0) !== intent.autonomyRevision && !(record.autonomy === "autonomous" && (record.autonomyRevision ?? 0) === intent.autonomyRevision + 1))
-        throw new AppContextError(409, "stale_input", "The consent proposal's original configuration changed.");
+        || !matchesAdoption(record, intent))
+        throw new AppContextError(409, "stale_input", "The original task adoption configuration changed.");
       const before = decisionSnapshot(record);
-      record.autonomyRevision = (record.autonomyRevision ?? 0) + (record.autonomy === "autonomous" ? 0 : 1);
-      record.autonomy = "autonomous"; record.taskExecutionId = executionId; record.profileLocked = true;
+      record.taskExecutionId = executionId; record.profileLocked = true;
       record.taskDecisionReference = { kind: "task", id: taskReferenceKey(input.taskRef), revision: String(input.inputRevision) };
       record.taskContext = { taskRef: input.taskRef, rootTaskRef: input.relations.rootTaskRef, parentTaskRef: input.relations.parentTaskRef,
         executor: { kind: record.agentProfile ? "option" : "configuration", id: record.agentProfile?.id ?? config.selection.id,
@@ -4210,33 +4230,6 @@ export class SessionManager {
       : Array.isArray(opening.attachments) ? opening.attachments.map(String).join(", ") : null;
   }
 
-  async setAutonomy(id: string, value: unknown, userId: string): Promise<SessionRecord> {
-    if (this.live.get(id)?.record.createdBy === userId && this.live.get(id)?.record.status === "suggesting") await this.endSuggestions(id);
-    if (value !== "normal" && value !== "autonomous")
-      throw new AppContextError(400, "autonomy_invalid", "Choose Normal or Autonomous.");
-    return this.serialize(id, async () => {
-      const session = await this.requireLive(id);
-      if (session.record.createdBy !== userId) throw new AppContextError(403, "session_forbidden", "This session belongs to another user.");
-      await this.requireOpeningSettled(session.record);
-      if (session.record.handoffPending || session.record.handoffDispatch?.state === "queued" ||
-          ["running", "awaiting_approval", "awaiting_question"].includes(session.record.status)) throw new SessionBusyError();
-      if ((session.record.autonomy ?? "normal") === value) return session.record;
-      // Recreate the native client so a resumed thread cannot retain its previous permission mode.
-      if (session.run) { await (session.run.stopAndWait ? session.run.stopAndWait() : session.run.stop()); session.run = null; }
-      this.clearRefresh(session);
-      this.proxy?.unregister(id);
-      this.developmentMcp.unregister(id);
-      this.mcpPolicy.cancel(id);
-      session.record.autonomy = value; session.record.autonomyRevision = (session.record.autonomyRevision ?? 0) + 1;
-      session.record.updatedAt = new Date().toISOString();
-      await this.store.saveRecord(session.record);
-      await this.taskModeChanged?.(session.record);
-      await this.append(id, { type: "session_autonomy_changed", ts: session.record.updatedAt, autonomy: value });
-      this.audit.report("ai_session_autonomy_changed", { sessionId: id, autonomy: value });
-      return session.record;
-    });
-  }
-
   /**
    * Renames a session. An empty title clears the name and returns it to `auto`, so the next message
    * derives one again — an emptied box is a decision, not a session pinned to the empty string.
@@ -4526,8 +4519,6 @@ export class SessionManager {
       if (context.externalStart) {
         if (await this.externalOpening(session.record) === "rejected")
           throw new AppContextError(409, "opening_message_rejected", "The opening expired or was rejected. Continue from the owner chat.");
-        if (session.record.autonomy !== "normal" || (session.record.autonomyRevision ?? 0) !== 0)
-          throw new AppContextError(409, "opening_policy_changed", "The original Normal policy changed.");
       } else {
         await this.requireOpeningSettled(session.record);
       }
@@ -4844,7 +4835,6 @@ export class SessionManager {
             skillExportId: skillExport?.id,
             sessionId: id,
             ...session.record.executionSelection,
-            autonomy: session.record.autonomy ?? "normal",
             cwd: workspace ?? this.workDir,
             systemPrompt,
             instructionSources,
@@ -5096,7 +5086,8 @@ export class SessionManager {
       // automatically configured tools to the externally authorized opening.
       if (record.externalStart && (record.sourceAdmission?.clientRequestId === record.id
         || record.providerExecution?.runId === record.id)) return false;
-      await session.run.configureMcp(await this.providerMcpSelection());
+      const configuration = record.providerExecution?.appliedConfiguration?.value ?? record.providerExecution?.session?.configuration;
+      await session.run.configureMcp(await this.providerMcpSelection(session, configuration?.approvalMode === "autonomous"));
       return true;
     }
     if (!session.run || !session.credential || !this.exchange?.available) {
@@ -6044,7 +6035,7 @@ export class SessionManager {
     if (payload.type === "prompt_suggestion_created" && !session.record.suggestionHistoryVersion) {
       session.record.suggestionHistoryVersion = 1; await this.store.saveRecord(session.record);
     }
-    if (session.record.suggestionHistoryVersion && ["user_message", "app_context_changed", "model_selection_changed", "session_provider_changed", "session_profile_changed", "session_autonomy_changed", "workspace_changed"].includes(payload.type))
+    if (session.record.suggestionHistoryVersion && ["user_message", "app_context_changed", "model_selection_changed", "session_provider_changed", "session_profile_changed", "workspace_changed"].includes(payload.type))
       await this.suggestionHistory.invalidate(session.record);
 
     // Child setup is reviewed normally, but its password is not a transcript artifact.
@@ -6054,7 +6045,7 @@ export class SessionManager {
       && payload.input && typeof payload.input === "object" && !Array.isArray(payload.input)) {
       payload = { ...payload, input: { ...payload.input, password: "[redacted]" } };
     }
-    if (["user_message", "app_context_changed", "model_selection_changed", "session_provider_changed", "session_profile_changed", "session_autonomy_changed", "attachment_added"].includes(payload.type))
+    if (["user_message", "app_context_changed", "model_selection_changed", "session_provider_changed", "session_profile_changed", "attachment_added"].includes(payload.type))
       this.clearSuggestion(session);
     if (payload.type === "user_message") session.toolOutputCalls = undefined;
     const previous = this.sourceAppends.get(id) ?? Promise.resolve();

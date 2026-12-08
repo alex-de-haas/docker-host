@@ -65,7 +65,7 @@ export class AgentSessionService {
     await withAgentAuthority(async () => credential, async () => {
       await validate();
       await this.manager.createSession({ ...("profileId" in choice ? choice : { connectionId: choice.connectionId }),
-        createdBy: actor.userId, autonomy: "normal", clientRequestId: id, externalStart: { id, fingerprint },
+        createdBy: actor.userId, clientRequestId: id, externalStart: { id, fingerprint },
         reviewAgentLaunch: () => this.manager.launchAccess.review(choice) });
       try { await validate(); }
       catch (error) {

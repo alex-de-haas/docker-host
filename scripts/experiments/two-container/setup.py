@@ -34,7 +34,6 @@ request(origin, '/api/auth/app-code', {'code':code['code'], 'codeVerifier':verif
 connection = request(origin, '/api/connections', {'name':'Container experiment','kind':'codex','auth':'host-login','hostDirectory':str(ROOT/'agent-data/codex')})
 session = request(origin, '/api/sessions', {'title':'Separate agent and Demo App containers','appIds':['com.haas.demo-app'],'connectionId':connection['id'],'clientRequestId':str(uuid.uuid4())})
 route = '/api/sessions/'+session['id']
-request(origin, route+'/autonomy', {'autonomy':'autonomous'}, method='PUT')
 save('session.json', {'origin':origin,'session_id':session['id']})
 workspace = request(origin, route+'/workspaces', {'action':'prepare','appId':'com.haas.demo-app','requestId':str(uuid.uuid4())})
 (ROOT/'evidence/workspace-before.json').write_text(json.dumps(workspace,indent=2))

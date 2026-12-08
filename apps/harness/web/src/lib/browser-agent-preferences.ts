@@ -8,7 +8,6 @@ export type BrowserAgentDefaults = {
   ownerId?: string;
   connectionId?: string;
   models?: Record<string, { model: string | null; reasoningEffort: string | null }>;
-  autonomy?: "normal" | "autonomous";
 };
 
 const PREFIX = "hosty.harness.agent-defaults.v1.";
@@ -49,11 +48,7 @@ function decode(raw: string | null): BrowserAgentDefaults | undefined {
       return [id, { model: selection.model, reasoningEffort: selection.reasoningEffort }];
     }));
   }
-  if (value.autonomy !== undefined) {
-    if (value.autonomy !== "normal" && value.autonomy !== "autonomous") return undefined;
-    defaults.autonomy = value.autonomy;
-  }
-  return defaults.connectionId || defaults.models || defaults.autonomy ? defaults : undefined;
+  return defaults.connectionId || defaults.models ? defaults : undefined;
 }
 
 /** localStorage supplies origin isolation; the key supplies authenticated owner isolation. */
@@ -70,7 +65,7 @@ function remember(record: AssistantSession, update: (defaults: BrowserAgentDefau
   if (record.taskExecutionId != null || !validId(record.createdBy)) return;
   try {
     const key = PREFIX + encodeURIComponent(record.createdBy);
-    // Read on every save so another tab's unrelated connection/autonomy choices are retained.
+    // Read on every save so another tab's unrelated provider and model choices are retained.
     const defaults = decode(window.localStorage.getItem(key)) ?? {};
     update(defaults);
     let encoded = JSON.stringify(defaults);
@@ -105,12 +100,6 @@ export function rememberManualModel(record: AssistantSession): void {
     models[connectionId] = { model: selection.model, reasoningEffort: selection.reasoningEffort };
     defaults.models = models;
   });
-}
-
-/** Call only after the server confirms an explicit autonomy change. */
-export function rememberAutonomy(record: AssistantSession): void {
-  if (record.autonomy !== "normal" && record.autonomy !== "autonomous") return;
-  remember(record, defaults => { defaults.autonomy = record.autonomy; });
 }
 
 /** Resolve the current owner each time; no session/account identity is cached in browser memory. */

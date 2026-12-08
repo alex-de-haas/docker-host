@@ -15,7 +15,7 @@ import { WorkerJournal, digest } from "./internal/worker/journal.js";
 import { WorkerApiError, type WorkerRunRequest } from "./internal/worker/contracts.js";
 import { prepareNativeInput, type NativeInputPreparer } from "./engine.js";
 import type { ProviderConnections } from "./internal/connections/registry.js";
-import type { ProviderController, ExecutionDriver } from "./controller.js";
+import { requireNativeExecutionPolicy, type ProviderController, type ExecutionDriver } from "./controller.js";
 import type { ProviderAuthority } from "./core.js";
 import type { AttachmentStore } from "./attachments.js";
 import { ProviderMcp, mcpTargetKey } from "./mcp.js";
@@ -130,6 +130,7 @@ export class NativeExecution implements ExecutionDriver {
       if (record.decisionsFenced || record.snapshot.phase === "cancelling") { await this.failBeforeStart(runId, "Cancelled before native admission.", true); return; }
       await this.mcp.workflow.configure(runId, record.admissionRef, admittedAuthority?.ceiling?.workflow);
       const input = record.input!, configuration = session.configurations[input.configurationRevision]!;
+      requireNativeExecutionPolicy(session, input, runId);
       this.controller.requireCapabilities(input.requiredCapabilities);
       if (this.ownedAttempt && input.resources?.some(item => item.kind === "worktree"))
         this.controller.requireCapabilities(["workspace.edit"]);
@@ -139,7 +140,7 @@ export class NativeExecution implements ExecutionDriver {
         requirePinnedSnapshot(configuration, pinned);
       }
       const restrictedHost = !!this.ownedAttempt && this.controller.capabilities.capabilities.includes("scope.restricted-native-tools");
-      if (restrictedHost && (input.resources?.some(item => item.kind === "worktree") || configuration.configuration.approvalMode === "autonomous" || configuration.configuration.subagents?.enabled === true))
+      if (restrictedHost && (input.resources?.some(item => item.kind === "worktree") || configuration.configuration.subagents?.enabled === true))
         throw new AgentApiError("unsupported_capability", "The original execution profile requires a qualified native writer scope.", 422);
       const resources = input.resources ?? [], workspaces = resources.filter(value => value.kind === "worktree"), workspace = workspaces[0];
       if (resources.some(value => value.kind !== "worktree")) throw new AgentApiError("unsupported_resource", "Only a revisioned Core worktree is supported as an execution directory.", 422);
@@ -165,7 +166,7 @@ export class NativeExecution implements ExecutionDriver {
         if (record.snapshot.stopConfirmed) return;
       }
       if (!workspace) await mkdir(path.join(this.data, "workspaces", sessionId), { recursive: true, mode: 0o700 });
-      const mcp = await this.mcp.configure(runId, record.admissionRef, input.mcp, configuration.configuration.approvalMode === "autonomous");
+      const mcp = await this.mcp.configure(runId, record.admissionRef, input.mcp);
       let text: string;
       if ("text" in input.input) text = input.input.text;
       else {
@@ -182,7 +183,7 @@ export class NativeExecution implements ExecutionDriver {
       const request: WorkerRunRequest = { conversationId: sessionId, binding: configuration.binding!, input: text, selection: input.selection ?? { model: null, reasoningEffort: null },
         resource: workspace ? { kind: "worktree", id: workspace.id, revision: workspace.revision } : { kind: "conversation", id: sessionId },
         operation: "chat", skillExportId: configuration.snapshotId, autoAllowedPrefixes: mcp.prefixes,
-        options: { ...(restrictedHost ? { restrictedHost: true } : {}), systemPrompt, autonomy: configuration.configuration.approvalMode ?? "normal", mcpServers: mcp.servers,
+        options: { ...(restrictedHost ? { restrictedHost: true } : {}), systemPrompt, mcpServers: mcp.servers,
           promptSuggestions: configuration.configuration.predictions?.enabled === true, nativeTools: configuration.configuration.nativeTools, subagents: configuration.configuration.subagents,
           ...(session.nativeId ? { resumeHarnessSessionId: session.nativeId, requireNativeResume: true } : {}) } };
       this.requests.set(request, runId);
@@ -304,10 +305,10 @@ export class NativeExecution implements ExecutionDriver {
       await this.authority.renew(record.admissionRef);
       const admitted = new Set((record.input?.mcp?.targets ?? []).map(value => mcpTargetKey(value.target)));
       if (input.mcp.connections?.length || (input.mcp.targets ?? []).some(value => !admitted.has(mcpTargetKey(value.target)))) throw new AgentApiError("configuration_outside_ceiling", "Policy updates can narrow admitted targets; a new target requires a freshly authorized turn.", 422);
-      await this.mcp.configure(id, record.admissionRef, input.mcp, session.configurations[record.snapshot.configurationRevision]!.configuration.approvalMode === "autonomous");
+      await this.mcp.configure(id, record.admissionRef, input.mcp);
     } else if (input.command === "liveConfigure") {
       await this.authority.renew(record.admissionRef);
-      const mcp = await this.mcp.configure(id, record.admissionRef, input.mcp, session.configurations[record.snapshot.configurationRevision]!.configuration.approvalMode === "autonomous");
+      const mcp = await this.mcp.configure(id, record.admissionRef, input.mcp);
       if (!(await this.engine.configure(id, mcp.servers, mcp.prefixes)).applied) throw new AgentApiError("configuration_not_applied", "Native configuration was not applied.", 409);
     }
   }

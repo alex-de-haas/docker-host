@@ -40,7 +40,7 @@ vi.mock("@hosty-sdk/app/ui/react", () => ({ useHostyUi: () => ui }));
 vi.mock("@/lib/assistant-api", async original => ({
   ...await original<typeof api>(),
   workspaceAction: vi.fn().mockResolvedValue({}), getSuggestionPreference: vi.fn(), setSuggestionPreference: vi.fn(), resolvePromptSuggestion: vi.fn(), getPromptSuggestions: vi.fn(), getHealth: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(), deleteSession: vi.fn(),
-  listAppNames: vi.fn(), listContextApps: vi.fn(), setSessionApps: vi.fn(), postMessage: vi.fn(), stopSession: vi.fn(), streamEvents: vi.fn(), setSessionAutonomy: vi.fn(), listAgentConnections: vi.fn(), getSessionModels: vi.fn(), renameSession: vi.fn(),
+  listAppNames: vi.fn(), listContextApps: vi.fn(), setSessionApps: vi.fn(), postMessage: vi.fn(), stopSession: vi.fn(), streamEvents: vi.fn(), listAgentConnections: vi.fn(), getSessionModels: vi.fn(), renameSession: vi.fn(),
   getStorageRecovery: vi.fn(),
 }));
 vi.mock("@/lib/profiles-api", () => ({ listProfiles: vi.fn(), selectSessionProfile: vi.fn() }));
@@ -742,38 +742,34 @@ const renderPromptOrder = async () => {
   await renderDeletion();
   expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
 };
-it("keeps prompt order when changing autonomy and switching chats", async () => {
+it("keeps prompt order when switching chats", async () => {
   await renderPromptOrder();
-  vi.mocked(api.setSessionAutonomy).mockResolvedValue({ ...record, autonomy: "autonomous", updatedAt: "2026-10-18T12:00:00Z" });
-  await act(async () => button("Autonomy: Normal")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
-  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(item => item.textContent?.startsWith("Autonomous"))!.click());
-  expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
+  expect(container.querySelector('button[aria-label^="Autonomy:"]')).toBeNull();
   await act(async () => [...container.querySelectorAll<HTMLButtonElement>('nav button')].find(item => item.textContent?.startsWith("Newer conversation"))!.click());
   expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
 });
-it.each(["session_autonomy_changed", "session_provider_changed", "app_context_changed"])("keeps prompt order during %s and replay", async type => {
+it.each(["session_provider_changed", "app_context_changed"])("keeps prompt order during %s and replay", async type => {
   await renderPromptOrder();
-  vi.mocked(api.getSession).mockResolvedValue({ ...record, autonomy: "autonomous", updatedAt: "2026-10-18T12:00:00Z" });
+  vi.mocked(api.getSession).mockResolvedValue({ ...record, updatedAt: "2026-10-18T12:00:00Z" });
   await act(async () => emit({ type, seq: 3, ts: "2026-10-18T12:00:00Z", appIds: ["one"], appContextRevision: 2 }));
   expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
   vi.mocked(api.getSession).mockResolvedValue({ ...record, updatedAt: "2026-10-18T10:30:00Z" });
   await act(async () => emit({ type, seq: 1, ts: "2026-10-18T10:30:00Z", appIds: ["one"], appContextRevision: 1 }));
   expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
-  if (type !== "app_context_changed") expect(button("Autonomy: Autonomous")).not.toBeNull();
 });
 
-it.each(["session_autonomy_changed", "session_provider_changed"])("uses %s activity when the record refresh fails", async type => {
+it("uses provider change activity when the record refresh fails", async () => {
+  const type = "session_provider_changed";
   await renderPromptOrder();
   vi.mocked(api.getSession).mockRejectedValue(new Error("Record refresh unavailable"));
-  const settings = type === "session_autonomy_changed" ? { autonomy: "autonomous" }
-    : { connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false };
+  const settings = { connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false };
   await act(async () => emit({ type, seq: 3, ts: "2026-10-18T12:00:00Z", ...settings }));
   expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
   await openSettings();
-  expect(type === "session_autonomy_changed" ? button("Autonomy: Autonomous") : button("Provider: claude")).not.toBeNull();
-  await act(async () => emit({ type, seq: 1, ts: "2026-10-18T10:30:00Z", autonomy: "normal", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
+  expect(button("Provider: claude")).not.toBeNull();
+  await act(async () => emit({ type, seq: 1, ts: "2026-10-18T10:30:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
   await openSettings();
-  expect(type === "session_autonomy_changed" ? button("Autonomy: Autonomous") : button("Provider: claude")).not.toBeNull();
+  expect(button("Provider: claude")).not.toBeNull();
   expect(input().value).toBe("My retained draft");
 });
 
@@ -784,8 +780,8 @@ it.each(["user_message", "session_message_queue"])("promotes a chat only when %s
   expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
   await act(async () => emit({ type, seq: 4, ts: "2026-10-18T13:02:00Z", lastUserPromptAt: "2026-10-18T12:00:00Z", text: "New prompt" }));
   expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
-  vi.mocked(api.getSession).mockResolvedValue({ ...record, lastEventSeq: 5, updatedAt: "2026-10-18T13:03:00Z", autonomy: "autonomous" });
-  await act(async () => emit({ type: "session_autonomy_changed", seq: 5, ts: "2026-10-18T13:03:00Z", autonomy: "autonomous" }));
+  vi.mocked(api.getSession).mockResolvedValue({ ...record, lastEventSeq: 5, updatedAt: "2026-10-18T13:03:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false });
+  await act(async () => emit({ type: "session_provider_changed", seq: 5, ts: "2026-10-18T13:03:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false }));
   await act(async () => emit({ type, seq: 3, ts: "2026-10-18T13:01:00Z", lastUserPromptAt: "2026-10-18T10:30:00Z", text: "Earlier queued prompt" }));
   expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
 });
@@ -869,11 +865,12 @@ it("ignores a settings fetch overtaken by a later event even when both share a t
   await renderPromptOrder();
   let oldReply!: (value: api.AssistantSession) => void;
   vi.mocked(api.getSession).mockImplementationOnce(() => new Promise(resolve => { oldReply = resolve; }));
-  await act(async () => emit({ type: "session_autonomy_changed", seq: 2, ts: "2026-10-18T12:00:00Z", autonomy: "normal" }));
-  vi.mocked(api.getSession).mockResolvedValue({ ...record, updatedAt: "2026-10-18T12:00:00Z", autonomy: "autonomous" });
-  await act(async () => emit({ type: "session_autonomy_changed", seq: 3, ts: "2026-10-18T12:00:00Z", autonomy: "autonomous" }));
-  await act(async () => oldReply({ ...record, updatedAt: "2026-10-18T12:00:00Z", autonomy: "normal" }));
-  expect(button("Autonomy: Autonomous")).not.toBeNull();
+  await act(async () => emit({ type: "session_provider_changed", seq: 2, ts: "2026-10-18T12:00:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
+  vi.mocked(api.getSession).mockResolvedValue({ ...record, updatedAt: "2026-10-18T12:00:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false });
+  await act(async () => emit({ type: "session_provider_changed", seq: 3, ts: "2026-10-18T12:00:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false }));
+  await act(async () => oldReply({ ...record, updatedAt: "2026-10-18T12:00:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
+  await openSettings();
+  expect(button("Provider: claude")).not.toBeNull();
 });
 
 it("does not let a late rename response overwrite settings at the same timestamp", async () => {
@@ -885,13 +882,15 @@ it("does not let a late rename response overwrite settings at the same timestamp
   vi.mocked(api.renameSession).mockImplementation(() => new Promise(resolve => { renameReply = resolve; }));
   await act(async () => container.querySelector<HTMLInputElement>('input[placeholder="Name this session…"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
   vi.mocked(api.getSession).mockRejectedValue(new Error("Refresh unavailable"));
-  await act(async () => emit({ type: "session_autonomy_changed", seq: 3, ts: "2026-10-18T12:00:00Z", autonomy: "autonomous" }));
-  await act(async () => renameReply({ ...record, title: "Renamed", lastEventSeq: 2, updatedAt: "2026-10-18T12:00:00Z", autonomy: "normal" }));
+  await act(async () => emit({ type: "session_provider_changed", seq: 3, ts: "2026-10-18T12:00:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false }));
+  await act(async () => renameReply({ ...record, title: "Renamed", lastEventSeq: 2, updatedAt: "2026-10-18T12:00:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
   expect(button("Rename Renamed")).not.toBeNull();
   await act(async () => button("Back to conversation")!.click());
-  expect(button("Autonomy: Autonomous")).not.toBeNull();
-  await act(async () => emit({ type: "session_autonomy_changed", seq: 2, ts: "2026-10-18T12:00:00Z", autonomy: "normal" }));
-  expect(button("Autonomy: Autonomous")).not.toBeNull();
+  await openSettings();
+  expect(button("Provider: claude")).not.toBeNull();
+  await act(async () => emit({ type: "session_provider_changed", seq: 2, ts: "2026-10-18T12:00:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
+  await openSettings();
+  expect(button("Provider: claude")).not.toBeNull();
 });
 
 it("retains a status event sequence against a late same-time rename after switching away", async () => {

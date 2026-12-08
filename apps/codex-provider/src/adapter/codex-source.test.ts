@@ -38,11 +38,7 @@ describe("Codex app-server collaboration summaries", () => {
       notification("item/completed", { threadId: "root-thread", turnId: "root-turn", item: { ...item, agentsStates: {} } });
       notification("item/completed", { threadId: "root-thread", turnId: "root-turn", item: { ...item, id: "known-wait", tool: "wait", prompt: "Wrong task" } });
       stdout.write(JSON.stringify({ id: 9001, method: "item/fileChange/requestApproval", params: { threadId: "child-thread", turnId: "child-turn", itemId: "child-item" } }) + "\n");
-      await vi.waitFor(() => expect(events.some(event => event.type === "approval_request")).toBe(true));
-      const approval = events.find(event => event.type === "approval_request");
-      expect(approval?.source?.agentId).toBe("child-thread");
-      if (approval?.type !== "approval_request") throw new Error("Expected the observed child's approval");
-      expect(run.resolveApproval(approval.approvalId, "deny")).toBe(true);
+      await vi.waitFor(() => expect(responses).toContainEqual(expect.objectContaining({ id: 9001, result: { decision: "decline" } })));
       notification("turn/completed", { threadId: "child-thread", turn: { id: "child-turn", status: "completed" } });
       stdout.write(JSON.stringify({ id: 9000, method: "item/fileChange/requestApproval", params: { threadId: "foreign-thread", turnId: "foreign-turn", itemId: "foreign-item" } }) + "\n");
       notification("item/agentMessage/delta", { threadId: "root-thread", turnId: "root-turn", itemId: "root-message", delta: "Root continues" });
@@ -56,7 +52,7 @@ describe("Codex app-server collaboration summaries", () => {
       expect(events.filter(event => event.type === "harness_session")).toEqual([{ type: "harness_session", harnessSessionId: "root-thread" }]);
       expect(events.some(event => JSON.stringify(event).includes("foreign-child"))).toBe(false);
       expect(responses).toContainEqual(expect.objectContaining({ id: 9000, error: expect.objectContaining({ code: -32602 }) }));
-      expect(events.filter(event => event.type === "approval_request")).toHaveLength(1);
+      expect(events.filter(event => event.type === "approval_request")).toHaveLength(0);
     } finally { await run.stopAndWait?.(); }
   });
 });

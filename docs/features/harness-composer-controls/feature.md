@@ -1,6 +1,6 @@
 ---
 created: 2026-11-03
-updated: 2026-12-02
+updated: 2026-12-08
 summary: Responsive composer controls with a durable message stack, transcript suggestions, shared agent settings and capability-aware dictation.
 components: [apps/harness]
 ---
@@ -8,7 +8,7 @@ components: [apps/harness]
 # Compact Harness Composer Controls
 
 The shared chat, workspace and embedded composer has one action row: Add, Agent settings,
-Autonomy, Provider limits when applicable, Context usage, Dictation and Send. While the agent is
+Provider limits when applicable, Context usage, Dictation and Send. While the agent is
 running, Send adds another message to the queue and a separate Stop button controls the current
 response. The supported
 minimum chat-pane width is 360 CSS px. The context ring and percentage remain visible. Independent
@@ -60,13 +60,12 @@ Confirmed values remain authoritative after failure. Settings controllers remain
 the panel is closed, so closing it does not discard a pending result or prevent default adoption
 and provider recovery. Credential changes and legacy original-account confirmation retain their
 existing rules. Errors and recovery notices remain visible beneath the row when the panel is
-closed; opening it exposes their detailed controls and retry actions. Autonomy errors also render
-beneath the action row.
+closed. Opening it exposes their detailed controls and retry actions.
 
 ## Remembered Manual Choices
 
-The browser remembers the last successfully saved manual provider choice, model and reasoning
-pair per provider connection, plus the last explicitly saved autonomy mode. Preferences belong to the current
+The browser remembers the last successfully saved manual provider choice and the model and reasoning
+effort for each provider connection. Preferences belong to the current
 Harness origin and authenticated user. They contain no profile selection, conversation identifier
 or credentials. Merely opening a chat, receiving its updates or reading a profile does not change
 them. Automatic provider-default adoption does not overwrite the last manual provider choice.
@@ -74,7 +73,7 @@ A deliberate model override on a profiled chat is a manual choice and can be rem
 for later chats without a profile.
 
 New ordinary, workspace and building chats send these optional browser defaults with their creation
-request. New feedback-chat review displays remembered model and autonomy choices before Send.
+request. New feedback-chat review displays the remembered model and reasoning effort before Send.
 The server resolves a selected/default profile or explicit provider first. An unprofiled chat with
 no explicit provider can then use the current owner's remembered opaque connection ID, verified
 against fresh discovery and its exact installation/account revision, before the ordinary server
@@ -180,7 +179,7 @@ recording available.
   exact reviewed request and a visible context boundary with earlier unanswered decisions.
 - Verify slider keyboard focus, pointer preview versus commit, explicit Default, binary thinking,
   single-level and unsupported catalogs, unavailable values, retries and save failure.
-- Verify remembered manual pairs and autonomy across new-chat entry points, per-user and per-provider
+- Verify remembered model and effort pairs across new-chat entry points, per-user and per-provider
   isolation, profile/explicit-setting precedence, account-switch races, immutable creation replay,
   unavailable catalogs, corrupt/blocked storage and no writes from mounted profiles or failed saves.
 - Close settings during persistence: retain the Send interlock, confirmed result/error and draft.

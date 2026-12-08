@@ -42,16 +42,6 @@ it("discovers saved descriptions and revisions without exposing private configur
     options: [{ id, revision: revision + 1, name: "Writer", description: "Writes technical documentation",
       capabilities: ["markdown", "resources", "options", "cancellation"], availability: { state: "unknown" } }], defaultId: id });
 });
-it("persists autonomous task admission while retaining ordinary chat defaults and replayed mode choices", async () => {
-  const chat = await manager.createSession({ createdBy: "owner" });
-  expect(chat.autonomy ?? "normal").toBe("normal");
-  const id = randomUUID(), receipt = await executor.accept(id, input, actor);
-  const task = (await manager.getSession(receipt.sessionRef!.id))!;
-  expect(task.autonomy).toBe("autonomous");
-  await manager.setAutonomy(task.id, "normal", "owner");
-  await executor.accept(id, input, actor);
-  expect((await manager.getSession(task.id))?.autonomy).toBe("normal");
-});
 it("accepts durably without running inline, then replays after profile deletion and restart", async () => {
   const id = randomUUID(), a = await executor.accept(id, input, actor); expect(a.state).toBe("accepted"); expect(sent).not.toHaveBeenCalled();
   const directory = await profiles.read(); await profiles.remove(directory.defaultId!, directory.revision);
@@ -358,7 +348,7 @@ it("uses task-scoped fallback instructions without creating saved profiles or sh
   expect(a.state).toBe("accepted"); expect(b.state).toBe("accepted");
   expect(a.sessionRef!.id).not.toBe(b.sessionRef!.id);
   const session = (await manager.getSession(a.sessionRef!.id))!;
-  expect(session).toMatchObject({ autonomy: "autonomous", taskConfiguration: { id: config.selection.id, rationale: request.rationale },
+  expect(session).toMatchObject({ taskConfiguration: { id: config.selection.id, rationale: request.rationale },
     taskContext: { rootTaskRef: input.taskRef, executor: { kind: "configuration", name: "Requirements analyst" } } });
   expect(session.agentProfile?.instructions).toBe(request.instructions);
   const wrongRoot = await executor.accept(randomUUID(), { ...childInput, relations: { ...childInput.relations, rootTaskRef: { ...input.taskRef, id: randomUUID() } } }, actor);

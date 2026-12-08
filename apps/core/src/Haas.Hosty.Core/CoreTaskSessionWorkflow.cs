@@ -235,7 +235,7 @@ internal sealed class CoreTaskSessionMcpTools(IHttpContextAccessor accessor, Cor
     public Task<CallToolResult> TaskRequestInput([Description("Session workflow input object as described by this tool.")] JsonElement input, CancellationToken cancellationToken) => Invoke("task-request-input", input, cancellationToken);
 
     [McpServerTool(Name = "task_adopt", ReadOnly = false, Destructive = false)]
-    [Description("Start explicitly requested task orchestration in this same conversation. Input: requestId UUID, title, markdown, resources, selectionRevision, contextRevision, autonomyRevision from task_execution_get. Normal mode requires owner approval.")]
+    [Description("Start explicitly requested task orchestration in this same conversation. Input: requestId UUID, title, markdown, resources, selectionRevision and contextRevision from task_execution_get.")]
     public Task<CallToolResult> TaskAdopt([Description("Session workflow input object as described by this tool.")] JsonElement input, CancellationToken cancellationToken) => Invoke("task-adopt", input, cancellationToken);
 
     [McpServerTool(Name = "task_prepare_executor", ReadOnly = false, Destructive = false)]

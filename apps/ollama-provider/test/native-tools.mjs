@@ -41,7 +41,7 @@ test('runs Ollama tools through provider-owned native processes without provider
       return new Response(JSON.stringify({ model: 'fixture:latest', message, done: true }) + '\n');
     });
     const adapter = trackedAdapter(new OllamaHarnessAdapter({ url: 'http://fixture.invalid', directory: path.join(root, 'state'), client }), processes);
-    const events = []; run = adapter.start({ cwd, sessionId: 'native-fixture', autonomy: 'autonomous', nativeHome: root, onEvent: event => events.push(event) });
+    const events = []; run = adapter.start({ cwd, sessionId: 'native-fixture', nativeHome: root, onEvent: event => events.push(event) });
     run.send('Run the fixture command'); await wait(() => events.some(event => event.type === 'result' || event.type === 'error'));
     assert.ok(events.some(event => event.type === 'result'), JSON.stringify(events));
     assert.ok(events.some(event => event.type === 'command_result' && event.exitCode === 0));

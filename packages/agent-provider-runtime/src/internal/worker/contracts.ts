@@ -18,7 +18,7 @@ export type WorkerRunRequest = {
   selection: ExecutionSelection;
   resource: ResourceReference;
   input: string;
-  options: Pick<HarnessStartOptions, "restrictedHost" | "nativeTools" | "subagents" | "autonomy" | "systemPrompt" | "instructionSources" | "resumeHarnessSessionId" | "mcpServers" | "promptSuggestions" | "requireNativeResume">;
+  options: Pick<HarnessStartOptions, "restrictedHost" | "nativeTools" | "subagents" | "systemPrompt" | "instructionSources" | "resumeHarnessSessionId" | "mcpServers" | "promptSuggestions" | "requireNativeResume">;
   autoAllowedPrefixes: string[];
 };
 export type RunState = "accepted" | "running" | "awaiting_input" | "suggesting" | "parking" | "parked" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
@@ -53,13 +53,13 @@ export function validateRun(value: unknown): asserts value is WorkerRunRequest {
     || (typeof r.binding.harnessKind !== "string" || !r.binding.harnessKind || r.binding.harnessKind.length > 100 || /[\u0000-\u001f\u007f]/.test(r.binding.harnessKind)) || typeof r.input !== "string" || !r.input.trim()
     || !r.selection || ![r.selection.model, r.selection.reasoningEffort].every(v => v === null || typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._/:-]{0,255}$/.test(v))
     || !r.resource || !safeIdentity(r.resource.id) || !["conversation", "worktree"].includes(r.resource.kind)
-    || !r.options || ![undefined, "normal", "autonomous"].includes(r.options.autonomy)
+    || !r.options
     || !Array.isArray(r.autoAllowedPrefixes) || r.autoAllowedPrefixes.some(p => typeof p !== "string" || !/^mcp__[A-Za-z0-9_-]+__$/.test(p)))
     throw new WorkerApiError(400, "invalid_run", "Invalid worker run request.");
   if (r.skillExportId !== undefined && (typeof r.skillExportId !== "string" || !/^[a-f0-9]{64}$/.test(r.skillExportId)))
     throw new WorkerApiError(400, "invalid_skills", "Invalid skill export reference.");
-  if (Object.keys(r.options).some(key => !["restrictedHost", "nativeTools", "subagents", "autonomy", "systemPrompt", "instructionSources", "resumeHarnessSessionId", "mcpServers", "promptSuggestions", "requireNativeResume"].includes(key))
-    || r.options.restrictedHost !== undefined && (r.options.restrictedHost !== true || r.options.autonomy === "autonomous" || r.options.subagents?.enabled === true)
+  if (Object.keys(r.options).some(key => !["restrictedHost", "nativeTools", "subagents", "systemPrompt", "instructionSources", "resumeHarnessSessionId", "mcpServers", "promptSuggestions", "requireNativeResume"].includes(key))
+    || r.options.restrictedHost !== undefined && (r.options.restrictedHost !== true || r.options.subagents?.enabled === true)
     || r.options.systemPrompt !== undefined && typeof r.options.systemPrompt !== "string"
     || r.options.instructionSources !== undefined && (!validInstructionTexts(r.options.instructionSources)
       || r.options.instructionSources.map(block => block.text).join("\n\n") !== r.options.systemPrompt?.trim())

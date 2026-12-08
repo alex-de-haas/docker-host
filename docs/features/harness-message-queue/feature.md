@@ -1,6 +1,6 @@
 ---
 created: 2026-11-09
-updated: 2026-12-02
+updated: 2026-12-08
 summary: Harness confirms composer submissions to a durable ordered queue with immutable attachments and edit reservations.
 components: [apps/harness]
 ---
@@ -119,7 +119,7 @@ the transcript's resume cursor.
 
 Dispatch claims only the eligible head after prior execution cleanup. It freezes message content,
 attachment paths, settings/context revisions, a settings binding, payload fingerprint and a separate
-`clientRequestId` before calling `postMessage`. Provider/account, runtime, autonomy, profile, skills
+`clientRequestId` before calling `postMessage`. Provider/account, runtime, profile, skills
 or workspace changes after the claim cannot redirect that attempt. The legacy immediate-send
 endpoint cannot overtake accepted queue entries.
 Validated replies to an already parked native question or task Decision continue that same turn

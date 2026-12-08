@@ -48,8 +48,7 @@ export type SuggestionTranscriptContext = {
   onSelect: (suggestionId: string) => void; onDismiss: (suggestionId: string) => void;
 };
 
-// The transcript, moved out of Shell with the rest of the panel. The gateway's event log is the
-// source: every proposed write pauses as an inline approval card until the operator decides.
+// Transcript events include MCP approval requests and their recorded decisions.
 //
 // User prompts and assistant prose share Markdown presentation. The event log retains the original
 // source text; rendering does not rewrite the submitted prompt or its attachment metadata.
