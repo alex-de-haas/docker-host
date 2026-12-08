@@ -251,8 +251,8 @@ commit order. Source history reconstructed from partial evidence carries `source
 Rolling message and tool limits constrain the run summary independently of this journal.
 
 The provider's SQLite history journal holds completed messages, observed tool results, decisions
-and execution transitions for delivery. Harness commits each chat's durable facts to its own SQLite
-transcript before acknowledging its contiguous position for the provider session and epoch.
+and execution transitions for delivery. Harness appends each chat's finalized records to its own transcript in position order and saves
+the handled position before acknowledging it for the provider session and epoch.
 A lost acknowledgement can be repeated. The provider keeps unacknowledged facts, a window of
 256 recent acknowledged positions and each run's latest state and sequence anchor. A read below
 the retained window returns an explicit unavailable-range response. Browser disconnects and

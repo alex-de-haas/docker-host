@@ -20,6 +20,9 @@ export interface Removal {
 /** The removal receipt is independent of the private session payload that cleanup erases. */
 export class SessionRemovals {
   private database?: DatabaseSync;
+  // The removal fence is checked on nearly every source operation. This process is the store's only
+  // writer, so a receipt read stays valid until this class changes it.
+  private readonly receipts = new Map<string, Removal | null>();
   constructor(private readonly directory: string) {}
 
   private open(): DatabaseSync {
@@ -43,11 +46,17 @@ export class SessionRemovals {
   }
 
   read(id: string): Removal | undefined {
-    return this.open().prepare("SELECT sessionId,owner,requestId,state,reason FROM removals WHERE sessionId=?").get(id) as unknown as Removal | undefined;
+    if (!this.receipts.has(id)) {
+      const row = this.open().prepare("SELECT sessionId,owner,requestId,state,reason FROM removals WHERE sessionId=?").get(id) as unknown as Removal | undefined;
+      this.receipts.set(id, row ? { ...row } : null);
+    }
+    const cached = this.receipts.get(id);
+    return cached ? { ...cached } : undefined;
   }
 
   accept(id: string, owner: string, requestId: string, origins: RemovalOrigin[] = []): void {
     const db = this.open();
+    this.receipts.delete(id);
     db.exec("BEGIN IMMEDIATE");
     try {
       if (db.prepare("INSERT OR IGNORE INTO removals(sessionId,owner,requestId) VALUES(?,?,?)").run(id, owner, requestId).changes) {
@@ -58,6 +67,7 @@ export class SessionRemovals {
       if (this.read(id)?.owner !== owner) throw new Error("The removal belongs to a different owner.");
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
+    finally { this.receipts.delete(id); }
   }
 
   readyToErase(id: string): void { this.open().prepare("UPDATE removal_payloads SET ready=1 WHERE session=?").run(id); }
@@ -72,12 +82,13 @@ export class SessionRemovals {
   discarded(id: string, run: string): void { this.open().prepare("DELETE FROM removal_origins WHERE session=? AND run=?").run(id, run); }
 
   due(now: number): Removal[] {
-    this.open().prepare("DELETE FROM removals WHERE state='removed' AND due<?").run(now - 7 * 86400_000);
+    if (this.open().prepare("DELETE FROM removals WHERE state='removed' AND due<?").run(now - 7 * 86400_000).changes) this.receipts.clear();
     return this.open().prepare("SELECT sessionId,owner,requestId,state,reason FROM removals WHERE state='pending' AND due<=? ORDER BY due, sessionId LIMIT 32").all(now) as unknown as Removal[];
   }
 
   completed(id: string): void {
     const db = this.open();
+    this.receipts.delete(id);
     db.exec("BEGIN IMMEDIATE");
     try {
       if (this.origins(id).length) throw new Error("Provider delivery cleanup remains pending.");
@@ -85,11 +96,13 @@ export class SessionRemovals {
       db.prepare("UPDATE removals SET state='removed', reason=NULL, due=? WHERE sessionId=?").run(Date.now(), id);
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
+    finally { this.receipts.delete(id); }
   }
 
   defer(id: string, reason: string, now: number): void {
+    this.receipts.delete(id);
     this.open().prepare("UPDATE removals SET reason=?, due=? + min(60000, 1000 * (1 << min(failures,6))), failures=min(failures+1,6) WHERE sessionId=? AND state='pending'").run(reason, now, id);
   }
 
-  close(): void { this.database?.close(); this.database = undefined; }
+  close(): void { this.database?.close(); this.database = undefined; this.receipts.clear(); }
 }

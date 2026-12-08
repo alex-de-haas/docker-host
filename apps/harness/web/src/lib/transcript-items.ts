@@ -1,4 +1,4 @@
-import type { AssistantEvent, ProviderHistoryGap } from "./assistant-api";
+import type { AssistantEvent } from "./assistant-api";
 import { transcriptDecisionId } from "../../../src/agent-providers/decision-identity";
 import { applyProviderHistoryContent } from "../../../src/agent-providers/history-content";
 import { isListedToolUse } from "./tool-display";
@@ -155,6 +155,7 @@ function partialHistory(rows: AssistantEvent[]): AssistantEvent[] {
     if (row.type === "tool_result") outputs.add(String(row.toolUseId));
   }
   const partials = new Map<string, AssistantEvent>();
+  const lengths = new Map<string, number>();
   const result: AssistantEvent[] = [];
   for (const row of rows) {
     if (row.type !== "provider_fragment") { result.push(row); continue; }
@@ -167,13 +168,20 @@ function partialHistory(rows: AssistantEvent[]): AssistantEvent[] {
       partials.set(key, item);
       result.push(item);
     }
-    if (row.toolUseId) item.output = (String(item.output) + String(row.text ?? "")).slice(0, 32768);
-    else item.text = (row.messageBoundary === "start" ? "" : String(item.text)) + String(row.text ?? "");
+    // A live fragment carries its offset in the draft. A reconnect snapshot restates the whole draft
+    // from offset 0, and a repeated fragment adds only the part that is not shown yet.
+    let piece = String(row.text ?? ""), known = lengths.get(key) ?? 0;
+    const restart = row.messageBoundary === "start" || typeof row.offset === "number" && row.offset === 0 && piece.length >= known;
+    if (restart) known = 0;
+    else if (typeof row.offset === "number" && row.offset < known) piece = piece.slice(known - row.offset);
+    lengths.set(key, known + piece.length);
+    if (row.toolUseId) item.output = ((restart ? "" : String(item.output)) + piece).slice(0, 32768);
+    else item.text = (restart ? "" : String(item.text)) + piece;
   }
   return result;
 }
 
-export function orderedHistory(events: AssistantEvent[], gaps: ProviderHistoryGap[] = []): AssistantEvent[] {
+export function orderedHistory(events: AssistantEvent[]): AssistantEvent[] {
   const positions = new Map<string, HistoryPosition>();
   const rows = originalTurnOrder(applyProviderHistoryContent(events).filter(event => {
     if (event.type !== "provider_history_order") return true;
@@ -194,19 +202,7 @@ export function orderedHistory(events: AssistantEvent[], gaps: ProviderHistoryGa
     const sorted = [...entries].sort((a, b) => a.position - b.position || a.slot - b.slot);
     entries.forEach((entry, i) => { rows[entry.slot] = sorted[i].event; });
   }
-  const markers = new Map<number, AssistantEvent[]>();
-  for (const [i, gap] of gaps.entries()) {
-    const next = rows.findIndex(event => {
-      const pos = event.providerHistoryPosition as HistoryPosition | undefined;
-      return pos?.sessionId === gap.sessionId && pos.epoch === gap.epoch && pos.archiveGeneration === gap.archiveGeneration && pos.position > gap.to;
-    });
-    const slot = next === -1 ? rows.length : next;
-    const bucket = markers.get(slot) ?? [];
-    bucket.push({ type: "provider_history_gap", seq: Number.MIN_SAFE_INTEGER + i, ts: "", gap });
-    markers.set(slot, bucket);
-  }
-  if (!markers.size) return partialHistory(rows);
-  return partialHistory([...rows.flatMap((event, slot) => [...markers.get(slot) ?? [], event]), ...markers.get(rows.length) ?? []]);
+  return partialHistory(rows);
 }
 
 export function transcriptItems(events: AssistantEvent[], claimed: ReadonlySet<string>, decided: ReadonlyMap<string, ApprovalDecision> = new Map(), ordered = false): TranscriptItem[] {

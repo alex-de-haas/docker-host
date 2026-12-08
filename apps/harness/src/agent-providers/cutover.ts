@@ -22,7 +22,7 @@ export async function assertCleanProviderCutover(store: Pick<SessionStore, "data
   }
   const inventory = await store.listRecordInventory();
   if (inventory.unavailableIds.length) throw new Error("Harness provider cutover cannot be verified because conversation storage is unavailable or damaged. Preserve the existing data and recover its inventory before updating; no data was deleted automatically.");
-  const legacy = inventory.records.filter(record => record.agentConsumerVersion !== 2);
+  const legacy = inventory.records.filter(record => (record.agentConsumerVersion ?? 0) < 2);
   if (legacy.length) throw new Error("Harness provider cutover is required. Install and configure the provider applications, stop all old work, remove the old conversation history and verify native history cleanup before updating Harness. Legacy conversations cannot be imported or resumed; no data was deleted automatically.");
   await durableWriteFile(marker, JSON.stringify({ version: 2 }));
 }

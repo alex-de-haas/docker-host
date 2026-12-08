@@ -105,7 +105,6 @@ it("resumes a bounded opening from delivered events even when the status checkpo
   const first = heldResponse([
     { type: "conversation_history_window", before: 600, seq: 0 },
     { type: "user_message", seq: 800, text: "retained" },
-    { type: "provider_history_gaps", seq: 802, gaps: [] },
     { type: "session_status", seq: 802, replayAfter: 800, status: "running" },
     { type: "session_status", seq: 803, transient: true, status: "running" },
   ]);

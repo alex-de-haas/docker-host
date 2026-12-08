@@ -13,7 +13,7 @@ it("accepts an empty installation and new public consumer conversations", async 
   const f = await fixture();
   await expect(assertCleanProviderCutover(f.store)).resolves.toBeUndefined();
   const record = await f.manager.createSession({ createdBy: f.owner });
-  expect(record).toMatchObject({ agentConsumerVersion: 2, selection: f.selection });
+  expect(record).toMatchObject({ agentConsumerVersion: 3, selection: f.selection });
   await expect(assertCleanProviderCutover(f.store)).resolves.toBeUndefined();
 });
 

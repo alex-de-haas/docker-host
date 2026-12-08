@@ -34,7 +34,8 @@ export class HistoryService {
   constructor(readonly sessions: SessionStore, readonly provider: ProviderRef, private readonly now: () => number = Date.now) {
     this.storage = new HistoryStorage(sessions.dataDir, sessions.workspaceRoot);
     this.exportCursors = new ExportCursors(this.storage.root);
-    this.unsubscribe = sessions.observeChanges(id => this.storage.locked(async () => { await this.sync(id); }), { batchBackfill: true });
+    // The derived projection trails source writes and coalesces bursts of records into one pass per chat.
+    this.unsubscribe = sessions.observeChanges(id => this.storage.locked(async () => { await this.sync(id); }), { delayMs: 500 });
   }
   close(): void { this.unsubscribe(); for (const waiting of this.waiters.values()) for (const wake of waiting) wake(); this.waiters.clear(); }
   private check(actor: HistoryActor): void {

@@ -369,8 +369,8 @@ def check_provider_reinstallation(context, app, app_origin, link, recovery):
     assert {p.name for p in (provider_data/'attachments').iterdir()} == {last_file['id']}
     with owner.client.open(app_origin + '/api' + route + '/attachments/' + old_name, timeout=30) as response:
         assert response.read() == old_data
-    events = [json.loads(body) for body, in rows(context['root']/'apps'/app/'data'/'execution-v2'/'sessions'/chat['id']/'chat.sqlite',
-        'SELECT body FROM transcript ORDER BY seq')]
+    transcript = context['root']/'apps'/app/'data'/'execution-v2'/'sessions'/chat['id']/'transcript.ndjson'
+    events = [json.loads(line) for line in transcript.read_text(encoding='utf-8').splitlines() if line.strip()]
     assert [e['text'] for e in events if e.get('type') == 'user_message'] == [old_text, resumed_text, new_text]
     assert [e['contextMode'] for e in events if e.get('contextChanged')] == ['resume', 'fresh']
     sibling = '/sessions/' + recovery['otherChatId']

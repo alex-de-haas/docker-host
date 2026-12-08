@@ -113,52 +113,29 @@ describe("durable source sessions", () => {
     const observer = vi.fn().mockRejectedValueOnce(new Error("synthetic projection failure")).mockResolvedValue(undefined);
     store.observeChanges(observer);
     await expect(store.appendEvent("one", event(1))).resolves.toBeUndefined();
+    await store.settleObservers();
     expect(store.projectionIssues()).toEqual([{ sessionId: "one", code: "history_projection_unavailable", message: expect.any(String) }]);
     await store.saveRecord(record());
+    await store.settleObservers();
     expect(store.projectionIssues()).toEqual([]);
   });
 
-  it("persists gap progress without altering the source fields or clearing an observer failure", async () => {
-    const observer = vi.fn().mockRejectedValue(new Error("synthetic projection failure"));
-    store.observeChanges(observer, { batchBackfill: true });
-    const updated = { ...record(), title: "Current title", status: "running" as const };
-    await store.saveRecord(updated);
-    await store.saveProviderHistoryGaps("one", [{ from: 4, to: 7, unavailable: false, epoch: "archive", sessionId: "native" }]);
-    expect(observer).toHaveBeenCalledOnce();
-    expect(store.projectionIssues()).toMatchObject([{ sessionId: "one", code: "history_projection_unavailable" }]);
-    store = new SessionStore(dir);
-    expect(await store.readRecord("one")).toMatchObject({ title: "Current title", status: "running",
-      providerHistoryGaps: [{ from: 4, to: 7 }] });
-    await store.saveProviderHistoryGaps("one", undefined);
-    expect((await store.readRecord("one"))?.providerHistoryGaps).toBeUndefined();
-  });
-
-  it("refreshes a committed backfill prefix on failure without deferring other observers or live writes", async () => {
+  it("coalesces a burst of writes into one delayed observer pass per chat without holding back the writer", async () => {
     await store.createSession(record("live"));
     const seen: Array<[string, number]> = [];
-    let projectionBroken = true;
-    const history = vi.fn(async (id: string) => {
-      if (id === "one" && projectionBroken) throw new Error("synthetic projection failure");
-      seen.push([id, await store.eventHighWater(id)]);
-    });
-    const current = vi.fn(async (_id: string) => {});
-    store.observeChanges(history, { batchBackfill: true });
-    store.observeChanges(current);
-    await store.appendEvent("one", event(1));
-    expect(store.projectionIssues()).toMatchObject([{ sessionId: "one" }]);
-    projectionBroken = false;
-    await expect(store.withHistoryBackfillPage("one", async () => {
-      await store.appendEvent("one", event(2));
-      await store.saveRecord(record());
-      expect(current).toHaveBeenCalledTimes(3);
-      expect(history).toHaveBeenCalledOnce();
-      expect(store.projectionIssues()).toMatchObject([{ sessionId: "one" }]);
-      await store.appendEvent("live", event(1));
-      expect(seen).toEqual([["live", 1]]);
-      throw new Error("interrupted mid-page");
-    })).rejects.toThrow("interrupted mid-page");
-    expect(seen).toEqual([["live", 1], ["one", 2]]);
-    expect(store.projectionIssues()).toEqual([]);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const history = vi.fn(async (id: string) => { await held; seen.push([id, await store.eventHighWater(id)]); });
+    store.observeChanges(history, { delayMs: 20 });
+    // The writer never waits for the derived projection.
+    for (let seq = 1; seq <= 20; seq++) await store.appendEvent("one", event(seq));
+    await store.appendEvent("live", event(1));
+    expect(seen).toEqual([]);
+    release();
+    await store.settleObservers();
+    // One pass per chat observed the committed prefix; later writes would schedule one more.
+    expect(seen).toEqual(expect.arrayContaining([["one", 20], ["live", 1]]));
+    expect(history.mock.calls.filter(([id]) => id === "one").length).toBeLessThanOrEqual(2);
   });
 
   it("keeps a deleted identity absent after a stale session folder is restored", async () => {
