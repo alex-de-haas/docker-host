@@ -1,78 +1,50 @@
 name: CI
 
-# Automatic affected component tests and builds. The final ci-required job is the stable gate.
-# No workflow-level path filter: documentation-only PRs must still report a result.
 on:
   pull_request:
-  push:
-    branches:
-      - main
-
-  workflow_dispatch:
-    inputs:
-      revision:
-        description: Exact source revision to qualify (resolved and recorded as a full commit SHA)
-        default: main
-        type: string
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  # Collapse superseded runs of the same pull request — every push to a branch used to start a full
-  # matrix without cancelling the one before it. Pushes to main are keyed by commit instead, so no
-  # main commit loses its validation to the commit merged a few seconds later.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.revision || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
+  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  NX_DAEMON: 'false'
+  NX_TUI: 'false'
 
 jobs:
   changes:
-    name: Detect changes
-    permissions:
-      contents: read
+    name: Plan affected Nx tasks
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
-      shell: ${{ steps.filter.outputs.shell }}
-      desktop: ${{ steps.filter.outputs.desktop }}
-      app_sdk: ${{ steps.filter.outputs.app_sdk }}
-      app_sdk_dotnet: ${{ steps.filter.outputs.app_sdk_dotnet }}
-      opus: ${{ steps.filter.outputs.opus }}
-      agent_providers: ${{ steps.filter.outputs.agent_providers }}
-      demo_app: ${{ steps.filter.outputs.demo_app }}
-      core: ${{ steps.filter.outputs.core }}
-      core_aot: ${{ steps.filter.outputs.core_aot }}
-      cli: ${{ steps.filter.outputs.cli }}
-      telemetry_backend: ${{ steps.filter.outputs.telemetry_backend }}
-      marketplace: ${{ steps.filter.outputs.marketplace }}
-      documents: ${{ steps.filter.outputs.documents }}
-      harness: ${{ steps.filter.outputs.harness }}
-      telemetry_ui: ${{ steps.filter.outputs.telemetry_ui }}
-      swift_shell: ${{ steps.filter.outputs.swift_shell }}
-      cardputer_shell: ${{ steps.filter.outputs.cardputer_shell }}
-      workflows: ${{ steps.filter.outputs.workflows }}
-      plan: ${{ steps.filter.outputs.plan }}
-      sha: ${{ steps.filter.outputs.sha }}
+      groups: ${{ steps.plan.outputs.groups }}
+      node: ${{ steps.plan.outputs.node }}
+      dotnet: ${{ steps.plan.outputs.dotnet }}
+      native-aot: ${{ steps.plan.outputs['native-aot'] }}
+      providers: ${{ steps.plan.outputs.providers }}
+      swift: ${{ steps.plan.outputs.swift }}
+      cardputer: ${{ steps.plan.outputs.cardputer }}
+      workflow: ${{ steps.plan.outputs.workflow }}
     steps:
-      - name: Check out workflow source and history
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Select affected checks and record exact source
-        id: filter
-        run: node scripts/ci-select.mjs
-      - name: Preserve exact push selection for publication
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: ci-selection-${{ steps.filter.outputs.sha }}
-          path: ${{ runner.temp }}/hosty-ci-selection/selection.json
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 90
+          cache: npm
+      - run: npm ci --workspaces=false --include-workspace-root --ignore-scripts
+      - uses: ./.github/actions/setup-dotnet
+      - name: Test the actual Nx graph and cache client
+        run: node --test scripts/ci-pr-graph.test.mjs .github/actions/nx-cache/*.test.mjs scripts/releases/*.test.mjs
+      - id: plan
+        run: node scripts/ci-pr.mjs plan
 
   ci-policy:
     name: CI policy
@@ -83,15 +55,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Test selection, required gate and publication denial
-        run: node --test scripts/ci*.test.mjs scripts/releases/*.test.mjs scripts/test-integration.test.mjs scripts/cleanup-legacy-harness-history.test.mjs .github/actions/ci-validation-gate/*.test.mjs
+      - name: Test selection, required gate and publication contracts
+        run: node --test scripts/ci-pr.test.mjs scripts/ci-workflow.test.mjs scripts/ci-agent-providers.test.mjs scripts/test-integration.test.mjs scripts/cleanup-legacy-harness-history.test.mjs .github/actions/ci-validation-gate/*.test.mjs
 
   # Ungated on purpose: it reads version fields out of every manifest and package.json in the repo, so
   # any filter narrow enough to be useful would also be wrong. It needs no `npm ci` and finishes in
   # seconds.
+
   versions:
     name: Version consistency
     runs-on: ubuntu-latest
@@ -101,7 +75,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.changes.outputs.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -111,8 +86,6 @@ jobs:
       - name: Check version consistency
         run: node scripts/check-versions.mjs
 
-  # Ungated for the same reason as `versions`: it validates doc frontmatter, deliverables, links and the
-  # generated index across the whole docs/ tree, needs no `npm ci`, and finishes in seconds.
   docs:
     name: Docs index
     runs-on: ubuntu-latest
@@ -122,7 +95,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.changes.outputs.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Node.js
@@ -135,26 +109,22 @@ jobs:
 
       - name: Check docs index and frontmatter
         env:
-          DOCS_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
-          DOCS_HEAD_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          DOCS_BASE_REF: ${{ github.event.pull_request.base.sha }}
+          DOCS_HEAD_REF: ${{ github.event.pull_request.head.sha }}
         run: node scripts/docs-index.mjs --check
 
-  # Type-checks the workflows themselves: expression syntax, `needs`/`outputs` references, action input
-  # names, and shellcheck over every `run:` block. Added after a hyphenated `needs.changes.outputs.*`
-  # reference shipped in #256 — a `-` there parses as subtraction, so the expression silently evaluated
-  # to the wrong thing and nothing in CI could have noticed. The image is pinned; `latest` would let a
-  # new release fail unrelated PRs.
-  actionlint:
+  workflow:
     name: Workflow lint
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: changes
-    if: needs.changes.outputs.workflows == 'true'
+    if: ${{ needs.changes.outputs.workflow != '[]' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.changes.outputs.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Lint workflows
         uses: docker://rhysd/actionlint:1.7.12
@@ -177,170 +147,67 @@ jobs:
           find .github/actions -type f -name '*.sh' -print0 | sort -z | xargs -0 \
             docker run --rm -v "$PWD":/repo -w /repo koalaman/shellcheck:v0.10.0
 
-  shell:
-    name: Shell
+  node:
+    name: Node tasks
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     needs: changes
-    if: needs.changes.outputs.shell == 'true'
+    if: ${{ needs.changes.outputs.node != '[]' }}
+    env:
+      NX_DOTNET_DISABLE: 'true'
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
+      - run: npm ci
+      - uses: ./.github/actions/nx-cache
+      - name: Run selected Nx tasks
+        env:
+          CI_PROJECTS: ${{ needs.changes.outputs.node }}
+          CI_PARALLEL: '2'
+        run: node scripts/ci-pr.mjs run
 
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Lint and test Shell
-        run: |
-          npm run shell:lint
-          npm run shell:test
-
-      - name: Build Shell
-        run: npm run shell:build
-
-  desktop:
-    name: Desktop
+  dotnet:
+    name: Managed .NET tasks
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     needs: changes
-    if: needs.changes.outputs.desktop == 'true'
+    if: ${{ needs.changes.outputs.dotnet != '[]' }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
-
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Lint and test Desktop
-        run: |
-          npm run desktop:lint
-          npm run desktop:test
-
-      - name: Build Desktop
-        run: npm run desktop:build
-
-  app-sdk:
-    name: App SDK
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.app_sdk == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Test App SDK
-        run: npm run sdk:test
-
-      - name: Verify SDK build and overlay upgrade contract
-        run: |
-          npm run build --workspace @hosty-sdk/app
-          node packages/app-sdk/scripts/check-overlay-upgrade.mjs
-
-  app-sdk-dotnet:
-    name: App SDK (.NET)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.app_sdk_dotnet == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up .NET
-        uses: ./.github/actions/setup-dotnet
+      - run: npm ci --workspaces=false --include-workspace-root --ignore-scripts
+      - uses: ./.github/actions/setup-dotnet
         with:
           compatibility-sdk-version: '10.0.402'
+      - name: Validate installer syntax
+        if: contains(fromJSON(needs.changes.outputs.dotnet), 'Haas.Hosty.Cli')
+        run: |
+          sh -n scripts/install.sh
+          pwsh -NoProfile -File scripts/install.ps1 -Help > /dev/null
+      - name: Run selected Nx tasks
+        env:
+          CI_PROJECTS: ${{ needs.changes.outputs.dotnet }}
+          CI_PARALLEL: '1'
+        run: node scripts/ci-pr.mjs run
 
-      - name: Test HostySdk.App
-        run: dotnet test packages/app-sdk-dotnet/HostySdk.App.Tests/HostySdk.App.Tests.csproj
-
-  demo-app:
-    name: Demo App
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.demo_app == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Lint Demo App
-        run: npm run demo-app:lint
-
-      - name: Test Demo App
-        run: npm run test --workspace @haas/hosty-demo-app
-
-      - name: Build Demo App
-        run: npm run demo-app:build
-
-  core:
-    name: Core
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.core == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up .NET
-        uses: ./.github/actions/setup-dotnet
-
-      - name: Build Core
-        run: npm run core:build
-
-      - name: Test Core
-        run: npm run core:test
-
-  core-aot:
+  native-aot:
     name: Core NativeAOT (${{ matrix.rid }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     needs: changes
-    if: needs.changes.outputs.core_aot == 'true'
+    if: ${{ needs.changes.outputs['native-aot'] != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -353,11 +220,19 @@ jobs:
             rid: linux-x64
           - os: windows-latest
             rid: win-x64
+    env:
+      NX_DOTNET_DISABLE: 'true'
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.changes.outputs.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: ./.github/actions/setup-dotnet
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --workspaces=false --include-workspace-root --ignore-scripts
       - name: Ensure NativeAOT prerequisites
         if: runner.os == 'Linux'
         run: |
@@ -387,90 +262,9 @@ jobs:
         if: runner.os == 'Windows' && hashFiles('scripts/storage_layout_acceptance.py') != ''
         run: python scripts/check-workspace-activation.py . storage-layout
       - name: Publish Core and verify native paired updates
-        env:
-          HOSTY_VERIFY_PLATFORM_UPDATE: '1'
-        run: npm run core:aot -- ${{ matrix.rid }}
+        run: npx --no-install nx run core-native-qualification:pr --rid=${{ matrix.rid }}
 
-  cli:
-    name: CLI
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.cli == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up .NET
-        uses: ./.github/actions/setup-dotnet
-
-      - name: Validate installer syntax
-        run: |
-          sh -n scripts/install.sh
-          pwsh -NoProfile -File scripts/install.ps1 -Help > /dev/null
-
-      - name: Build CLI
-        run: npm run cli:build
-
-      - name: Test CLI
-        run: npm run cli:test
-
-  telemetry-backend:
-    name: Telemetry Backend
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.telemetry_backend == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up .NET
-        uses: ./.github/actions/setup-dotnet
-        with:
-          compatibility-sdk-version: '10.0.402'
-
-      - name: Build Telemetry Backend
-        run: npm run telemetry-backend:build
-
-      - name: Test Telemetry Backend
-        run: npm run telemetry-backend:test
-
-  marketplace:
-    name: Marketplace
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.marketplace == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Lint Marketplace
-        run: npm run marketplace:lint
-
-      - name: Test Marketplace
-        run: npm run marketplace:test
-
-      - name: Build Marketplace
-        run: npm run marketplace:build
-
-  agent-providers:
+  providers:
     name: Agent providers (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -479,37 +273,25 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     needs: changes
-    if: needs.changes.outputs.agent_providers == 'true'
+    if: ${{ needs.changes.outputs.providers != '[]' }}
+    env:
+      NX_DOTNET_DISABLE: 'true'
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.changes.outputs.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
+      - run: npm ci --workspaces=false --include-workspace-root --ignore-scripts
+        if: runner.os == 'Linux'
       - name: Validate selected providers with one isolated dependency closure
         if: runner.os == 'Linux'
         env:
-          CI_PLAN: ${{ needs.changes.outputs.plan }}
-        run: |
-          if [ -f scripts/ci-agent-providers.mjs ]; then
-            node scripts/ci-agent-providers.mjs
-          else
-            # Older qualified source predates the staging helper; preserve its direct checks.
-            npm ci
-            node --input-type=module <<'NODE'
-            import { execFileSync } from 'node:child_process';
-            const run = args => execFileSync('npm', args, { stdio: 'inherit' });
-            run(['run', 'test', '--workspace', '@hosty/agent-provider-runtime']);
-            for (const slug of ['codex-provider', 'claude-code-provider', 'ollama-provider']) {
-              if (!JSON.parse(process.env.CI_PLAN).components.includes(slug)) continue;
-              run(['run', 'lint', '--workspace', '@hosty/' + slug]);
-              run(['run', 'build', '--workspace', '@hosty/' + slug]);
-            }
-          NODE
-          fi
-
+          CI_PROJECTS: ${{ needs.changes.outputs.providers }}
+        run: npx --no-install nx run repository-checks:providers
       - name: Install the writer qualification dependencies
         if: hashFiles('packages/agent-provider-runtime/scripts/writer-scope-acceptance.mjs') != ''
         run: npm ci --workspace @hosty/agent-provider-runtime --include=dev --ignore-scripts --no-audit --no-fund
@@ -528,136 +310,27 @@ jobs:
             --working-directory="$PWD" --setenv=PATH="$PATH" "$(command -v node)" \
             packages/agent-provider-runtime/scripts/writer-scope-acceptance.mjs required
 
-  opus:
-    name: OPUS Translate
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  swift:
+    name: Swift Shell
+    # Xcode is required on a macOS runner selected by the Nx task plan.
+    runs-on: macos-latest
+    timeout-minutes: 20
     needs: changes
-    if: needs.changes.outputs.opus == 'true'
+    if: ${{ needs.changes.outputs.swift != '[]' }}
+    env:
+      NX_DOTNET_DISABLE: 'true'
     steps:
-      - uses: actions/checkout@v7
+      - name: Check out repository
+        uses: actions/checkout@v7
         with:
-          ref: ${{ needs.changes.outputs.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
-      - run: npm run opus:build
-      - name: Start the bundled OPUS service and check HTTP health
-        run: npm run test:bundle --workspace @haas/hosty-opus
-      - run: npm run opus:test
-      - name: Verify model cache boundaries without downloading weights
-        run: python3 -m unittest discover -s apps/opus/runtime -p 'test_*.py'
-
-  documents:
-    name: Documents
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.documents == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Lint Documents
-        run: npm run documents:lint
-
-      - name: Test Documents
-        run: npm run documents:test
-
-      - name: Build Documents
-        run: npm run documents:build
-
-  harness:
-    name: Hosty Harness
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.harness == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Lint Hosty Harness
-        run: npm run harness:lint
-
-      # The settings page is a static export the gateway serves; its tests fetch it, so it must
-      # exist before they run.
-      - name: Build Hosty Harness settings page
-        run: npm run harness:build-web
-
-      - name: Test Hosty Harness
-        run: npm run harness:test
-
-  telemetry-ui:
-    name: Telemetry UI
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.telemetry_ui == 'true'
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Lint Telemetry UI
-        run: npm run telemetry-ui:lint
-
-      - name: Test Telemetry UI
-        run: npm run telemetry-ui:test
-
-      - name: Build Telemetry UI
-        run: npm run telemetry-ui:build
-
-  swift-shell:
-    name: Swift Shell
-    # The only macOS job in the workflow: Xcode exists nowhere else. The repository is public, so
-    # GitHub-hosted macOS runners are free; the paths filter keeps it off unrelated commits anyway.
-    runs-on: macos-latest
-    timeout-minutes: 20
-    needs: changes
-    if: needs.changes.outputs.swift_shell == 'true'
-    defaults:
-      run:
-        working-directory: apps/shell-swift
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
+      - run: npm ci --workspaces=false --include-workspace-root --ignore-scripts
 
       # A runner's *default* Xcode is not necessarily its newest, and this project needs Xcode 26: it
       # targets the iOS/macOS 26 SDKs and HostyKit declares swift-tools-version 6.2. Selecting the newest
@@ -674,46 +347,29 @@ jobs:
             exit 1
           fi
 
-      # The whole contract layer, without a simulator or a signing identity.
-      - name: Test HostyKit
-        run: swift test --package-path HostyKit
+      - run: npx --no-install nx run swift-shell:pr
 
-      - name: Build for macOS
-        run: |
-          xcodebuild build \
-            -project Hosty.xcodeproj \
-            -scheme Hosty \
-            -destination 'platform=macOS' \
-            CODE_SIGNING_ALLOWED=NO
-
-      # A generic destination rather than a named device: which simulators a runner image ships changes
-      # between image releases, and naming one would break on an image bump for no benefit.
-      - name: Build for iOS Simulator
-        run: |
-          xcodebuild build \
-            -project Hosty.xcodeproj \
-            -scheme Hosty \
-            -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO
-
-  cardputer-shell:
+  cardputer:
     name: Cardputer Shell
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: changes
-    if: needs.changes.outputs.cardputer_shell == 'true'
+    if: ${{ needs.changes.outputs.cardputer != '[]' }}
+    env:
+      NX_DOTNET_DISABLE: 'true'
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.changes.outputs.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Run bounded host tests
-        run: apps/shell-cardputer/tools/host-test.sh
-
-      - name: Build ESP32-S3 firmware
-        run: apps/shell-cardputer/tools/docker-build.sh
-
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --workspaces=false --include-workspace-root --ignore-scripts
+      - run: npx --no-install nx run cardputer-shell:pr
       - name: Enforce OTA slot size and create checksum
         run: |
           set -euo pipefail
@@ -734,12 +390,12 @@ jobs:
           ( cd cardputer-artifacts && sha256sum hosty-cardputer*.bin > SHA256SUMS )
           node -e 'require("node:fs").writeFileSync("cardputer-artifacts/verification.json", JSON.stringify({sourceSha: process.env.SOURCE_SHA, format: 1}) + "\n")'
         env:
-          SOURCE_SHA: ${{ needs.changes.outputs.sha }}
+          SOURCE_SHA: ${{ github.sha }}
 
-      - name: Upload firmware verification artifact
+      - name: Retain PR firmware verification evidence
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: hosty-cardputer-${{ needs.changes.outputs.sha }}
+          name: hosty-cardputer-${{ github.sha }}
           overwrite: true
           path: cardputer-artifacts/
 
@@ -748,16 +404,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [changes, versions, docs, ci-policy, actionlint, shell, desktop, app-sdk, app-sdk-dotnet, opus, agent-providers, demo-app, core, core-aot, cli, telemetry-backend, marketplace, documents, harness, telemetry-ui, swift-shell, cardputer-shell]
+    needs: [changes, versions, docs, ci-policy, node, dotnet, native-aot, providers, swift, cardputer, workflow]
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Require every selected check to succeed
+      - name: Require every planned runner group to succeed
         env:
-          CI_PLAN: ${{ needs.changes.outputs.plan }}
+          CI_GROUPS: ${{ needs.changes.outputs.groups }}
           CI_NEEDS_JSON: ${{ toJSON(needs) }}
-        run: node scripts/ci-policy.mjs gate
+        run: node scripts/ci-pr.mjs gate

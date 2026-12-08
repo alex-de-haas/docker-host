@@ -89,5 +89,10 @@
     "agent-providers:lint": "npm run lint --workspace @hosty/agent-provider-runtime && npm run lint --workspace @hosty/codex-provider && npm run lint --workspace @hosty/claude-code-provider && npm run lint --workspace @hosty/ollama-provider",
     "agent-providers:test": "npm run test --workspace @hosty/agent-provider-runtime && npm run test --workspace @hosty/codex-provider && npm run test --workspace @hosty/claude-code-provider && npm run test --workspace @hosty/ollama-provider",
     "agent-providers:doctor": "node packages/agent-provider-runtime/scripts/doctor.mjs"
+  },
+  "devDependencies": {
+    "@nx/dotnet": "24.1.1",
+    "@nx/js": "24.1.1",
+    "nx": "24.1.1"
   }
 }

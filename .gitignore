@@ -99,3 +99,6 @@ apps/*/CLAUDE.md
 /apps/codex-provider/dist/
 /apps/claude-code-provider/dist/
 /apps/ollama-provider/dist/
+
+# Nx graph, worker state and local task cache
+/.nx/

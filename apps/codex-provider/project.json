@@ -1,0 +1,26 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@hosty/codex-provider",
+  "tags": [
+    "pr:provider"
+  ],
+  "implicitDependencies": [
+    "@hosty/agent-provider-runtime",
+    "@hosty-sdk/app"
+  ],
+  "targets": {
+    "pr": {
+      "executor": "nx:noop",
+      "cache": false,
+      "inputs": [
+        "nodeTask",
+        "{workspaceRoot}/scripts/ci-agent-providers.mjs",
+        "{workspaceRoot}/scripts/npm-workspace.mjs",
+        "{workspaceRoot}/shared/web/hosty-theme.css",
+        "{workspaceRoot}/shared/web/fonts/**/*",
+        "^default"
+      ],
+      "dependsOn": []
+    }
+  }
+}

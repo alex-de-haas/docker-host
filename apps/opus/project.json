@@ -1,0 +1,74 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@haas/hosty-opus",
+  "tags": [
+    "pr:node"
+  ],
+  "targets": {
+    "build": {
+      "executor": "nx:run-script",
+      "options": {
+        "script": "build"
+      },
+      "cache": true,
+      "inputs": [
+        "nodeTask",
+        "^default"
+      ],
+      "outputs": [
+        "{projectRoot}/dist"
+      ]
+    },
+    "test": {
+      "executor": "nx:run-script",
+      "options": {
+        "script": "test"
+      },
+      "cache": true,
+      "inputs": [
+        "nodeTask",
+        "^default"
+      ],
+      "outputs": []
+    },
+    "verify-bundle": {
+      "command": "npm run test:bundle --workspace @haas/hosty-opus",
+      "cache": false,
+      "inputs": [
+        "nodeTask",
+        "^default"
+      ],
+      "dependsOn": [
+        "build"
+      ]
+    },
+    "verify-python": {
+      "command": "python3 -m unittest discover -s apps/opus/runtime -p test_*.py",
+      "cache": false,
+      "inputs": [
+        "default"
+      ]
+    },
+    "pr": {
+      "executor": "nx:noop",
+      "cache": false,
+      "inputs": [
+        "nodeTask",
+        "^default"
+      ],
+      "dependsOn": [
+        "test",
+        "verify-bundle",
+        "verify-python"
+      ]
+    },
+    "acceptance-opus": {
+      "command": "npm run test:integration -- opus",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs"
+      ]
+    }
+  }
+}

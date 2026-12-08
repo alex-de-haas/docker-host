@@ -1,0 +1,79 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@haas/hosty-telemetry-ui",
+  "tags": [
+    "pr:node"
+  ],
+  "implicitDependencies": [
+    "shared-web"
+  ],
+  "targets": {
+    "lint": {
+      "executor": "nx:run-script",
+      "options": {
+        "script": "lint"
+      },
+      "cache": true,
+      "inputs": [
+        "nodeTask",
+        "^default"
+      ],
+      "outputs": []
+    },
+    "test": {
+      "executor": "nx:run-script",
+      "options": {
+        "script": "test"
+      },
+      "cache": true,
+      "inputs": [
+        "nodeTask",
+        "^default"
+      ],
+      "outputs": []
+    },
+    "ci-build": {
+      "command": "npm run build",
+      "cache": true,
+      "inputs": [
+        "nextBuild",
+        "^default",
+        "{workspaceRoot}/apps/telemetry/**/*"
+      ],
+      "outputs": [
+        "{projectRoot}/.next",
+        "!{projectRoot}/.next/cache/**"
+      ],
+      "options": {
+        "cwd": "apps/telemetry-ui",
+        "env": {
+          "NEXT_DIST_DIR": ".next",
+          "NEXT_TELEMETRY_DISABLED": "1"
+        }
+      }
+    },
+    "pr": {
+      "executor": "nx:noop",
+      "cache": false,
+      "inputs": [
+        "nodeTask",
+        "^default",
+        "{workspaceRoot}/apps/telemetry/**/*"
+      ],
+      "dependsOn": [
+        "lint",
+        "test",
+        "ci-build"
+      ]
+    },
+    "acceptance-observability": {
+      "command": "npm run test:integration -- observability",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/observability_acceptance.py"
+      ]
+    }
+  }
+}

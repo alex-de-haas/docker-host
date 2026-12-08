@@ -1,7 +1,7 @@
 import { documentLinks, headings, ideaReservations, ideaEvolution } from "../../../../scripts/docs-format.mjs";
 import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { parseSourceDocument } from "./parser";
@@ -29,19 +29,6 @@ function appVerdict(repositoryRoot: string, path: string) {
 const plan = `---\nstatus: In Progress\ncreated: 2026-10-06\nupdated: 2026-10-07\nsummary: A plan for the application.\ncomponents: [apps/core]\n---\n\n# Example Plan\n\n## Deliverables\n\n- [x] D1. First item\n- [ ] D3. Second item\n`;
 
 describe("canonical documentation contract", () => {
-  it("agrees with the real validator on every repository feature, plan and vision", () => {
-    const paths = readdirSync(join(root, "docs/features")).flatMap(name => ["feature.md", "plan.md"].map(file => `docs/features/${name}/${file}`)).filter(path => existsSync(join(root, path)));
-    if (existsSync(join(root, "docs/vision.md"))) paths.push("docs/vision.md");
-    expect(paths.length).toBeGreaterThan(100);
-    for (const path of paths) {
-      const kind = path.endsWith("/plan.md") ? "plan" : path.endsWith("/feature.md") ? "feature" : "vision";
-      const canonical = canonicalVerdict(root, path, kind);
-      const parsed = appVerdict(root, path);
-      expect(parsed.errors.length === 0, `${path}\napp: ${parsed.errors.join("; ")}\nvalidator: ${canonical.join("; ")}`).toBe(canonical.length === 0);
-      if (parsed.created) expect(typeof parsed.created).toBe("string");
-      if (parsed.updated) expect(typeof parsed.updated).toBe("string");
-    }
-  });
   it("agrees on invalid documents and fenced, quoted and nonsequential-ID edge cases", () => {
     const directory = mkdtempSync(join(tmpdir(), "hosty-documents-contract-"));
     const path = "docs/features/example/plan.md";

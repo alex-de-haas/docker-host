@@ -1,0 +1,29 @@
+{
+  "$schema": "../../../../node_modules/nx/schemas/project-schema.json",
+  "name": "Haas.Hosty.Cli",
+  "tags": [
+    "pr:dotnet"
+  ],
+  "targets": {
+    "pr": {
+      "command": "npm run cli:build",
+      "cache": false,
+      "inputs": [
+        "default",
+        "^default",
+        "{workspaceRoot}/global.json",
+        "{workspaceRoot}/Directory.Build.props",
+        "{workspaceRoot}/Directory.Build.targets",
+        "{workspaceRoot}/NuGet.config",
+        "{workspaceRoot}/scripts/HostyBuildIdentity.cs",
+        "{workspaceRoot}/shared/*.cs",
+        "{workspaceRoot}/.github/actions/setup-dotnet/**/*",
+        "{workspaceRoot}/scripts/install.sh",
+        "{workspaceRoot}/scripts/install.ps1",
+        "{workspaceRoot}/channels/**/*",
+        "platformResources",
+        "noNpm"
+      ]
+    }
+  }
+}

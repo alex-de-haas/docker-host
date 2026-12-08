@@ -1,20 +1,45 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { buildContext, materializeContext, canonical, identity, sha256, fullCommit, reusableArtifact, trackedPaths } from './context.mjs';
 import { releaseProfileKeys, validatePublisher } from './model.mjs';
 import { MetadataStore } from './metadata.mjs';
 import { verifyImage } from './registry.mjs';
 import { verifyProvenance } from './evidence.mjs';
+import { assertProtectedPushEvidence, readProtectedPushEvidence, readyWorkflow } from './source.mjs';
 
-export async function prepareRelease({ root, output, sourceCommit, validationRunId, repository, force = false,
-  store, verify = verifyImage, prove = verifyProvenance, resolveExternal = true }) {
-  if (!fullCommit(sourceCommit) || !/^[1-9]\d*$/.test(String(validationRunId)) || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '')) throw new Error('Preparation requires a qualified source and successful validation run.');
+const require = createRequire(import.meta.url);
+
+function readReleaseTargets(root) {
+  const manifest = require.resolve('nx/package.json', { paths: [root] });
+  const cli = resolve(dirname(manifest), JSON.parse(readFileSync(manifest, 'utf8')).bin.nx);
+  const project = JSON.parse(execFileSync(process.execPath, [cli, 'show', 'project', 'release-artifacts', '--json'], {
+    cwd: root, encoding: 'utf8',
+    env: { ...process.env, NX_DOTNET_DISABLE: 'true', NX_DAEMON: 'false', NX_TUI: 'false' },
+  }));
+  return project.targets;
+}
+
+function qualifyReleaseTarget(targets, name) {
+  const target = targets?.[name];
+  if (!target || target.cache !== false || target.dependsOn?.length) {
+    throw new Error(`The Nx release target ${name} must be declared, uncached and self-contained.`);
+  }
+  return target;
+}
+
+export async function prepareRelease({ root, output, sourceCommit, sourceEvidence, repository, force = false,
+  store, verify = verifyImage, prove = verifyProvenance, resolveExternal = true, releaseTargets }) {
+  if (!fullCommit(sourceCommit) || !repository) throw new Error('Preparation requires an exact publication source.');
+  assertProtectedPushEvidence(sourceEvidence, { repository, sourceCommit, workflowPath: readyWorkflow });
+  // Nx applies target defaults before execution. Use the same resolved declarations here.
+  releaseTargets ??= readReleaseTargets(root);
   const config = validatePublisher(JSON.parse(readFileSync(join(root, 'distribution/release-publisher.json'))));
   store ??= new MetadataStore(root, config.metadataBranch);
   const head = store.refresh(), paths = trackedPaths(root);
-  const plan = { schemaVersion: 'hosty-release-plan.0.1', sourceCommit, validationRunId: String(validationRunId), repository,
+  const plan = { schemaVersion: 'hosty-release-plan.0.2', sourceCommit, sourceEvidence, repository,
     config, metadataHead: head, images: [], apps: [], platform: null, force };
   mkdirSync(join(output, 'contexts'), { recursive: true });
   // A resolved builder image is also passed to setup-buildx, so it describes the actual builder.
@@ -23,10 +48,16 @@ export async function prepareRelease({ root, output, sourceCommit, validationRun
     builder = await verify('moby/buildkit', 'buildx-stable-1', ['linux/amd64']);
     frontend = await verify('docker/dockerfile', '1', ['linux/amd64']);
   }
+  let imageBuild;
+  if (config.images.length) {
+    const setup = readFileSync(join(root, readyWorkflow), 'utf8').match(/uses: docker\/setup-(?:buildx|qemu)-action@[^\s]+/g) ?? [];
+    const recipe = sha256(readFileSync(join(root, 'scripts/releases/build.mjs')));
+    imageBuild = identity({ setup, recipe, target: qualifyReleaseTarget(releaseTargets, 'build-image') });
+  }
   for (const configured of config.images) {
     const recipe = structuredClone(configured);
     recipe.toolchain.contextImplementation = identity(['scripts/releases/context.mjs','scripts/releases/docker-inputs.mjs','scripts/npm-workspace.mjs'].map(file => sha256(readFileSync(join(root, file)))));
-    recipe.toolchain.workflow = sha256(readFileSync(join(root, '.github/workflows/ready-releases.yml')));
+    recipe.toolchain.imageBuild = imageBuild;
     if (frontend) recipe.toolchain.frontend = `${frontend.repository}@${frontend.digest}`;
     if (builder) recipe.toolchain.builder = `${builder.repository}@${builder.digest}`;
     if (recipe.resolveBases) {
@@ -74,11 +105,12 @@ export async function prepareRelease({ root, output, sourceCommit, validationRun
   }
   const nativeInputs = config.platform.inputs.flatMap(path => path === 'shared/*.cs' ? paths.filter(p => /^shared\/[^/]+\.cs$/.test(p)) : [path]);
   const nativeContext = buildContext(root, { inputs: nativeInputs, dockerfile: 'Directory.Build.props', rids: config.platform.rids }, { paths });
+  const nativeFingerprint = identity({ context: nativeContext.fingerprint, target: qualifyReleaseTarget(releaseTargets, 'publish-native') });
   const previousNative = store.json(head, 'platform/candidate.json');
-  const nativeChanged = force || previousNative?.inputFingerprint !== nativeContext.fingerprint;
+  const nativeChanged = force || previousNative?.inputFingerprint !== nativeFingerprint;
   const nativeFeedState = store.json(head, 'platform/feed-state.json');
   const nativeRecovery = !nativeChanged && config.feeds.some(f => f.policy === 'validated-source' && nativeFeedState?.feeds?.[f.id]?.releaseId !== previousNative.releaseId);
-  plan.platform = { inputFingerprint: nativeContext.fingerprint, previous: previousNative,
+  plan.platform = { inputFingerprint: nativeFingerprint, previous: previousNative,
     selected: nativeChanged || nativeRecovery, recoveryOnly: nativeRecovery,
     version: /<Version>([^<]+)<\/Version>/.exec(readFileSync(join(root, 'Directory.Build.props'), 'utf8'))?.[1] };
   writeFileSync(join(output, 'release-plan.json'), canonical(plan) + '\n');
@@ -87,18 +119,17 @@ export async function prepareRelease({ root, output, sourceCommit, validationRun
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const sourceEvidence = readProtectedPushEvidence(readyWorkflow);
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  if (head !== process.env.PUBLISH_SOURCE_SHA || execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], { encoding: 'utf8' }).trim())
-    throw new Error('Publication must use the clean exact source qualified by CI.');
+  if (head !== sourceEvidence.sourceCommit || execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], { encoding: 'utf8' }).trim())
+    throw new Error('Publication must use the clean checkout of the exact protected main push.');
   const plan = await prepareRelease({ root: process.cwd(), output: resolve(process.env.RELEASE_OUTPUT ?? 'release-plan'),
-    sourceCommit: process.env.PUBLISH_SOURCE_SHA, validationRunId: process.env.VALIDATED_CI_RUN_ID,
-    repository: process.env.GITHUB_REPOSITORY, force: process.env.FORCE_REBUILD === 'true' });
+    sourceCommit: sourceEvidence.sourceCommit, sourceEvidence, repository: sourceEvidence.repository });
   const builds = plan.images.filter(i => i.decision === 'build').map(i => ({ id: i.recipe.id, dockerfile: i.recipe.dockerfile,
-    repository: i.recipe.repository, platforms: i.recipe.platforms.join(','), builder: i.recipe.toolchain.builder,
-    buildArgs: Object.entries(i.recipe.buildArgs ?? {}).map(([k,v]) => `${k}=${v}`).join('\n') }));
+    repository: i.recipe.repository, platforms: i.recipe.platforms.join(','), builder: i.recipe.toolchain.builder }));
   if (process.env.GITHUB_OUTPUT) {
     const { appendFileSync } = await import('node:fs');
-    appendFileSync(process.env.GITHUB_OUTPUT, `images=${JSON.stringify({ include: builds })}\nhas-images=${builds.length > 0}\nplatform=${plan.platform.selected && !plan.platform.recoveryOnly}\nplatform-publish=${plan.platform.selected}\n`);
+    appendFileSync(process.env.GITHUB_OUTPUT, `images=${JSON.stringify({ include: builds })}\nhas-images=${builds.length > 0}\napps-publish=${plan.apps.some(app => app.selected)}\nplatform=${plan.platform.selected && !plan.platform.recoveryOnly}\nplatform-publish=${plan.platform.selected}\n`);
   }
-  console.log(JSON.stringify({ checks: `Qualified CI ${plan.validationRunId}`, images: plan.images.map(i => ({ id: i.recipe.id, decision: i.decision, reason: i.reason })), apps: plan.apps.map(a => ({ id: a.app.id, selected: a.selected, reason: a.reason })), platform: plan.platform }, null, 2));
+  console.log(JSON.stringify({ source: plan.sourceEvidence, images: plan.images.map(i => ({ id: i.recipe.id, decision: i.decision, reason: i.reason })), apps: plan.apps.map(a => ({ id: a.app.id, selected: a.selected, reason: a.reason })), platform: plan.platform }, null, 2));
 }

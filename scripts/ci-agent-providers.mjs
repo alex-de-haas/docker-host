@@ -58,7 +58,12 @@ export async function validateProviderChecks({ root, output, plan, execute = run
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   let output;
   try {
-    const plan = JSON.parse(process.env.CI_PLAN ?? 'null'); selectedProviders(plan);
+    const projects = JSON.parse(process.env.CI_PROJECTS ?? 'null');
+    if (!Array.isArray(projects) || projects.some(project => !PROVIDERS.some(slug => project === '@hosty/' + slug))) {
+      throw new Error('Expected the provider projects selected by Nx.');
+    }
+    const plan = { version: 1, components: projects.map(project => project.slice('@hosty/'.length)) };
+    selectedProviders(plan);
     output = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'hosty-provider-ci-'));
     await validateProviderChecks({ root: fileURLToPath(new URL('../', import.meta.url)), output, plan });
   } catch (error) { console.error(error.message); process.exitCode = 1; }

@@ -50,11 +50,13 @@ test('retained .NET 10 test targets install their runtime alongside the reposito
     ['telemetry-backend', 'apps/telemetry-backend/tests/Haas.Hosty.TelemetryBackend.Tests/Haas.Hosty.TelemetryBackend.Tests.csproj'],
   ]) {
     assert.match(readFileSync(new URL(`../../../${project}`, import.meta.url), 'utf8'), /<TargetFramework>net10\.0<\/TargetFramework>/);
-    assert.match(jobs.get(job), compatibilitySetup, `${job} must not depend on a preinstalled runtime`);
+    const config = readFileSync(new URL(`../../../${project.replace(/[^/]+$/, 'project.json')}`, import.meta.url), 'utf8');
+    assert.match(config, /"pr:dotnet"/, job + ' must run in the managed .NET job');
+    assert.match(jobs.get('dotnet'), compatibilitySetup, job + ' must not depend on a preinstalled runtime');
   }
   const publish = readFileSync(new URL('../../workflows/publish-app-sdk-dotnet.yml', import.meta.url), 'utf8');
   assert.match(publish, compatibilitySetup, 'SDK publication executes its net10 tests');
-  for (const job of ['core', 'core-aot', 'cli']) assert.doesNotMatch(jobs.get(job), /compatibility-sdk-version:/);
+  assert.doesNotMatch(jobs.get('native-aot'), /compatibility-sdk-version:/);
   const action = readFileSync(new URL('../setup-dotnet/action.yml', import.meta.url), 'utf8');
   assert.match(action, /if: inputs\.compatibility-sdk-version != ''\n      uses: actions\/setup-dotnet@[^\n]+\n      with:\n        dotnet-version: \$\{\{ inputs\.compatibility-sdk-version \}\}/);
   assert.ok(action.indexOf('inputs.compatibility-sdk-version }}') < action.indexOf('steps.sdk.outputs.version }}'), 'repository SDK is installed last');

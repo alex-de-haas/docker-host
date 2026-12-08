@@ -1,6 +1,6 @@
 ---
 created: 2026-05-12
-updated: 2026-11-18
+updated: 2026-12-08
 summary: The repository layout, release artifacts and versioning rules for every component.
 ---
 
@@ -122,21 +122,25 @@ commit probe in [Runtime App Update](../runtime-app-update/feature.md) for sourc
 
 [CI Feedback Loop](../ci-feedback-loop/feature.md) owns automatic affected checks, explicit local integration, the stable `ci-required` aggregate and the development/review readiness rules.
 
-`ci.yml` runs on every PR and main push without a workflow-level path filter. Cheap policy, version and documentation checks run first; affected component checks run in parallel. Core unit tests and NativeAOT are separate jobs. Manual exact-revision CI runs the remaining normal checks; expensive native/Docker acceptance uses explicit local commands. Shared web changes affect Shell/Harness; root Node dependencies affect Node consumers; genuine .NET toolchain/configuration changes affect .NET consumers. Strictly verified platform version-only metadata does not run every native scenario.
+Required CI runs once for each PR merge candidate targeting `main`. Nx selects projects and
+prerequisites from the base-to-merge diff. The workflow allocates runner groups by capability
+and requires the stable `ci-required` aggregate. The repository admission policy requires a
+green, up-to-date PR, zero approvals and enforcement for administrators and automation.
+The [CI migration plan](../ci-feedback-loop/plan.md) tracks hosted acceptance of the cutover.
 
 ### Ready release publication
 
-[`ready-releases.yml`](../../../.github/workflows/ready-releases.yml) starts after successful,
-trusted `main` push CI. A pull request runs checks without advancing a feed. Manual recovery also
-requires exact successful main validation. The publisher refuses a dirty or mismatched checkout.
-SDK and Cardputer publication remain independent; the native Apple client has no publishing workflow.
+A push to protected `main` starts [Ready releases](../../../.github/workflows/ready-releases.yml).
+The workflow validates the push identity and builds from that exact SHA. A rerun uses the original
+event. SDK registry publication and Cardputer firmware retain their own workflow identities.
+The native Apple client has no publishing workflow.
 
-The publisher has three separate decisions:
-
-1. CI selects required checks using `scripts/ci-policy.mjs`.
-2. `scripts/releases/prepare.mjs` compares effective build inputs with retained artifact receipts.
-3. An application release changes only when its manifest, production source or required artifacts
-   change, or a completed candidate still needs promotion.
+1. Nx plans PR checks before merge. A PR has read-only validation permissions.
+2. On each protected push, `scripts/releases/prepare.mjs` compares effective build inputs with
+   retained receipts, checks candidate and feed state, and selects work to build or recover.
+3. Nx executes selected release build targets. Signing, uploads and feed writes happen in
+   dedicated publication steps. A complete candidate advances automatic `daily`. An operator
+   promotes that immutable candidate to other configured channels.
 
 An unrelated Core change therefore does not rebuild all application images. Shared inputs select
 their actual consumers. Unsupported Docker input syntax conservatively includes the whole context
@@ -146,8 +150,7 @@ Fingerprints also include the Dockerfile, resolved base images, frontend, builde
 The three Local agent source recipes explicitly exclude unused optional native peers; direct native
 SDK dependencies remain inputs. A Codex-only archive update selects Codex Provider without selecting
 Claude Code Provider, Ollama Provider or Harness. Shared provider runtime source selects all three.
-Unfamiliar dependency graphs fall back to conservative CI selection; other recipes retain their
-existing peer closure. Recipes with unpinned package-manager/network setup explicitly disable reuse.
+Other recipes retain their existing peer closure. Recipes with unpinned package-manager/network setup explicitly disable reuse.
 
 The publisher's `profiles` list identifies production profiles. Development profiles are retained
 unless the app's `excludedDevelopmentProfiles` lists them as local-only. The same selection drives
@@ -214,7 +217,7 @@ publisher are removed. Cardputer alone retains its separate rolling-release fres
 The rollout sequence is explicit; code availability does not establish public release readiness:
 
 1. Validate and merge the reader/publisher revision through the ordinary repository workflow.
-2. Run Ready releases for that successful main revision. Inspect each completed app/platform
+2. Inspect the Ready releases run started by that protected main push. Inspect each completed app/platform
    candidate and its artifact evidence. A failed target keeps its previous pointer.
 3. Manually promote an exact verified candidate to the configured default feed for every target.
    With this configuration, `feeds.json` is withheld until stable is seeded, preventing the sole-feed
@@ -323,7 +326,10 @@ action, so the same job runs shellcheck (pinned image, same rationale) over `.gi
 That is why the publish guard's logic sits in `guard.sh` rather than inline in its `action.yml`: as an
 ordinary script it is lintable, and `action.yml` stays declarative.
 
-Image and native release workflows select their affected artifact after successful main CI. SDK workflows retain path-filtered push triggers. The exact automatic policy, component suites and local integration commands are documented in [CI Feedback Loop](../ci-feedback-loop/feature.md). Cardputer CI produces the complete firmware/recovery bundle rather than only an application image.
+The release planner inspects image and native inputs on each protected main push. The SDK
+workflows keep their registry-specific publication guards and path-filtered main triggers.
+See [CI Feedback Loop](../ci-feedback-loop/feature.md) for affected component checks and local
+integration commands.
 
 The root `npm run ci` command remains a local convenience sequence for primary components; it does not replace automatically selected CI or feature-specific acceptance.
 
@@ -366,8 +372,10 @@ platform candidate or feed advances; an interrupted upload cannot advertise a pa
 See [Platform release feeds](../platform-release-feeds/feature.md) for saved selection, installers,
 paired bootstrap, migration, update preparation and recovery.
 
-Cardputer keeps its independent `cardputer-dev` prerelease, pinned ESP-IDF build and firmware OTA
-contract. Its firmware, bootloader, partition table, OTA data and checksum artifacts are unchanged.
+The Cardputer workflow retains a protected-main build as `cardputer-build-<input-digest>`
+when the firmware inputs need a candidate. The signed checksum list covers firmware, bootloader,
+partition table and OTA data. Manual dispatch selects that retained digest and the expected
+current tag SHA (or `first`) to advance `cardputer-dev`. OTA clients keep the existing asset names.
 
 
 ### First-party app images
@@ -394,7 +402,7 @@ two images is mode `1777`, holding only derived, non-secret output.
 
 ## Release-Ready Validation
 
-Release validation includes the publisher/context/registry/concurrency tests, exact-source CI gate,
+Release validation includes publisher, context, registry and concurrency tests, protected-push identity,
 workflow lint, generated manifest validation, affected app builds, and Core/CLI Native AOT builds.
 Use a managed sandbox with isolated users/data for mixed-artifact updates, source migration and
 ordinary Core/Shell login. Paired native replacement is exercised on the real target OS; unit tests
@@ -443,7 +451,7 @@ Bump the relevant component's version in the same change that ships the work.
 
 - A .NET SDK floor change preserves supported build environments and passes Core/CLI Native AOT publication on the affected native target, plus affected .NET suites.
 - `scripts/check-versions.mjs` fails when any two copies of one component's version disagree.
-- `ci.yml` gates each component job on its own paths filter, and a skipped job still reports a status.
+- `ci-required` checks the Nx plan against every mandatory and selected runner group. A skipped selected group fails the aggregate.
 - Core NativeAOT CI and Core/CLI release matrices contain the same four supported targets, and release asset preparation requires only their binaries.
 - Workflows pass `actionlint`, which type-checks expressions, `needs`/`outputs` references, and every `run:` block.
 - Composite action scripts under `.github/actions/**/*.sh` pass `shellcheck`.

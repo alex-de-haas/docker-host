@@ -1,0 +1,35 @@
+{
+  "$schema": "../node_modules/nx/schemas/project-schema.json",
+  "name": "repository-checks",
+  "tags": [
+    "pr:workflow"
+  ],
+  "targets": {
+    "pr": {
+      "executor": "nx:noop",
+      "cache": false,
+      "inputs": [
+        "{workspaceRoot}/.github/**/*",
+        "{workspaceRoot}/scripts/ci-pr.mjs",
+        "{workspaceRoot}/scripts/ci-pr.test.mjs",
+        "{workspaceRoot}/scripts/ci-pr-graph.test.mjs",
+        "{workspaceRoot}/scripts/ci-workflow.test.mjs",
+        "ciToolchain",
+        "{workspaceRoot}/scripts/nx-workspace-inputs.mjs"
+      ],
+      "dependsOn": []
+    },
+    "providers": {
+      "command": "node scripts/ci-agent-providers.mjs",
+      "cache": false,
+      "inputs": [
+        "nodeTask",
+        "{workspaceRoot}/scripts/ci-agent-providers.mjs",
+        "{workspaceRoot}/scripts/npm-workspace.mjs",
+        "{workspaceRoot}/shared/web/hosty-theme.css",
+        "{workspaceRoot}/shared/web/fonts/**/*",
+        "^default"
+      ]
+    }
+  }
+}

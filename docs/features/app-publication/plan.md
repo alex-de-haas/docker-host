@@ -1,7 +1,7 @@
 ---
 status: Draft
 created: 2026-09-16
-updated: 2026-11-04
+updated: 2026-12-08
 summary: Repository provisioning, installable releases and feeds, and catalog promotion for apps built in Hosty.
 components: [apps/core, apps/harness]
 ---
@@ -21,7 +21,7 @@ The implemented [ready-release publisher](../repository-release-model/feature.md
 release contract, separate check/build/publication selection, verified digest reuse and
 artifact-before-feed ordering. [Runtime App Update](../runtime-app-update/feature.md) supplies
 defensive consumer checks and reviewed migration of existing main-based sources to daily.
-Automatic daily publication follows successful main CI; manual stable promotion reuses exact
+A protected main push starts daily publication. Manual stable promotion reuses exact
 completed releases. Fresh-install defaults select stable after its first approved release.
 [Platform feeds](../platform-release-feeds/feature.md) independently cover Core/CLI native releases,
 migration and preparation; this authoring plan does not duplicate that delivered platform work.

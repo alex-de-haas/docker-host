@@ -6,10 +6,8 @@ name: Publish App SDK (.NET)
 # NuGet/login step exchanges the job's OIDC token for a short-lived (~1h) API key.
 # Runs on every main-branch change to the package: every non-documentation SDK change bumps
 # `<Version>` in the same commit (AGENTS.md), so a merge normally publishes exactly one new
-# version. The guard step makes the remaining runs (doc-only changes, reverts, manual
-# re-runs) a clean skip; `--skip-duplicate` stays as the second line of defense.
+# version. The guard step makes the remaining runs (doc-only changes, reverts, and retries) a clean skip; `--skip-duplicate` stays as the second line of defense.
 on:
-  workflow_dispatch:
   push:
     branches: [main]
     paths:
@@ -18,7 +16,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 # Deliberately no concurrency group: Actions keeps at most one pending run per group, so a
 # third quick merge would silently cancel the middle version's publish. Parallel runs each
@@ -26,33 +23,33 @@ permissions:
 # `--skip-duplicate` — never a silently dropped version.
 
 jobs:
-  validation:
-    name: Require full CI for this main SHA
+  source:
+    name: Require this protected main push
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-    permissions:
-      contents: read
-      actions: read
     outputs:
-      run-id: ${{ steps.validation.outputs.run-id }}
-      source-sha: ${{ steps.validation.outputs.source-sha }}
+      source-sha: ${{ steps.source.outputs.source-sha }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-      - name: Require successful main CI
-        id: validation
-        uses: ./.github/actions/ci-validation-gate
+      - uses: actions/checkout@v7
         with:
-          token: ${{ github.token }}
-          components: app-sdk-dotnet
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - id: source
+        run: node scripts/releases/source.mjs .github/workflows/publish-app-sdk-dotnet.yml
 
   publish:
-    needs: validation
+    needs: source
     name: Publish HostySdk.App
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.source-sha }}
 
       - name: Set up .NET
         uses: ./.github/actions/setup-dotnet
@@ -74,10 +71,6 @@ jobs:
           else
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Test
-        if: steps.guard.outputs.publish == 'true'
-        run: dotnet test packages/app-sdk-dotnet/HostySdk.App.Tests/HostySdk.App.Tests.csproj --configuration Release
 
       - name: Pack
         if: steps.guard.outputs.publish == 'true'

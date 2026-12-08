@@ -1,17 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, symlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { publishApps } from './publish.mjs';
+import { promote, publishApps } from './publish.mjs';
+import { imageReceipt } from './artifacts.mjs';
 import { canonical } from './context.mjs';
 import { prepareRelease } from './prepare.mjs';
 import { dockerInputs } from './docker-inputs.mjs';
 import { publishVersionAliases } from './version-aliases.mjs';
 import { verifyProvenance } from './evidence.mjs';
+import { evidenceFixture } from './source-fixtures.mjs';
 const hash = 'a'.repeat(64), commit = 'b'.repeat(40);
+const mockedReleaseTargets = {
+  'build-image': { executor: 'nx:run-commands', cache: false, options: { command: 'node scripts/releases/build.mjs image' } },
+  'publish-native': { executor: 'nx:run-commands', cache: false, options: { command: 'node scripts/releases/build.mjs native' } },
+};
 const write = (root, path, content) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), content); };
 function memoryStore() {
   const values = new Map();
@@ -33,7 +39,7 @@ test('check scope does not order builds; core, app, shared and recovery select i
     write(root, 'Directory.Build.props', '<Project><Version>1.0.0</Version></Project>');
     write(root, 'core.cs', 'initial core'); write(root, 'shared/data', 'shared');
     write(root, '.github/workflows/ready-releases.yml', 'workflow');
-    for (const file of ['context.mjs','docker-inputs.mjs']) write(root, `scripts/releases/${file}`, readFileSync(new URL(file, import.meta.url)));
+    for (const file of ['context.mjs','docker-inputs.mjs','build.mjs']) write(root, `scripts/releases/${file}`, readFileSync(new URL(file, import.meta.url)));
     write(root, 'scripts/npm-workspace.mjs', readFileSync(new URL('../npm-workspace.mjs', import.meta.url)));
     for (const app of config.apps) {
       write(root, app.manifest, JSON.stringify({ id: app.id, version: '1.0.0',
@@ -42,7 +48,7 @@ test('check scope does not order builds; core, app, shared and recovery select i
       write(root, `apps/${app.id}/code`, 'initial');
     }
     let sequence = 0;
-    const options = { root, sourceCommit: commit, validationRunId: 42, repository: 'example/repo', store, resolveExternal: false,
+    const options = { root, sourceCommit: commit, sourceEvidence: evidenceFixture(commit), repository: 'example/repo', store, resolveExternal: false, releaseTargets: mockedReleaseTargets,
       verify: async () => ({}), prove: async () => ({}) };
     const prepare = () => prepareRelease({ ...options, output: join(root, `.git/plan-${sequence++}`) });
     const initial = await prepare();
@@ -70,10 +76,98 @@ test('check scope does not order builds; core, app, shared and recovery select i
     write(root, 'apps/a/code', 'initial');
     store.values.delete('apps/a/feed-state.json');
     const recovery = await prepare(); assert.equal(recovery.apps[0].recoveryOnly, true); assert.ok(recovery.images.every(i => i.decision === 'unchanged-app'));
+    // A later docs-only push replans against retained completion records, not only its diff.
+    const docsCommit = 'd'.repeat(40);
+    write(root, 'docs/note.md', 'Edited documentation');
+    const docsRecovery = await prepareRelease({ ...options, sourceCommit: docsCommit, sourceEvidence: evidenceFixture(docsCommit),
+      output: join(root, '.git/docs-recovery') });
+    assert.equal(docsRecovery.sourceCommit, docsCommit);
+    assert.equal(docsRecovery.apps[0].recoveryOnly, true);
+    assert.ok(docsRecovery.images.every(i => i.decision === 'unchanged-app'));
     write(root, 'shared/data', 'changed shared');
     const shared = await prepare(); assert.ok(shared.images.every(i => i.decision === 'build'));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+test('Ready release qualifies only the resolved Nx target that produces each artifact', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hosty-recipe-target-')), store = memoryStore();
+  try {
+    execFileSync('git', ['init', '-q', root]);
+    symlinkSync(fileURLToPath(new URL('../../node_modules', import.meta.url)), join(root, 'node_modules'), 'junction');
+    write(root, '.gitignore', '/node_modules/\n/.nx/\n');
+    write(root, 'package.json', JSON.stringify({ name: 'recipe-fixture', private: true }));
+    const projectPath = 'scripts/releases/project.json';
+    const project = { name: 'release-artifacts', targets: {
+      'build-image': { command: 'node scripts/releases/build.mjs image', cache: false },
+      'publish-native': { command: 'node scripts/releases/build.mjs native', cache: false },
+      'pr': { command: 'node scripts/unit.mjs' },
+    } };
+    const defaults = { targetDefaults: { pr: { cache: true } } };
+    const saveNx = () => {
+      write(root, projectPath, JSON.stringify(project));
+      write(root, 'nx.json', JSON.stringify(defaults));
+    };
+    saveNx();
+    const settings = { schemaVersion: 'hosty-publisher.0.1', metadataBranch: 'releases',
+      feeds: [{ id: 'daily', policy: 'validated-source' }],
+      apps: [{ id: 'a', manifest: 'app/manifest.json', profiles: ['docker'], sourceInputs: ['app'] }],
+      images: [{ id: 'a', appId: 'a', repository: 'example/a', dockerfile: 'app/Dockerfile', inputs: ['app'],
+        platforms: ['linux/arm64'], reusable: true, toolchain: {} }],
+      platform: { rids: ['fixture'], inputs: ['Directory.Build.props'] } };
+    write(root, 'distribution/release-publisher.json', JSON.stringify(settings));
+    write(root, 'Directory.Build.props', '<Project><Version>1.0.0</Version></Project>');
+    write(root, 'app/manifest.json', JSON.stringify({ id: 'a', runtimeProfiles: [{ key: 'docker', type: 'docker' }] }));
+    write(root, 'app/Dockerfile', `FROM example/base@sha256:${hash}
+COPY app /app
+`);
+    write(root, '.github/workflows/ready-releases.yml', 'workflow');
+    for (const file of ['context.mjs', 'docker-inputs.mjs', 'build.mjs']) {
+      write(root, `scripts/releases/${file}`, readFileSync(new URL(file, import.meta.url)));
+    }
+    write(root, 'scripts/npm-workspace.mjs', readFileSync(new URL('../npm-workspace.mjs', import.meta.url)));
+    let sequence = 0;
+    const prepare = () => prepareRelease({ root, output: join(root, `.git/plan-${sequence++}`), sourceCommit: commit,
+      sourceEvidence: evidenceFixture(commit), repository: 'example/repo', store, resolveExternal: false });
+    const fingerprints = plan => [plan.images[0].inputFingerprint, plan.platform.inputFingerprint];
+    const initial = await prepare();
+    const original = fingerprints(initial);
+    store.values.set('apps/a/candidate.json', { inputFingerprint: initial.apps[0].inputFingerprint, releaseId: hash });
+    store.values.set('apps/a/feed-state.json', { feeds: { daily: { releaseId: hash } } });
+    store.values.set('platform/candidate.json', { inputFingerprint: initial.platform.inputFingerprint, releaseId: hash });
+    store.values.set('platform/feed-state.json', { feeds: { daily: { releaseId: hash } } });
+
+    project.targets.pr.command = 'node scripts/another-unit.mjs';
+    defaults.targetDefaults.pr.cache = false;
+    saveNx();
+    const prOnly = await prepare();
+    assert.deepEqual(fingerprints(prOnly), original);
+    assert.equal(prOnly.images[0].decision, 'unchanged-app');
+    assert.equal(prOnly.platform.selected, false);
+
+    project.targets['build-image'].command += ' --changed-image-command';
+    saveNx();
+    const imagePlan = await prepare();
+    const imageChanged = fingerprints(imagePlan);
+    assert.equal(imagePlan.images[0].decision, 'build');
+    assert.equal(imagePlan.platform.selected, false);
+    assert.notEqual(imageChanged[0], original[0]);
+    assert.equal(imageChanged[1], original[1]);
+
+    project.targets['publish-native'].options = { args: ['--changed-native-args'] };
+    saveNx();
+    const nativePlan = await prepare();
+    const nativeChanged = fingerprints(nativePlan);
+    assert.equal(nativePlan.platform.selected, true);
+    assert.equal(nativeChanged[0], imageChanged[0]);
+    assert.notEqual(nativeChanged[1], imageChanged[1]);
+
+    defaults.targetDefaults['build-*'] = { options: { env: { EXAMPLE_BUILD_INPUT: 'changed-by-default' } } };
+    saveNx();
+    const defaultChanged = fingerprints(await prepare());
+    assert.notEqual(defaultChanged[0], nativeChanged[0]);
+    assert.equal(defaultChanged[1], nativeChanged[1]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('literal Docker inputs expand the graph; uncertain syntax disables reuse visibly', () => {
   const recipe = { reusable: true }, paths = ['app/main','extra/input'];
   const literal = dockerInputs(`FROM base@sha256:${hash}\nCOPY extra /data`, recipe, paths);
@@ -112,7 +206,7 @@ test('one missing image cannot hold an independently complete source app release
     const manifest = { id: app.id, version: '1.0.0', source: { repository: 'https://example.test/repo' },
       runtimeProfiles: [{ key: 'local', type: 'localCommand' }], services: [{ key: 'api', runtimes: { local: { type: 'localCommand', command: 'run' } } }] };
     write(root, app.manifest, JSON.stringify(manifest));
-    const plan = { sourceCommit: commit, repository: 'example/repo', config: { metadataBranch: 'releases', feeds: [{ id: 'edge', policy: 'validated-source' }], images: [] },
+    const plan = { sourceCommit: commit, sourceEvidence: evidenceFixture(commit), repository: 'example/repo', config: { metadataBranch: 'releases', feeds: [{ id: 'edge', policy: 'validated-source' }], images: [] },
       images: [{ recipe: { id: 'missing', appId: 'broken', repository: 'example/broken', platforms: ['linux/arm64'] }, decision: 'build', inputFingerprint: hash }],
       apps: [{ app: { id: 'broken' }, selected: true }, { app, manifest, selected: true, inputFingerprint: hash, sourceFingerprint: hash }] };
     const request = async url => {
@@ -137,7 +231,7 @@ test('source Docker development profiles retain their own verified base instead 
     const manifest = { id: app.id, version: '1.0.0', runtimeProfiles: [{ key: 'docker', type: 'docker' }, { key: 'docker-dev', type: 'docker', development: true }],
       services: [{ key: 'api', runtimes: { docker: { type: 'docker', image: 'example/app:1.0.0' }, 'docker-dev': { type: 'docker', artifact: 'source', image: { repository: 'node', tag: '24-slim' } } } }] };
     const receipt = { repository: 'example/app', digest: `sha256:${hash}`, inputFingerprint: hash, buildSourceCommit: commit, platforms: ['linux/amd64','linux/arm64'] };
-    const plan = { sourceCommit: commit, validationRunId: '42', repository: 'example/repo', config: { images: [{ id: 'app', appId: app.id, services: ['api'] }], feeds: [] },
+    const plan = { sourceCommit: commit, sourceEvidence: evidenceFixture(commit), repository: 'example/repo', config: { images: [{ id: 'app', appId: app.id, services: ['api'] }], feeds: [] },
       images: [{ recipe: { id: 'app', appId: app.id, repository: receipt.repository, platforms: receipt.platforms }, decision: 'reuse', previous: receipt, inputFingerprint: hash }],
       apps: [{ app, manifest, selected: true, sourceFingerprint: hash, inputFingerprint: hash }] };
     await publishApps({ root, plan, artifacts: root, store, prove: async () => ({}), aliases: async () => {}, validate: async () => {},
@@ -170,7 +264,7 @@ test('Demo App publication omits local sandbox profiles and retains the public i
   } } });
   const receipt = { repository: recipe.repository, digest: `sha256:${hash}`, inputFingerprint: hash,
     buildSourceCommit: commit, platforms: recipe.platforms };
-  const plan = { sourceCommit: commit, validationRunId: '42', repository: 'example/repo', config,
+  const plan = { sourceCommit: commit, sourceEvidence: evidenceFixture(commit), repository: 'example/repo', config,
     images: [{ recipe, decision: 'reuse', previous: receipt, inputFingerprint: hash }],
     apps: [{ app, manifest, selected: true, sourceFingerprint: hash, inputFingerprint: hash }] };
 
@@ -228,7 +322,7 @@ test('an unrelated .NET build-target change does not select the Docker-only Harn
     write(root, 'package.json', JSON.stringify({ workspaces })); write(root, 'package-lock.json', JSON.stringify({ lockfileVersion: 3, packages }));
     write(root, 'Directory.Build.props', '<Project><Version>0.180.0</Version></Project>'); write(root, 'Directory.Build.targets', 'native build metadata');
     write(root, 'scripts/npm-workspace.mjs', 'locked projection');
-    const options = { root, sourceCommit: commit, validationRunId: '42', repository: 'example/repo', store, resolveExternal: false };
+    const options = { root, sourceCommit: commit, sourceEvidence: evidenceFixture(commit), repository: 'example/repo', store, resolveExternal: false, releaseTargets: mockedReleaseTargets };
     const before = await prepareRelease({ ...options, output: join(root,'.git/before') });
     store.values.set(`apps/${configured.id}/candidate.json`, { inputFingerprint: before.apps[0].inputFingerprint, releaseId: hash });
     store.values.set(`apps/${configured.id}/feed-state.json`, { feeds: { edge: { releaseId: hash } } });
@@ -239,5 +333,59 @@ test('an unrelated .NET build-target change does not select the Docker-only Harn
     assert.equal(nativeOnly.apps[0].selected, false); assert.equal(nativeOnly.platform.selected, true);
     write(root, 'scripts/npm-workspace.mjs', 'changed locked projection');
     const ownInput = await prepareRelease({ ...options, output: join(root,'.git/own') }); assert.equal(ownInput.apps[0].selected, true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('retry preserves the original digest and evidence before manual stable promotion', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hosty-retry-promotion-')), store = memoryStore();
+  try {
+    execFileSync('git', ['init', '-q', root]);
+    store.ancestor = () => true;
+    const repository = 'example/repo', sourceEvidence = evidenceFixture(commit);
+    const app = { id: 'release.app', manifest: 'app/manifest.json', profiles: ['docker'] };
+    const recipe = { id: 'api', appId: app.id, repository: 'example/api', platforms: ['linux/arm64'], services: ['api'] };
+    const manifest = { id: app.id, version: '1.0.0', runtimeProfiles: [{ key: 'docker', type: 'docker' }],
+      services: [{ key: 'api', runtimes: { docker: { type: 'docker', image: 'example/api:1.0.0' } } }] };
+    const config = { metadataBranch: 'releases', images: [recipe], feeds: [
+      { id: 'daily', policy: 'validated-source' }, { id: 'stable', policy: 'manual-promotion', default: true },
+    ] };
+    const plan = { sourceCommit: commit, sourceEvidence, repository, config,
+      images: [{ recipe, inputFingerprint: hash, decision: 'build' }],
+      apps: [{ app, manifest, selected: true, sourceFingerprint: hash, inputFingerprint: hash }] };
+    write(root, app.manifest, JSON.stringify(manifest));
+    const digest = `sha256:${hash}`;
+    const createReceipt = evidence => write(root, 'api.json', JSON.stringify(imageReceipt(plan, 'api', digest, evidence).receipt));
+    const request = async url => {
+      const value = store.values.get(url.split(`/${commit}/`)[1]);
+      const response = new Response(value ? canonical(value) + '\n' : '', { status: value ? 200 : 404 });
+      Object.defineProperty(response, 'url', { value: url });
+      return response;
+    };
+    const verified = [];
+    const verify = async (repo, ref) => { assert.equal(repo, recipe.repository); assert.equal(ref, digest); };
+    const prove = async (_uri, artifact) => { assert.equal(artifact.digest, digest); verified.push(artifact.sourceEvidence.runAttempt); };
+    const options = { root, plan, artifacts: root, store, request, aliases: async () => {}, validate: async () => {}, verify, prove };
+    createReceipt(sourceEvidence);
+    await publishApps(options);
+    const prefix = 'apps/release.app', daily = store.values.get(`${prefix}/feed-state.json`).feeds.daily;
+    assert.equal(store.values.get(`${prefix}/feed-state.json`).feeds.stable, undefined);
+    const releasePath = `${prefix}/releases/${daily.releaseId}`;
+    const originalMetadata = store.values.get(`${releasePath}/release.json`);
+    assert.equal(originalMetadata.publication.sourceEvidence.runAttempt, '1');
+
+    const retry = { ...sourceEvidence, runAttempt: '2' };
+    createReceipt(retry);
+    await publishApps({ ...options, sourceEvidence: retry });
+    assert.ok(verified.includes('2'));
+    assert.deepEqual(store.values.get(`${releasePath}/release.json`), originalMetadata);
+    assert.equal(store.values.get('artifacts/images/api/current.json').sourceEvidence.runAttempt, '1');
+
+    await promote({ store, config, repository, target: app.id, metadataCommit: commit, feedId: 'stable',
+      release: { descriptor: originalMetadata, manifest: store.values.get(`${releasePath}/manifest.json`) },
+      kind: 'manual', actor: 'operator', evidence: 'Accepted release', expected: 'first',
+      promotionId: '00000000-0000-0000-0000-000000000001', request, verify, prove });
+    const stable = store.values.get(`${prefix}/feed-state.json`).feeds.stable;
+    assert.deepEqual(stable, daily);
+    assert.equal(verified.at(-1), '1');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
