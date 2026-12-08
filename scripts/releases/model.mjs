@@ -46,6 +46,8 @@ export function releaseProfileKeys(manifest, app) {
   return keep;
 }
 
+export function artifactIdentity({ sourceEvidence: _evidence, ...artifact }) { return artifact; }
+
 export function appRelease({ manifest, app, repository, sourceCommit, sourceFingerprint, artifacts, previous, files = [] }) {
   if (!fullCommit(sourceCommit)) throw new Error('A qualified full source commit is required.');
   if (manifest.id !== app.id) throw new Error('Manifest identity differs from its publication target.');
@@ -91,9 +93,9 @@ export function appRelease({ manifest, app, repository, sourceCommit, sourceFing
     else emitted.source = { commit: pin };
     identities.push({ type: 'source', commit: pin, inputFingerprint: sourceFingerprint, fingerprintFormat: 'hosty-source-inputs.0.1' });
   }
-  identities.sort((a,b) => canonical(a).localeCompare(canonical(b), 'en'));
-  // Source HEAD, validation-run identity and publication time do not manufacture a new release.
-  const releaseId = identity({ manifest: emitted, artifacts: identities, files });
+  identities.sort((a,b) => canonical(artifactIdentity(a)).localeCompare(canonical(artifactIdentity(b)), 'en'));
+  // Publishing attempts and source HEAD do not manufacture a new release.
+  const releaseId = identity({ manifest: emitted, artifacts: identities.map(artifactIdentity), files });
   return { manifest: emitted, descriptor: { schemaVersion: 'app-release.0.1', releaseId, appId: app.id,
     version: emitted.version, sourceCommit, manifestSha256: sha256(canonical(emitted) + '\n'), profiles: app.profiles,
     artifacts: identities, files, ...(hasSource ? { source: identities.find(a => a.type === 'source') } : {}) } };
@@ -109,7 +111,7 @@ export function platformRelease({ version, sourceCommit, assets, repository, rid
   }
   // URLs contain the release ID and are deliberately excluded from its canonical input.
   const identityAssets = sorted.map(({ url: _url, ...a }) => a);
-  const releaseId = identity({ version, sourceCommit, assets: identityAssets });
+  const releaseId = identity({ version, sourceCommit, assets: identityAssets.map(artifactIdentity) });
   const tag = `platform-v${version}-${releaseId}`;
   return { tag, descriptor: { schemaVersion: 'hosty-platform-release.0.1', releaseId, version, sourceCommit,
     assets: identityAssets.map(a => ({ ...a, url: `https://github.com/${repository}/releases/download/${tag}/${a.fileName}` })) } };
@@ -132,6 +134,9 @@ export function promotionDecision({ config, feedId, kind, releaseId, current, ex
   if (kind === 'manual' && (typeof evidence !== 'string' || !evidence.trim())) throw new Error('Manual promotion needs stabilization evidence.');
   if (current === releaseId) return false;
   if (kind === 'manual' && expected !== (current ?? 'first')) throw new Error('The reviewed feed pointer changed; select again.');
-  if (currentSource && sourceCommit !== currentSource && !isAncestor(currentSource, sourceCommit)) throw new Error('Promotion would regress or diverge from the selected feed.');
+  if (currentSource && sourceCommit !== currentSource && !isAncestor(currentSource, sourceCommit)) {
+    if (kind === 'automatic' && isAncestor(sourceCommit, currentSource)) return false;
+    throw new Error('Promotion would regress or diverge from the selected feed.');
+  }
   return true;
 }

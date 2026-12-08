@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-11-27
+updated: 2026-12-08
 summary: Independent OPUS-MT Big CPU translation app for English-to-Russian text and protected Markdown, with pinned native dependencies and verified model caching.
 components: [apps/opus]
 ---
@@ -126,7 +126,7 @@ selection, user data or running Core was changed. Linux and Windows native infer
   cancellation, verified-cache restart and corruption recovery. Requires Node 24 and uv. A dedicated
   `HOSTY_OPUS_TEST_CACHE` reuses test artifacts; otherwise the temporary cache is removed afterward.
 - `dotnet test apps/core/tests/Haas.Hosty.Core.Tests/Haas.Hosty.Core.Tests.csproj --filter FullyQualifiedName~RuntimeAppManifestRepositoryTests`: repository manifests, including OPUS local/dev.
-- `node --test scripts/ci-policy.test.mjs scripts/ci-workflow.test.mjs scripts/test-integration.test.mjs`: component selection,
+- `node --test scripts/ci-pr-graph.test.mjs scripts/ci-pr.test.mjs scripts/ci-workflow.test.mjs scripts/test-integration.test.mjs`: component selection,
   required CI gate and opt-in native suite wiring. CI runs bounded Node and Python checks only.
 - `npm run documents:test` and `npm run documents:build`: existing consumer behavior and generic
   provider diagnostics. These consumer checks do not select a translator or change an installed app.

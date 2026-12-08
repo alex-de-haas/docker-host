@@ -1,144 +1,101 @@
 name: Cardputer Firmware Release
 
 on:
-  workflow_dispatch:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      release-id:
+        description: Retained firmware input digest (64 hex characters)
+        required: true
+        type: string
+      expected-commit:
+        description: Current cardputer-dev tag SHA, or first for a new channel
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  validation:
-    # Ignore non-push, failed and foreign CI completions before allocating a runner.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
-    name: Require full CI for this main SHA
+  plan:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-    permissions:
-      contents: read
-      actions: read
     outputs:
-      publish: ${{ steps.validation.outputs.publish }}
-      run-id: ${{ steps.validation.outputs.run-id }}
-      source-sha: ${{ steps.validation.outputs.source-sha }}
+      build: ${{ steps.candidate.outputs.build }}
+      release-id: ${{ steps.candidate.outputs.release-id }}
     steps:
-      # Select with trusted default-branch policy, then build only the validated source commit.
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
-      - name: Set up Node.js for publication policy
-        uses: actions/setup-node@v7
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Require successful main CI
-        id: validation
-        uses: ./.github/actions/ci-validation-gate
-        with:
-          token: ${{ github.token }}
-          components: cardputer-shell
+      - run: node scripts/releases/source.mjs .github/workflows/cardputer-release.yml
+      - id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/releases/firmware.mjs inspect "$GITHUB_SHA"
 
-  publish:
-    needs: validation
-    if: needs.validation.outputs.publish == 'true'
-    name: Publish cardputer-dev firmware
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: cardputer-candidate-${{ needs.plan.outputs.release-id }}
+      cancel-in-progress: false
     permissions:
       contents: write
-      actions: read
       id-token: write
       attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install Nx tooling
+        run: npm ci --workspaces=false --include-workspace-root --ignore-scripts
+      - name: Build the release firmware
+        env:
+          NX_DOTNET_DISABLE: 'true'
+        run: npx --no-install nx run cardputer-shell:build
+      - name: Verify the OTA image and recovery binaries
+        run: |
+          node .github/actions/ci-validation-gate/prepare-cardputer.mjs apps/shell-cardputer/build "$GITHUB_SHA" firmware
+          node .github/actions/ci-validation-gate/verify-cardputer.mjs firmware "$GITHUB_SHA" dist
+      - uses: actions/attest@v4
+        with:
+          subject-path: firmware/SHA256SUMS
+      - name: Retain the verified firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.plan.outputs.release-id }}
+        run: node scripts/releases/firmware.mjs retain "$GITHUB_SHA" "$RELEASE_ID" firmware
+
+  promote:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      attestations: read
     concurrency:
       group: cardputer-dev-release
       cancel-in-progress: false
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.validation.outputs.source-sha }}
-
-      # `cardputer-dev` is force-retagged and its assets are clobbered, and the firmware OTA client
-      # downloads from exactly this release, so an older run admitted to the group after a newer one
-      # would push stale firmware to every device. Nothing is published unless this commit is still
-      # the tip of main; the newer run has already shipped, or is queued behind us.
-      #
-      # Decide freshness before downloading the complete verified output of the same main CI run.
-      - name: Guard the rolling tag
-        id: guard
-        uses: ./.github/actions/publish-guard
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
         with:
-          source-sha: ${{ needs.validation.outputs.source-sha }}
-
-      - name: Download verified firmware from main CI
-        if: steps.guard.outputs.fresh == 'true' && github.event_name != 'workflow_dispatch'
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: hosty-cardputer-${{ needs.validation.outputs.source-sha }}
-          run-id: ${{ needs.validation.outputs.run-id }}
-          github-token: ${{ github.token }}
-          path: verified-cardputer
-
-      # Manual publication is an explicit recovery path, including main commits whose affected CI
-      # did not build firmware. It still requires successful full CI for this exact main SHA.
-      - name: Run bounded host tests for manual recovery
-        if: steps.guard.outputs.fresh == 'true' && github.event_name == 'workflow_dispatch'
-        run: apps/shell-cardputer/tools/host-test.sh
-
-      - name: Build firmware for manual recovery
-        if: steps.guard.outputs.fresh == 'true' && github.event_name == 'workflow_dispatch'
-        run: apps/shell-cardputer/tools/docker-build.sh
-
-      - name: Prepare complete firmware evidence for manual recovery
-        if: steps.guard.outputs.fresh == 'true' && github.event_name == 'workflow_dispatch'
-        env:
-          VALIDATED_SOURCE_SHA: ${{ needs.validation.outputs.source-sha }}
-        run: node .github/actions/ci-validation-gate/prepare-cardputer.mjs apps/shell-cardputer/build "$VALIDATED_SOURCE_SHA" verified-cardputer
-
-      - name: Verify and prepare release assets
-        if: steps.guard.outputs.fresh == 'true'
-        env:
-          VALIDATED_SOURCE_SHA: ${{ needs.validation.outputs.source-sha }}
-        run: node .github/actions/ci-validation-gate/verify-cardputer.mjs verified-cardputer "$VALIDATED_SOURCE_SHA" dist
-
-      - name: Prepare source-bound provenance
-        if: steps.guard.outputs.fresh == 'true'
-        env:
-          PUBLISH_SOURCE_SHA: ${{ needs.validation.outputs.source-sha }}
-          VALIDATED_CI_RUN_ID: ${{ needs.validation.outputs.run-id }}
-          PUBLICATION_KIND: firmware
-        run: node .github/actions/ci-validation-gate/provenance.mjs
-
-      - name: Attest build provenance
-        if: steps.guard.outputs.fresh == 'true'
-        uses: actions/attest@v4
-        with:
-          predicate-type: https://github.com/alex-de-haas/docker-host/blob/main/docs/features/ci-feedback-loop/feature.md#publication-provenance-v1
-          predicate-path: publication-provenance.json
-          subject-path: "dist/hosty-cardputer*.bin"
-
-      - name: Publish rolling prerelease
-        if: steps.guard.outputs.fresh == 'true'
+          node-version: 24
+      - name: Promote retained bytes to the OTA channel
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH_SOURCE_SHA: ${{ needs.validation.outputs.source-sha }}
-        run: |
-          set -euo pipefail
-          git tag --force cardputer-dev "$PUBLISH_SOURCE_SHA"
-          git push --force origin refs/tags/cardputer-dev
-          if gh release view cardputer-dev >/dev/null 2>&1; then
-            gh release upload cardputer-dev dist/* --clobber
-            gh release edit cardputer-dev --prerelease --title "Hosty Cardputer development firmware"
-          else
-            gh release create cardputer-dev dist/* \
-              --prerelease \
-              --title "Hosty Cardputer development firmware" \
-              --notes "Rolling M5Stack Cardputer ADV development firmware from main."
-          fi
+          RELEASE_ID: ${{ inputs.release-id }}
+          EXPECTED_COMMIT: ${{ inputs.expected-commit }}
+        run: node scripts/releases/firmware.mjs promote "$RELEASE_ID" "$EXPECTED_COMMIT"

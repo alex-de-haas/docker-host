@@ -27,6 +27,19 @@ export function trackedPaths(root) {
   return [...new Set(execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean))].sort();
 }
 
+function isNxProject(root, path) {
+  if (posix.basename(path) !== 'project.json') return false;
+  const file = join(root, relativePath(path));
+  try {
+    if (!lstatSync(file).isFile()) return false;
+    const schema = JSON.parse(readFileSync(file, 'utf8'))?.$schema;
+    return typeof schema === 'string' && schema.endsWith('/nx/schemas/project-schema.json');
+  } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return false;
+    throw error;
+  }
+}
+
 /** The exact returned bytes are materialized as the Docker context, including the projected lock. */
 export function buildContext(root, recipe, { paths = trackedPaths(root) } = {}) {
   const docker = /(?:^|\/)Dockerfile(?:\.[^/]+)?$/.test(recipe.dockerfile)
@@ -42,7 +55,10 @@ export function buildContext(root, recipe, { paths = trackedPaths(root) } = {}) 
     generated.set('package-lock.json', Buffer.from(canonical(projection.lock) + '\n'));
   }
   inputs.forEach(relativePath);
-  const selected = docker.fallback ? paths : paths.filter(path => inputs.some(input => path === input || path.startsWith(input + '/')));
+  // Only materialize files consumed by released applications. CI target definitions
+  // live beside the projects, including inside directory-wide Docker COPY inputs.
+  const selected = paths.filter(path => (docker.fallback || inputs.some(input => path === input || path.startsWith(input + '/')))
+    && path !== 'nx.json' && !path.startsWith('.nx/') && !isNxProject(root, path));
   const files = [];
   for (const path of selected) {
     relativePath(path); if (generated.has(path)) continue;

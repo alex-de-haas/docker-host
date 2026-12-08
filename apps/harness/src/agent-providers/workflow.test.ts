@@ -234,7 +234,8 @@ it.each([false, true])("settles an explicitly stopped child preflight and its pa
   const { childSessionId } = await manager.subagentAction(parent.id, "subagent-spawn", {
     requestId: randomUUID(), profileId: profile.id, profileRevision: profile.revision, prompt: "Stop during preflight.",
   }, async () => {}) as { childSessionId: string };
-  await vi.waitFor(async () => expect((await store.readSessionFamily(parent.id)).launches[0]!.child.status).toBe("unknown"));
+  // Spawning returns before the background provider preflight persists its outcome.
+  await vi.waitFor(async () => expect((await store.readSessionFamily(parent.id)).launches[0]!.child.status).toBe("unknown"), { timeout: 5000 });
   const ticket = { requestId: randomUUID(), mode: "all", childSessionIds: [childSessionId] };
   expect(await manager.subagentAction(parent.id, "subagent-wait", ticket, async () => {})).toMatchObject({ state: "pending" });
   const pendingFamily = await store.readSessionFamily(parent.id);

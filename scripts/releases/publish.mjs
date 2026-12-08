@@ -4,13 +4,14 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { canonical, sha256, fullCommit, identity } from './context.mjs';
-import { appRelease, platformRelease, feedDocument, promotionDecision, releaseProfileKeys, validatePublisher } from './model.mjs';
+import { appRelease, artifactIdentity, feedDocument, promotionDecision, releaseProfileKeys } from './model.mjs';
 import { imageReference, verifyImage, bytes } from './registry.mjs';
 import { verifyProvenance } from './evidence.mjs';
 import { MetadataStore } from './metadata.mjs';
 import { publishVersionAliases } from './version-aliases.mjs';
 import { releaseFiles } from './assets.mjs';
 import { validateCombination } from './validate.mjs';
+import { assertReadyPlanEvidence, assertSamePublicationRun, readProtectedPushEvidence, readyWorkflow } from './source.mjs';
 
 const rootFor = target => target === 'platform' ? 'platform' : `apps/${target}`;
 const raw = (repository, commit, path) => `https://raw.githubusercontent.com/${repository}/${commit}/${path}`;
@@ -88,13 +89,15 @@ export async function promote({ store, config, repository, target, release, meta
   });
 }
 
-export async function publishApps({ root, plan, artifacts, store, verify = verifyImage, prove = verifyProvenance, request = fetch, aliases = publishVersionAliases, validate = validateCombination }) {
+export async function publishApps({ root, plan, artifacts, store, sourceEvidence = plan.sourceEvidence, verify = verifyImage, prove = verifyProvenance, request = fetch, aliases = publishVersionAliases, validate = validateCombination }) {
+  assertReadyPlanEvidence(plan, sourceEvidence);
   const receipts = new Map(), errors = new Map(), failures = []; 
   for (const image of plan.images.filter(i => i.decision !== 'unchanged-app')) {
     try {
     const receipt = image.decision === 'reuse' ? image.previous : JSON.parse(readFileSync(join(artifacts, `${image.recipe.id}.json`)));
     if (receipt.inputFingerprint !== image.inputFingerprint || receipt.repository !== image.recipe.repository
       || (image.decision === 'build' && receipt.buildSourceCommit !== plan.sourceCommit)) throw new Error('Image result does not belong to this qualified build plan.');
+    if (image.decision === 'build') assertSamePublicationRun(plan.sourceEvidence, receipt.sourceEvidence);
     await verify(receipt.repository, receipt.digest, image.recipe.platforms);
     await prove(`oci://${receipt.repository}@${receipt.digest}`, receipt, plan.repository); receipts.set(image.recipe.id, receipt);
     } catch (error) { errors.set(image.recipe.id, error); }
@@ -129,19 +132,26 @@ export async function publishApps({ root, plan, artifacts, store, verify = verif
     const release = appRelease({ files: files.map(({ data: _data, ...f }) => f), manifest: selected.manifest, app, repository: plan.repository,
       sourceCommit: plan.sourceCommit, sourceFingerprint: selected.sourceFingerprint, artifacts: artifactsForApp, previous });
     await validate({ root, app, release, files });
-    release.descriptor.validation = { sourceCommit: plan.sourceCommit, runId: plan.validationRunId,
-      manifestSha256: release.descriptor.manifestSha256, profiles: app.profiles, contract: release.manifest.schemaVersion };
+    release.descriptor.publication = { sourceEvidence, manifestSha256: release.descriptor.manifestSha256,
+      profiles: app.profiles, contract: release.manifest.schemaVersion };
     await aliases({ store, app, version: release.manifest.version, artifacts: artifactsForApp.filter(a => a.buildSourceCommit), verify });
     const prefix = `apps/${app.id}`, releasePath = `${prefix}/releases/${release.descriptor.releaseId}`;
-    // A retry retains the original completion record's validation/source evidence byte-for-byte.
-    const retained = store.json(store.refresh(), `${releasePath}/release.json`);
-    if (retained) release.descriptor = retained;
-    const metadataCommit = await store.update(`retain ${app.id} ${release.descriptor.releaseId}`, () => {
+    const completion = release.descriptor;
+    const retainedReceipts = new Map();
+    const metadataCommit = await store.update(`retain ${app.id} ${completion.releaseId}`, head => {
+      // Read inside the metadata transaction so concurrent completions retain the first evidence.
+      release.descriptor = store.json(head, `${releasePath}/release.json`) ?? completion;
       const changes = { [`${releasePath}/manifest.json`]: { immutable: true, value: release.manifest }, [`${releasePath}/release.json`]: { immutable: true, value: release.descriptor } };
       for (const file of files) changes[`${releasePath}/${file.path}`] = { immutable: true, value: file.data, mode: file.mode };
       for (const image of plan.images.filter(i => i.recipe.appId === app.id && receipts.has(i.recipe.id))) {
         const receipt = receipts.get(image.recipe.id);
-        changes[`artifacts/images/${image.recipe.id}/${receipt.inputFingerprint}/${receipt.digest.slice(7)}.json`] = { immutable: true, value: receipt };
+        const path = `artifacts/images/${image.recipe.id}/${receipt.inputFingerprint}/${receipt.digest.slice(7)}.json`;
+        const retained = store.json(head, path);
+        if (retained && canonical(artifactIdentity(retained)) !== canonical(artifactIdentity(receipt))) {
+          throw new Error(`Immutable artifact identity differs: ${image.recipe.id}`);
+        }
+        retainedReceipts.set(image.recipe.id, retained ?? receipt);
+        changes[path] = { immutable: true, value: retained ?? receipt };
       }
       return changes;
     });
@@ -151,7 +161,7 @@ export async function publishApps({ root, plan, artifacts, store, verify = verif
       if (current?.sourceCommit && current.sourceCommit !== plan.sourceCommit && !store.ancestor(current.sourceCommit, plan.sourceCommit)) return {};
       const changes = { [`${prefix}/candidate.json`]: { value: { releaseId: release.descriptor.releaseId, metadataCommit,
         sourceCommit: plan.sourceCommit, inputFingerprint: selected.inputFingerprint } } };
-      for (const image of plan.images.filter(i => i.recipe.appId === app.id && receipts.has(i.recipe.id))) changes[`artifacts/images/${image.recipe.id}/current.json`] = { value: receipts.get(image.recipe.id) };
+      for (const image of plan.images.filter(i => i.recipe.appId === app.id && receipts.has(i.recipe.id))) changes[`artifacts/images/${image.recipe.id}/current.json`] = { value: retainedReceipts.get(image.recipe.id) };
       return changes;
     });
     for (const feed of plan.config.feeds.filter(f => f.policy === 'validated-source')) {
@@ -166,6 +176,10 @@ export async function publishApps({ root, plan, artifacts, store, verify = verif
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const root = process.cwd(), artifacts = resolve(process.env.ARTIFACT_OUTPUT ?? 'release-artifacts');
   const plan = JSON.parse(readFileSync(process.env.RELEASE_PLAN ?? 'release-plan/release-plan.json'));
+  const sourceEvidence = readProtectedPushEvidence(readyWorkflow);
+  if (execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== sourceEvidence.sourceCommit) {
+    throw new Error('Publication checkout does not match the protected push.');
+  }
   const store = new MetadataStore(root, plan.config.metadataBranch);
-  await publishApps({ root, plan, artifacts, store });
+  await publishApps({ root, plan, artifacts, store, sourceEvidence });
 }

@@ -1,0 +1,28 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "cardputer-shell",
+  "tags": [
+    "pr:cardputer"
+  ],
+  "targets": {
+    "pr": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "inputs": [
+        "default",
+        "noNpm"
+      ],
+      "options": {
+        "parallel": false,
+        "commands": [
+          "apps/shell-cardputer/tools/host-test.sh",
+          "apps/shell-cardputer/tools/docker-build.sh"
+        ]
+      }
+    },
+    "build": {
+      "command": "apps/shell-cardputer/tools/docker-build.sh",
+      "cache": false
+    }
+  }
+}

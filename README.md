@@ -215,8 +215,22 @@ Use `hosty apps open com.haas.demo-app` for Shell or standalone launch links. St
 ```bash
 npm run cli:build   # build the standalone CLI project
 npm run cli:test    # run the xUnit CLI test suite
-npm run ci          # run the same aggregate checks as CI
+npm run ci          # lint, build and test the primary components locally
 ```
+
+## Pull request checks
+
+Use Node 24, the .NET SDK declared in `global.json`, and the repository's locked Nx dependencies.
+To see the checks selected for commits on your branch:
+
+```bash
+npm ci
+npx --no-install nx affected --target=pr --base=origin/main --head=HEAD --graph=stdout
+```
+
+Run a selected project with `npx --no-install nx run <project>:pr` on a machine with its
+toolchain. GitHub runs the merge candidate with its PR base and allocates platform-specific
+runners as needed. See [CI Feedback Loop](docs/features/ci-feedback-loop/feature.md).
 
 ## License
 

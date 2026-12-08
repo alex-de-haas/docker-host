@@ -5,16 +5,17 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { publishNative } from '../../../scripts/releases/native-publish.mjs';
 import { sha256 } from '../../../scripts/releases/context.mjs';
+import { evidenceFixture } from '../../../scripts/releases/source-fixtures.mjs';
 
 function fixture() {
   const artifacts = mkdtempSync(join(tmpdir(), 'hosty-native-publish-'));
-  const plan = { sourceCommit: 'a'.repeat(40), repository: 'example/repo', validationRunId: '42', config: { platform: { rids: ['linux-x64'] } }, platform: { selected: true, version: '1.0.0', inputFingerprint: 'b'.repeat(64) } };
+  const plan = { sourceCommit: 'a'.repeat(40), repository: 'example/repo', sourceEvidence: evidenceFixture(), config: { platform: { rids: ['linux-x64'] } }, platform: { selected: true, version: '1.0.0', inputFingerprint: 'b'.repeat(64) } };
   for (const role of ['cli','core']) {
     const fileName = `hosty${role === 'core' ? '-core' : ''}-linux-x64`, bytes = Buffer.from(role);
     writeFileSync(join(artifacts, fileName), bytes);
     writeFileSync(join(artifacts, fileName + '.json'), JSON.stringify({ role, rid: 'linux-x64', fileName,
       size: bytes.length, sha256: sha256(bytes), inputFingerprint: 'c'.repeat(64), qualifiedInputs: plan.platform.inputFingerprint,
-      buildSourceCommit: plan.sourceCommit, provenance: 'https://example.test/proof' }));
+      buildSourceCommit: plan.sourceCommit, sourceEvidence: plan.sourceEvidence, provenance: 'https://example.test/proof' }));
   }
   return { artifacts, plan, store: { update: () => assert.fail('Incomplete publication cannot advance metadata.') }, prove: async () => {}, request: async () => new Response('', { status: 404 }) };
 }

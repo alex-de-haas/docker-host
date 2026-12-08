@@ -1,193 +1,203 @@
 ---
-status: On Hold
+status: In Progress
 created: 2026-11-12
-updated: 2026-11-13
-summary: Adopt Nx task caching backed by GitHub Actions while preserving exact-source CI gates and independent release verification.
-components: [.github, scripts, apps, packages]
+updated: 2026-12-08
+summary: Use Nx for affected PR checks, admit changes through protected main, publish daily on merge and manually promote verified releases to other channels.
+components: [.github, scripts, apps, packages, distribution]
 ---
 
 # Nx CI Acceleration
 
-## Goal And Owner Direction
+## Goal and scope
 
-Reduce repeated CI work and the time from a main push to a complete published release.
-The owner selected Nx for the first investigation on 2026-11-12 and prefers cache storage on
-GitHub without Nx Cloud. This Draft defines the proposed first implementation; selecting the
-tool is not approval to implement an unreviewed plan. On the same date the owner prioritizes
-planning/extracting independent Local agent-provider applications first. Keep Nx as the next
-separate initiative and remeasure the release baseline after that runtime change.
+The owner approved this plan for implementation on 2026-12-08.
 
-Owner decision, 2026-11-13: defer Nx and its remote-cache implementation. Complete the existing
-provider extraction, remove redundant CI installations/tests and simplify production packaging
-first. This plan remains on hold; no Nx dependency, task runner or cache service is introduced.
+Run the required CI once per merge candidate. Use Nx locally and in GitHub Actions to select
+and execute the work each change needs. Start the daily publisher as soon as the change lands
+on protected `main`. Operators promote a finished release to another channel by its immutable ID.
+Use GitHub for cache storage and run the entire pipeline without Nx Cloud.
 
-The existing [CI feedback loop](feature.md) owns component selection and required checks.
-The [release model](../repository-release-model/feature.md) owns artifact identities, publication
-and feed advancement. Nx executes and caches qualified tasks inside that existing boundary.
+The November proposal kept the path classifier and added caching inside the jobs it selected.
+On December 8 the owner chose to move selection into Nx as well. In PR #885, two local
+acceptance scripts fell through the classifier to the full matrix. Both the
+[PR](https://github.com/alex-de-haas/docker-host/actions/runs/48072648097) and
+[main](https://github.com/alex-de-haas/docker-host/actions/runs/48086395279) executed 27 jobs.
+On main, two macOS jobs initially failed to acquire runners. Selecting tasks before allocating
+runners addresses that failure mode. See the [current CI](feature.md) and
+[release model](../repository-release-model/feature.md) for the starting point.
 
-Planning baseline: `d42c57de4859d152c636b2c47dd18fd63be43f60`. Use the then-current target when
-implementation starts; this commit and its component versions are measurement baselines.
+## Target workflow
 
-## Observed Baseline
+| Event | Decision and work | Completion |
+| --- | --- | --- |
+| PR targeting `main` | Check out GitHub's tested merge candidate. Compare it with the PR base. Have Nx select tasks and their prerequisites, then allocate only the required runner types. Cancel superseded PR runs. | The GitHub Actions check `ci-required` succeeds when planning and all required work succeed. Missing, cancelled, failed or unexpectedly skipped work fails the check. |
+| Push to protected `main` | Start daily immediately for the exact push SHA. Resolve release inputs, build or reuse the required artifacts, verify and sign them, and record a complete release before advancing its daily pointer. | Each target has a recoverable publication result. The publisher trusts admission to the protected branch. It does not rerun PR CI, look up a green PR, compare Git trees or wait for a push-CI run. |
+| Operator promotes to another configured channel | Select the target, destination channel and retained release ID through manual dispatch. Verify the release, original digests and expected destination pointer. | Advance the destination to those same bytes. Retain the promotion receipt and idempotent retry behavior. |
 
-The [2026-11-12 successful release](https://github.com/alex-de-haas/docker-host/actions/runs/43175628852)
-takes 24m49s after a 6m41s main CI run, or 31m33s from CI creation to publication completion.
-The [worker job](https://github.com/alex-de-haas/docker-host/actions/runs/43175628852/job/131039286846)
-takes 21m28s, including a 20m27s Docker build. Its ARM64 Git preparation takes 16m22s versus
-2m09s on AMD64. The concurrent API image build takes 11m44s. The critical Harness CI job spends
-4m16s in tests, 46s in lint, 39s in its web build and 25s installing dependencies.
+### Admission to main
 
-These are individual observed runs, not averages or promised speedups. Nx task caching does not
-remove Docker's internal toolchain compilation. The owner separately selects extraction into local
-agent-provider applications while Harness remains a Docker consumer. The
-[Agent Provider plan](../agent-provider-interface/plan.md) owns that runtime/update change.
-Retiring the embedded worker build changes the release baseline; do not count its removal as
-Nx savings or retain worker-image/toolchain work as hidden Nx deliverables.
+Require a pull request, zero approving reviews, the `ci-required` check from GitHub Actions,
+and an up-to-date branch before merge. Apply these rules to admins, apps and automation with
+no bypass actors. Block force pushes and deletion of `main`. The author can merge their own
+green PR. PR jobs run with validation permissions. Publishing and signing credentials belong
+to the trusted release jobs. Changes to `app-releases` and release tags must not retrigger daily.
 
-The 2026-11-13 extraction worktree already builds each provider in CI for validation, but its
-release entries still deliver pinned source commits. The Local setup separately creates a cached
-JS/settings bundle on the operator's platform and installs only the selected provider's dependency
-closure. This does not compile the vendor engines from Rust/C++; their native executables come
-from pinned platform packages. The initial extraction CI repeated a root npm installation and the
-common runtime suite in each selected provider job. The subsequent cleanup uses one isolated
-workspace projection and runs that suite once before the selected provider checks. D11 of the
-extraction records this cleanup and the measured baseline before this Nx plan is implemented.
+### The Nx graph
 
-CI validation output is not yet an installable provider release artifact. Core's current prebuilt
-delivery accepts a local folder. Shipping CI-built provider archives would require a reviewed
-download/install path, immutable hashes, platform selection and recovery behavior, plus the vendor
-runtime dependencies left external by the JS bundler. Do not assume uploading `dist` makes the
-installed Local profile consume it, or add that distribution change as an implicit Nx prerequisite.
+Pin a compatible Nx version and use existing npm workspaces, package scripts and supported
+plugins. Represent ordinary .NET build/test dependencies through MSBuild. Expose NativeAOT,
+Swift/Xcode and Cardputer/ESP-IDF work as targets with their actual tools and platform
+requirements. Mark explicitly local acceptance suites as local, including the opt-in `tasks`
+suite. Keep local contributor commands usable and give shared prerequisites one execution per
+compatible runner environment.
 
-For the 30 complete UTC days from 2026-10-13 through 2026-11-11, the
-[CI run collection](https://api.github.com/repos/alex-de-haas/docker-host/actions/workflows/ci.yml/runs?created=2026-10-13T00%3A00%3A00Z..2026-11-11T23%3A59%3A59Z&per_page=100)
-contains 885 distinct runs, including 203 main pushes and 196 successful main pushes.
-At the documented 500 credits per connected execution, those successful main runs alone would
-use 98,000 credits, above Hobby's 50,000 monthly allowance. This is a hypothetical adoption
-estimate, not an Nx invoice; workflows that never invoke Nx need not incur that execution charge.
-The GitHub-backed design does not depend on Hobby availability or open-source program acceptance.
+The PR planning job uses [task-based affected selection](https://nx.dev/docs/features/ci-features/affected).
+Group the resulting tasks by runner capability and validate the results against that plan.
+Keep the small repository-wide checks, including version consistency and the CI policy itself.
+Retire duplicate path-to-component rules once the Nx graph covers their intended checks.
+Model the inputs actually read, including SDK source, shared CSS/fonts, linked C# sources,
+projected lockfile dependencies, build scripts and toolchains. Give each local acceptance
+script an owner. Exercise unknown inputs, deletions and renames so a planning gap is visible.
 
-## Proposed First Delivery
+Harness tests consume its web export. Model the build prerequisite, the export files and the
+configured output directory. Model direct SDK source imports in Next apps and the shared
+runtime in provider apps. Preserve provider dependency projection and platform-specific checks.
+Keep cold NativeAOT compilation, native smoke/update checks and live integration outside the
+result cache. Core/CLI embeds repository, commit, dirty state and project path in its binaries.
+Build publishable binaries for their actual `main` revision and RID.
 
-| Current behavior | Proposed change |
-| --- | --- |
-| Component jobs invoke npm commands directly | Existing selected jobs invoke explicit Nx targets around those commands |
-| Repeated lint/test/build work executes again on fresh runners | Reproducible Node task results are restored through a GitHub-backed Nx remote cache |
-| Root npm commands enumerate components sequentially | Compatibility commands dispatch the equivalent Nx task graph with bounded concurrency |
-| CI path policy and publication gate authorize exact revisions | Keep the existing policy, selection format and aggregate as the authoritative job contract |
-| Native, integration and publication commands perform current checks | Preserve their execution and initially keep them outside Nx result caching |
+### Documentation and the Documents app
 
-Cover the fourteen npm workspaces in root `package.json`, including the app SDK, Harness backend
-and its separate web project, the shared agent-provider runtime and all three provider applications.
-Preserve every existing command's checks and meaningful ordering;
-do not manufacture a build target where a source-only package has none. Represent existing
-.NET commands only as uncached targets if useful for the root graph. Do not add lockfile,
-NativeAOT or SDK-publication migrations to this first delivery.
+Remove the test in `apps/documents/src/lib/parser.test.ts` that walks the repository's real
+feature, plan and vision files to compare parser verdicts. Use small app-owned fixtures for
+valid and malformed input, links, metadata and deliverable parsing. Run Documents checks for
+changes to the app, its fixtures and actual dependencies such as `scripts/docs-format.mjs`.
+If a fixture test reads the canonical validator, include that validator among the test inputs.
 
-### Task Graph And Inputs
+A prose-only change under `docs/` runs the repository documentation checks and the required
+lightweight aggregate. It selects zero Documents lint, test or build tasks. Keep the existing
+`docs-index.mjs --check` validation of links, frontmatter, deliverables and generated index.
+Treat content intentionally shipped in a release according to that artifact's declared inputs.
 
-- Model imported SDK TypeScript and `shared/web` dependencies. The Next apps transpile SDK
-  source directly; do not impose a nonexistent SDK `dist` prerequisite on their builds.
-- Provider builds also consume the shared theme and fonts. Include these edges in the Nx graph
-  and align CI component selection and release input fingerprints in the
-  [provider packaging deliverable D11](../agent-provider-interface/plan.md#deliverables).
-  Run the common provider-runtime suite once for a source candidate; per-provider targets retain
-  their own checks without repeating the same common suite or installing unrelated vendor SDKs.
-- Make Harness tests depend on the Harness web build. Declare the actual `out-build`/`out`
-  export and configured output path rather than assuming `.next`. Preserve intentional
-  `fileParallelism: false` and other fixture-isolation settings.
-- Declare outputs for Next standalone/static assets, SDK `dist`, OPUS `dist` and any test reports.
-  A cache hit must restore files needed by subsequent tasks, not only replay a successful log.
-- Hash relevant project/shared source, scripts, config, package dependency closure, Node/npm,
-  OS/architecture and the allowlisted build environment, including configured output paths.
-  Start conservatively; narrow an input only with a real mutation/invalidation check.
-- Keep generated cache/graph/staging state ignored and outside runtime source, release inputs
-  and Core/CLI dirty-provenance detection.
-- `Directory.Build.targets` embeds repository, commit, dirty state and project path in native
-  assemblies. Do not enable .NET cross-run result caching with source-only inputs. Current
-  Core/CLI projects also lack a complete locked NuGet closure.
+### Cache on GitHub Actions
 
-### GitHub-Backed Remote Cache
+Cache reproducible tasks by exact hash using the [Nx HTTP cache protocol](https://nx.dev/docs/kb/self-hosted-caching)
+and a job-local adapter backed by GitHub Actions Cache. Keep entries immutable and scoped to
+the repository, format and tool versions. Declare complete output paths and hash the relevant
+runtime versions, OS/architecture, flags and build environment. Preserve GitHub's PR merge-ref
+isolation. PRs can reuse accessible trusted entries and entries from their own ref. A daily
+release must not depend on reading a cache populated by its PR or on a separate cache-warming CI.
+A cache miss or outage runs the underlying task. A failing task still fails the check.
+Exclude cache state and CI-only dependencies from runtime images and source fingerprints.
 
-Use Nx's supported [self-hosted HTTP contract](https://nx.dev/docs/kb/self-hosted-caching)
-through a small repository-owned JavaScript Action. Its loopback adapter runs only during the job
-and stores each task archive in GitHub Actions cache using the official `@actions/cache` toolkit.
-No persistent server, Nx Cloud account, GitHub Releases mirror or new external storage is needed.
-The existing [GitHub-backed adapter](https://github.com/op-nx/github-cache) is a feasibility
-reference, not an unreviewed production dependency.
+### Daily, recovery and promotion
 
-- Use the current HTTP cache API rather than deprecated custom task runners, bucket adapters
-  or copying Nx's machine-local database between runners.
-- Pin compatible Nx/toolkit versions and action sources. Bind cache keys to repository scope,
-  cache format, Nx version and the exact task hash. Validate the exact restored key; accept
-  no partial-key fallback as the requested task's result.
-- Use stable workspace-relative archive staging paths: GitHub cache versions include archive
-  paths and compression. A random absolute path must not make every fresh runner miss.
-- Start the adapter in a real JavaScript Action, where GitHub supplies its runtime cache
-  credential; a plain shell background process cannot assume those variables are available.
-- Bind only loopback with an ephemeral bearer token, bound archive size/concurrency, and stop
-  and drain the adapter on completion or cancellation. Keep credentials out of artifacts/logs.
-- Main may populate the shared trusted cache. PRs read the accessible main cache; any enabled
-  PR writes stay in GitHub's PR merge-ref scope and never seed main. Preserve least-authority
-  fork behavior and the existing event/ref/source checks.
-- A cache miss, eviction, unavailable backend or declined upload executes the ordinary task
-  or leaves its successful result uncached. A cache problem must not turn a failed command into
-  a success, retry a failed test or bypass the aggregate. Do not claim this behavior until it is
-  exercised against the pinned Nx client's actual HTTP error handling.
-- Keep manual/older-source jobs compatible: if their selected checkout predates Nx or the cache
-  action, use the existing direct commands. Cache unavailability must not weaken source selection.
+Use the protected `push` event as the publisher's source of authority. Pin the checkout and all
+builds in a run to that event's SHA. Replace the exact-main-CI lookup and its consumers in
+Ready releases, Cardputer, npm and NuGet. Update release records, attestations and verifiers
+to identify the actual protected source, builder and publishing run/attempt. Continue to verify
+previously published releases against the evidence format under which they were produced.
 
-### CI And Release Contracts
-
-Keep `ci-policy.mjs` and `ci-select.mjs` as the sole affected-job policy in this delivery.
-Nx runs inside selected jobs; it does not supply a second competing authorization decision.
-Retain job IDs, `ci-required`, selection format 1 and the required-result checks for failures,
-missing jobs, cancellation and unexpected skips. Preserve exact PR merge/main/manual checkout
-semantics and the distinction between tested source and the gate implementation revision.
-
-CI policy/docs/version/workflow checks, NativeAOT cold compilation and runtime smoke checks,
-Swift/Cardputer, real-provider/model checks, managed sandbox integration, lifecycle operations,
-release preparation, publication, signing and feed promotion stay uncached. The heavyweight
-`tasks` integration suite remains explicitly opt-in under repository policy.
-
-Adding root Nx tooling currently changes the dependency projection used by release contexts.
-Verify that tooling is excluded from runtime dependency installation and avoid unrelated image
-input churn. Any projector adjustment must preserve exact lock/integrity/context semantics;
-do not weaken release fingerprints or attestations to improve a cache-hit statistic.
-An Nx hit does not authorize a release or replace signed original build receipts.
+- **Apps and platform.** Use Nx to execute build targets. The release planner compares effective
+  inputs with retained artifacts and reads the actual feed state. Verify original provenance
+  and digests before reuse. Reconcile interrupted publications on a later push or retry, even
+  when its diff is docs-only. Concurrent pushes must never move a channel back to an older
+  candidate. Preserve complete Core/CLI pairs across all supported RIDs.
+- **SDK registries.** Preserve the npm and NuGet trusted-publisher bindings and dedicated
+  workflow identities. Publish eligible new versions from protected main, with the existing
+  version/duplicate guards. These registries have their own package-version lifecycle.
+- **Cardputer.** When firmware inputs change, build the release bundle from the protected SHA
+  and retain verified binaries, checksums and provenance. Remove the dependency on an artifact
+  from a main CI run. Treat promotion to the separate rolling `cardputer-dev` destination as a
+  manual operation using that retained firmware. Preserve the asset layout consumed by OTA clients.
+- **Channels.** Daily is the only automatically advanced Hosty feed. Manual promotion to stable
+  or another configured destination reuses retained artifacts, including on retry. Preserve
+  existing feed history, installation defaults and the already-frozen platform compatibility bridge.
 
 ## Deliverables
 
-- [ ] D1. Pin Nx and define the complete first-delivery npm task graph, dependencies and compatibility entry points; preserve existing checks and bounded concurrency.
-- [ ] D2. Declare audited task inputs and complete outputs; prove restoration and invalidation for SDK, shared sources, Harness web exports, environment/config and dependency changes.
-- [ ] D3. Keep Nx/cache state and CI-only tooling outside runtime artifacts and native provenance; verify projected dependency/context behavior without weakening integrity checks.
-- [ ] D4. Implement the GitHub Actions-backed HTTP cache action with exact-key restoration, scoped access, lifecycle cleanup and tested miss/outage behavior; demonstrate producer and consumer on separate fresh runners.
-- [ ] D5. Wire Nx into existing selected component jobs and root commands while preserving selection/aggregate/publication contracts and older-source/manual compatibility.
-- [ ] D6. Pass cache, workflow and gate regression checks and record comparable cold/warm CI measurements, cache transfer overhead and task execution counts without claiming Docker or queue savings as Nx savings.
-- [ ] D7. Update current-behavior documentation and contributor commands, record the version outcome, regenerate the index and delete this plan after all acceptance passes.
+- [x] D1. Pin Nx and model npm, managed .NET and platform-specific targets, shared dependencies, local acceptance ownership and contributor entry points.
+- [x] D2. Declare task inputs, outputs and toolchain identities and prove selection, invalidation and restoration with representative source, configuration and dependency changes.
+- [x] D3. Isolate Nx tooling and cache state from runtime dependency projections, release fingerprints and native build identity.
+- [ ] D4. Implement and verify the GitHub-backed cache adapter with exact-key restoration, PR isolation, clean shutdown and ordinary task execution after a miss or outage.
+- [x] D5. Make the Nx task graph drive the PR-only matrix and required aggregate. Retire the duplicate selector and the post-merge CI trigger in coordination with D8 and D9.
+- [ ] D6. Validate workflow behavior and record comparable cold/warm runs, selected tasks, runner minutes, critical-path duration, queue delay and cache transfer overhead.
+- [ ] D7. Update current-behavior and contributor documentation, report the version outcome, regenerate the index and retire this plan when all deliverables pass.
+- [x] D8. Enforce PR-only admission to main with zero required approvals, current successful GitHub Actions checks and no bypass, including for administrators.
+- [ ] D9. Move daily and its dependent publishers to protected main-push evidence. Verify migration of provenance, interrupted and concurrent runs, plus manual promotion of retained releases.
+- [x] D10. Remove the real-repository parser test and the docs-to-Documents trigger. Verify fixture coverage and the independent repository documentation checks.
 
-## Verification And Acceptance
+## Verification on December 8
 
-1. Run affected Node suites/builds, CI selection/workflow/publication tests and workflow lint.
-   A docs-only planning revision runs documentation/link and whitespace validation only.
-2. Run each cacheable target cold and warm. Delete its outputs before the warm run and verify
-   restored files/reports and downstream execution, including Harness's served web export.
-3. Change project source, tests, SDK/shared inputs, dependency lock/config and build environment
-   independently. Require the correct misses; an unrelated file must retain a justified hit.
-4. Verify an ordinary failed target stays failed, and missing/corrupt/evicted/unavailable cache
-   behaves as a rebuild or explicit rejected cache result without claiming a successful task.
-5. On separate fresh GitHub runners, produce and restore a real task archive with empty local Nx
-   state. Record remote hits, bytes and transfer time. Test cancellation and read-only operation.
-6. Exercise PR/main isolation, unknown paths, renamed/deleted inputs, manual source selection,
-   delayed exact-attempt required-job evidence and denied failed/cancelled publication paths.
-7. Compare the same task/source/environment on a cold cache and a seeded cache, then perform
-   representative app-only, SDK/shared-input and docs-only selections. Separate elapsed critical
-   path from summed machine time and runner wait. Retain hosted links and sanitized summaries;
-   do not commit raw evidence or credentials. Local hits alone do not prove CI/CD acceleration.
-8. Update [feature.md](feature.md) and linked release docs only when the behavior ships. This
-   planning revision has no version bump. CI/build tooling changes have no independent runtime
-   artifact version; bump a runtime/SDK only if its shipped contents or behavior change.
+- GitHub reports an [active rule for main](https://github.com/alex-de-haas/docker-host/rules/29034717)
+  with an empty bypass list, a required pull request, zero approving reviews and a strict
+  GitHub Actions `ci-required` check. Force pushes and branch deletion are blocked.
+- The previous [PR #885 run](https://github.com/alex-de-haas/docker-host/actions/runs/48072648097)
+  ran all 27 jobs. Wall time was 38m 14s. Summing job start-to-completion times gives
+  121m 47s of runner execution before billing multipliers or rounding. Median time from job
+  creation to start was 2s. Swift waited 10m 46s and Linux x64 NativeAOT ran for 37m 35s.
+  The old workflow did not record per-task cache transfer time.
+- The new graph replay of the 42 paths in #885 selects six Nx tasks across the Harness
+  service and web projects, including their two aggregate targets. The docs-only replay selects zero application tasks. Editing the Documents parser
+  selects Documents. The fixture suite passes all 164 Documents tests, and its production
+  build passes in the projected release Docker context. A local Documents build took 5.8s
+  cold and restored its removed output in 2.1s, including its original build ID and standalone
+  server. The Nx SDK PR target passed all 880 npm SDK tests and its overlay package check.
+  The managed CLI test target also passed. A Linux replay restored the deleted Harness web
+  export before executing its consumer. Two existing test fixtures leaked a synthetic Node
+  preload into child processes. Scoping their environment overrides fixed both cases.
+  The Linux rerun passed all 3,222 Harness tests. A fresh-cache comparison matched SHA-256
+  for all 2,655 exported files after restoration. Nx omitted an empty Next.js build-ID directory.
+- A second replay of dependency PR #883 uses Nx's built-in lockfile comparison with both
+  Git revisions. The SDK consumers, providers, managed Core checks and workflow checks are
+  selected. Swift, Cardputer and the NativeAOT matrix are omitted. Nx may select additional
+  Node projects when several versions of a package or optional peers occur in the graph.
+  Each selected provider still installs its own projected dependency closure.
+- A clean root npm install accepts the lockfile. New Nx tooling stays out of runtime projections.
+  Comparison with the original lock across the existing workspaces preserves resolved package
+  versions and archives. npm also aligned two existing workspace specifiers for `ws` and
+  refreshed a peer marker. The changed release builder and its input format can cause a
+  one-time rebuild at cutover. CI target metadata alone does not invalidate application or
+  native contexts. The Nx workspace plugin defines SDK checks outside the published npm package.
+- Cache tests use the pinned Nx client with a fresh local cache and a removed output. They
+  cover restoration, input changes, backend outages, failed tasks, PR write scope and shutdown.
+  A local GitHub cache-service fixture also exercises the official toolkit v2 upload and restore.
+- Local publisher tests cover legacy evidence, protected-push identity, original digests,
+  interrupted uploads, reruns, concurrent daily updates and manual promotion. The Cardputer
+  host checks, digest-pinned ESP-IDF build and verification of all four OTA/recovery binaries
+  passed locally.
+  Published package versions and the platform/app version numbers are unchanged by this CI work.
+- All 240 local tests for the CI graph and gate, cache, release contracts, repository
+  documentation and launchers passed. The pinned actionlint and ShellCheck, repository
+  version checks and documentation index checks passed.
+- [PR #886](https://github.com/alex-de-haas/docker-host/pull/886) exercises the new graph on
+  GitHub. Its first hosted planning job passed and selected the platform matrix for the
+  migration. Its [cold Node job](https://github.com/alex-de-haas/docker-host/actions/runs/48118863010/job/147664608903)
+  uploaded 25 Nx cache entries (54,204,295 bytes) and restored none. Total transfer time
+  was 17.8s. That job also exposed a one-second test deadline while a background preflight
+  persisted its outcome. The PR records the final required check and warm-run measurements.
+  The signed daily and its manual promotion require a protected main push and an operator
+  promotion respectively.
 
-All deliverables belong to one feature branch and one implementation PR. Publication/merge,
-paid services, ordinary-runtime changes and workspace deletion require their existing authority;
-this plan does not create it.
+## Rollout and acceptance
+
+1. Compare the Nx plan with recorded changes before giving it control of runner allocation.
+   Replay #885, an SDK/lockfile update, a shared theme edit, a linked C# source change, a
+   docs-only edit and a real Documents parser change. Record the expected tasks and omissions.
+   For #885 the known local acceptance scripts must not allocate Swift, NativeAOT or firmware jobs.
+2. On two fresh GitHub runners, compare the same cacheable task cold and warm, deleting local
+   outputs before restoration. Run its consumer, then change an input and verify a miss. Test
+   PR cache isolation, backend outage and failed commands. Separate task savings from runner
+   queue time and Docker emulation when reporting the measurements.
+3. Keep the existing required check in force while migrating. Verify the effective main
+   rules and successful, failed, stale and cancelled PR cases before enabling push-based
+   publication. Demonstrate a self-merge after green CI with zero approvals, and rejection
+   of direct or bypass pushes using a disposable protected branch with equivalent rules.
+4. Cut over release triggers, consumers and evidence readers together. Exercise a main push
+   producing exactly one daily invocation for its SHA, a no-change artifact, a failed upload
+   followed by a docs-only merge, two overlapping releases and a rerun. Verify all SDK and
+   firmware outputs and identities, and successful manual promotion with identical digests.
+   Confirm stable stays at its previous release until the operator promotes it.
+5. If cutover fails, pause writes to release destinations while preserving built artifacts
+   and feed history. Restore a compatible validation/publisher pair before resuming.
+   Record hosted evidence and run the repository's docs and workflow checks at completion.

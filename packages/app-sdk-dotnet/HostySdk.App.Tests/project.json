@@ -1,0 +1,25 @@
+{
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "name": "HostySdk.App.Tests",
+  "tags": [
+    "pr:dotnet"
+  ],
+  "targets": {
+    "pr": {
+      "command": "npm run sdk:dotnet:test",
+      "cache": false,
+      "inputs": [
+        "default",
+        "^default",
+        "{workspaceRoot}/global.json",
+        "{workspaceRoot}/Directory.Build.props",
+        "{workspaceRoot}/Directory.Build.targets",
+        "{workspaceRoot}/NuGet.config",
+        "{workspaceRoot}/scripts/HostyBuildIdentity.cs",
+        "{workspaceRoot}/.github/actions/setup-dotnet/**/*",
+        "{workspaceRoot}/apps/core/src/Haas.Hosty.Core/Shared{Decision,Task,AgentSession,ConversationHistory}Contract.cs",
+        "noNpm"
+      ]
+    }
+  }
+}

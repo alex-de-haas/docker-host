@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-11-02
+updated: 2026-12-08
 summary: Hosty Desktop provides movable application windows, a glass dock, personal appearance and role-aware app access beside the management Shell.
 components: [apps/desktop]
 ---
@@ -145,7 +145,8 @@ Run `npm run desktop:dev` through Core's local runtime profile. Development outp
 `.next-dev`; production builds use `.next`. Both development and production use webpack.
 The manifest, npm package and first-party Docker image tag are checked together by
 `scripts/check-versions.mjs`. CI selects the Desktop lint/test/build job for its source and
-SDK changes. The image publication workflow uses the existing successful-main-CI gate.
+SDK changes. The Ready releases workflow checks Desktop's image inputs on each protected
+`main` push and publishes or reuses the verified image for the daily release.
 
 The authorized local preview is configured to use the registered development worktree and the current Core.
 The app is installed with autostart disabled. Its active workspace lease is retained while

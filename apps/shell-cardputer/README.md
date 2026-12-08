@@ -144,11 +144,17 @@ returns to the previous slot. Hold the device's download/reset controls and use
 the full `flash` command above when both normal boot and OTA recovery are
 unavailable.
 
-CI and the rolling `cardputer-dev` release publish:
+A PR that changes firmware builds and retains a bundle for that merge candidate. On a
+protected `main` push, **Cardputer Firmware Release** builds any missing firmware candidate
+with the pinned ESP-IDF toolchain, verifies the result and retains it under
+`cardputer-build-<input-digest>`. To publish to OTA, manually dispatch that workflow on
+`main` with the retained digest and the expected current `cardputer-dev` tag SHA (or
+`first` for an empty channel). Promotion verifies the signed checksums and copies the
+retained files. The rolling release contains:
 
 - `hosty-cardputer.bin` for OTA;
 - bootloader, partition table, and initial OTA-selector images for recovery;
-- `SHA256SUMS` and GitHub build-provenance attestations.
+- `SHA256SUMS`, with GitHub build provenance for that checksum list.
 
 ## Host verification
 

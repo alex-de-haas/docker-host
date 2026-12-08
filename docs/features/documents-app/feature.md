@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-11-30
+updated: 2026-12-08
 summary: Read current application documentation, source-defined plans and workspace progress from Git, with version-aware links, attention and assistant drafts.
 components: [apps/documents, apps/core, scripts]
 ---
@@ -178,9 +178,11 @@ remains usable without Documents and with unrelated third-party reader identitie
   progress, queued manual refresh after failures, failed listings and navigation cancellation.
 - Run affected Core source-document, source-fetch, stream and workspace-inspection tests, including
   unrelated app IDs, administrator/source permission, revocation, scopes, stale versions and PR facts.
-- Run node --test scripts/docs-index.test.mjs scripts/docs-format.test.mjs and node scripts/docs-index.mjs
-  --check. Compare canonical validator/format copies in every owning repository; CI uses the PR base
-  or previous push as its reservation baseline.
+- Exercise parser behavior on app-owned fixtures for metadata, malformed input, links and plan
+  deliverables. Changes to Documents or its shared parser inputs select the app's checks.
+- For repository documentation, run `node --test scripts/docs-index.test.mjs scripts/docs-format.test.mjs scripts/docs-git.test.mjs`
+  and `node scripts/docs-index.mjs --check`. The PR base anchors reservation checks. A prose-only
+  edit runs these checks without launching the Documents lint, test or build targets.
 - Run npm run test:integration -- documents on a Docker host. It builds the app and starts a managed
   child Core with a separate password account and Git fixture, checks 3/10 target versus 5/10 local
   progress and SSE, integrates the work, removes the workspace, and verifies retained target truth.

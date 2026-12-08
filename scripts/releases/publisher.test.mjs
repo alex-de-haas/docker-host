@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { projectNpm, buildContext, materializeContext, identity, reusableArtifact } from './context.mjs';
 import { validatePublisher, appRelease, platformRelease, promotionDecision, feedDocument } from './model.mjs';
 import { imageReceipt } from './artifacts.mjs';
+import { evidenceFixture } from './source-fixtures.mjs';
 const hash = 'a'.repeat(64), commit = 'b'.repeat(40);
 const config = count => ({ schemaVersion: 'hosty-publisher.0.1', metadataBranch: 'artifacts', feeds: Array.from({ length: count }, (_, i) => ({ id: `feed-${i}`, policy: i ? 'manual-promotion' : 'validated-source', default: i === count - 1 })), apps: [], images: [] });
 
@@ -63,6 +64,9 @@ test('manual promotion is exact, guarded and cannot be bypassed by automatic cal
   assert.throws(() => promotionDecision({ ...options, kind: 'automatic' }), /manual/);
   assert.throws(() => promotionDecision({ ...options, expected: 'stale' }), /pointer changed/);
   assert.throws(() => promotionDecision({ ...options, isAncestor: () => false }), /regress/);
+  const stale = { ...options, feedId: 'feed-0', kind: 'automatic', isAncestor: before => before === commit };
+  assert.equal(promotionDecision(stale), false);
+  assert.throws(() => promotionDecision({ ...stale, isAncestor: () => false }), /diverge/);
 });
 function lockFixture() {
   const archive = (dependencies = {}) => ({ version: '1.0.0', resolved: 'https://registry.example.test/a.tgz', integrity: 'sha512-proof', dependencies });
@@ -165,7 +169,7 @@ test('native release requires every role/RID and derives immutable URLs after id
   assert.throws(() => platformRelease({ ...options, assets: assets.slice(1) }), /Incomplete/);
 });
 test('build results must belong to the selected plan', () => {
-  const plan = { sourceCommit: commit, validationRunId: '42', repository: 'example/repo', images: [{ recipe: { id: 'api', repository: 'example/api', platforms: ['linux/amd64'] }, inputFingerprint: hash, decision: 'build' }] };
+  const plan = { sourceCommit: commit, sourceEvidence: evidenceFixture(commit), repository: 'example/repo', images: [{ recipe: { id: 'api', repository: 'example/api', platforms: ['linux/amd64'] }, inputFingerprint: hash, decision: 'build' }] };
   assert.equal(imageReceipt(plan, 'api', `sha256:${hash}`).receipt.buildSourceCommit, commit);
   assert.throws(() => imageReceipt(plan, 'other', `sha256:${hash}`), /Unexpected/);
 });

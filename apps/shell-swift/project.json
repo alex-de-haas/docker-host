@@ -1,0 +1,26 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "swift-shell",
+  "tags": [
+    "pr:swift"
+  ],
+  "targets": {
+    "pr": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "inputs": [
+        "default",
+        "noNpm"
+      ],
+      "options": {
+        "cwd": "apps/shell-swift",
+        "parallel": false,
+        "commands": [
+          "swift test --package-path HostyKit",
+          "xcodebuild build -project Hosty.xcodeproj -scheme Hosty -destination platform=macOS CODE_SIGNING_ALLOWED=NO",
+          "xcodebuild build -project Hosty.xcodeproj -scheme Hosty -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO"
+        ]
+      }
+    }
+  }
+}
