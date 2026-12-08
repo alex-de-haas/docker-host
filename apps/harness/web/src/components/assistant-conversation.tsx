@@ -108,7 +108,6 @@ const HISTORY_STORAGE_KEY = "hosty.assistant.history";
 const MAX_ASK_CHARS = 4_000;
 const EMPTY_MCP_ACTIVITY: McpActivity = { total: 0, tools: [] };
 const EMPTY_COMPOSER_FILES: OutboxFile[] = [];
-const RECENT_HISTORY_SIZE = 100;
 const HISTORY_CACHE_SIZE = 4;
 const HISTORY_CACHE_EVENT_LIMIT = 400;
 const HISTORY_CACHE_PAYLOAD_LIMIT = 4 * 1024 * 1024;
@@ -152,7 +151,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   // Retain the expected message-selected session even if fetching it fails.
   const [surfaceSessionId, setSurfaceSessionId] = useState<string | null>(null);
   const [session, setSession] = useState<AssistantSession | null>(null);
-  const [subagentSnapshotThrough, setSubagentSnapshotThrough] = useState(0);
+  const [subagentSnapshotThrough, setSubagentSnapshotThrough] = useState<number | null>(null);
   const sessionSnapshot = useRef<AssistantSession | null>(null);
   const titleChanges = useRef(new Map<string, number>());
   const refreshActiveHealth = useRef<((sessionId: string) => void) | null>(null);
@@ -173,7 +172,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const [activity, setActivity] = useState<SessionActivity | null>(null);
   const [connection, setConnection] = useState<StreamConnection>("connecting");
   const [historyReadyFor, setHistoryReadyFor] = useState<string | null>(null);
-  const historyLoading = !!session && historyReadyFor !== session.id && connection !== "disconnected";
+  const historyLoading = !!session && historyReadyFor !== session.id;
   const [events, setEvents] = useState<AssistantEvent[]>([]);
   const [historyBefore, setHistoryBefore] = useState<number | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -930,12 +929,14 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         }
         history.after = Math.max(history.after, conversationEventCursor(event));
         if (event.seq === -1 && event.type === "error") {
-          // A terminal stream denial invalidates a previously authorized view.
+          // Show the terminal error without revealing an incomplete or previously authorized replay.
           history.ready = false;
           history.before = null;
-          if (resumeAfter > 0) history.events = [];
+          history.events = [];
           historyCache.current.delete(record.id);
           setHistoryBefore(null);
+          setSubagentSnapshotThrough(null);
+          setHistoryReadyFor(record.id);
         }
         suggestionsReceive(event);
         queueReceive(event);
@@ -1102,7 +1103,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         if (state !== "connected") setActivity(null);
         if (state === "disconnected") setStreams(emptyTranscriptStreams());
       },
-      { after: resumeAfter, recent: RECENT_HISTORY_SIZE },
+      { after: resumeAfter, recent: "turn" },
     );
   }, [onSessionChange, suggestionsReceive, queueReceive, fullPage, rememberHistory]);
 
@@ -1715,7 +1716,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const attachmentIndex = useMemo(() => indexAttachments(events), [events]);
   const orderedEvents = useMemo(() => orderedHistory(events), [events]);
   const nativeTranscript = useMemo(() => nativeAgentTranscript(orderedEvents, streams.children), [orderedEvents, streams.children]);
-  const sessionTranscript = useMemo(() => sessionSubagentTranscript(nativeTranscript.events, session?.subagents, subagentSnapshotThrough), [nativeTranscript.events, session?.subagents, subagentSnapshotThrough]);
+  const sessionTranscript = useMemo(() => sessionSubagentTranscript(nativeTranscript.events, session?.subagents, subagentSnapshotThrough, historyBefore),
+    [nativeTranscript.events, session?.subagents, subagentSnapshotThrough, historyBefore]);
   const admissionRequestId = session?.sourceAdmission?.clientRequestId;
   const recoveryCode = localStopIssue?.code ?? session?.storageRecovery?.code;
   const items = useMemo(() => {
@@ -1893,7 +1895,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         <>
           {historyLoading ? <div role="status" aria-label="Loading conversation history" className="flex min-h-0 flex-1 items-center justify-center gap-2 p-4 text-sm text-muted-foreground">
             <Loader2 className="size-4 motion-safe:animate-spin" aria-hidden />
-            {connection === "reconnecting" ? "Reconnecting to conversation…" : "Loading conversation history…"}
+            {connection === "reconnecting" || connection === "disconnected" ? "Reconnecting to conversation…" : "Loading conversation history…"}
           </div> : <MessageScrollerProvider key={session?.id ?? "connecting"} autoScroll>
             <MessageScroller className="h-auto flex-1">
               <MessageScrollerViewport aria-label="Assistant conversation" onScroll={event => {

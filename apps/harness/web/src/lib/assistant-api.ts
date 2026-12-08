@@ -290,7 +290,7 @@ export async function streamEvents(
   onEvent: (event: AssistantEvent) => void,
   signal: AbortSignal,
   onConnection?: (state: StreamConnection) => void,
-  history?: { after: number; recent: number },
+  history?: { after: number; recent: number | "turn" },
 ): Promise<void> {
   let lastSeq = history?.after ?? 0;
   let identityRevision = 0;
@@ -369,6 +369,8 @@ export async function streamEvents(
         if (current.signal.aborted) cancelRead();
         const decoder = new TextDecoder();
         let buffer = "";
+        let windowStart = 0;
+        const openingContext: AssistantEvent[] = [];
         while (!current.signal.aborted) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -384,6 +386,17 @@ export async function streamEvents(
             if (!data) continue;
             try {
               const event = JSON.parse(data) as AssistantEvent;
+              if (event.type === "conversation_history_window") windowStart = Number(event.before) || 0;
+              else if (windowStart && event.seq > 0 && event.seq < windowStart) {
+                // Earlier pending decisions/context precede the contiguous opening window. Resuming
+                // from one of them would replay the intervening older turns after a disconnect.
+                openingContext.push(event);
+                continue;
+              } else if (windowStart) {
+                for (const context of openingContext) onEvent(context);
+                openingContext.length = 0;
+                windowStart = 0;
+              }
               onEvent(event);
               lastSeq = Math.max(lastSeq, conversationEventCursor(event));
               // Replay is historical until the server reports its authoritative current status.

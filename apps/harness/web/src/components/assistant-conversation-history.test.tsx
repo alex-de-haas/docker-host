@@ -101,7 +101,7 @@ it("keeps three old workspace rosters and the selected header in sync through a 
   verify("running", 3);
 });
 
-it("waits for the full replay before mounting the real scroller and initially positions it without smooth animation", async () => {
+it("reveals a complete long turn with its tools folded and its viewport already positioned at the end", async () => {
   await mount(); expect(stream()).toBeDefined();
   expect(loading()).not.toBeNull(); expect(viewport()).toBeNull();
   const composer = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
@@ -109,17 +109,26 @@ it("waits for the full replay before mounting the real scroller and initially po
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(composer, "Draft written while history loads");
     composer.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  await replay("Oldest historical message", 1); await settle();
-  expect(container.textContent).not.toContain("Oldest historical message");
+  await act(async () => stream().event({ type: "user_message", text: "Last user prompt", seq: 1, ts: "" }));
+  await settle();
+  expect(container.textContent).not.toContain("Last user prompt");
   expect(viewport()).toBeNull(); expect(scrollTo).not.toHaveBeenCalled();
-  await replay("Latest historical message", 2); await settle();
+  await act(async () => {
+    for (let seq = 2; seq <= 121; seq++) {
+      stream().event({ type: "tool_use", toolName: "Read", toolUseId: String(seq), seq, ts: "" });
+    }
+  });
+  await replay("Latest historical message", 122); await settle();
   expect(container.textContent).not.toContain("Latest historical message");
   expect(loading()).not.toBeNull(); expect(scrollTo).not.toHaveBeenCalled();
-  await act(async () => stream().event({ type: "session_status", historical: true, status: "idle", seq: 3, ts: "" }));
+  await act(async () => stream().event({ type: "session_status", historical: true, status: "idle", seq: 123, ts: "" }));
   expect(loading()).not.toBeNull(); expect(viewport()).toBeNull();
   await connect(); await settle();
   expect(loading()).toBeNull(); expect(viewport()).not.toBeNull();
-  expect(viewport()?.textContent).toContain("Oldest historical message");
+  expect(viewport()?.textContent).toContain("Last user prompt");
+  const toolGroup = viewport()!.querySelector('[data-slot="tool-activity"] button');
+  expect(toolGroup?.textContent).toContain("120 tool calls");
+  expect(toolGroup?.getAttribute("aria-expanded")).toBe("false");
   expect(viewport()?.textContent).toContain("Latest historical message");
   expect(scrollTo).toHaveBeenCalled();
   expect(scrollTo.mock.calls.every(([options]) => options.behavior !== "smooth")).toBe(true);
@@ -129,17 +138,19 @@ it("waits for the full replay before mounting the real scroller and initially po
 });
 
 it("loads an older page once and resumes the same authorized conversation after switching away", async () => {
+  const child = { id: "older-child", profileId: "dev", profileName: "Developer", prompt: "Earlier assignment", status: "running" as const };
   const titles = sessions.map(session => ({ ...session, createdBy: "viewer", lastEventSeq: 1000 }));
-  vi.mocked(api.getSession).mockImplementation(async id => titles.find(session => session.id === id)!);
+  vi.mocked(api.getSession).mockImplementation(async id => ({ ...titles.find(session => session.id === id)!,
+    subagents: id === titles[0]!.id ? [{ ...child, status: "completed" }] : [] }));
   vi.mocked(api.getConversationHistoryPage).mockResolvedValue({
-    events: [textEvent("Earlier page", 898), textEvent("Already in the window", 899)], before: null,
+    events: [{ type: "session_subagent", child, seq: 897, ts: "" }, textEvent("Earlier page", 898), textEvent("Already in the window", 899)], before: null,
   });
   const switchTo = (sessionId: string) => act(async () => window.dispatchEvent(new MessageEvent("message", {
     source: window.parent, data: { type: "hosty:open-assistant-session", sessionId },
   })));
   await mount();
   expect(api.streamEvents).toHaveBeenLastCalledWith(titles[0]!.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function),
-    { after: 0, recent: 100 });
+    { after: 0, recent: "turn" });
   await act(async () => {
     stream().event({ type: "conversation_history_window", before: 900, seq: 0, ts: "" });
     stream().event(textEvent("Already in the window", 899));
@@ -148,10 +159,11 @@ it("loads an older page once and resumes the same authorized conversation after 
   await connect();
   expect(viewport()?.textContent).toContain("Most recent message");
   expect(viewport()?.textContent).not.toContain("Earlier page");
+  expect(viewport()!.querySelector('[aria-label="Harness subagents"]')).toBeNull();
   const button = [...viewport()!.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent === "Load older messages")!;
   await act(async () => button.click());
   expect(api.getConversationHistoryPage).toHaveBeenCalledExactlyOnceWith(titles[0]!.id, 900, stream().signal);
-  expect(viewport()?.textContent).toMatch(/Earlier page.*Already in the window.*Most recent message/s);
+  expect(viewport()?.textContent).toMatch(/1 completed.*Earlier page.*Already in the window.*Most recent message/s);
   expect(viewport()?.textContent?.match(/Already in the window/g)).toHaveLength(1);
   expect(viewport()?.textContent).not.toContain("Load older messages");
 
@@ -160,7 +172,7 @@ it("loads an older page once and resumes the same authorized conversation after 
   expect(viewport()?.textContent).not.toContain("Most recent message");
   await switchTo(titles[0]!.id);
   expect(api.streamEvents).toHaveBeenLastCalledWith(titles[0]!.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function),
-    { after: 1000, recent: 100 });
+    { after: 1000, recent: "turn" });
   await connect();
   expect(viewport()?.textContent).toContain("Earlier page");
   expect(viewport()?.textContent?.match(/Most recent message/g)).toHaveLength(1);
@@ -298,14 +310,19 @@ it("waits independently for another chat and ignores the old stream's late messa
 });
 
 it("shows terminal replay failures instead of leaving the conversation in an indefinite loading state", async () => {
+  vi.mocked(api.getSession).mockResolvedValue({ ...sessions[0]!, subagents: [
+    { id: "revoked-child", profileId: "dev", profileName: "Developer", prompt: "Earlier assignment", status: "completed" },
+  ] });
   await mount(); await replay("Partial retained history", 1);
+  await connect("disconnected");
+  expect(loading()).not.toBeNull(); expect(viewport()).toBeNull();
   await act(async () => {
-    stream().state("disconnected");
     stream().event({ type: "error", message: "The event stream ended (403) — access was revoked.", seq: -1, ts: "" });
   });
   expect(loading()).toBeNull(); expect(viewport()).not.toBeNull();
   expect(container.textContent).toContain("The event stream ended (403)");
-  expect(viewport()?.textContent).toContain("Partial retained history");
+  expect(viewport()?.textContent).not.toContain("Partial retained history");
+  expect(viewport()!.querySelector('[aria-label="Harness subagents"]')).toBeNull();
 });
 
 

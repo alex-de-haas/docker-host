@@ -62,6 +62,17 @@ describe("transcript activity", () => {
     expect(after).toHaveLength(1);
     expect(after[0]).toMatchObject({ events: [{ seq: 2 }, { seq: 3 }] });
   });
+
+  it("groups a paged transcript with usage and settings events exactly like live calls", () => {
+    const first = event(1, "tool_use", { toolName: "Read", toolUseId: "first" });
+    const second = event(5, "tool_use", { toolName: "Grep", toolUseId: "second" });
+    const failure = event(6, "tool_result", { toolUseId: "second", status: "failed", output: "Search failed" });
+    const live = transcriptItems([first, second, failure], new Set());
+    const history = transcriptItems([first, event(2, "context_usage"), event(3, "session_activity"),
+      event(4, "model_selection_changed"), second, failure], new Set());
+    expect(history).toEqual(live);
+    expect(history).toMatchObject([{ key: "activity-1", events: [first, second], toolResults: { 5: { status: "failed" } } }]);
+  });
 });
 
 it("attaches a late factual command result across prose and approvals without moving their order", () => {

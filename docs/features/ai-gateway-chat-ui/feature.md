@@ -1,6 +1,6 @@
 ---
 created: 2026-09-22
-updated: 2026-11-23
+updated: 2026-12-08
 summary: The chat components Harness uses for messages, code blocks, attachments, the composer and collapsible activity.
 components: [apps/harness]
 ---
@@ -197,8 +197,9 @@ Accepted requests show a waiting state until the event stream confirms the resul
 Adjacent visible tool calls form initially collapsed groups, labeled with the recorded
 call count and tool names. Expanding a group exposes the existing tool rows and their
 input details. The group's identity remains stable when another adjacent call arrives.
-Messages, interactive requests and turn boundaries end a group; they retain their event
-order. Group labels do not assert execution success, because a recorded call alone does
+Internal updates such as context usage keep adjacent calls in the same group on both live
+streams and older pages. Messages, interactive requests and turn boundaries end a group
+and retain their event order. Group labels do not assert execution success, because a recorded call alone does
 not establish its outcome.
 
 Command and tool rows share the same icon, text and disclosure alignment. Each matched result

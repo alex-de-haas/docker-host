@@ -193,6 +193,27 @@ it("opens a recent window with an older pending approval and pages backwards for
   expect((await mint(`/api/sessions/${sessionId}/events?after=1&recent=3`)).status).toBe(400);
 });
 
+it("opens from the latest prompt with its attachments and an exclusive cursor for older pages", async () => {
+  const first = (await store.readRecord(sessionId))!.lastEventSeq + 1;
+  const ts = new Date().toISOString();
+  const upload = { seq: first + 2, ts, type: "attachment_added", name: "capture.png", size: 507 };
+  const prompt = { seq: first + 3, ts, type: "user_message", text: "Take a look", attachments: [upload.name] };
+  const reply = { seq: first + 4, ts, type: "assistant_text", text: "Found it" };
+  for (const event of [{ seq: first, ts, type: "user_message", text: "Earlier prompt" },
+    { seq: first + 1, ts, type: "assistant_text", text: "Earlier reply" }, upload, prompt, reply])
+    await store.appendEvent(sessionId, event);
+
+  const view = await connected(await ticket(`/api/sessions/${sessionId}/events?after=0&recent=turn`));
+  await vi.waitFor(() => expect(events(view.chunks).at(-1)?.type).toBe("session_status"));
+  const replay = events(view.chunks);
+  expect(replay[0]).toMatchObject({ type: "conversation_history_window", before: prompt.seq });
+  expect(replay.filter(event => ["attachment_added", "user_message", "assistant_text"].includes(event.type))).toEqual([upload, prompt, reply]);
+  const page = await manager.conversationHistoryPage(sessionId, prompt.seq, 2);
+  expect(page.events.map(event => event.seq)).toEqual([first + 1, upload.seq]);
+  for (const query of ["after=1&recent=turn", "after=0&recent=-1", "after=0&recent=0", "after=0&recent=201", "after=0&recent=other"])
+    expect((await mint(`/api/sessions/${sessionId}/events?${query}`)).status).toBe(400);
+});
+
 it("replays a durable Unicode record larger than one MiB without truncation or blocking ordinary API requests", async () => {
   const text = "prefix" + "🟢漢🙂".repeat(140_000);
   const record = { seq: (await store.readRecord(sessionId))!.lastEventSeq + 1, ts: new Date().toISOString(), type: "assistant_text", text };

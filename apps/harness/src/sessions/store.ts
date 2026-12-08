@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { authorizeCommand, boundedTranscriptPage, commandAuthorization, decodeCommandReceipts, emptyCommandReceipts, openingTranscriptEvents,
-  type CommandReceipts, type OpeningHistory, type TranscriptPage } from "./chat-transcript.js";
+import { authorizeCommand, commandAuthorization, decodeCommandReceipts, emptyCommandReceipts, isUserPrompt, transcriptPage,
+  type CommandReceipts, type OpeningHistory, type TranscriptPage, type TranscriptWindow } from "./chat-transcript.js";
 import type { AgentAuthorizationRequest } from "@hosty-sdk/app/agent";
 import { lstat, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -213,10 +213,7 @@ export function latestUserPromptAt(current: string | null | undefined, candidate
 function promptTime(event: StoredEvent): unknown {
   if (event.type !== "user_message") return null;
   if (event.lastUserPromptAt !== undefined) return event.lastUserPromptAt;
-  // Older transcripts used user_message for these private continuation envelopes as well.
-  if (event.feedback || event.text === "Continue the task with its saved child results."
-    || event.text === "Continue with the saved answer.") return null;
-  return event.ts;
+  return isUserPrompt(event) ? event.ts : null;
 }
 
 export class SessionStorageError extends Error {
@@ -985,14 +982,11 @@ export class SessionStore {
     });
   }
 
-  async readHistoryPage(id: string, before: number | null, limit: number, opening?: OpeningHistory): Promise<TranscriptPage> {
+  async readHistoryPage(id: string, before: number | null, window: TranscriptWindow, opening?: OpeningHistory): Promise<TranscriptPage> {
     return this.serialize(id, async () => {
       if (await this.deleted(id)) return { events: [], before: null };
-      const newest = applyProviderHistoryContent(await this.transcriptEvents(id)).toReversed();
-      const page = boundedTranscriptPage(before === null ? newest : newest.filter(event => event.seq < before), limit);
-      const earlier = page.before;
-      if (opening && earlier !== null) page.events = openingTranscriptEvents(newest.filter(event => event.seq < earlier), page.events, opening);
-      return page;
+      const events = applyProviderHistoryContent(await this.transcriptEvents(id));
+      return transcriptPage(events, window, before, opening);
     });
   }
 
