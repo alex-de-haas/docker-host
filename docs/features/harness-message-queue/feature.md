@@ -1,6 +1,6 @@
 ---
 created: 2026-11-09
-updated: 2026-12-08
+updated: 2026-12-09
 summary: Harness confirms composer submissions to a durable ordered queue with immutable attachments and edit reservations.
 components: [apps/harness]
 ---
@@ -136,6 +136,11 @@ that existing evidence:
 | Unknown or unreadable | Keep the row locked and pause advancement. |
 | Absent | Submit only the exact retained claim after eligibility and authority checks. |
 | Rejected | Show the reason; explicit corrected retry creates a distinct send identity. |
+
+If preparation fails before Harness records a provider start request, it settles the queued
+message as failed and keeps its files available for review and retry. The conversation returns
+to idle when no prior execution is outstanding. A recorded start with an uncertain outcome
+keeps its existing recovery checks.
 
 Every automatic dispatch revalidates the current operator through Core and respects workspace
 admission. Task-owned attempts and unresolved handoffs reject ordinary queues. Finalized handoff

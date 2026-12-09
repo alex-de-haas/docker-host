@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { prepareAgentCancel, prepareAgentRun } from "@hosty-sdk/app/agent/client";
+import * as appSession from "../app-session.js";
 import { publicProviderFixture, type PublicProviderFixture } from "./test-fixture.js";
 
 const fixtures: PublicProviderFixture[] = [];
@@ -19,6 +21,34 @@ async function waitForStream(f: PublicProviderFixture, runId: string) {
 }
 
 describe("SessionManager public provider integration", () => {
+  it("delivers queued screenshots without captions on the opening and resumed turns", async () => {
+    const f = await fixture();
+    vi.spyOn(appSession, "resolveAppSession").mockResolvedValue({ status: "active", identity: { userId: f.owner, hostRole: "host.admin" } });
+    const chat = await f.manager.createSession({ createdBy: f.owner });
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGPQmXgBiBggFAAo6gY1Dm5YbwAAAABJRU5ErkJggg==", "base64");
+    const digest = createHash("sha256").update(png).digest("hex");
+    const turns = [{ text: "", continuation: "start" }, { text: " \n ", continuation: "resume" }];
+    for (const [index, turn] of turns.entries()) {
+      const file = await f.manager.uploadQueueAttachment(chat.id, f.owner, randomUUID(), "Screenshot.png", Readable.from([png]));
+      const queue = await f.manager.messageQueue(chat.id, f.owner);
+      await f.manager.messageQueueCommand(chat.id, f.owner, { requestId: randomUUID(), expectedRevision: queue.revision,
+        command: { type: "enqueue", entryId: randomUUID(), text: turn.text, attachments: [file.name] } }, f.credential);
+      await vi.waitFor(async () => {
+        expect(f.starts).toHaveLength(index + 1);
+        expect((await f.manager.messageQueue(chat.id, f.owner)).entries).toHaveLength(0);
+      }, { timeout: 5000 });
+      const started = f.starts[index]!;
+      expect(started.sessionId).toBe(f.starts[0]!.sessionId);
+      expect(started.input).toMatchObject({ continuation: turn.continuation, input: { text: expect.stringContaining("conversation context"),
+        attachments: [{ owner: f.provider, mediaType: "image/png", sizeBytes: png.length, digest }] } });
+      const messages = (await f.store.readEvents(chat.id)).filter(event => event.type === "user_message");
+      expect(messages).toHaveLength(index + 1);
+      expect(messages[index]).toMatchObject({ text: turn.text, attachments: [file.name], attachmentDigests: { [file.name]: digest } });
+      f.complete(started.runId, index === 0 ? "Please show the next screen." : "Thanks.");
+      await vi.waitFor(async () => expect((await f.store.readRecord(chat.id))?.status).toBe("idle"), { timeout: 5000 });
+    }
+  });
+
   it("starts installation history without a user capability request after the first admission on an empty startup", async () => {
     const f = await publicProviderFixture(true); fixtures.push(f);
     await f.manager.recoverProviderRuns();

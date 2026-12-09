@@ -151,6 +151,13 @@ export async function publicProviderFixture(installationHistory = false, impleme
     }
     if (url.hostname !== "provider.test") throw new Error("The public provider fixture cannot contact another origin.");
     const route = url.pathname.replace("/api/agent/v2/coding", ""), parts = route.split("/").filter(Boolean);
+    if (method === "PUT" && parts[0] === "attachments" && parts[2] === "chunks" && parts[3] === "0") {
+      const { count, data, mediaType, name } = JSON.parse(body);
+      if (count !== 1) return error("fixture_chunk_count", "The fixture supports single-chunk attachments.", 400);
+      const bytes = Buffer.from(data, "base64");
+      return json({ received: [0], attachment: { owner: provider, id: parts[1], mediaType, name,
+        sizeBytes: bytes.length, digest: createHash("sha256").update(bytes).digest("hex") } });
+    }
     if (route === "/history/ack" && method === "POST" && installationHistory) {
       const receipt = JSON.parse(body);
       if (receipt.epoch !== "fixture-" + receipt.sessionId || receipt.through > (historyPositions.get(receipt.sessionId) ?? 0)) return error("invalid_ack", "Invalid cursor.");
