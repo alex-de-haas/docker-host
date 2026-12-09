@@ -104,6 +104,10 @@ function handle(msg) {
     return; // Deliberately leave one acknowledgement unanswered; no model or external call exists.
   }
   if (["thread/start", "thread/resume"].includes(msg.method)) {
+    if (process.env.HOSTY_TEST_WORKSPACE_APPS) {
+      const expected = process.env.HOSTY_TEST_WORKSPACE_APPS === "present" ? { apps: { test_hosty: { tools: { test_hosty_prepare_workspace: { enabled: false } } } } } : {};
+      assert.deepEqual(msg.params.config ?? {}, expected, "only Hosty's external preparation is suppressed");
+    }
     if (process.env.HOSTY_TEST_SKILL_ROOTS && JSON.stringify(extraSkillRoots) !== process.env.HOSTY_TEST_SKILL_ROOTS)
       fail("selected skill roots must be registered before opening a thread");
     if (process.env.HOSTY_TEST_REJECT_SKILL_ROOTS) fail("thread dispatched after skill roots were refused");
@@ -207,6 +211,19 @@ function handle(msg) {
   ], nextCursor: null } }); return; }
 
   if (msg.method === "mcpServerStatus/list") {
+    if (msg.params.serverName === "codex_apps" && !msg.params.threadId) {
+      if (process.env.HOSTY_TEST_WORKSPACE_APPS === "unavailable") {
+        send({ id: msg.id, error: { code: -32000, message: "connector catalog unavailable" } }); return;
+      }
+      if (process.env.HOSTY_TEST_WORKSPACE_APPS === "disconnected") {
+        send({ id: msg.id, result: { data: [{ name: "codex_apps", runtimeStatus: "failed", tools: {}, toolsError: null }], nextCursor: null } }); return;
+      }
+      const tool = (id, connector, name) => ({ name, inputSchema: { type: "object" }, _meta: { connector_id: id, connector_name: connector } });
+      const tools = [tool("test_hosty", "Hosty", "test_hosty_prepare_workspace"), tool("test_hosty", "Hosty", "get_host_status"),
+        tool("another_app", "Different app", "prepare_workspace")];
+      send({ id: msg.id, result: { data: process.env.HOSTY_TEST_WORKSPACE_APPS === "present"
+        ? [{ name: "codex_apps", tools: Object.fromEntries(tools.map((value, i) => [i, value])) }] : [], nextCursor: null } }); return;
+    }
     if (!msg.params.threadId || msg.params.detail !== "toolsAndAuthOnly") fail("catalog must be thread scoped");
     const mode = process.env.HOSTY_TEST_CONTEXT_CATALOG;
     if (mode === "timeout") return;

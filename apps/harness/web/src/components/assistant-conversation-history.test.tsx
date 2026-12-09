@@ -101,6 +101,29 @@ it("keeps three old workspace rosters and the selected header in sync through a 
   verify("running", 3);
 });
 
+it("keeps the workspace thread list scoped to the loaded chat while switching sessions", async () => {
+  const bindings = sessions.map(chat => ({ appId: "chat", sessionId: chat.id, userId: "viewer", title: chat.title!,
+    attached: true, canOpen: true, status: "idle", activityAt: null, viewerPath: null }));
+  controls.workspaces = [{ id: "shared", name: "Shared", state: "active", worktrees: [],
+    owner: { kind: "assistant", reference: sessions[0]!.id, label: "Chat" }, workflow: { state: "in-progress", revision: 1 },
+    participation: { id: "shared", revision: 1, role: "owner", members: [], eligibleUsers: [], sessions: bindings, viewerUserId: "viewer" } }];
+  const providerSource = { provider: { appId: "provider", installationId: "installed", key: "agent" },
+    runId: "first-run", generation: "g", agentId: "child", parentAgentId: "root" };
+  await mount();
+  await act(async () => stream().event({ type: "native_agent_status", seq: 1, ts: "", providerSource, state: "running", freshness: "current" }));
+  await connect();
+  const panel = container.querySelector('[aria-label="Workspace sessions"]')!;
+  await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="Activity for First conversation"]')!.click());
+  expect(panel.querySelector('[aria-label="Native subagents"]')?.textContent).toContain("Subagent 1");
+  let release!: (record: api.AssistantSession) => void;
+  vi.mocked(api.getSession).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+  await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="Open session Second conversation"]')!.click());
+  expect(panel.querySelector('[aria-label="Native subagents"]')).toBeNull();
+  await act(async () => release(sessions[1]!));
+  await connect("connected", sessions[1]!.id);
+  expect(panel.querySelector('[aria-label="Activity for Second conversation"]')).toBeNull();
+});
+
 it("reveals a complete long turn with its tools folded and its viewport already positioned at the end", async () => {
   await mount(); expect(stream()).toBeDefined();
   expect(loading()).not.toBeNull(); expect(viewport()).toBeNull();

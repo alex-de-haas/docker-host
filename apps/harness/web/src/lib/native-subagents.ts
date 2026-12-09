@@ -10,6 +10,7 @@ export type NativeAgent = {
   result?: string; resultTruncated?: boolean; resultMessageSeq?: number;
 };
 export type NativeAgentGroup = { key: string; agents: NativeAgent[] };
+export type WorkspaceNativeThread = { key: string; label: string; parent: string; status: string };
 export type ChildStream = { source: ProviderTranscriptSource; text: string; ts: string };
 export type TranscriptStreams = { root: string; children: Record<string, ChildStream> };
 export const emptyTranscriptStreams = (): TranscriptStreams => ({ root: "", children: {} });

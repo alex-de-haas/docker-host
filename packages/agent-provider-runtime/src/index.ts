@@ -69,7 +69,7 @@ export async function startAgentProvider<C extends EngineConnections>(options: {
     const id = attemptId;
     let localPort = 0;
     const native = new NativeExecution(controller, store, authority, connections, attachments, data,
-      () => `http://127.0.0.1:${localPort}`, options.engine.prepareInput, options.engine.gitSkillWorkflowTimeoutMs, id, writerScope);
+      () => `http://127.0.0.1:${localPort}`, options.engine.prepareInput, options.engine.gitSkillWorkflowTimeoutMs, id, writerScope, options.engine.workspaceConnectorRouting);
     controller.driver = native;
     const listener = createServer((request, response) => {
       const url = new URL(request.url ?? "/", "http://provider.invalid");
