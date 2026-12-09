@@ -2,6 +2,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 import { AgentApiError } from "@hosty-sdk/app/agent";
 import { AgentClient, prepareAgentControl } from "@hosty-sdk/app/agent/client";
 import { publicProviderFixture, type PublicProviderFixture } from "../agent-providers/test-fixture.js";
@@ -100,6 +101,7 @@ it("restores the exact paid input as an unsent draft when Harness crashed before
   const draft = { text: "Retain this input", attachments: [{ name: "original.txt", size: 42 }] };
   await f.manager.shutdown();
   const record = (await f.store.readRecord(chat.id))!;
+  record.status = "running";
   record.sourceAdmission = { clientRequestId: request, runId: randomUUID(), state: "dispatching", draft };
   await f.store.saveRecord(record);
   await f.store.saveMessageReceipt(chat.id, { clientRequestId: request, actorUserId: f.owner, fingerprint: "a".repeat(64), state: "unknown" });
@@ -109,6 +111,37 @@ it("restores the exact paid input as an unsent draft when Harness crashed before
   expect((await restarted.store.readRecord(chat.id))?.sourceAdmission).toBeUndefined();
   expect(await restarted.manager.messageReceipt(chat.id, request, f.owner)).toMatchObject({ state: "rejected", error: { code: "draft_not_accepted" } });
   expect(f.starts).toEqual([]);
+});
+
+it.each(["unknown", "rejected"] as const)("recovers a stuck attachment-only queue entry with a %s receipt without submitting it", async state => {
+  const f = await publicProviderFixture(); fixtures.push(f);
+  const chat = await f.manager.createSession({ createdBy: f.owner }), entryId = randomUUID(), request = randomUUID();
+  const file = await f.manager.uploadQueueAttachment(chat.id, f.owner, randomUUID(), "screen.png", Readable.from(["image bytes"]));
+  const queue = await f.manager.messageQueue(chat.id, f.owner);
+  await f.manager.messageQueueCommand(chat.id, f.owner, {
+    requestId: randomUUID(), expectedRevision: queue.revision, command: { type: "enqueue", entryId, text: "", attachments: [file.name] },
+  });
+  await f.manager.shutdown();
+  const record = (await f.store.readRecord(chat.id))!;
+  const entry = record.messageQueue!.entries[0]!;
+  entry.state = "sending";
+  entry.attempt = { clientRequestId: request, text: "", attachments: [file.name], appContextRevision: 0, selectionRevision: 0, withoutAppDetails: false };
+  record.status = "running";
+  record.sourceAdmission = { runId: randomUUID(), clientRequestId: request, state: "dispatching", draft: { text: "", attachments: [file] } };
+  await f.store.saveRecord(record);
+  await f.store.saveMessageReceipt(chat.id, { clientRequestId: request, actorUserId: f.owner, fingerprint: "a".repeat(64), state,
+    ...(state === "rejected" ? { error: { code: "draft_not_accepted", message: "Ready to review." } } : {}) });
+
+  const { manager } = f.makeManager();
+  await manager.recoverProviderRuns();
+  const recovered = (await manager.getSession(chat.id))!;
+  expect(recovered.status).toBe("idle");
+  expect(recovered.sourceAdmission).toBeUndefined();
+  expect(await manager.messageQueue(chat.id, f.owner)).toMatchObject({
+    paused: true, entries: [{ id: entryId, state: "failed", text: "", attachments: [file] }],
+  });
+  expect((await manager.queuedAttachment(chat.id, f.owner, file.id)).bytes.toString()).toBe("image bytes");
+  expect(f.starts).toHaveLength(0);
 });
 
 it("marks a revoked scope on the retained send without dispatch or a replacement UUID", async () => {
@@ -226,6 +259,35 @@ it("keeps the automatic Stop retry deadline and reason across Harness restart", 
   expect((await restarted.store.readRecord(f.session.id))?.providerStopRetry).toBeUndefined();
   expect(f.snapshot(f.runId)).toMatchObject({ state: "cancelled", stopConfirmed: true });
 }, 10000);
+
+it("releases a queued message for explicit retry when the provider start was never prepared", async () => {
+  const f = await publicProviderFixture(); fixtures.push(f);
+  const session = await f.manager.createSession({ createdBy: f.owner }), entryId = randomUUID();
+  vi.spyOn(appSession, "resolveAppSession").mockResolvedValue({ status: "active",
+    identity: { userId: f.owner, hostRole: "host.admin" } });
+  vi.spyOn(AgentClient.prototype, "session").mockRejectedValueOnce(new AgentApiError("provider_unavailable", "Cannot read session.", 503));
+  const readQueue = () => f.manager.messageQueue(session.id, f.owner);
+  const text = "Keep this queued input";
+  await f.manager.messageQueueCommand(session.id, f.owner, {
+    requestId: randomUUID(), expectedRevision: (await readQueue()).revision,
+    command: { type: "enqueue", entryId, text, attachments: [] },
+  }, f.credential);
+  await vi.waitFor(async () => expect(await readQueue()).toMatchObject({
+    paused: true, entries: [{ id: entryId, state: "failed", text, error: { code: "draft_not_accepted" } }],
+  }));
+  const queue = await readQueue(), requestId = queue.entries[0]!.attempt!.clientRequestId;
+  expect(await f.manager.messageReceipt(session.id, requestId, f.owner)).toMatchObject({ state: "rejected" });
+  const record = (await f.manager.getSession(session.id))!;
+  expect(record.status).toBe("idle");
+  expect(record.sourceAdmission).toBeUndefined();
+  expect((await f.store.readEvents(session.id)).filter(event => event.type === "session_status").at(-1)?.status).toBe("idle");
+  expect(f.starts).toHaveLength(0);
+  await f.manager.messageQueueCommand(session.id, f.owner, {
+    requestId: randomUUID(), expectedRevision: queue.revision, command: { type: "retry", entryId },
+  }, f.credential);
+  await vi.waitFor(async () => expect((await readQueue()).entries).toEqual([]));
+  expect(f.starts).toHaveLength(1);
+});
 
 it("shows an unconfirmed Stop in a paused queue and enables retry after admission is fenced", async () => {
   const f = await publicProviderFixture(); fixtures.push(f);
