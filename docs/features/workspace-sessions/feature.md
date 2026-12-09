@@ -176,12 +176,15 @@ covers retained evidence and retry behavior.
 Session-owned unfinished resources still need explicit Finish when deleting only a chat. Workspace Delete
 coordinates removal of its attached resources under workspace management authority, including resources
 created by another user. It accepts dirty source and retained leases without requiring Pause or Complete.
-An unchecked option includes all attached sessions owned by the viewer in this Harness installation,
-including ones they have not opened. With this option selected, Harness reads the current authorized
-attachment list from Core and saves the selected session IDs before starting workspace deletion.
-After Core confirms workspace removal, Harness deletes those sessions through its normal owner-checked API.
-A failed session deletion leaves that history available for retry. Other participants' histories
-are retained.
+Selecting **Also delete all my attached sessions** includes all attached sessions owned by the
+viewer in this Harness installation, including unopened chats. Core records the exact selection
+when it accepts the request. The owning Harness installation receives the selection and records
+local session removals independently of workspace cleanup. Both operations can resume after the
+browser disconnects. Other participants keep their histories.
+
+In the Harness page that submits the request, selected chats stay out of the standalone sidebar
+rows while workspace and session updates arrive separately. When the checkbox is clear, retained
+chats appear as standalone rows once the workspace leaves the list.
 
 Automatic retention protects attached development chats, including completed workspaces. Detached
 chats become eligible for ordinary-chat retention only after Core confirms resource reconciliation.
@@ -200,7 +203,9 @@ fresh consumer checks.
 - Verify highlighted sidebar selection, retained drafts, no top session tabs, and narrow-screen access.
   Confirm Delete targets the chosen own chat, preserves source, and restores row actions on failure.
   Exercise workspace deletion from both entry points with the option enabled and disabled, including
-  multiple own chats, another participant's private chat and partial failure.
+  multiple own chats, another participant's private chat and partial failure. Verify that selected
+  chats stay out of the standalone sidebar when the workspace update arrives before the session
+  list refresh.
   Verify that retained terminal runs with unresolved outcomes use the same confirmation and that an
   unverified execution continues to hold its resource claims.
 - The `agent-providers` integration suite reinstalls the provider after a successful turn, confirms

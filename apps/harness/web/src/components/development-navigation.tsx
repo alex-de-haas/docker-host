@@ -27,7 +27,7 @@ const statusFilters = [
 export function WorkspaceDeletionFailures({ deletion, className }: { deletion: WorkspaceDeletion; className?: string }) {
   return [...deletion.failures].map(([id, failure]) => <div key={id} className={cn("space-y-1", className)}>
     <p role="alert" className="text-sm text-destructive-foreground">{failure.label}: {failure.error}</p>
-    <Button size="sm" variant="outline" onClick={() => deletion.run(id, failure.label, failure.retry)}>Retry deletion</Button>
+    <Button size="sm" variant="outline" onClick={() => deletion.run(id, failure.label, failure.retry, failure.sessionIds)}>Retry deletion</Button>
   </div>);
 }
 
@@ -56,7 +56,7 @@ export function DevelopmentNavigation({ sessions, activeId, workspaces, removals
   const [stateFilter, setStateFilter] = useState("all");
   const [now, setNow] = useState(Date.now);
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 15_000); return () => clearInterval(timer); }, []);
-  const items = navigationItems(workspaces, sessions, now);
+  const items = navigationItems(workspaces, sessions, now, workspaceRemovals.hiddenSessionIds);
   const title = "Sessions";
   const matchesState = (item: typeof items[number], state: string) => state === "all" || item.counts[state as "waiting" | "working" | "failed"] > 0;
   const visible = items.filter(item => matchesState(item, stateFilter) && (!query.trim() || item.search.includes(query.trim().toLowerCase())));
@@ -155,7 +155,7 @@ export function DevelopmentNavigation({ sessions, activeId, workspaces, removals
       workspaceId={deletingWorkspace.id} name={workspaceDeleteName}
       sessionIds={latestDeleteTarget ? workspaceSessionIds(latestDeleteTarget) : undefined}
       pendingRequestId={workspaceDeleteRequest?.id} refresh={() => onRefresh?.()} onClose={() => setWorkspaceToDelete(null)}
-      onSubmit={command => workspaceRemovals.run(deletingWorkspace.id, workspaceDeleteName, command)}
+      onSubmit={command => workspaceRemovals.run(deletingWorkspace.id, workspaceDeleteName, command, workspaceSessionIds(deletingWorkspace))}
       onCloseAutoFocus={event => {
         event.preventDefault();
         (workspaceDeleteTrigger.current?.isConnected ? workspaceDeleteTrigger.current : newButton.current)?.focus();
