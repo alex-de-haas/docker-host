@@ -87,6 +87,19 @@ it("does not hide an own chat behind a private participant with the same session
   expect(items.find(i => i.workspace)?.counts.working).toBe(1);
 });
 
+it("shows only current visible pins, and moves an attached pin back to a standalone row on detachment", () => {
+  const space = workspace([participant("mine", "idle", true), participant("private", "idle")]);
+  const mine = { id: "mine", title: "My chat", status: "idle", createdAt: new Date(now).toISOString() };
+  const pins = new Set(["session:mine", "session:private", "session:removed", "workspace:shared"]);
+  const rows = navigationItems([space], [mine], now, undefined, pins);
+  expect(rows.map(item => item.key)).toEqual(["session:mine", "workspace:shared"]);
+  expect(rows[0].parentWorkspace).toBe(space);
+  expect(navigationItems([space], [mine], now, new Set(["mine"]), pins).map(item => item.key)).toEqual(["workspace:shared"]);
+  const detached = navigationItems([workspace([])], [mine], now, undefined, pins);
+  expect(detached.map(item => item.key)).toEqual(["session:mine", "workspace:shared"]);
+  expect(detached[0].parentWorkspace).toBeUndefined();
+});
+
 it("uses legacy ownership only when participation is absent and keeps empty external workspaces", () => {
   const mine = { id: "mine", title: "My chat", status: "idle", createdAt: new Date(now).toISOString(), lastUserPromptAt: new Date(now).toISOString() };
   const legacy = { ...workspace([]), participation: undefined, owner: { kind: "assistant", appId: "hosty.harness", reference: mine.id, label: "Legacy" } };

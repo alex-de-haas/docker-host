@@ -69,25 +69,28 @@ export function groupWorkspaceActivity(rows: ActivityRow[]) {
   }
   return { chats, standalone };
 }
-export type NavigationItem = { key: string; label: string; at: number; counts: ActivityCounts; workspace?: DevelopmentWorkspace; session?: AssistantSession; matches: AssistantSession[]; search: string };
+export type NavigationItem = { key: string; label: string; at: number; counts: ActivityCounts; workspace?: DevelopmentWorkspace; session?: AssistantSession; parentWorkspace?: DevelopmentWorkspace; matches: AssistantSession[]; search: string };
 export function navigationItems(workspaces: readonly DevelopmentWorkspace[], sessions: readonly AssistantSession[], now = Date.now(),
-  hiddenSessionIds?: ReadonlySet<string>): NavigationItem[] {
+  hiddenSessionIds?: ReadonlySet<string>, pins?: ReadonlySet<string>): NavigationItem[] {
   const listedWorkspaces = workspaces.filter(w => w.workflow.state !== "deleted");
   // Only an accessible chat in a listed workspace is represented by its workspace row.
   // Session-side source history alone must not hide chats after removal or lost access.
-  const represented = new Set(listedWorkspaces.flatMap(workspaceSessionIds));
+  const represented = new Map<string, DevelopmentWorkspace>();
   const items: NavigationItem[] = listedWorkspaces.map(workspace => {
     const chats = workspaceChats(workspace, sessions);
+    for (const chat of chats) represented.set(chat.id, workspace);
     const label = workspace.name?.trim() || workspace.owner.label?.trim() || "Workspace";
     return { key: `workspace:${workspace.id}`, label, workspace, matches: chats, counts: workspaceCounts(workspace, sessions, now),
       at: promptTime(chats[0]?.lastUserPromptAt),
       search: [label, ...workspace.participation?.sessions.filter(s => s.attached).map(s => s.title) ?? [], ...chats.flatMap(s => [s.title, ...s.contextApps?.map(a => a.displayName) ?? [], ...s.appIds ?? []])].join(" ").toLowerCase() };
   });
   for (const session of sessions) {
-    if (represented.has(session.id) || hiddenSessionIds?.has(session.id)) continue;
+    const key = `session:${session.id}`;
+    const parentWorkspace = represented.get(session.id);
+    if (hiddenSessionIds?.has(session.id) || (parentWorkspace && !pins?.has(key))) continue;
     const counts = emptyCounts(); countStatus(counts, observedSessionStatus(session), lastSeenStatus(session));
     const label = session.title?.trim() || "Untitled session";
-    items.push({ key: `session:${session.id}`, label, session, counts, at: promptTime(session.lastUserPromptAt), matches: [],
+    items.push({ key, label, session, parentWorkspace, counts, at: promptTime(session.lastUserPromptAt), matches: [],
       search: [label, ...session.contextApps?.map(a => a.displayName) ?? [], ...session.appIds ?? []].join(" ").toLowerCase() });
   }
   return items.sort((a, b) => b.at - a.at || a.key.localeCompare(b.key));

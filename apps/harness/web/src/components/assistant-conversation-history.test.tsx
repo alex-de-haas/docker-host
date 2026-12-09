@@ -4,6 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AssistantConversation } from "./assistant-conversation";
 import * as api from "@/lib/assistant-api";
+import * as browserPreferences from "@/lib/browser-agent-preferences";
+import { APP_SESSION_ENDED, APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
 import type { DevelopmentWorkspace } from "@/lib/development-api";
 
 const controls = vi.hoisted(() => ({ workspaces: [] as DevelopmentWorkspace[], ui: { reportSurfaceState: vi.fn(), getNavigation: () => ({ entries: [] }), navigate: vi.fn() } }));
@@ -71,6 +73,50 @@ afterEach(async () => {
   await act(async () => root.unmount()); container.remove();
   delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
   vi.restoreAllMocks(); vi.unstubAllGlobals();
+});
+
+it("restores pinned chats after a transient identity lookup and clears them for the next account", async () => {
+  const identity = vi.spyOn(browserPreferences, "currentBrowserUserId")
+    .mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockResolvedValueOnce("viewer")
+    .mockResolvedValueOnce("other");
+  const pin = () => container.querySelector<HTMLButtonElement>('[aria-label="Pin Second conversation"]');
+  const unpin = () => container.querySelector('[aria-label="Unpin Second conversation"]');
+  const fire = (event: string) => act(async () => { window.dispatchEvent(new Event(event)); });
+
+  await mount();
+  expect(pin()).toBeNull();
+  await fire("focus");
+  expect(pin()).toBeNull();
+  await fire("online");
+  expect(pin()).not.toBeNull();
+  await act(async () => pin()!.click());
+  await fire("focus");
+  expect(unpin()).not.toBeNull();
+  expect(identity).toHaveBeenCalledTimes(3);
+
+  await fire(APP_SESSION_ENDED);
+  await fire("online");
+  expect(identity).toHaveBeenCalledTimes(3);
+  expect(unpin()).toBeNull();
+  await fire(APP_SESSION_RESTORED);
+  expect(pin()).not.toBeNull();
+  expect(unpin()).toBeNull();
+});
+
+it("shares the signed-in user's pinned chats between the full Sessions page and compact history", async () => {
+  vi.spyOn(browserPreferences, "currentBrowserUserId").mockResolvedValue("viewer");
+  await mount();
+  const pin = container.querySelector<HTMLButtonElement>('[aria-label="Pin Second conversation"]');
+  expect(pin).not.toBeNull();
+  await act(async () => pin!.click());
+  expect(container.querySelector('section[aria-label="Pinned"]')?.textContent).toContain("Second conversation");
+
+  await act(async () => root.render(null));
+  localStorage.removeItem("hosty.assistant.session");
+  localStorage.setItem("hosty.assistant.history", "true");
+  window.history.replaceState({}, "", "/assistant");
+  await act(async () => root.render(<AssistantConversation />));
+  expect(container.querySelector('[aria-label="Unpin Second conversation"]')).not.toBeNull();
 });
 
 it("keeps three old workspace rosters and the selected header in sync through a status-only disconnect and recovery with no transcript events", async () => {

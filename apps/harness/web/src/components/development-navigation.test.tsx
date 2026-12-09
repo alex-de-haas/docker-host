@@ -35,6 +35,37 @@ const click = async (name: string) => act(async () => {
   const button = [...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === name || b.textContent === name);
   expect(button).toBeDefined(); button!.click();
 });
+it("separates pins, keeps them through a rename and opens an attached pin in its workspace", async () => {
+  const solo = { ...disposable, id: "solo", title: "Later chat", lastUserPromptAt: "2026-10-25" };
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+  const onWorkspace = vi.fn(), onPick = vi.fn(), onDelete = vi.fn();
+  const render = (workspaces: DevelopmentWorkspace[], chat = disposable) => act(async () => root.render(
+    <DevelopmentNavigation userId="pin-owner" sessions={[solo, chat]} workspaces={workspaces} activeId={chat.id}
+      onWorkspace={onWorkspace} onPick={onPick} onNew={vi.fn()} onDelete={onDelete} />));
+  const pinnedRows = () => [...container.querySelectorAll('section[aria-label="Pinned"] span.text-sm[title]')].map(node => node.textContent);
+  await render([]);
+  await click("Pin Disposable chat");
+  expect(pinnedRows()).toEqual([disposable.title]);
+  expect(onPick).not.toHaveBeenCalled();
+  const renamed = { ...disposable, title: "Important meeting" };
+  await render([workspace], renamed);
+  expect(pinnedRows()).toEqual([renamed.title]);
+  const selected = container.querySelectorAll<HTMLButtonElement>('[aria-current="page"]');
+  expect(selected).toHaveLength(1);
+  await act(async () => selected[0].click());
+  expect(onWorkspace).toHaveBeenCalledExactlyOnceWith(workspace, renamed);
+  await click("Pin Target workspace");
+  expect(pinnedRows()).toEqual([renamed.title, workspace.name]);
+  expect(container.querySelector("h1")?.textContent).toBe("Sessions 2");
+  await click("Delete Important meeting");
+  await click("Delete session");
+  expect(onDelete).toHaveBeenCalledExactlyOnceWith(disposable.id);
+  await click("Unpin Important meeting");
+  expect(pinnedRows()).toEqual([workspace.name]);
+  expect(container.textContent).not.toContain(renamed.title);
+  await click("Unpin Target workspace");
+  expect(container.querySelector('section[aria-label="Pinned"]')).toBeNull();
+});
 it("confirms deletion from the unique row without selecting the session, and allows cancellation", async () => {
   const onDelete = vi.fn().mockResolvedValue(undefined), onPick = vi.fn();
   await act(async () => root.render(<DevelopmentNavigation sessions={[disposable]} activeId="other" workspaces={[]} onPick={onPick} onNew={() => {}} onDelete={onDelete} />));
@@ -337,21 +368,23 @@ it("recovers a pending workspace removal with its original request id", async ()
   expect(onDelete).not.toHaveBeenCalled();
 });
 
-it("keeps attached sessions by default and brings them back into the list after workspace removal", async () => {
+it("keeps attached sessions by default and brings them back into the list after pinned workspace removal", async () => {
   const retained = { ...disposable, id: "retained", title: "Retained conversation" };
   const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: retained.id, label: "Target" } });
   let workspaces = [workspace];
   const onDelete = vi.fn();
   const refresh = vi.fn(() => { workspaces = []; render(); });
-  const render = () => root.render(<DevelopmentNavigation sessions={[retained, disposable]} activeId={disposable.id} workspaces={workspaces} onPick={vi.fn()} onNew={vi.fn()} onDelete={onDelete} onRefresh={refresh} />);
+  const render = () => root.render(<DevelopmentNavigation userId="pin-owner" sessions={[retained, disposable]} activeId={disposable.id} workspaces={workspaces} onPick={vi.fn()} onNew={vi.fn()} onDelete={onDelete} onRefresh={refresh} />);
   vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails()).mockImplementationOnce(async (_path, body) => deletionProgress(body!.requestId as string, "removed") as never);
   await act(async () => render());
   expect(container.textContent).not.toContain(retained.title);
+  await click("Pin Target workspace");
   await click("Delete workspace Target workspace");
   expect(document.querySelector('[role="checkbox"]')?.getAttribute("aria-checked")).toBe("false");
   await click("Delete");
   expect(refresh).toHaveBeenCalled();
   expect(container.textContent).not.toContain("Target workspace");
+  expect(container.querySelector('section[aria-label="Pinned"]')).toBeNull();
   expect(container.textContent).toContain(retained.title);
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(onDelete).not.toHaveBeenCalled();
