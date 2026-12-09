@@ -1,12 +1,13 @@
 "use client";
 import { useTaskExecutionSummary } from "@/lib/task-execution-api";
 import { useRef, useState } from "react";
-import { ChevronRight, Loader2, MoreHorizontal } from "lucide-react";
+import { ChevronRight, Loader2, MoreHorizontal, Pin, PinOff } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { lastSeenText } from "@/lib/attention";
+import { useNavigationPins } from "@/lib/navigation-pins";
 import { groupWorkspaceActivity, workspaceActivityRows } from "@/lib/workspace-navigation";
 import type { WorkspaceNativeThread } from "@/lib/native-subagents";
 import { ChatLink } from "./session-subagents";
@@ -19,6 +20,7 @@ import { useWorkspaceSessionActions, type WorkspaceSessionActions } from "@/lib/
 type Props = { attachmentDirectory?: AttachmentDirectory; chats?: readonly AssistantSession[]; now?: number; nativeThreads?: readonly WorkspaceNativeThread[]; actions?: WorkspaceSessionActions; workspace: DevelopmentWorkspace; sessionId?: string; running?: boolean; refresh: () => void; onSelect?: (session: AssistantSession) => void; onPick?: (sessionId: string) => void; onDelete?: (sessionId: string) => Promise<void>; deletingSessionIds?: ReadonlySet<string>; workspaceDeleting?: boolean };
 export function WorkspaceSessions({ workspace, attachmentDirectory, chats = [], now, nativeThreads = [], sessionId, running, refresh, onSelect, actions, onPick, onDelete, deletingSessionIds, workspaceDeleting }: Props) {
   const participation = workspace.participation;
+  const { pins, togglePin } = useNavigationPins(participation?.viewerUserId);
   const execution = useTaskExecutionSummary(workspace.id, participation?.revision);
   const [deleting, setDeleting] = useState<{ sessionId: string; title: string } | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
@@ -62,6 +64,8 @@ export function WorkspaceSessions({ workspace, attachmentDirectory, chats = [], 
     {execution.error && <p role="status" className="text-muted-foreground">Task attribution is unavailable. {execution.error}</p>}
     {!!grouped.chats.length && <ul aria-label="Chats" className="space-y-1">{grouped.chats.map(({ row: { binding: s, status, lastSeen }, executions }) => {
       const selected = s.canOpen && s.sessionId === sessionId;
+      const pinKey = `session:${s.sessionId}`;
+      const pinned = s.canOpen && pins.has(pinKey);
       const deletingRow = s.canOpen && isDeleting(s.sessionId);
       const own = s.canOpen ? ownChats.get(s.sessionId) : undefined;
       const parent = own?.parentSessionId && ownChats.get(own.parentSessionId);
@@ -78,10 +82,14 @@ export function WorkspaceSessions({ workspace, attachmentDirectory, chats = [], 
         <div className={`flex items-center gap-1 rounded-md pr-1 ${selected ? "bg-accent" : ""}`}>
           {s.canOpen && !deletingRow ? <Button type="button" variant="ghost" className="h-auto min-w-0 flex-1 justify-start px-2 py-2 text-left text-xs font-normal" aria-label={`Open session ${s.title || "Untitled session"}`} aria-current={selected ? "page" : undefined} disabled={!onPick || workspaceDeleting} onClick={() => onPick?.(s.sessionId)}><span className="min-w-0 flex-1">{description}</span></Button>
             : <div className="min-w-0 flex-1 px-2 py-2">{description}</div>}
+          {pinned && <Pin className="size-3 shrink-0 text-muted-foreground" role="img" aria-label="Pinned" />}
           {s.canOpen && !workspaceDeleting && !deletingRow && <DropdownMenu>
             <DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="icon-sm" className="size-6 shrink-0 text-muted-foreground" disabled={busy || retry || deletionLocked} aria-label={`Session actions for ${s.title}`}><MoreHorizontal className="size-3.5" aria-hidden /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end" onCloseAutoFocus={event => { if (deleting) event.preventDefault(); }}>
               <DropdownMenuItem disabled={busy || retry || deletionLocked || !inactive} onSelect={() => void command("detach", {}, s.sessionId)}>Detach session</DropdownMenuItem>
+              {participation?.viewerUserId && <DropdownMenuItem onSelect={() => togglePin(pinKey)}>
+                {pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />}{pinned ? "Unpin session" : "Pin session"}
+              </DropdownMenuItem>}
               {onDelete && <DropdownMenuItem variant="destructive" disabled={busy || retry || deletionLocked} onSelect={() => setDeleting({ sessionId: s.sessionId, title: s.title || "Untitled session" })}>Delete session…</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>}

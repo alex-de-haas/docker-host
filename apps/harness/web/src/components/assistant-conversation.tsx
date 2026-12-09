@@ -4,7 +4,8 @@ import { ContextUsageIndicator } from "@/components/context-usage";
 import { applyContextUsage, emptyContextUsage } from "@/lib/context-usage";
 import { observedMcpActivity, type McpActivity } from "@/lib/mcp-activity";
 import { HostyNavigationBoundary } from "@hosty-sdk/app/react";
-import { APP_SESSION_ENDED } from "@hosty-sdk/app/browser-auth";
+import { APP_SESSION_ENDED, APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
+import { currentBrowserUserId } from "@/lib/browser-agent-preferences";
 import { SessionAgentSettings, type AgentSettingsNotice } from "@/components/session-agent-settings";
 import { recoveryIssue, SessionExecutionRecovery, type RecoveryIssue } from "@/components/session-execution-recovery";
 import { StorageRecoveryNotice } from "@/components/storage-recovery-notice";
@@ -139,6 +140,40 @@ function isExecutionSettled(record: AssistantSession) {
 
 export function AssistantConversation({ fullPage = false }: { fullPage?: boolean }) {
   const ui = useHostyUi();
+  const [viewerUserId, setViewerUserId] = useState<string>();
+  useEffect(() => {
+    let request: AbortController;
+    let retryNeeded = false;
+    const refresh = () => {
+      request?.abort();
+      retryNeeded = false;
+      const current = new AbortController();
+      request = current;
+      void currentBrowserUserId(current.signal).then(id => {
+        if (current.signal.aborted) return;
+        retryNeeded = !id;
+        setViewerUserId(id);
+      });
+    };
+    const retry = () => { if (retryNeeded) refresh(); };
+    const clear = () => {
+      request.abort();
+      retryNeeded = false;
+      setViewerUserId(undefined);
+    };
+    refresh();
+    window.addEventListener("focus", retry);
+    window.addEventListener("online", retry);
+    window.addEventListener(APP_SESSION_ENDED, clear);
+    window.addEventListener(APP_SESSION_RESTORED, refresh);
+    return () => {
+      request.abort();
+      window.removeEventListener("focus", retry);
+      window.removeEventListener("online", retry);
+      window.removeEventListener(APP_SESSION_ENDED, clear);
+      window.removeEventListener(APP_SESSION_RESTORED, refresh);
+    };
+  }, []);
   const [health, setHealth] = useState<HarnessHealth | null>(null);
   const [sessions, setSessions] = useState<AssistantSession[]>([]);
   // Hold an embedder's session request until authentication finishes. Resolve it directly through
@@ -1795,7 +1830,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       {!failuresInDetails && deletionFailures}
       <div ref={columnsRef} className="flex min-h-0 min-w-0 flex-1">
       {fullPage && <div inert={workspaceModal} style={{ "--navigation-width": `${columns.widths.navigation}px` } as CSSProperties} className={`${review ? "hidden" : mobileSessions ? "block md:block" : "hidden md:block"} relative w-full shrink-0 border-r md:w-[var(--navigation-width)]`}><DevelopmentNavigation removals={inventory.removals} deletingSessionIds={deletingSessionIds} workspaceDeletion={workspaceDeletion} sessions={listedSessions} activeId={session?.id} activeWorkspaceId={workspace?.id} workspaces={inventory.workspaces}
-        createAppAction={createAppAction} onRefresh={inventory.refresh} onClose={() => setMobileSessions(false)} onWorkspace={pickWorkspace} onNew={() => { setMobileSessions(false); void startNew(); }} onPick={pickSession} onDelete={remove} />
+        userId={viewerUserId} createAppAction={createAppAction} onRefresh={inventory.refresh} onClose={() => setMobileSessions(false)} onWorkspace={pickWorkspace} onNew={() => { setMobileSessions(false); void startNew(); }} onPick={pickSession} onDelete={remove} />
         <ColumnResizeHandle label={`Resize ${navigationTitle.toLowerCase()} list`} side="right" className="hidden md:block"
           width={columns.widths.navigation} min={COLUMN_MIN.navigation} max={columns.maximum.navigation} defaultWidth={COLUMN_DEFAULTS.navigation}
           onResize={width => columns.resize("navigation", width)} />
@@ -1897,6 +1932,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
 
       {showSessions ? (
         <SessionList
+          userId={viewerUserId}
           sessions={orderSessions(listedSessions)}
           deletingSessionIds={deletingSessionIds}
           activeId={session?.id ?? null}

@@ -102,16 +102,20 @@ export function rememberManualModel(record: AssistantSession): void {
   });
 }
 
-/** Resolve the current owner each time; no session/account identity is cached in browser memory. */
-export async function loadBrowserAgentDefaults(): Promise<BrowserAgentDefaults | undefined> {
+export async function currentBrowserUserId(signal?: AbortSignal): Promise<string | undefined> {
   try {
-    const response = await appFetch("/api/auth/identity");
+    const response = await appFetch("/api/auth/identity", { signal });
     if (!response.ok) return undefined;
     const identity: unknown = await response.json();
     if (!isObject(identity) || identity.status !== "active" || !validId(identity.userId)) return undefined;
-    const defaults = readBrowserAgentDefaults(identity.userId);
-    return defaults ? { ...defaults, ownerId: identity.userId } : undefined;
+    return identity.userId;
   } catch {
     return undefined;
   }
+}
+
+export async function loadBrowserAgentDefaults(): Promise<BrowserAgentDefaults | undefined> {
+  const ownerId = await currentBrowserUserId();
+  const defaults = ownerId && readBrowserAgentDefaults(ownerId);
+  return defaults ? { ...defaults, ownerId } : undefined;
 }

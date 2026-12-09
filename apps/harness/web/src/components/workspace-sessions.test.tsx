@@ -354,6 +354,21 @@ it("can recover an unbound active originating chat with its existing context", a
 async function openSessionMenu(title: string) {
   await act(async () => button(`Session actions for ${title}`).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
 }
+it("pins and unpins an openable chat from its workspace actions without changing its attachment", async () => {
+  const space = workspace();
+  space.participation!.viewerUserId = "workspace-pin-owner";
+  await act(async () => root.render(<WorkspaceSessions workspace={space} refresh={vi.fn()} />));
+  expect(button("Session actions for Private owner chat")).toBeUndefined();
+  const choose = (name: string) => act(async () =>
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === name)!.click());
+  await openSessionMenu("My chat");
+  await choose("Pin session");
+  expect(container.querySelector('[aria-label="Pinned"]')?.closest("li")?.textContent).toContain("My chat");
+  await openSessionMenu("My chat");
+  await choose("Unpin session");
+  expect(container.querySelector('[aria-label="Pinned"]')).toBeNull();
+  expect(workspaceAction).not.toHaveBeenCalled();
+});
 it("detaches the selected own session even when another chat is open", async () => {
   vi.mocked(workspaceAction).mockResolvedValueOnce({});
   const refresh = vi.fn();

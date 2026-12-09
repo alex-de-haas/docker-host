@@ -81,3 +81,34 @@ it("closes inline confirmation and hides actions for sessions being deleted", as
     expect(button("Confirm delete")).toBeNull();
   } finally { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); }
 });
+
+it("groups pinned sessions first and allows the usual open and delete actions", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div"); document.body.append(container);
+  const root = createRoot(container);
+  const onPick = vi.fn(), onDelete = vi.fn();
+  const first = { id: "first", title: "Recent chat", status: "idle", createdAt: "2026-10-23T12:00:00Z" };
+  const second = { ...first, id: "second", title: "Reference chat" };
+  const render = (sessions: AssistantSession[]) => act(async () => root.render(<SessionList userId="picker-owner"
+    sessions={sessions} activeId={null} onPick={onPick} onDelete={onDelete} onRename={vi.fn()} />));
+  const button = (label: string) => container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+  const order = () => [...container.querySelectorAll("h3, div.truncate")].map(node => node.textContent);
+  try {
+    await render([first, second]);
+    await act(async () => button("Pin Reference chat").click());
+    expect(onPick).not.toHaveBeenCalled();
+    expect(order()).toEqual(["Pinned", second.title, "Other sessions", first.title]);
+    const renamed = { ...second, title: "Renamed chat" };
+    await render([first, renamed]);
+    await act(async () => [...container.querySelectorAll("button")].find(node => node.textContent?.includes(renamed.title))!.click());
+    expect(onPick).toHaveBeenCalledExactlyOnceWith(renamed);
+    await act(async () => button("Unpin Renamed chat").click());
+    expect(order()).toEqual([first.title, renamed.title]);
+    await act(async () => button("Pin Renamed chat").click());
+    await act(async () => button("Delete Renamed chat").click());
+    await act(async () => button("Confirm delete").click());
+    expect(onDelete).toHaveBeenCalledExactlyOnceWith(second.id);
+    await render([first]);
+    expect(order()).toEqual([first.title]);
+  } finally { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); }
+});
