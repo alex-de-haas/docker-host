@@ -1,6 +1,6 @@
 ---
 created: 2026-10-20
-updated: 2026-12-08
+updated: 2026-12-09
 summary: Nx-selected pull request checks, local integration and daily publication from protected main.
 components: [.github, scripts]
 ---
@@ -254,6 +254,11 @@ three invited/password-authenticated users in a parent-managed child Core. See
 [workspace sessions](../workspace-sessions/feature.md#testing-expectations).
 
 ## Testing Expectations
+
+Harness Vitest workers use the test build of React even when a native provider starts with
+`NODE_ENV=production`. In that environment use `npm ci --include=dev` to install the test tools.
+File-symlink fixtures require a Windows account that can create symbolic links or a test host with
+that capability.
 
 - Graph and planner tests cover shared inputs, docs-only changes, actual Documents changes, changed path ownership, deletion/rename handling, merge-candidate identity and exclusion of local acceptance from PR groups.
 - Local launcher tests cover explicit selection, prerequisite and command failures, unsupported platforms, shell-free arguments, native inference opt-in and side-effect-free previews.

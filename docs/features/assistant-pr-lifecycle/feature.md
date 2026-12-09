@@ -1,6 +1,6 @@
 ---
 created: 2026-09-29
-updated: 2026-12-07
+updated: 2026-12-09
 summary: GitHub pull request publication, review, merge and completion for assistant session workspaces.
 components: [apps/core, apps/harness]
 ---
@@ -69,6 +69,11 @@ Harness exposes these as `pr_list`, `pr_connections`, `pr_status`, `pr_configure
 on its authenticated local `hosty-workspaces` MCP server. The service token never enters the native
 agent. Calls use the [shared MCP approval policy](../assistant-approval-rules/feature.md), including
 writes and merge; there is no separate PR approval toggle.
+
+For a registered worktree awaiting publication setup, Core's `pr_status` returns
+`state: unconfigured`, the connection selection and configuration steps, and the Git author
+requirements for the first commit. This read creates no publication record. Once a connection
+is configured, `pr_status` returns the publication record with its provider observation.
 
 Configure binds a canonical HTTPS GitHub.com repository to a concrete connection. It selects the
 upstream when the account can push, otherwise creates/verifies a fork in the upstream network.

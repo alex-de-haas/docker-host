@@ -118,6 +118,11 @@ public sealed class McpHttpTests
         Assert.Contains("policyAmendment", publicationSchema);
         Assert.Contains("previousPolicy", publicationSchema);
         Assert.Contains("reason", publicationSchema);
+        foreach (var name in new[] { "workflow_complete", "workflow_resume", "workflow_pause" })
+        {
+            var schema = tools.Single(tool => tool.GetProperty("name").GetString() == name).GetProperty("inputSchema").GetRawText();
+            Assert.Equal(name == "workflow_pause", schema.Contains("\"confirm\"", StringComparison.Ordinal));
+        }
         var workspace = tools.Single(tool => tool.GetProperty("name").GetString() == "get_workspace");
         Assert.True(workspace.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
         var authority = workspace.GetProperty("_meta").GetProperty(CoreMcpCatalog.MetadataKey).GetProperty("authority");
@@ -295,6 +300,33 @@ public sealed class McpHttpTests
         Assert.Equal("com.example.other", refused.GetProperty("entries")[0].GetProperty("resourceId").GetString());
     }
 
+    [Theory]
+    [InlineData(true, "audit_record_invalid")]
+    [InlineData(false, "audit_read_failed")]
+    public async Task AuditSearchReportsStorageFailuresWithoutDisclosingContents(bool malformed, string expectedCode)
+    {
+        await using var harness = await CoreHttpHarness.StartAsync();
+        var admin = await SeedSessionAsync(harness, "host.admin");
+        using var client = harness.CreateClient();
+        var paths = harness.Services.GetRequiredService<CoreDataPaths>();
+        if (malformed)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(paths.AuditLogPath)!);
+            await File.WriteAllTextAsync(paths.AuditLogPath, "private-audit-canary\n");
+        }
+        else
+        {
+            Directory.CreateDirectory(paths.AuditLogPath);
+        }
+
+        var error = ReadToolError(await CallAsync(client, admin, "tools/call",
+            new { name = "search_audit", arguments = new { limit = 1, resourceId = "test-filter" } }));
+        Assert.Equal(expectedCode, error.GetProperty("code").GetString());
+        Assert.True(Guid.TryParseExact(error.GetProperty("diagnosticId").GetString(), "N", out _));
+        Assert.DoesNotContain("private-audit-canary", error.GetRawText());
+        Assert.DoesNotContain(paths.AuditLogPath, error.GetRawText());
+    }
+
     [Fact]
     public async Task ReportsItsClampsRatherThanApplyingThemSilently()
     {
@@ -309,7 +341,7 @@ public sealed class McpHttpTests
         using var client = harness.CreateClient();
         await InitializeAsync(client, admin);
 
-        var clamped = await CallToolAsync(client, admin, "search_audit", new { rangeSeconds = 999_999_999, limit = 9_999 });
+        var clamped = await CallToolAsync(client, admin, "search_audit", new { rangeSeconds = 3_000_000_000L, limit = 9_999 });
         Assert.True(clamped.GetProperty("window").GetProperty("rangeClamped").GetBoolean());
         Assert.True(clamped.GetProperty("window").GetProperty("limitClamped").GetBoolean());
 
@@ -454,6 +486,11 @@ public sealed class McpHttpTests
         // so a non-admin never learns which apps exist.
         using var nonAdmin = await PostAsync(client, member, Envelope(1, "initialize", InitializeParams));
         Assert.Equal(HttpStatusCode.Forbidden, nonAdmin.StatusCode);
+
+        using var deniedAudit = await PostAsync(client, member, Envelope(2, "tools/call",
+            """{"name":"search_audit","arguments":{"limit":1}}"""));
+        Assert.Equal(HttpStatusCode.Forbidden, deniedAudit.StatusCode);
+        Assert.Contains("admin_required", await deniedAudit.Content.ReadAsStringAsync());
     }
 
     [Theory]

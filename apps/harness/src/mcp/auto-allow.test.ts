@@ -191,6 +191,7 @@ describe("per-app auto-allow", () => {
   it("versions automatic status recovery even when its timestamp matches the prior record", async () => {
     const record = await manager.createSession({ createdBy: "user_admin" });
     await manager.shutdown();
+    store = new SessionStore(dataDir);
     record.status = "awaiting_approval";
     await store.saveRecord(record);
     manager = new SessionManager(store, new FakeHarnessAdapter(), new AuditReporter(null, null, "hosty.harness"), dataDir, settings);

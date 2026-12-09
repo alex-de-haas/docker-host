@@ -4,7 +4,7 @@ import { canonicalAlias, type LegacyCoreContext, type CanonicalCall } from "../m
 import { feedbackActions, feedbackTools } from "../feedback/tools.js";
 import { taskActions, taskTools } from "../tasks/tools.js";
 import { contextActions, contextTools, type ContextAction } from "./app-context-tools.js";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { McpToolPolicy } from "../mcp/policy.js";
 import { AppContextError } from "./app-context.js";
@@ -389,7 +389,10 @@ export class DevelopmentMcp {
     if (!rpc || typeof rpc !== "object") { send(400); return true; }
     if (rpc.id === undefined) { send(202); return true; }
     const answer = (result: unknown) => send(200, { jsonrpc: "2.0", id: rpc.id, result });
-    if (rpc.method === "initialize") answer({ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hosty-workspaces", version: "1" } });
+    if (rpc.method === "initialize") {
+      response.setHeader("mcp-session-id", randomUUID());
+      answer({ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hosty-workspaces", version: "1" } });
+    }
     else if (rpc.method === "ping") answer({});
     else if (rpc.method === "tools/list") {
       try {
@@ -412,7 +415,8 @@ export class DevelopmentMcp {
         try {
           await this.prepareCatalog?.(sessionId);
           await this.policy?.localCatalog(developmentTools());
-          const dispatchGuard = await this.policy?.authorizeLocal(sessionId, JSON.stringify(rpc.id), rpc.params!.name!, input, abort.signal);
+          const transportRequest = JSON.stringify(["local", request.headers["mcp-session-id"] ?? "", rpc.id]);
+          const dispatchGuard = await this.policy?.authorizeLocal(sessionId, transportRequest, rpc.params!.name!, input, abort.signal);
           if (abort.signal.aborted || !this.keys.has(sessionId)) throw new Error("Session ended before dispatch.");
           await dispatchGuard?.();
           result = dispatchGuard ? await this.invoke(sessionId, action, input, dispatchGuard) : await this.invoke(sessionId, action, input);

@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AssistantApiError, createWorkspaceSession, listSessions, workspaceAction, type AssistantSession } from "@/lib/assistant-api";
+import { AssistantApiError, createWorkspaceSession, getSession, workspaceAction, type AssistantSession } from "@/lib/assistant-api";
 import { developmentRequest, DevelopmentRequestError, type DevelopmentWorkspace } from "@/lib/development-api";
 export type Action = { kind: "new" | "attach" | "recover-origin" | "detach" | "grant" | "revoke"; sessionId?: string; input: Record<string, unknown> };
 function readPending(key: string | null, workspaceId?: string): Action | null {
@@ -9,7 +9,8 @@ function readPending(key: string | null, workspaceId?: string): Action | null {
     return saved && ["new", "attach", "recover-origin", "detach", "grant", "revoke"].includes(saved.kind) && saved.input?.workspaceId === workspaceId && typeof saved.input.requestId === "string" ? saved : null;
   } catch { return null; }
 }
-export function useWorkspaceSessionActions(workspace: DevelopmentWorkspace | undefined, refresh: () => void, onSelect?: (session: AssistantSession) => void) {
+export function useWorkspaceSessionActions(workspace: DevelopmentWorkspace | undefined, refresh: () => void,
+  onSelect?: (session: AssistantSession) => void, selectionRevision?: () => number) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const key = workspace?.participation?.viewerUserId ? `hosty.workspace-action:${workspace?.participation?.viewerUserId}:${workspace?.id}` : null;
@@ -31,19 +32,21 @@ export function useWorkspaceSessionActions(workspace: DevelopmentWorkspace | und
     const recovering = pending?.input.requestId === action.input.requestId;
     let acknowledged = false;
     const isCurrent = () => mounted.current && currentIdentity.current === identity;
+    const revision = selectionRevision?.();
+    const canNavigate = () => isCurrent() && selectionRevision?.() === revision;
     setPending(action); setBusy(true); setError("");
     try { if (key) sessionStorage.setItem(key, JSON.stringify(action)); } catch { /* Optional browser recovery. */ }
     try {
       if (action.kind === "new") {
         const session = await createWorkspaceSession(action.input as { workspaceId: string; requestId: string; expectedRevision: number });
         acknowledged = true;
-        if (isCurrent()) onSelect?.(session);
+        if (canNavigate()) onSelect?.(session);
       } else if (action.kind === "attach" || action.kind === "recover-origin" || action.kind === "detach") {
         await workspaceAction(action.sessionId!, action.kind, action.input);
         acknowledged = true;
-        if (action.kind !== "detach") {
-          const record = (await listSessions()).find(s => s.id === action.sessionId);
-          if (record && isCurrent()) onSelect?.(record);
+        if (action.kind !== "detach" && canNavigate() && onSelect) {
+          const record = await getSession(action.sessionId!);
+          if (record.id === action.sessionId && canNavigate()) onSelect(record);
         }
       } else await developmentRequest(`/${workspace?.id}/participants/${action.kind}`, action.input);
       try { if (key) sessionStorage.removeItem(key); } catch { /* Receipt remains recoverable. */ }

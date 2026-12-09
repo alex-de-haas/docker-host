@@ -94,12 +94,19 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
         // A pause may have been admitted during the provider request.
         await CleanupAsync(id, ct, background: true);
     }
-    public Task<PublicationRecord> ObserveAsync(string id, WorkspaceOwner? owner, CancellationToken ct, bool canonical = false, CoreAppPermissionSource? permissionSource = null) => Locked(async () =>
+    public async Task<PublicationRecord> ObserveAsync(string id, WorkspaceOwner? owner, CancellationToken ct, bool canonical = false, CoreAppPermissionSource? permissionSource = null) =>
+        await ObserveIfConfiguredAsync(id, owner, ct, canonical, permissionSource) ?? throw new PublicationException("not_found", "Publication not found.");
+    internal Task<PublicationRecord?> ObserveIfConfiguredAsync(string id, WorkspaceOwner? owner, CancellationToken ct, bool canonical = false, CoreAppPermissionSource? permissionSource = null) => Locked<PublicationRecord?>(async () =>
     {
-        var r = await Read(id, ct) ?? throw new PublicationException("not_found", "Publication not found.");
+        if (owner is not null) await workspaces.Read(id, owner, ct);
+        var r = await Read(id, ct);
+        if (r is null)
+        {
+            if (owner is not null) await RequireOwner(owner, ct, permissionSource);
+            return null;
+        }
         if (owner is not null)
         {
-            await workspaces.Read(id, owner, ct);
             if (r.Owner.UserId != owner.UserId || !canonical && (r.Owner.AppId != owner.AppId || r.Owner.Installation != owner.Installation))
                 throw new PublicationException("connection_required", "This publication uses another user's private connection.");
         }

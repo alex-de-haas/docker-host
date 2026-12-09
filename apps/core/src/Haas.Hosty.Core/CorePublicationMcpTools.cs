@@ -30,13 +30,14 @@ internal sealed class CorePublicationMcpTools(IHttpContextAccessor accessor, Cor
     [Description("List this user's workspace publications across creating clients, optionally limited to a workspace. Another user's private connection and receipts remain inaccessible.")]
     public Task<CallToolResult> List(CorePublicationQuery input, CancellationToken cancellationToken) => CorePublicationResults.Run(() => service.List(Request, input, cancellationToken));
     [McpServerTool(Name = "pr_status", ReadOnly = true, Destructive = false)]
-    [Description("Refresh a registered worktree's publication status, checks and reviews using its selected user connection. Missing provider evidence is unavailable, never successful completion.")]
-    public Task<CallToolResult> Status(CorePublicationGet input, CancellationToken cancellationToken) => CorePublicationResults.Run(() => service.Get(Request, input.WorktreeId, cancellationToken));
+    [Description("Read publication status for a registered worktree. Before setup, returns the unconfigured state and prerequisites. After setup, refreshes PR checks and reviews using the selected connection.")]
+    public Task<CallToolResult> Status(CorePublicationGet input, CancellationToken cancellationToken) => CorePublicationResults.Run<CorePublicationStatus>(async () =>
+        await service.Find(Request, input.WorktreeId, cancellationToken) is { } record ? record : new UnconfiguredPublication(input.WorktreeId));
     [McpServerTool(Name = "pr_resolve_review", ReadOnly = false, Destructive = false, Idempotent = true)]
     [Description("Resolve one PR review thread at the reviewed expectedHead. Requires publication-write and current repository access. Preserve the original requestId and exact input after uncertainty.")]
     public Task<CallToolResult> Command0(CorePublicationMutation input, CancellationToken cancellationToken) => CorePublicationResults.Run(() => service.Command(Request, "resolve-review", input, cancellationToken));
     [McpServerTool(Name = "pr_commit", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Commit reviewed worktree paths with explicit contributors and expectedHead. Requires workspace authority and repository commit authorization; never pushes. Preserve the original requestId and exact input after uncertainty.")]
+    [Description("Commit reviewed worktree paths with message and expectedHead after pr_configure. The author comes from the user's Git profile or the connected account's verified primary email. Optional contributors add co-author trailers. Requires workspace authority and repository commit authorization. Preserve the original requestId and exact input after uncertainty.")]
     public Task<CallToolResult> Command1(CorePublicationMutation input, CancellationToken cancellationToken) => CorePublicationResults.Run(() => service.Command(Request, "commit", input, cancellationToken));
     [McpServerTool(Name = "pr_configure", ReadOnly = false, Destructive = false, Idempotent = true)]
     [Description("Configure a publication connection and completion policy. requiredChecks are exact merge-commit checks, not PR-head checks; requiredWorkflows verify release runs on that merge. After publication, only an unfinished merged PR permits policyAmendment with previousPolicy, reason, replacement policy and the published expectedHead. This preserves connection, destination and dependencies and never completes or cleans up. Requires publication-write. Retain the requestId and exact input after uncertainty.")]

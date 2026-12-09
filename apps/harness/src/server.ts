@@ -49,7 +49,7 @@ import { serveStaticSite } from "./settings/static-site.js";
 // cookie is re-validated per request, but a stream is one request, so it gets an explicit ceiling.
 const APP_SESSION_STREAM_SECONDS = 3600;
 import { SessionBusyError, SessionNotFoundError, type SessionManager } from "./sessions/manager.js";
-import { SessionStorageError } from "./sessions/store.js";
+import { SessionStorageError, type SessionRecord } from "./sessions/store.js";
 import type { HarnessAdapter } from "./harness/adapter.js";
 import { MAX_SYSTEM_PROMPT_CHARS, type SettingsStore } from "./settings/store.js";
 import { validRetention } from "./settings/store.js";
@@ -152,6 +152,17 @@ export function createGatewayServer(
 }
 
 class PayloadTooLargeError extends Error {}
+
+async function sessionDetails(manager: SessionManager, providers: ProviderDirectory | null, connections: ConnectionService | null, record: SessionRecord) {
+  // Copy before discovery yields, since an event can update the live record.
+  const current = { ...record, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(record) || undefined,
+    stopUnconfirmed: manager.isProviderStopUnconfirmed(record) || undefined };
+  const [appContext, providerLocked] = await Promise.all([
+    captureContext(providers, current.appIds ?? [], current.appContextRevision ?? 0, true),
+    connections ? manager.sessionProviderLocked(current) : undefined,
+  ]);
+  return { ...current, appContext, ...(connections ? { providerLocked } : {}) };
+}
 
 async function route(
   request: IncomingMessage,
@@ -773,9 +784,10 @@ async function route(
     const credential = actor.via === "app-session" ? readAppCredential(request) : null;
     if (!credential) throw new AppContextError(401, "reauth_required", "Open Harness through Core to join a workspace.");
     const body = await readJson(request);
-    sendJson(response, 200, await manager.newWorkspaceSession(actor.userId, credential, {
+    const record = await manager.newWorkspaceSession(actor.userId, credential, {
       workspaceId: body.workspaceId as string, requestId: body.requestId as string, expectedRevision: body.expectedRevision as number,
-      browserDefaults: body.browserDefaults })); return;
+      browserDefaults: body.browserDefaults });
+    sendJson(response, 200, await sessionDetails(manager, providers, connections, record)); return;
   }
 
   if (url.pathname === "/api/building-sessions" && method === "POST") {
@@ -944,11 +956,7 @@ async function route(
   }
 
   if (rest === "" && method === "GET") {
-    // Copy before discovery yields: an SSE update may mutate the live record in the meantime.
-    const current = { ...ownedSession, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(ownedSession) || undefined,
-      stopUnconfirmed: manager.isProviderStopUnconfirmed(ownedSession) || undefined };
-    const appContext = await captureContext(providers, current.appIds ?? [], current.appContextRevision ?? 0, true);
-    sendJson(response, 200, { ...current, appContext, ...(connections ? { providerLocked: await manager.sessionProviderLocked(current) } : {}) });
+    sendJson(response, 200, await sessionDetails(manager, providers, connections, ownedSession));
     return;
   }
 

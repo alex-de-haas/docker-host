@@ -34,11 +34,11 @@ internal sealed class CorePublicationAdapter(CoreCapabilityAuthorization authori
         var trees = (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(w => w.WorkspaceId == input.WorkspaceId).Select(w => w.Id).ToHashSet();
         return new(result.Publications.Where(p => trees.Contains(p.WorkspaceId)).ToArray());
     }
-    internal async Task<PublicationRecord> Get(HttpRequest request, string worktreeId, CancellationToken ct)
+    internal async Task<PublicationRecord?> Find(HttpRequest request, string worktreeId, CancellationToken ct)
     {
         var caller = await Caller(request, "get", ct);
         var actor = await CoreSourceApi.Actor(caller, worktreeId, workspaces, ct);
-        var result = await publications.ObserveAsync(worktreeId, actor, ct, canonical: true, permissionSource: caller.PermissionSource);
+        var result = await publications.ObserveIfConfiguredAsync(worktreeId, actor, ct, canonical: true, permissionSource: caller.PermissionSource);
         await Caller(request, "get", ct);
         return result;
     }

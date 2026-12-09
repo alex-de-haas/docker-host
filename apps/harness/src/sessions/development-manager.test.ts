@@ -21,6 +21,12 @@ const adapter: HarnessAdapter = { name: "recording", capabilities: { questions: 
   probe: async () => ({ available: true }), start: options => { starts.push(options); return { send: text => sent.push(text), stop: async () => {}, stopAndWait: async () => {}, finishSuggestions: async () => {}, interrupt: async () => {}, setMcpServers: async () => true, resolveApproval: () => false, resolveQuestion: () => false }; } };
 let directory: ProviderDirectory;
 const build = (proxy: McpProxy | null = null, _legacyExecution: unknown = null, harness = adapter, settings: SettingsStore | null = null) => new SessionManager(store, harness, new AuditReporter(null, null, "hosty.harness"), dir, settings, directory, null, proxy, "http://127.0.0.1:3400", null, null, client, null, undefined);
+// A stopped manager still owns the old store's removal fence. Offline fixture edits
+// use a fresh store, just as a new process would when reading the persisted files.
+async function stopForOfflineEdit() {
+  await manager.shutdown();
+  store = new SessionStore(dir, path.join(dir, "cache"));
+}
 beforeEach(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), "hosty-development-test-")); store = new SessionStore(dir, path.join(dir, "cache"));
   directory = new ProviderDirectory(null, null, "hosty.harness"); vi.spyOn(directory, "readApps").mockResolvedValue([{ id: "notes", displayName: "Notes", runtimeState: "stopped" }]);
@@ -80,7 +86,7 @@ describe("development session coordination", () => {
 
   it("repairs historical metadata-only source entries on restart without discarding native lease evidence", async () => {
     const record = await manager.createSession({ createdBy: "admin" });
-    await manager.shutdown();
+    await stopForOfflineEdit();
     const lease = "13d19bb9-0b2e-4e3d-af17-691f7680f009";
     Object.assign(record, { developmentWorkspaces: [tree, { id: "metadata" }], developmentLease: lease, developmentLeaseState: "admitting" });
     await store.saveRecord(record); manager = build();
@@ -202,7 +208,7 @@ describe("development session coordination", () => {
       ? { operation: { stage: "installed" }, workspace: tree } : action === "list" ? { workspaces: [tree] } : tree);
     await manager.workspaceAction(record.id, "app-create", input, "token", "admin");
     await manager.dispatchAppCreation(record.id, input.requestId, "Build", "admin", "token", "token");
-    await manager.shutdown();
+    await stopForOfflineEdit();
     const saved = (await store.readRecord(record.id))!;
     saved.handoffDispatch!.state = "unknown"; await store.saveRecord(saved);
     manager = build();
@@ -353,7 +359,7 @@ describe("development session coordination", () => {
   it("retires an uncertain creation only when Core lists no child for the session", async () => {
     vi.mocked(client.retention).mockResolvedValue({ kind: "chat", workflow: null, resourcesFinished: true, workspaceAbsent: true, independentEnvironments: true });
     const record = await manager.createSession({ createdBy: "admin" });
-    await manager.shutdown();
+    await stopForOfflineEdit();
     // Records written before refusals were classified keep a refused creation pending.
     await store.saveRecord({ ...record, coreEnvironmentOperations: [{ action: "environment-create", input: { requestId: "a".repeat(32), label: "QA", context: { sessionId: record.id } }, state: "pending" }] });
     manager = build();
@@ -759,7 +765,7 @@ describe("shared workspace session boundaries", () => {
   const requestId = "12345678-1234-4234-8234-123456789abc";
   it("recovers an originating chat using retained run evidence and preserves its native context", async () => {
     const record = await manager.createSession({ createdBy: "member" });
-    await manager.shutdown();
+    await stopForOfflineEdit();
     const native = randomUUID(), run = randomUUID(), provider = { appId: "generic.agent", installationId: "original", key: "native" };
     record.harnessSessionId = native;
     await store.saveRecord(record);
@@ -811,7 +817,7 @@ describe("shared workspace session boundaries", () => {
     const source = { ...tree, branch: "feature", targetBranch: "main", originalBase: "base",
       repository: "https://github.com/example/notes", sessionPath: dir, pullRequests: [], apps: [{ appId: "notes", subpath: null }] };
     const record = await manager.createSession({ createdBy: "member", appIds: ["notes"] });
-    await manager.shutdown();
+    await stopForOfflineEdit();
     record.harnessSessionId = "old-native-context";
     if (action === "detach") {
       record.workspaceAssociation = { id: workspaceId, revision: 2 };
@@ -963,7 +969,7 @@ describe("shared workspace session boundaries", () => {
 
   it.each(["empty", "partial", "missing-leases", "missing-history"])("retains an unknown native lease when recovery evidence is %s", async evidence => {
     const record = await manager.createSession({ createdBy: "member" });
-    await manager.shutdown();
+    await stopForOfflineEdit();
     const second = { ...tree, id: "c".repeat(64) };
     const lease = "13d19bb9-0b2e-4e3d-af17-691f7680f009";
     Object.assign(record, { developmentLease: lease, developmentLeaseState: "admitting", status: "running",
@@ -980,7 +986,7 @@ describe("shared workspace session boundaries", () => {
 
   it("recovers a native lease only when Core returns every retained worktree without that lease", async () => {
     const record = await manager.createSession({ createdBy: "member" });
-    await manager.shutdown();
+    await stopForOfflineEdit();
     const second = { ...tree, id: "c".repeat(64) };
     Object.assign(record, { developmentLease: "13d19bb9-0b2e-4e3d-af17-691f7680f009", developmentLeaseState: "admitting",
       developmentWorkspaces: [tree, second] });

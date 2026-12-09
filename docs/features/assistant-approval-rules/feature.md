@@ -1,6 +1,6 @@
 ---
 created: 2026-09-29
-updated: 2026-12-08
+updated: 2026-12-09
 summary: MCP access settings, per-tool Ask and automatic invocation, and dispatch-time authorization.
 components: [apps/harness, apps/core]
 ---
@@ -41,7 +41,11 @@ commands and edits, which run without per-command confirmation. [Session autonom
 Approval is bound to session, native-client generation, provider, RPC request identity and argument fingerprint. Another user's
 session cannot approve it. Denial, expiry, disconnect or session cancellation stops
 pending dispatch. Pending approval references are persisted; startup recovery denies them rather than
-replaying a mutation. Duplicate RPC identities are refused with instructions to inspect the outcome;
+replaying a mutation. Duplicate RPC identities within a transport session are refused. When the
+upstream has no MCP session ID, the proxy supplies its own on initialization and strips it before
+forwarding. A reconnecting or parallel native client can therefore start its RPC counter again.
+The proxy preserves the tool arguments. For writes with durable receipts, a new transport call
+can recover a lost response using the original operation request ID and arguments.
 A native client start or server reconfiguration cancels pending approvals and starts a fresh RPC
 namespace, invalidating old dispatch guards. Core operations retain their independent idempotent request IDs. Refresh/reconfiguration rechecks the
 provider identity, current policy and a freshly minted token before forwarding. Already-dispatched
@@ -57,6 +61,8 @@ managed publication operations separately retain durable request/outcome records
 - Verify all three modes for reads and writes on real local MCP transport, no dispatch before allow,
   disabled stale calls, changed definitions, concurrent settings writes and incomplete discovery.
 - Verify cross-session/user denial, duplicate request IDs, cancellation, expiration and restart denial.
+- Exercise two initialized clients on one run with a stateless target, a token failure before
+  dispatch and a lost response after dispatch. Check that recovery observes one write effect.
 - Verify that enabled tools inherit their provider policy and that explicit Ask and Disabled
   keep their behavior on new and resumed chats. Confirm native adapter execution never skips
   the MCP dispatch check. Keep Core credentials out of native process arguments.

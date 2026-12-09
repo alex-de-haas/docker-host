@@ -310,6 +310,14 @@ internal static class CoreMcpCatalog
 
         var copy = JsonSerializer.Deserialize(JsonSerializer.SerializeToElement(tool, CoreJson.TypeInfo<Tool>()),
             CoreJson.TypeInfo<Tool>())!;
+        if (tool.Name is "workflow_complete" or "workflow_resume")
+        {
+            // Existing clients can send the previous default (confirm: false). Keep SDK binding
+            // and the pause-only validation intact while advertising the current tool contract.
+            var schema = JsonObject.Create(copy.InputSchema)!;
+            schema["properties"]!["input"]!["properties"]!.AsObject().Remove("confirm");
+            copy.InputSchema = JsonElement.Parse(schema.ToJsonString());
+        }
         copy.Meta ??= new JsonObject();
         copy.Meta[MetadataKey] = new JsonObject
         {

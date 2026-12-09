@@ -137,7 +137,10 @@ In-place route updates report to Shell without reopening the page. Drafts and ap
 independent; unsent local files survive session switches in the current document, while uploaded references
 and text drafts survive reload. Sessions stays reachable through the workspace details button beside
 conversation status and execution mode, including on narrow screens. There is no top session tab bar.
-The plus in Sessions creates a new session directly; the adjacent link icon opens **Attach session**.
+The plus in Sessions creates a new session directly. The creation response includes current app
+context, provider locking and execution status so Harness opens the chat from that response.
+A restored route or a selection from the sidebar reads the current session details.
+The adjacent link icon opens **Attach session**.
 The attachment dialog uses the same Core participation inventory as the sidebar and the owner's
 current Harness session list. A free, inactive chat can be attached. A busy chat remains visible
 with its availability reason. The dialog lists already attached chats with links to their workspace.
@@ -159,7 +162,7 @@ Source views say Workspace changes because a diff is not attributable to one cha
 Joining requires an idle session with reconciled source/resource operations. Detach preserves source
 and history; a subsequent attachment starts a fresh provider execution context. New-session and
 association actions retain exact request IDs for retry, scoped to the authenticated viewer/workspace.
-Late results cannot navigate a view that has moved to another workspace. Existing observation events
+Late results preserve a newer workspace or chat selection. Existing observation events
 update participation without duplicating source subscriptions per session.
 
 Deleting a chat stops and detaches only that chat and removes its private history and cache. For an
@@ -212,7 +215,8 @@ fresh consumer checks.
   its installation ID changed and checks that the owner can delete the old chat and read a sibling chat.
 - Verify attachment choices when local session metadata disagrees with Core, when a busy chat becomes
   idle and when participation is unavailable. Check links to bound chats, exact recovery retries,
-  focus return and workspace-switch isolation.
+  focus return and workspace-switch isolation. Check that creation opens the POST snapshot,
+  subsequent events update it and a late creation response preserves a newer chat selection.
 - Exercise the activity disclosure with one and multiple native executions, a private conversation,
   an unresolved origin and accessible child chats. Check navigation and workspace activity counts.
 

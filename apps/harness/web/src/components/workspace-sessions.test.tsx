@@ -6,10 +6,10 @@ import { useWorkspaceSessionActions } from "@/lib/use-workspace-session-actions"
 import { WorkspaceSessions } from "./workspace-sessions";
 import { useTaskExecutionSummary, type TaskExecutionSummary } from "@/lib/task-execution-api";
 vi.mock("@/lib/task-execution-api", () => ({ useTaskExecutionSummary: vi.fn() }));
-import { AssistantApiError, createWorkspaceSession, listSessions, workspaceAction, type AssistantSession } from "@/lib/assistant-api";
+import { AssistantApiError, createWorkspaceSession, getSession, workspaceAction, type AssistantSession } from "@/lib/assistant-api";
 import { type DevelopmentWorkspace } from "@/lib/development-api";
 vi.mock("@/lib/development-api", async original => ({ ...await original<object>(), developmentRequest: vi.fn() }));
-vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(), createWorkspaceSession: vi.fn(), listSessions: vi.fn(), workspaceAction: vi.fn() }));
+vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(), createWorkspaceSession: vi.fn(), getSession: vi.fn(), workspaceAction: vi.fn() }));
 let root: Root, container: HTMLDivElement;
 const workspace = (): DevelopmentWorkspace => ({ id: "workspace", state: "active", owner: { kind: "assistant", label: "Assistant", reference: "first" }, workflow: { state: "in-progress", revision: 0 }, worktrees: [], participation: {
   id: "workspace", revision: 4, role: "contributor", viewerUserId: "member", eligibleUsers: [],
@@ -17,11 +17,11 @@ const workspace = (): DevelopmentWorkspace => ({ id: "workspace", state: "active
   sessions: [{ appId: "assistant", userId: "owner", sessionId: "first", title: "Private owner chat", attached: true, canOpen: false, viewerPath: null, status: "running", activityAt: new Date().toISOString() },
     { appId: "assistant", userId: "member", sessionId: "second", title: "My chat", attached: true, canOpen: true, viewerPath: "/assistant?session=second", status: "idle", activityAt: null }],
 } });
-function SessionList({ space, select, refresh = () => {}, sessions = [], others = [], onPick, loading = false, error = "", reload = () => {} }: {
+function SessionList({ space, select, refresh = () => {}, sessions = [], others = [], onPick, loading = false, error = "", reload = () => {}, selectionRevision }: {
   space: DevelopmentWorkspace; select: (s: AssistantSession) => void; refresh?: () => void; sessions?: AssistantSession[];
-  others?: DevelopmentWorkspace[]; onPick?: (sessionId: string) => void; loading?: boolean; error?: string; reload?: () => void;
+  others?: DevelopmentWorkspace[]; onPick?: (sessionId: string) => void; loading?: boolean; error?: string; reload?: () => void; selectionRevision?: () => number;
 }) {
-  const actions = useWorkspaceSessionActions(space, refresh, select);
+  const actions = useWorkspaceSessionActions(space, refresh, select, selectionRevision);
   return <WorkspaceSessions workspace={space} refresh={refresh} actions={actions} onSelect={select} chats={sessions} onPick={onPick}
     attachmentDirectory={{ workspaces: [space, ...others], refresh: reload, loading, error }} />;
 }
@@ -32,12 +32,12 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
   Element.prototype.hasPointerCapture = vi.fn(() => false);
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
-  vi.mocked(listSessions).mockReset().mockResolvedValue([]);
+  vi.mocked(getSession).mockReset().mockImplementation(async id => ({ id } as AssistantSession));
   container = document.createElement("div"); document.body.append(container); root = createRoot(container);
 });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 it("shows activity but cannot open another participant's conversation or manage sharing", async () => {
-  const select = vi.fn(); vi.mocked(listSessions).mockResolvedValue([{ id: "second" } as AssistantSession]);
+  const select = vi.fn();
   await act(async () => root.render(<WorkspaceSessions workspace={workspace()} sessionId="second" refresh={() => {}} onSelect={select} />));
   expect(container.textContent).toContain("Owner · running");
   expect(container.textContent).toContain("Private chat"); expect(button("Private owner chat")).toBeUndefined(); expect(button("Manage sharing")).toBeUndefined();
@@ -131,9 +131,23 @@ it("refreshes stale membership instead of keeping an impossible detach retry", a
   expect(refresh).toHaveBeenCalledOnce(); expect(button("Retry same request")).toBeUndefined(); expect(sessionStorage.length).toBe(0);
 });
 
-function Controls({ refresh }: { refresh: () => void }) {
+it("acknowledges workspace creation after another chat was selected without navigating away", async () => {
+  let complete!: (record: AssistantSession) => void;
+  vi.mocked(createWorkspaceSession).mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+  let selection = 0;
+  const select = vi.fn(), refresh = vi.fn();
+  await act(async () => root.render(<SessionList space={workspace()} select={select} refresh={refresh} selectionRevision={() => selection} />));
+  await act(async () => button("New session in workspace").click());
+  selection++;
+  await act(async () => complete({ id: "created" } as AssistantSession));
+  expect(select).not.toHaveBeenCalled();
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(sessionStorage.length).toBe(0);
+});
+
+function Controls({ refresh, select }: { refresh: () => void; select?: (record: AssistantSession) => void }) {
   const space = workspace(); space.participation!.role = "owner";
-  const actions = useWorkspaceSessionActions(space, refresh);
+  const actions = useWorkspaceSessionActions(space, refresh, select);
   return <>
     <button disabled={actions.busy || actions.retry} onClick={() => void actions.command("attach", {}, "bound")}>Attach candidate</button>
     <WorkspaceSessions workspace={space} sessionId="second" refresh={refresh} actions={actions} />
@@ -179,14 +193,14 @@ it.each([
   expect(vi.mocked(createWorkspaceSession).mock.calls[1][0]).toEqual(original);
   expect(sessionStorage.length).toBe(1); expect(button("New session in workspace").disabled).toBe(true);
 });
-it("unlocks actions when a successful attach cannot refresh the conversation list", async () => {
+it("unlocks actions when a successful attach cannot load the selected conversation", async () => {
   vi.mocked(workspaceAction).mockResolvedValueOnce({ workspace: { id: "workspace" } });
-  vi.mocked(listSessions).mockRejectedValueOnce(new AssistantApiError("unavailable", "List unavailable", 503));
-  const refresh = vi.fn();
-  await act(async () => root.render(<Controls refresh={refresh} />));
+  vi.mocked(getSession).mockRejectedValueOnce(new AssistantApiError("unavailable", "Session unavailable", 503));
+  const refresh = vi.fn(), select = vi.fn();
+  await act(async () => root.render(<Controls refresh={refresh} select={select} />));
   await act(async () => button("Attach candidate").click());
-  expect(container.textContent).toContain("List unavailable"); expect(sessionStorage.length).toBe(0);
-  expect(refresh).toHaveBeenCalledOnce(); expect(button("New session in workspace").disabled).toBe(false);
+  expect(container.textContent).toContain("Session unavailable"); expect(sessionStorage.length).toBe(0);
+  expect(select).not.toHaveBeenCalled(); expect(refresh).toHaveBeenCalledOnce(); expect(button("New session in workspace").disabled).toBe(false);
 });
 
 it("selects own sessions from the sidebar and highlights the current chat", async () => {
@@ -242,7 +256,7 @@ it("uses Core bindings across workspaces and explains why active chats cannot at
   ];
   const other = workspace(); other.id = "other"; other.name = "Other project";
   other.participation!.sessions = [{ ...other.participation!.sessions[1]!, sessionId: "elsewhere" }];
-  vi.mocked(listSessions).mockResolvedValue(sessions);
+  vi.mocked(getSession).mockImplementation(async id => sessions.find(s => s.id === id)!);
   vi.mocked(workspaceAction).mockResolvedValueOnce({ workspace: { id: "workspace" } });
   await act(async () => root.render(<SessionList space={workspace()} select={select} refresh={refresh} reload={reload} sessions={sessions} others={[other]} />));
   await openAttach();
@@ -264,7 +278,7 @@ it("uses Core bindings across workspaces and explains why active chats cannot at
 });
 it("keeps the exact uncertain attachment request after dismissing the modal", async () => {
   const sessions = [{ id: "free", title: "Available chat", status: "idle" } as AssistantSession];
-  vi.mocked(listSessions).mockResolvedValue(sessions);
+  vi.mocked(getSession).mockImplementation(async id => sessions.find(s => s.id === id)!);
   vi.mocked(workspaceAction).mockRejectedValueOnce(new Error("Response lost"));
   const select = vi.fn();
   await act(async () => root.render(<SessionList space={workspace()} select={select} sessions={sessions} />));
@@ -318,7 +332,7 @@ it("keeps other workspaces attachable during a discard and respects any remainin
   deleting.participation!.sessions = [{ ...space.participation!.sessions[1]!, sessionId: "bound" }];
   const free = { id: "free", title: "Available chat", status: "idle" } as AssistantSession;
   const sessions = [free, { ...free, id: "bound", title: "Known participant" }];
-  vi.mocked(listSessions).mockResolvedValue(sessions);
+  vi.mocked(getSession).mockImplementation(async id => sessions.find(s => s.id === id)!);
   vi.mocked(workspaceAction).mockResolvedValueOnce({ workspace: { id: space.id } });
   await act(async () => root.render(<SessionList space={space} sessions={sessions} others={[legacy, deleting]} select={select} />));
   await openAttach();

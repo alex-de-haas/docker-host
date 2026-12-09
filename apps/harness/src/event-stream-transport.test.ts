@@ -50,6 +50,7 @@ beforeEach(async () => {
   server = createGatewayServer(manager, new FakeHarnessAdapter()); origin = await listen(server);
 });
 afterEach(async () => {
+  vi.useRealTimers();
   for (const socket of sockets.splice(0)) socket.terminate();
   for (const transport of transports.splice(0)) transport.close();
   for (const extra of extras.splice(0)) await close(extra);
@@ -118,6 +119,7 @@ it("invalidates the owner session summary when a prompt is queued without starti
 });
 
 it("retains ticket authority through real WebSocket upgrade and later remote usage sampling", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const admissions: string[] = [], samples: string[] = [];
   const connections = {
     get: vi.fn(async () => { admissions.push(String(await currentAgentAuthority())); return { id: "account", name: "Account", kind: "agent", revision: "1" }; }),
@@ -131,10 +133,12 @@ it("retains ticket authority through real WebSocket upgrade and later remote usa
   const admission = await issued.json() as Admission, view = await connected(admission, base);
   await vi.waitFor(() => expect(view.chunks.join("")).toContain('"state":"unsupported"'));
   expect(admissions).toEqual(["hostyg_owner", "hostyg_owner"]); expect(samples).toEqual(["hostyg_owner"]);
-  await vi.waitFor(() => expect(samples).toHaveLength(2), { timeout: 3000 });
+  await vi.advanceTimersByTimeAsync(30_000);
+  await vi.waitFor(() => expect(samples).toHaveLength(2));
   expect(samples).toEqual(["hostyg_owner", "hostyg_owner"]);
   role = "host.user";
-  await vi.waitFor(() => expect(view.chunks.join("")).toContain('"state":"unavailable"'), { timeout: 3000 });
+  await vi.advanceTimersByTimeAsync(30_000);
+  await vi.waitFor(() => expect(view.chunks.join("")).toContain('"state":"unavailable"'));
   expect(samples).toHaveLength(2);
   expect(credentials.every(value => value === "hostyg_owner")).toBe(true);
 });
