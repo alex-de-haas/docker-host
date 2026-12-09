@@ -435,6 +435,38 @@ it("reconciles an accepted chat removal without waiting for workspace events", a
   expect(container.textContent).not.toContain(disposable.title);
 });
 
+it("checks the original receipt when workspace events miss the chat delivery", async () => {
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+  let workspaces = [workspace];
+  const render = () => root.render(<DevelopmentNavigation sessions={[disposable]} workspaces={workspaces}
+    onPick={vi.fn()} onNew={vi.fn()} onDelete={vi.fn()} onRefresh={() => { workspaces = []; render(); }} />);
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => ms === 45_000 ? deadline.signal : timeout(ms));
+  let requestId = "";
+  vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails())
+    .mockImplementationOnce(async (_path, body) => {
+      requestId = body!.requestId as string;
+      return { ...deletionProgress(requestId, "removed"), attachedChatDelivery: "pending" } as never;
+    });
+  vi.mocked(listSessions).mockResolvedValueOnce([]);
+  try {
+    await act(async () => render());
+    await click("Delete workspace Target workspace");
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+    await click("Delete");
+    expect(listSessions).not.toHaveBeenCalled();
+    vi.mocked(developmentRequest).mockResolvedValueOnce({ ...deletionProgress(requestId, "removed"), attachedChatDelivery: "accepted" });
+    await act(async () => deadline.abort(new DOMException("Test deadline", "TimeoutError")));
+    expect(developmentRequest).toHaveBeenLastCalledWith(`/target/delete/status?requestId=${requestId}`, undefined, expect.any(AbortSignal));
+    expect(listSessions).toHaveBeenCalledOnce();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).not.toContain(disposable.title);
+  } finally {
+    timeoutSpy.mockRestore();
+  }
+});
+
 it("restores standalone chats and offers recovery when workspace deletion is refused", async () => {
   const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
   const render = (workspaces: DevelopmentWorkspace[]) => root.render(<DevelopmentNavigation sessions={[disposable]} workspaces={workspaces}

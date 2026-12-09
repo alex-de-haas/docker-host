@@ -40,52 +40,67 @@ export function clearDeleteCommand(workspaceId: string) {
 }
 
 type Failure = { label: string; error: string; retry: DeleteCommand; sessionIds: readonly string[] };
+type ChatDeliveryResult = { progress: DeleteProgress; removed: string[] };
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const requestRefused = (error: unknown) => error instanceof DevelopmentRequestError && error.status &&
   error.status < 500 && ![408, 429].includes(error.status);
 
 async function reconcileChatDelivery(statusPath: string, progress: DeleteProgress, candidates: readonly string[], signal: AbortSignal):
-  Promise<{ progress: DeleteProgress; removed: string[] }> {
-  const check = async () => {
-    signal.throwIfAborted();
+  Promise<ChatDeliveryResult> {
+  const check = async (checkSignal: AbortSignal) => {
+    checkSignal.throwIfAborted();
     if (progress.attachedChatDelivery === "pending") {
-      progress = await developmentRequest<DeleteProgress>(statusPath, undefined, AbortSignal.any([signal, AbortSignal.timeout(8_000)]));
+      const observed = await developmentRequest<DeleteProgress>(
+        statusPath, undefined, AbortSignal.any([checkSignal, AbortSignal.timeout(8_000)]),
+      );
+      checkSignal.throwIfAborted();
+      progress = observed;
     }
     if (progress.attachedChatDelivery === "pending" && progress.state !== "review-required") return;
     // A fresh list after delivery also restores chats detached before Core captured its selection.
     const visible = progress.attachedChatDelivery === "accepted" && progress.state !== "review-required"
-      ? await listSessions(AbortSignal.any([signal, AbortSignal.timeout(8_000)])) : null;
+      ? await listSessions(AbortSignal.any([checkSignal, AbortSignal.timeout(8_000)])) : null;
+    checkSignal.throwIfAborted();
     const visibleIds = new Set(visible?.map(row => row.id));
     return { progress, removed: visible ? candidates.filter(id => !visibleIds.has(id)) : [] };
   };
   if (progress.attachedChatDelivery === "accepted") {
     try {
-      const result = await check();
+      const result = await check(signal);
       if (result) return result;
     } catch (error) {
       if (signal.aborted || requestRefused(error)) throw error;
       // A transient read failure can recover through the existing stream's retry.
     }
   }
-  return new Promise((resolve, reject) => {
-    signal.throwIfAborted();
-    const cleanup = () => { signal.removeEventListener("abort", abort); unsubscribe(); };
-    const abort = () => { cleanup(); reject(signal.reason); };
-    const unsubscribe = subscribeWorkspaceEvents("/api/development-workspaces/events", async () => {
-      try {
-        const result = await check();
-        if (signal.aborted || !result) return;
-        cleanup();
-        resolve(result);
-      } catch (error) {
-        if (signal.aborted) return;
-        if (!requestRefused(error)) throw error;
-        cleanup();
-        reject(error);
-      }
-    }, () => {});
-    signal.addEventListener("abort", abort, { once: true });
-  });
+  const waitSignal = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
+  try {
+    return await new Promise<ChatDeliveryResult>((resolve, reject) => {
+      waitSignal.throwIfAborted();
+      const cleanup = () => { waitSignal.removeEventListener("abort", abort); unsubscribe(); };
+      const abort = () => { cleanup(); reject(waitSignal.reason); };
+      const unsubscribe = subscribeWorkspaceEvents("/api/development-workspaces/events", async () => {
+        try {
+          const result = await check(waitSignal);
+          if (waitSignal.aborted || !result) return;
+          cleanup();
+          resolve(result);
+        } catch (error) {
+          if (waitSignal.aborted) return;
+          if (!requestRefused(error)) throw error;
+          cleanup();
+          reject(error);
+        }
+      }, () => {});
+      waitSignal.addEventListener("abort", abort, { once: true });
+    });
+  } catch (error) {
+    if (!waitSignal.aborted || signal.aborted) throw error;
+    // Hidden tabs pause workspace events. Check the original receipt before reporting a timeout.
+    const result = await check(signal);
+    if (result) return result;
+    throw error;
+  }
 }
 
 export function useWorkspaceDeletion(refresh: () => void) {
@@ -136,8 +151,7 @@ export function useWorkspaceDeletion(refresh: () => void) {
         if (progress.state === "review-required") throw new Error(progress.error || "Workspace deletion needs review.");
         if (candidates.length && progress.attachedChatDelivery) {
           // Keep the sidebar quiet while Core and Harness reconcile their separate inventories.
-          const result = await reconcileChatDelivery(statusPath(retry.requestId), progress, candidates,
-            AbortSignal.any([signal, AbortSignal.timeout(45_000)]));
+          const result = await reconcileChatDelivery(statusPath(retry.requestId), progress, candidates, signal);
           progress = result.progress;
           if (progress.state === "review-required") throw new Error(progress.error || "Workspace deletion needs review.");
           const { removed } = result;
