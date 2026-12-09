@@ -48,9 +48,9 @@ export class NativeExecution implements ExecutionDriver {
   private maintenance?: Promise<void>;
   private closing = false;
   constructor(private readonly controller: ProviderController, private readonly store: ProviderStore, private readonly authority: ProviderAuthority,
-    private readonly connections: ProviderConnections, private readonly attachments: AttachmentStore, private readonly data: string, origin: () => string, private readonly prepareInput: NativeInputPreparer = prepareNativeInput, gitSkillWorkflowTimeoutMs?: number, private readonly ownedAttempt?: string, private readonly writerScope?: WriterScope) {
+    private readonly connections: ProviderConnections, private readonly attachments: AttachmentStore, private readonly data: string, origin: () => string, private readonly prepareInput: NativeInputPreparer = prepareNativeInput, gitSkillWorkflowTimeoutMs?: number, private readonly ownedAttempt?: string, private readonly writerScope?: WriterScope, workspaceConnectorRouting?: boolean) {
     this.journal = new WorkerJournal(path.join(data, "native-attempts-v2"), undefined, undefined, "local", store.databasePath);
-    this.mcp = new ProviderMcp(authority, origin, (id, event) => this.proxyDecision(id, event), (id, decisionId, _tool, allowed, automatic) => this.proxySettled(id, decisionId, allowed, automatic), gitSkillWorkflowTimeoutMs, controller.capabilities.capabilities.includes("workspace.edit"));
+    this.mcp = new ProviderMcp(authority, origin, (id, event) => this.proxyDecision(id, event), (id, decisionId, _tool, allowed, automatic) => this.proxySettled(id, decisionId, allowed, automatic), gitSkillWorkflowTimeoutMs, controller.capabilities.capabilities.includes("workspace.edit"), workspaceConnectorRouting);
     const deliver = async <T>(id: string, start: () => Promise<T>): Promise<T> => {
       const started = await store.exclusive(async () => {
         const { session, record } = await store.run(id);

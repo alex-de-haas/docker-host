@@ -50,6 +50,25 @@ export function workspaceCounts(workspace: DevelopmentWorkspace, sessions: reado
   }
   return counts;
 }
+type ActivityRow = ReturnType<typeof workspaceActivityRows>[number];
+
+/** Match only a unique Core origin; legacy or detached origins can leave standalone activity. */
+export function groupWorkspaceActivity(rows: ActivityRow[]) {
+  const chats = rows.filter(row => row.binding.kind !== "execution").map(row => ({ row, executions: [] as ActivityRow[] }));
+  const origins = new Map<string, (typeof chats)[number] | null>();
+  for (const chat of chats) {
+    const group = chat.row.binding.activityGroup;
+    if (group) origins.set(group, origins.has(group) ? null : chat);
+  }
+  const standalone: ActivityRow[] = [];
+  for (const row of rows) {
+    if (row.binding.kind !== "execution") continue;
+    const origin = row.binding.activityGroup && origins.get(row.binding.activityGroup);
+    if (origin && origin.row.binding.userId === row.binding.userId) origin.executions.push(row);
+    else standalone.push(row);
+  }
+  return { chats, standalone };
+}
 export type NavigationItem = { key: string; label: string; at: number; counts: ActivityCounts; workspace?: DevelopmentWorkspace; session?: AssistantSession; matches: AssistantSession[]; search: string };
 export function navigationItems(workspaces: readonly DevelopmentWorkspace[], sessions: readonly AssistantSession[], now = Date.now(),
   hiddenSessionIds?: ReadonlySet<string>): NavigationItem[] {

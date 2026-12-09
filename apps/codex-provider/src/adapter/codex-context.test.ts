@@ -20,6 +20,9 @@ it("keeps proven instruction blocks and treats unmatched legacy snapshots as one
   expect(estimateInstructionSources("hello world\n\nПривет", sources).instructions.map(row => row.source)).toEqual(["runtime", "operator"]);
   expect(estimateInstructionSources("legacy", sources).instructions).toEqual([{ source: "operator", tokens: expect.any(Number) }]);
   expect(estimateInstructionSources("x".repeat(MAX_ESTIMATE_BYTES + 1))).toEqual({ instructions: [], omittedInstructions: 1 });
+  const large = "x".repeat(MAX_ESTIMATE_BYTES + 1);
+  expect(estimateInstructionSources(large, [{ source: "runtime", text: large }], "Core route"))
+    .toEqual({ instructions: [], omittedInstructions: 1 });
 });
 it("paginates, preserves original identities, excludes private fields and never infers loaded state", async () => {
   const request = vi.fn().mockResolvedValueOnce({ ...page("first"), nextCursor: "next" }).mockResolvedValueOnce(page("second"));
