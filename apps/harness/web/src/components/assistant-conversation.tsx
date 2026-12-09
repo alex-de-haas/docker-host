@@ -365,7 +365,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const activeSessionId = useRef<string | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   // Reach the current deletion handler from the stream without stale state.
-  const deletedSessionRef = useRef<(sessionId: string, local: boolean) => void>(() => {});
+  const deletedSessionRef = useRef<(sessionId: string) => void>(() => {});
   // A terminal stream event can confirm a local deletion before its HTTP response arrives.
   const pendingDeletes = useRef(new Map<string, { confirmation: AbortController; result: Promise<void> }>());
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -1076,11 +1076,10 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           return;
         }
         if (event.type === "session_deleted") {
-          const pending = pendingDeletes.current.get(record.id);
-          pending?.confirmation.abort();
+          pendingDeletes.current.get(record.id)?.confirmation.abort();
           // Always detach immediately, even when this tab initiated the request. The HTTP response
           // may never arrive; a confirmed terminal event is already sufficient evidence of success.
-          deletedSessionRef.current(record.id, !!pending);
+          deletedSessionRef.current(record.id);
           return;
         }
         appendHistory(event);
@@ -1128,11 +1127,13 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   // Deletion clears the active conversation without creating or selecting another one.
   const detachDeleted = useCallback((sessionId: string) => {
     historyCache.current.delete(sessionId);
+    setDeletionNotice(current => current?.sessionId === sessionId ? null : current);
     if (activeSessionId.current !== sessionId) return;
     activeHistory.current = null;
     streamAbortRef.current?.abort();
     activeSessionId.current = null;
     setSession(null);
+    setError(null);
     setStatus("idle");
     setEvents([]);
     setStreams(emptyTranscriptStreams());
@@ -1659,13 +1660,10 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   }, [session, running, refreshExecutionStatus]);
 
   useEffect(() => {
-    deletedSessionRef.current = (sessionId: string, local: boolean) => {
+    deletedSessionRef.current = (sessionId: string) => {
       setSessions(current => current.filter(entry => entry.id !== sessionId));
       clearDraft(sessionId);
-      if (activeSessionId.current === sessionId) {
-        detachDeleted(sessionId);
-        if (!local) setError("This session was deleted in another window. Choose a session or start a new one.");
-      }
+      detachDeleted(sessionId);
     };
   }, [detachDeleted]);
 

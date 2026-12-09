@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-12-08
+updated: 2026-12-09
 summary: Hosty Harness, the optional administrator assistant app hosting operator chat sessions on a host-resident agent harness.
 components: [apps/harness, apps/shell]
 ---
@@ -379,9 +379,8 @@ questions. MCP invocation policy is enforced at dispatch by the broker.
     duplicate submissions; errors remain visible in history so the operator can retry.
   - A deletion reaches the other clients watching that session, and is terminal for them:
     subscribers are sent `session_deleted`, the stream is closed, and the client stops reconnecting
-    on that event instead of treating the EOF as a dropped connection. A panel whose open session
-    was deleted elsewhere detaches and opens history with an explanation rather than leaving its
-    composer pointed at a session that is not there. Opening a stream for a session that is already gone is a `404`
+    on that event. A panel whose open session was deleted elsewhere detaches and opens its standard
+    history view. Opening a stream for a session that is already gone is a `404`
     — refused before a `200` is committed, because an empty `200` reads as a transient drop and the
     client would come straight back.
   - Core is told `ai_session_deleted` with the session id, the administrator who deleted it, and the

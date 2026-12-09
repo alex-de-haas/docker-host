@@ -1,6 +1,6 @@
 ---
 created: 2026-10-16
-updated: 2026-12-08
+updated: 2026-12-09
 summary: Harness combines conversations and workspace groups in Sessions, with shared navigation, multi-repository details, environment previews and verified lifecycle actions.
 components: [apps/harness, apps/core, apps/shell, packages/app-sdk]
 ---
@@ -193,7 +193,9 @@ Each standalone conversation row offers Delete session with confirmation. It reu
 including verified execution stop, independent workspace detachment and resource protection, and keeps failures visible for retry without navigating
 away from the current conversation. Deleting the selected session clears its draft and route selection;
 deleting another session preserves the selected conversation. A terminal deletion event detaches
-the session immediately, including when a locally initiated DELETE loses its HTTP response.
+the session immediately, whether another window deleted it or a local DELETE lost its HTTP response.
+The full page displays the standard empty selection with a **New session** button. If a surviving
+workspace remains selected, it displays that workspace's empty chat view.
 Confirmation closes immediately. During deletion, the session row shows a progress indicator
 and disallows selection and further actions. Harness emits the terminal event after deleting
 the stored conversation. It waits up to 45 seconds for the DELETE response and, after a lost
