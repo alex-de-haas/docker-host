@@ -1,9 +1,9 @@
 "use client";
-import { useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Button } from "@/components/ui/button";
+import { ActionButton, useActionToast } from "@/components/action-feedback";
 import { connectionModels, type AgentProfileConfig, type ProfileSkill } from "@/lib/profiles-api";
 import type { ModelCatalog } from "@/lib/assistant-api";
 import type { AgentConnection } from "@/lib/agent-connection";
@@ -17,14 +17,28 @@ export function AgentProfileForm({ value, onChange, connections, defaultConnecti
   const connectionId = value.connectionId ?? defaultConnectionId;
   const connection = connections.find(c => c.id === connectionId);
   const binding = `${connectionId}:${connection?.revision}`;
-  const [loaded, setLoaded] = useState<{ binding: string; catalog?: ModelCatalog; error?: string } | null>(null);
-  const [retry, setRetry] = useState(0);
+  const [loaded, setLoaded] = useState<{ binding: string; catalog?: ModelCatalog; error?: string; retrying?: boolean } | null>(null);
+  const lifetime = useRef<AbortSignal | null>(null);
+  const notify = useActionToast();
+  const loadModels = useCallback((signal: AbortSignal, retry = false) => {
+    if (!connectionId) return;
+    return connectionModels(connectionId).then(catalog => {
+      if (signal.aborted) return;
+      setLoaded({ binding, catalog });
+      if (retry) notify("Agent models reloaded.");
+    }, reason => {
+      if (signal.aborted) return;
+      const error = reason instanceof Error ? reason.message : "Could not load models.";
+      setLoaded({ binding, error });
+      if (retry) notify(`Reloading agent models failed. ${error}`, "error");
+    });
+  }, [connectionId, binding, notify]);
   useEffect(() => {
-    let active = true;
-    if (connectionId) void connectionModels(connectionId).then(catalog => { if (active) setLoaded({ binding, catalog }); })
-      .catch(error => { if (active) setLoaded({ binding, error: error instanceof Error ? error.message : "Could not load models." }); });
-    return () => { active = false; };
-  }, [connectionId, binding, retry]);
+    const controller = new AbortController();
+    lifetime.current = controller.signal;
+    void loadModels(controller.signal);
+    return () => controller.abort();
+  }, [loadModels]);
   const catalog = loaded?.binding === binding ? loaded.catalog : undefined;
   const model = catalog?.models.find(m => m.id === (value.model ?? catalog.defaultModel));
   const modelError = loaded?.binding === binding ? loaded.error : undefined;
@@ -56,7 +70,13 @@ export function AgentProfileForm({ value, onChange, connections, defaultConnecti
           {model?.efforts.map(e => <option key={e.id} value={e.id}>{e.label}</option>)}
         </select></div>
     </div>
-    {modelError && <div className="text-sm"><p role="alert">{modelError}</p><Button type="button" variant="outline" size="sm" onClick={() => setRetry(n => n + 1)}>Retry models</Button></div>}
+    {modelError && <div className="text-sm"><p role="alert">{modelError}</p>
+      <ActionButton type="button" variant="outline" size="sm" busy={loaded?.retrying} busyLabel="Reloading…"
+        onClick={() => {
+          if (!lifetime.current) return;
+          setLoaded(current => current && { ...current, retrying: true });
+          void loadModels(lifetime.current, true);
+        }}>Retry models</ActionButton></div>}
     <div className="space-y-1"><label htmlFor={`${uid}-instructions`} className="text-sm font-medium">Role instructions</label>
       <p id={`${uid}-guidance`} className="text-xs text-muted-foreground">Describe this role&apos;s approach, specialization and expected output. Shared workflow and repository rules belong in Common instructions.</p>
       <Textarea id={`${uid}-instructions`} aria-describedby={`${uid}-guidance`} className="min-h-40" maxLength={8000} value={value.instructions} onChange={e => update({ instructions: e.target.value })} /></div>

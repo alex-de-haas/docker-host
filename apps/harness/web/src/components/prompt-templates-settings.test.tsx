@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PromptTemplatesSettings } from "./prompt-templates-settings";
+import { ActionToastProvider } from "./action-feedback";
 import { GatewaySettings } from "./gateway-settings";
 import { ApiError, loadSettings } from "@/lib/api";
 import { loadPromptTemplates, savePromptTemplates, type PromptTemplateCollection } from "@/lib/prompt-templates-api";
@@ -32,7 +33,7 @@ async function change(id: string, value: string) {
     node.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
-const render = () => act(async () => root.render(<PromptTemplatesSettings />));
+const render = () => act(async () => root.render(<ActionToastProvider><PromptTemplatesSettings /></ActionToastProvider>));
 
 it("shows loading and empty states, then creates a personal template verbatim", async () => {
   let finish!: (value: PromptTemplateCollection) => void;
@@ -47,7 +48,7 @@ it("shows loading and empty states, then creates a personal template verbatim", 
   await click("Save template");
   expect(savePromptTemplates).toHaveBeenCalledWith({ revision: 0, requestId: expect.any(String), templates: [{ id: expect.any(String), name: "Pull request", shortcut: "pr", text }] });
   expect(document.querySelector('[role="dialog"]')).toBeNull();
-  expect(container.textContent).toContain("!pr"); expect(container.textContent).toContain("Prompt template saved");
+  expect(container.textContent).toContain("!pr"); expect(document.querySelector('[data-slot="action-toast"]')?.textContent).toContain("Prompt template saved");
 });
 
 it("shows inline duplicate and required errors without losing the draft or making a request", async () => {
@@ -93,15 +94,22 @@ it("keeps and replays the identical request after an uncertain save before allow
   const original = vi.mocked(savePromptTemplates).mock.calls[0]![0];
   await click("Retry save");
   expect(vi.mocked(savePromptTemplates).mock.calls[1]![0]).toBe(original);
-  expect(container.textContent).toContain("Prompt template saved");
+  expect(document.body.textContent).toContain("Prompt template saved");
   expect(button("Create template").disabled).toBe(false);
 });
 
 it("confirms deletion and keeps other templates intact", async () => {
   vi.mocked(loadPromptTemplates).mockResolvedValue({ revision: 4, templates: [template, other] });
   await render(); await click("Delete Pull request"); expect(savePromptTemplates).not.toHaveBeenCalled();
+  let finish!: (value: PromptTemplateCollection) => void;
+  vi.mocked(savePromptTemplates).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
   await click("Delete template");
+  expect(button("Deleting…").disabled).toBe(true);
+  expect(button("Deleting…").getAttribute("aria-busy")).toBe("true");
+  expect(button("Refresh").getAttribute("aria-busy")).not.toBe("true");
   expect(savePromptTemplates).toHaveBeenCalledWith({ revision: 4, requestId: expect.any(String), templates: [other] });
+  await act(async () => finish({ revision: 5, templates: [other] }));
+  expect(document.querySelector('[data-slot="action-toast"]')?.textContent).toContain("Prompt template deleted.");
   expect(container.textContent).toContain("Review"); expect(container.textContent).not.toContain("Pull request");
 });
 

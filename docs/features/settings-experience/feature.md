@@ -1,6 +1,6 @@
 ---
 created: 2026-10-20
-updated: 2026-11-12
+updated: 2026-12-09
 summary: Shell unifies personal, host and application settings; Core confirms protected changes while Harness owns invocation preferences and skill selections.
 components: [apps/core, apps/shell, apps/harness, apps/marketplace]
 ---
@@ -255,6 +255,13 @@ contains device-code approval, and `/account/background` contains the background
 Metadata tables live in Shell. OAuth consent and authorization remain Core-owned.
 The [Core confirmation design](../core-confirmation-design/feature.md) covers the shared forms.
 
+## Harness Settings Feedback
+
+The control that starts a settings action shows progress while the request is pending.
+Completion toasts identify the action and dismiss automatically or via their close button.
+Settings tabs share the toast area, so a result remains visible when the operator switches tabs.
+Forms keep validation and recovery guidance alongside the fields where the operator can act on it.
+
 ## Harness MCP Settings
 
 Harness **MCP access** contains one expandable row per application and its individual tools.
@@ -312,6 +319,9 @@ A completed operation retains its captured status and response even when deliver
 fails. Retrying the same reviewed request replays that result without executing the mutation again.
 
 ## Testing Expectations
+
+- Hold a settings request open and verify the initiating control indicates progress. Resolve
+  or reject it and verify the control becomes available and the toast reports the outcome.
 
 - Verify empty Parameters, Folders and Permissions tabs are absent, including stale section links
   and refreshed app data. Retain optional parameters/mounts/permissions and existing grants/roles;
