@@ -1,5 +1,6 @@
 "use client";
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Settings } from "lucide-react";
 import { SdkIcon } from "./sdk-chrome";
 import { UiPanelIcon } from "./ui-panel-icon";
 import { UiHostContext } from "./ui-context";
@@ -35,9 +36,10 @@ export function useStandalonePreferences() {
   return { ...state, setPinned: current.setPinned, setCollapsed: current.setCollapsed };
 }
 
-export function StandaloneHeader({ panels, selected, expanded, onSelect, onChoose, canNavigate, chooserOpen, attention }: {
+export function StandaloneHeader({ panels, selected, expanded, onSelect, onChoose, canNavigate, chooserOpen, attention, settingsHref }: {
   panels: UiPanel[]; selected: string | null; expanded: boolean; onSelect: (panel: UiPanel) => void;
   onChoose: () => void; canNavigate: boolean; chooserOpen: boolean; attention: (panel: UiPanel) => boolean;
+  settingsHref: string | null;
 }) {
   const host = useContext(UiHostContext), nav = useContext(StandaloneNavigationContext);
   const snapshot = useSyncExternalStore(host?.subscribeSnapshot ?? noop, host?.getSnapshot ?? (() => null), () => null);
@@ -65,5 +67,8 @@ export function StandaloneHeader({ panels, selected, expanded, onSelect, onChoos
         </button>)}</nav>
       <button type="button" aria-label="Tools" aria-haspopup="dialog" aria-expanded={chooserOpen} onClick={onChoose}><SdkIcon name="tools" /><span>Tools</span><SdkIcon name="chevron" /></button>
     </div>}
+    {settingsHref && <a className="hosty-standalone-settings" href={settingsHref} aria-label="Settings" title="Settings">
+      <Settings className="hosty-sdk-icon" aria-hidden="true" focusable="false" /><span>Settings</span>
+    </a>}
   </header>;
 }

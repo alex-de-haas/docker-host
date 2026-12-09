@@ -1,6 +1,6 @@
 ---
 created: 2026-10-11
-updated: 2026-11-06
+updated: 2026-12-09
 summary: Explicit navigation and tool policy, manifest navigation, and retained tool instances shared by Shell, desktop hosts and standalone apps.
 components: [packages/app-sdk, apps/core, apps/shell, apps/documents, apps/demo-app, apps/harness, apps/marketplace, apps/telemetry-ui, apps/shell-swift]
 ---
@@ -61,6 +61,14 @@ navigation visibility toggle, the declared application icon and its display name
 contains pinned tools and a Tools dropdown listing the authorized catalog with independent pin
 controls. A pin changes only the launcher; it neither opens nor closes a tool. Explicit SDK host
 renderers retain their rail by default. Embedded Shell/Desktop documents use their host's chrome.
+
+Administrators see a Settings link beside Tools when the app declares an available `ui.settings`
+surface. On narrow screens the link shows a gear and keeps its accessible name. It opens the
+declared endpoint and path in the same standalone tab, including the query and fragment used by
+Shell. Core supplies the optional `settingsHref`
+in the caller's UI bootstrap and checks the current user, installation, declaration and service
+availability again on open. The link needs no tool catalog permission. SDKs paired with an older
+Core omit it. Embedded and native launches leave settings navigation to their host.
 
 Pinned tool buttons render the Lucide name from `ui.panels[].icon`, as Shell does. The SDK accepts
 kebab-case names and legacy component-name spellings. Missing, unknown or loading icons retain a
@@ -365,6 +373,8 @@ assistant link is pending; only expansion transitions persist the preference.
   to app document controls; preserve existing DOM, layout/scroll and authentication behavior.
 - Core tests cover own-navigation access without a catalog grant, foreign access and installation
   pinning, canonical destinations, stable keys, unavailable entries and absolute icon origins.
+- Settings tests cover the administrator's installation-bound link, changes of user or declaration,
+  and standalone header visibility across launch modes.
 - SDK tests cover policy precedence/capture/history, copied legacy storage, immutable models,
   endpoint matching, local routing, old/new peers, generation-bound replay, renderer refusal,
   exact/new instances, workspace supersession, source closure and retained frame identity. Cross-endpoint

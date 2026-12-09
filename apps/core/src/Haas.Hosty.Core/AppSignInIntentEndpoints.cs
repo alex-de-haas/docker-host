@@ -290,7 +290,9 @@ internal static class AppSignInIntentEndpoints
         AppIdentityService identity, AppRegistryStore apps, UserDirectoryStore users, IClock clock)
     {
         var request = context.Request;
-        if (request.Query.Count != 3 || request.Query.Any(p => p.Value.Count != 1 || p.Key is not ("installationId" or "endpoint" or "route")))
+        var settings = request.Query.ContainsKey("surface");
+        if (request.Query.Count != (settings ? 4 : 3) || settings && request.Query["surface"] != "settings"
+            || request.Query.Any(p => p.Value.Count != 1 || p.Key is not ("installationId" or "endpoint" or "route" or "surface")))
             return CoreJson.Json(new ErrorResponse("destination_invalid", "Invalid installation-bound destination."), 400);
         var installation = request.Query["installationId"].ToString();
         var endpoint = request.Query["endpoint"].ToString();
@@ -301,14 +303,26 @@ internal static class AppSignInIntentEndpoints
         if (navigation.Denied is not null) return navigation.Denied;
         if (navigation.User is null)
             return Results.Redirect($"/login?returnTo={Uri.EscapeDataString(request.Path + request.QueryString)}");
-        var (_, app) = await identity.RequireAccessibleUserAsync(appId, navigation.User.Id, context.RequestAborted);
+        var (user, app) = await identity.RequireAccessibleUserAsync(appId, navigation.User.Id, context.RequestAborted);
         if (PanelIdentity.Installation(app) != installation)
             return CoreJson.Json(new ErrorResponse("installation_changed", "The original app installation is no longer available."), 409);
         var summary = AppSummary.From(app);
-        var surfaces = summary.PanelSurfaces.Where(p => p.Endpoint == endpoint && UiSurfaceRoutes.Within(route, p.Path)).Select(p => (p.EmbeddedUrl, p.Service))
-            .Concat(summary.Navigation.Where(p => p.Endpoint == endpoint && UiSurfaceRoutes.Within(route, p.Path)).Select(p => (p.EmbeddedUrl, p.Service)))
-            .Concat(summary.EntryEndpoint == endpoint && summary.EntryPath is { } path && UiSurfaceRoutes.Within(route, path)
-                ? [(summary.EmbeddedUrl, summary.Endpoints.FirstOrDefault(e => e.Key == endpoint)?.Service)] : []);
+        IEnumerable<(string? EmbeddedUrl, string? Service)> surfaces;
+        if (settings)
+        {
+            if (!AppAccessPolicy.IsAdmin(user))
+                return CoreJson.Json(new ErrorResponse("admin_required", "Application settings require an administrator."), 403);
+            if (summary.SettingsSurface is not { } surface || surface.Endpoint != endpoint || surface.Path != route)
+                return CoreJson.Json(new ErrorResponse("destination_changed", "The original settings surface is no longer declared."), 409);
+            surfaces = [(surface.EmbeddedUrl, surface.Service)];
+        }
+        else
+        {
+            surfaces = summary.PanelSurfaces.Where(p => p.Endpoint == endpoint && UiSurfaceRoutes.Within(route, p.Path)).Select(p => (p.EmbeddedUrl, p.Service))
+                .Concat(summary.Navigation.Where(p => p.Endpoint == endpoint && UiSurfaceRoutes.Within(route, p.Path)).Select(p => (p.EmbeddedUrl, p.Service)))
+                .Concat(summary.EntryEndpoint == endpoint && summary.EntryPath is { } path && UiSurfaceRoutes.Within(route, path)
+                    ? [(summary.EmbeddedUrl, summary.Endpoints.FirstOrDefault(e => e.Key == endpoint)?.Service)] : []);
+        }
         var origin = surfaces.Where(p => UiPanelService.Available(app, p.Service, p.EmbeddedUrl))
             .Select(p => UiPanelService.Origin(p.EmbeddedUrl)).OfType<string>().FirstOrDefault();
         if (origin is null)
