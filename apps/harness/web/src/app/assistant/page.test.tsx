@@ -540,7 +540,7 @@ it("detaches on a local deletion event even if the HTTP response is lost", async
   expect(vi.mocked(api.deleteSession).mock.lastCall?.[1]?.aborted).toBe(true);
   await act(async () => reject(new Error("Lost HTTP response")));
   expect(container.textContent).not.toContain("Lost HTTP response");
-  expect(container.textContent).not.toContain("deleted in another window");
+  expect(container.querySelector('main [role="alert"]')).toBeNull();
   expect(api.createSession).not.toHaveBeenCalled();
 });
 it.each([
@@ -594,16 +594,32 @@ it("ignores a late terminal event after HTTP deletion has already detached the s
   await act(async () => previousEmit({ type: "session_deleted", seq: 2, ts: "" }));
   expect(localStorage.getItem("hosty.assistant.session")).toBeNull();
   expect(window.location.search).toBe("");
-  expect(container.textContent).not.toContain("deleted in another window");
+  expect(container.querySelector('main [role="alert"]')).toBeNull();
   expect(api.createSession).not.toHaveBeenCalled();
 });
-it("reports deletion from another window while detaching the active session", async () => {
+it("shows the empty session screen when the active session is deleted in another window", async () => {
   await renderDeletion();
   await act(async () => emit({ type: "session_deleted", seq: 2, ts: "" }));
-  expect(localStorage.getItem("hosty.assistant.session")).toBeNull();
+  expect(localStorage.getItem(WORK_SELECTION_STORAGE_KEY)).toBe("{}");
   expect(localStorage.getItem("hosty.assistant.draft.session-one")).toBeNull();
-  expect(container.textContent).toContain("deleted in another window");
+  expect(window.location.search).toBe("");
+  expect(container.querySelector("#workspace-chat")).toBeNull();
+  expect(button("Delete Conversation")).toBeNull();
+  const center = container.querySelector('[aria-label="Workspace center"]');
+  expect(center?.querySelector("button")?.textContent).toBe("New session");
+  expect(container.querySelector('main [role="alert"]')).toBeNull();
+  expect(deletionToast()).toBeNull();
   expect(api.deleteSession).not.toHaveBeenCalled();
+  expect(api.createSession).not.toHaveBeenCalled();
+});
+
+it("clears a failed deletion notice once the same session is deleted in another window", async () => {
+  vi.mocked(api.deleteSession).mockRejectedValue(new api.AssistantApiError("stop_unconfirmed", "Provider stop was not confirmed.", 503));
+  await renderDeletion();
+  await openDelete();
+  expect(deletionToast()?.textContent).toContain("Provider stop was not confirmed.");
+  await act(async () => emit({ type: "session_deleted", seq: 2, ts: "" }));
+  expect(deletionToast()).toBeNull();
 });
 
 it.each(["deleted", "retained", "unavailable", "route missing"])("reconciles a lost non-active deletion response with a %s target session", async outcome => {
