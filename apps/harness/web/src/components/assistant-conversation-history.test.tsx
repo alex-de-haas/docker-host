@@ -201,6 +201,77 @@ it("loads an older page once and resumes the same authorized conversation after 
   expect(viewport()?.textContent?.match(/Most recent message/g)).toHaveLength(1);
 });
 
+async function openPagedHistory() {
+  await mount();
+  await act(async () => {
+    stream().event({ type: "conversation_history_window", before: 900, seq: 0, ts: "" });
+    stream().event(textEvent("Most recent message", 900));
+  });
+  await connect();
+  await settle();
+  return viewport()!;
+}
+
+function scrollHistoryTo(view: HTMLElement, top: number) {
+  return act(async () => {
+    view.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: top - view.scrollTop }));
+    view.scrollTop = top;
+    view.dispatchEvent(new Event("scroll", { bubbles: true }));
+  });
+}
+
+it("keeps loading at the upper edge across empty and metadata pages until a visible prepend moves the viewport", async () => {
+  const pages = vi.mocked(api.getConversationHistoryPage)
+    .mockResolvedValueOnce({ events: [], before: 800 })
+    .mockResolvedValueOnce({ events: [{ type: "context_usage", seq: 700, ts: "" }], before: 700 })
+    .mockResolvedValueOnce({ events: [textEvent("Earlier reply", 600)], before: 600 })
+    .mockResolvedValueOnce({ events: [], before: null });
+  const view = await openPagedHistory();
+  expect(pages).not.toHaveBeenCalled();
+  Object.defineProperty(view, "scrollHeight", { get: () => view.textContent?.includes("Earlier reply") ? 2300 : 2000 });
+  await scrollHistoryTo(view, 0);
+  await settle();
+  expect(pages.mock.calls.map(([, before]) => before)).toEqual([900, 800, 700]);
+  expect(view.textContent).toContain("Earlier reply");
+  expect(view.scrollTop).toBe(300);
+
+  await scrollHistoryTo(view, 0);
+  await settle();
+  expect(pages.mock.calls.map(([, before]) => before)).toEqual([900, 800, 700, 600]);
+  expect(view.textContent).not.toContain("Load older messages");
+});
+
+it("stops automatic paging when the reader scrolls away during a request", async () => {
+  let finish!: (page: api.ConversationHistoryPage) => void;
+  const pages = vi.mocked(api.getConversationHistoryPage).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const view = await openPagedHistory();
+  await scrollHistoryTo(view, 0);
+  expect(pages).toHaveBeenCalledTimes(1);
+  await scrollHistoryTo(view, 450);
+  await act(async () => finish({ events: [], before: 800 }));
+  await settle();
+  expect(pages).toHaveBeenCalledTimes(1);
+  expect(view.scrollTop).toBe(450);
+  expect(view.textContent).toContain("Load older messages");
+});
+
+it("pauses paging on a failed request and lets the reader retry the same cursor", async () => {
+  const pages = vi.mocked(api.getConversationHistoryPage)
+    .mockResolvedValueOnce({ events: [], before: 800 })
+    .mockRejectedValueOnce(new Error("Page temporarily unavailable"))
+    .mockResolvedValueOnce({ events: [textEvent("Recovered history", 750)], before: null });
+  const view = await openPagedHistory();
+  await scrollHistoryTo(view, 0);
+  await settle();
+  expect(view.textContent).toContain("Page temporarily unavailable");
+  expect(pages.mock.calls.map(([, before]) => before)).toEqual([900, 800]);
+  const retry = [...view.querySelectorAll("button")].find(button => button.textContent === "Load older messages")!;
+  await act(async () => retry.click());
+  expect(pages.mock.calls.map(([, before]) => before)).toEqual([900, 800, 800]);
+  expect(view.textContent).toContain("Recovered history");
+  expect(view.textContent).not.toContain("Page temporarily unavailable");
+});
+
 it("folds a long replay into one settings and health refresh after the current status", async () => {
   const record = { ...sessions[0]!, lastEventSeq: 900, selectionRevision: 900 };
   vi.mocked(api.getSession).mockResolvedValue(record);

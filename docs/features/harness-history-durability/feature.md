@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-12-08
+updated: 2026-12-09
 summary: Per-conversation append-only storage keeps finalized provider records in order, streams drafts from memory and isolates damaged history without replaying execution.
 components: [apps/harness]
 ---
@@ -151,6 +151,9 @@ When a user opens a chat, Harness reads their most recent prompt and the complet
 after it, including tool calls, results and replies. The browser keeps the loading indicator
 visible until the opening replay is ready, then shows the transcript already positioned at
 the end. Earlier turns are available on upward scroll or through **Load older messages**.
+After each page, the browser checks the restored reading position. While the reader stays
+near the top, it loads the next page even when the previous page added only metadata.
+A failed request pauses paging until the reader retries with **Load older messages**.
 In child chats an assignment can start the turn. Chats with no prompt or assignment use
 the recent event window.
 
