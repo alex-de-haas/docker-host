@@ -23,7 +23,7 @@ export class ProviderMcp {
   constructor(private readonly authority: ProviderAuthority, private readonly origin: () => string,
     notify: (runId: string, event: { type: "approval_request"; approvalId: string; toolName: string; input: unknown }) => Promise<void>,
     settled: (runId: string, id: string, tool: string, allowed: boolean, automatic: boolean) => Promise<void>,
-    private readonly gitSkillWorkflowTimeoutMs?: number, workspaceEditing = false) {
+    private readonly gitSkillWorkflowTimeoutMs?: number, workspaceEditing = false, private readonly workspaceConnectorRouting = false) {
     this.policy = new McpToolPolicy({ read: async () => structuredClone(this.preferences), transform: async change => {
       for (;;) {
         const previous = this.preferences, patch = await change(structuredClone(previous));
@@ -50,9 +50,11 @@ export class ProviderMcp {
     if (selection?.connections?.length) throw new AgentApiError("unsupported_capability", "External MCP connections must be configured by this provider; arbitrary URLs and commands are not accepted.", 422);
     const prepared: Array<{ key: string; target: Target; policy?: AgentMcpPolicy }> = [];
     const targets = [];
+    let workspaceServer: string | undefined;
     const keys = new Set<string>();
     for (const selected of selection?.targets ?? []) {
       const key = "target_" + createHash("sha256").update(JSON.stringify([runId, mcpTargetKey(selected.target)])).digest("hex").slice(0, 24);
+      if (this.workspaceConnectorRouting && selected.target.kind === "core") workspaceServer = key;
       const minted = await this.authority.mcp(admissionRef, selected.target, selected.tools);
       prepared.push({ key, target: { runId, admissionRef, target: selected.target, tools: selected.tools }, policy: selected.policy });
       keys.add(key); targets.push({ appId: key, url: minted.url });
@@ -77,6 +79,7 @@ export class ProviderMcp {
     const workflow = this.workflow.target(runId); if (workflow) targets.push(workflow);
     const token = this.proxy.register(runId, targets);
     return { servers: Object.fromEntries(targets.map(target => [target.appId, { type: "http", url: `${this.origin()}/internal/mcp/${encodeURIComponent(runId)}/${target.appId}`,
+      ...(target.appId === workspaceServer ? { workspacePreparation: true } : {}),
       ...(target.gitSkillTools && this.gitSkillWorkflowTimeoutMs ? { timeout: this.gitSkillWorkflowTimeoutMs } : {}), headers: { Authorization: `Bearer ${token}` } }])),
       prefixes: targets.map(target => `mcp__${target.appId}__`) };
   }

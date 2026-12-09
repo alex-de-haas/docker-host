@@ -1,6 +1,6 @@
 import { shouldRetainToolOutput } from "./tool-output-policy.js";
 import { estimateInstructionSources, readCodexMcpContext } from "./codex-context.js";
-import { LOCAL_BPE_ESTIMATOR, type LocalContextSources } from "@hosty/agent-provider-runtime/harness/context-sources";
+import { LOCAL_BPE_ESTIMATOR, type InstructionSource, type LocalContextSources } from "@hosty/agent-provider-runtime/harness/context-sources";
 import type { ContextUsage } from "./context-usage.js";
 import type { McpContextDetail } from "@hosty/agent-provider-runtime/harness/context-mcp";
 
@@ -8,7 +8,7 @@ import { readNativeQuestions, readAsyncQuestions, questionAnswers } from "./ques
 import { UsageReader, absentUsage, codexUsage } from "./provider-usage.js";
 import { cleanAgentEnvironment } from "../connections/codex-login.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { toCodexMcpConfig } from "./codex-mcp.js";
+import { toCodexMcpConfig, workspaceConnectorPolicy } from "./codex-mcp.js";
 import { codexContextUsage } from "./context-usage.js";
 import { toolResult } from "@hosty/agent-provider-runtime/harness/tool-result";
 import { randomUUID } from "node:crypto";
@@ -209,6 +209,7 @@ class CodexRun implements HarnessRun {
   // without this the transcript would claim a refused command ran.
   private readonly deniedItems = new Set<string>();
   private readonly mcpStartupFailures = new Map<string, string>();
+  private readonly workspaceServer?: string;
   private readonly queue: string[] = [];
   private nextId = 1;
   private buffer = "";
@@ -238,6 +239,7 @@ class CodexRun implements HarnessRun {
   private failed = false;
   /** The operator prompt rides on the first message only; later turns must not repeat it. */
   private systemPromptSent = false;
+  private instructionTokens = new Map<InstructionSource, number | undefined>();
   private context: ContextUsage | null = null;
   private contextMcp?: McpContextDetail;
   private contextSources: LocalContextSources = { version: 1, method: "local-estimate", estimator: LOCAL_BPE_ESTIMATOR,
@@ -270,6 +272,7 @@ class CodexRun implements HarnessRun {
     // the environment. Nothing is written to the operator's ~/.codex — these servers belong to one
     // session of one gateway, not to the machine.
     const mcp = toCodexMcpConfig(options.mcpServers);
+    this.workspaceServer = mcp.workspaceServer;
     // The pinned 0.167 CLI exposes multi_agent as a stable feature. Make the advertised default
     // explicit for this process instead of inheriting an operator's mutable native config.
     const toolPolicy = options.restrictedHost ? restrictedFeatures.flatMap(feature => ["-c", `features.${feature}=false`]) : ["-c", "features.multi_agent=true"];
@@ -318,6 +321,8 @@ class CodexRun implements HarnessRun {
   }
 
   inheritInstructionEstimates(previous: CodexRun): void {
+    this.instructionTokens = new Map(previous.instructionTokens);
+    this.systemPromptSent = previous.systemPromptSent && this.workspaceServer === previous.workspaceServer;
     this.contextSources.instructions = previous.contextSources.instructions;
     this.contextSources.omittedInstructions = previous.contextSources.omittedInstructions;
   }
@@ -337,10 +342,11 @@ class CodexRun implements HarnessRun {
     // the operator prompt rides in once as a header on the first message — the same shape the panel
     // already uses for page context. Additive by construction: it prepends, and Codex's own
     // instruction sources are untouched.
-    const prompt = this.options.systemPrompt?.trim();
+    const route = this.workspaceServer && `For this Hosty instance use only mcp__${this.workspaceServer}__prepare_workspace to prepare source. Native children use the same server. If this tool is unavailable or refused, report the result.`;
+    const prompt = [this.options.systemPrompt?.trim(), route].filter(Boolean).join("\n\n");
     if (prompt && !this.systemPromptSent) {
       this.systemPromptSent = true;
-      Object.assign(this.contextSources, estimateInstructionSources(prompt, this.options.instructionSources));
+      Object.assign(this.contextSources, estimateInstructionSources(this.options.systemPrompt, this.options.instructionSources, route, this.instructionTokens));
       this.queue.push(`[Hosty operator instructions]\n${prompt}\n\n${text}`);
     } else {
       this.queue.push(text);
@@ -540,7 +546,17 @@ class CodexRun implements HarnessRun {
       if (!this.selectedModel) throw new Error("Codex did not report its default model; select a model explicitly.");
     }
 
+    let appToolPolicy: Record<string, unknown> = {};
+    if (this.workspaceServer && !this.options.restrictedHost && authMode(this.auth) === "interactive") {
+      try {
+        const catalog = await this.request("mcpServerStatus/list", { serverName: "codex_apps", detail: "toolsAndAuthOnly", limit: 1 }, 5_000);
+        appToolPolicy = workspaceConnectorPolicy(catalog);
+      } catch {
+        this.emit({ type: "notice", message: "Codex Apps workspace tool filtering is unavailable for this run. The agent has the Core workspace route in its instructions." });
+      }
+    }
     const threadConfig = {
+      ...appToolPolicy,
       ...(this.selectedEffort ? { model_reasoning_effort: this.selectedEffort } : {}),
       ...(this.options.restrictedHost ? {
         features: { ...Object.fromEntries(restrictedFeatures.map(feature => [feature, false])), default_mode_request_user_input: true },

@@ -18,13 +18,13 @@ const pinnedRun: AgentMcpPolicy = { default: "ask", tools: {
 } };
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
-function fixture(workspaceEditing = false) {
+function fixture(workspaceEditing = false, workspaceConnectorRouting = false) {
   const notify = vi.fn(async (_run: string, _event: { approvalId: string }) => {});
   const settled = vi.fn(async () => {});
   const credential = { url: "http://unrelated.invalid/mcp", token: "test-only-token", expiresAt: "2099-01-01T00:00:00Z" };
   const mint = vi.fn(async () => credential);
   const authority = { mcp: mint } as unknown as ProviderAuthority;
-  const mcp = new ProviderMcp(authority, () => "http://provider.invalid", notify, settled, undefined, workspaceEditing), runs = new Set<string>();
+  const mcp = new ProviderMcp(authority, () => "http://provider.invalid", notify, settled, undefined, workspaceEditing, workspaceConnectorRouting), runs = new Set<string>();
   cleanups.push(() => { for (const run of runs) mcp.close(run); });
   const configure = async (run: string, targets: NonNullable<AgentMcpSelection["targets"]>) => {
     runs.add(run);
@@ -36,6 +36,17 @@ function fixture(workspaceEditing = false) {
   const authorize = (run: string, key: string, tool = "write") => mcp.policy.authorize(run, key, mcpTargetKey(target), randomUUID(), tool, {}, new AbortController().signal);
   return { mcp, mint, credential, notify, settled, configure, catalog, mode, authorize };
 }
+
+it("identifies only the run's reviewed Core workspace route, including when its policy omits preparation", async () => {
+  const { mcp } = fixture(true, true), run = randomUUID();
+  try {
+    const config = await mcp.configure(run, "admitted", { targets: [{ target, tools: ["list_apps"] }, { target: other, tools: ["prepare_workspace"] }] });
+    const [core, unrelated] = Object.entries(config.servers);
+    expect(core![1]).toHaveProperty("workspacePreparation", true);
+    expect(unrelated![1]).not.toHaveProperty("workspacePreparation");
+    expect(mcp.proxy.allowedTool!(run, core![0], "prepare_workspace")).toBe(false);
+  } finally { mcp.close(run); }
+});
 
 it("replaces removed exceptions with inherited access and honors a new explicit Ask before dispatch", async () => {
   const f = fixture(), run = randomUUID(), [key] = await f.configure(run, [{ target, policy: pinnedRun }]);

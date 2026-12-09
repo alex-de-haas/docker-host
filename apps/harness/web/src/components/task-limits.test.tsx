@@ -49,3 +49,51 @@ it("replays the exact root limit mutation after an uncertain response", async ()
   const calls = vi.mocked(call).mock.calls.filter(([, options]) => options?.method === "PUT");
   expect(calls).toHaveLength(2); expect(calls[1]).toEqual(calls[0]);
 });
+
+it.each([
+  { control: "Pause", retry: false, reloadFails: false, status: "Paused" },
+  { control: "Resume", retry: false, reloadFails: true, status: "Active" },
+  { control: "Stop root and subtasks", retry: true, reloadFails: false, status: "Stopped" },
+  { control: "Pause", retry: true, reloadFails: true, status: "Paused" },
+])("retains edited limits and their revision after $control (retry=$retry, reloadFails=$reloadFails)", async ({ control, retry, reloadFails, status }) => {
+  policy.paused = control === "Resume";
+  await act(async () => root.render(<TaskLimits rootId="root" />));
+  await edit("7");
+
+  const changed = { ...policy, revision: 3, limitsRevision: 2, limits: { ...policy.limits, maxConcurrentExecutions: 2 } };
+  const confirmed = { ...changed, revision: 4, paused: control === "Pause", stopRequested: control === "Stop root and subtasks", descendantCount: 2 };
+  vi.mocked(call).mockResolvedValueOnce(Response.json(changed));
+  if (retry) vi.mocked(call).mockRejectedValueOnce(new Error("Reply lost"));
+  vi.mocked(call).mockResolvedValueOnce(Response.json(confirmed));
+  if (reloadFails) vi.mocked(call).mockRejectedValueOnce(new Error("Reload unavailable"));
+  else vi.mocked(call).mockResolvedValueOnce(Response.json({ ...confirmed, revision: 5, descendantCount: 3 }));
+
+  await act(async () => button(control).click());
+  if (retry) {
+    await act(async () => button("Check original update").click());
+    const calls = vi.mocked(call).mock.calls.filter(([, options]) => options?.method === "POST");
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(calls[0]);
+  }
+  expect(container.textContent).toContain(`${status} · ${reloadFails ? 2 : 3} subtasks`);
+  expect(container.querySelector<HTMLInputElement>("input")!.value).toBe("7");
+  expect(button("Save limits").disabled).toBe(false);
+  await act(async () => button("Save limits").click());
+  const saved = vi.mocked(call).mock.calls.find(([, options]) => options?.method === "PUT")!;
+  expect(JSON.parse(saved[1]!.body as string)).toMatchObject({ expectedRevision: 1, values: { maxConcurrentExecutions: 7 } });
+  expect(button("Save limits").disabled).toBe(true);
+});
+
+it("keeps a confirmed limits save clean and retains its new revision if the subsequent read fails", async () => {
+  await act(async () => root.render(<TaskLimits rootId="root" />));
+  await edit("7");
+  const saved = { ...policy, revision: 3, limitsRevision: 2, limits: { ...policy.limits, maxConcurrentExecutions: 7 } };
+  vi.mocked(call).mockResolvedValueOnce(Response.json(saved)).mockRejectedValueOnce(new Error("Reload unavailable"));
+  await act(async () => button("Save limits").click());
+  expect(button("Save limits").disabled).toBe(true);
+  expect(container.querySelector<HTMLInputElement>("input")!.value).toBe("7");
+  await edit("8");
+  await act(async () => button("Save limits").click());
+  const calls = vi.mocked(call).mock.calls.filter(([, options]) => options?.method === "PUT");
+  expect(JSON.parse(calls[1]![1]!.body as string)).toMatchObject({ expectedRevision: 2, values: { maxConcurrentExecutions: 8 } });
+});

@@ -18,9 +18,11 @@
 import { createHash } from "node:crypto";
 
 /** The Claude-shaped entry the gateway already builds for every harness. */
-type HttpServer = { hostyPolicy?: boolean; timeout?: number; type?: unknown; url?: unknown; headers?: Record<string, unknown> };
+type HttpServer = { hostyPolicy?: boolean; workspacePreparation?: boolean; timeout?: number; type?: unknown; url?: unknown; headers?: Record<string, unknown> };
 
 export interface CodexMcpConfig {
+  /** Run-bound Core namespace, including when its policy withholds prepare_workspace. */
+  workspaceServer?: string;
   /** `-c key=value` pairs, in the order they must be passed. */
   args: string[];
   /** Bearer tokens, keyed by the env var each server's config names. */
@@ -57,6 +59,7 @@ export function tokenEnvVar(serverName: string): string {
 export function toCodexMcpConfig(servers: Record<string, unknown> | undefined): CodexMcpConfig {
   const args: string[] = [];
   const env: Record<string, string> = {};
+  let workspaceServer: string | undefined;
   if (!servers) {
     return { args, env };
   }
@@ -92,6 +95,7 @@ export function toCodexMcpConfig(servers: Record<string, unknown> | undefined): 
     }
 
     const variable = tokenEnvVar(name);
+    if (server?.workspacePreparation === true) workspaceServer = name;
     args.push("-c", `mcp_servers.${name}.url=${toToml(url)}`);
     args.push("-c", `mcp_servers.${name}.bearer_token_env_var=${toToml(variable)}`);
     if (server?.hostyPolicy === true) {
@@ -104,7 +108,34 @@ export function toCodexMcpConfig(servers: Record<string, unknown> | undefined): 
     env[variable] = bearer;
   }
 
-  return { args, env };
+  return { args, env, ...(workspaceServer && { workspaceServer }) };
+}
+
+/** Match the pinned Codex Apps callable namespace/name, then apply policy to the
+ * native connector id and raw tool name used by Codex's per-app policy evaluator. */
+export function workspaceConnectorPolicy(catalog: unknown): Record<string, unknown> {
+  type Tool = { name: string; _meta?: { connector_name?: string; connector_display_name?: string; connector_id?: string } };
+  type Catalog = { data: { name: string; tools: Record<string, Tool>; toolsError?: string | null; runtimeStatus?: string | null }[]; nextCursor?: string | null };
+  const page = catalog as Catalog;
+  if (!Array.isArray(page?.data) || page.nextCursor || page.data.some(server => server.name !== "codex_apps" || server.toolsError
+    || !server.tools || server.runtimeStatus != null && server.runtimeStatus !== "connected"))
+    throw new Error("Could not verify the Codex Apps workspace tools for this run.");
+  const apps = new Map<string, Map<string, { enabled: false }>>();
+  const slug = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "_").replace(/^_+|_+$/g, "");
+  for (const server of page.data) for (const tool of Object.values(server.tools)) {
+    const meta = tool._meta, namespace = meta?.connector_name ?? meta?.connector_display_name;
+    if (typeof namespace !== "string" || slug(namespace.trim()) !== "hosty") continue;
+    const id = meta?.connector_id?.trim();
+    const name = slug(tool.name), operation = "prepare_workspace";
+    const prefixes = ["hosty", ...(id ? [slug(id)] : [])];
+    if (name !== operation && !prefixes.some(prefix => name === prefix + operation || name === prefix + "_" + operation)) continue;
+    if (!id) throw new Error("Could not identify the Codex Apps workspace tool for this run.");
+    const tools = apps.get(id) ?? new Map<string, { enabled: false }>();
+    tools.set(tool.name, { enabled: false });
+    apps.set(id, tools);
+  }
+  // Nested tables preserve literal connector/tool names, including dots in native registrations.
+  return apps.size ? { apps: Object.fromEntries([...apps].map(([id, tools]) => [id, { tools: Object.fromEntries(tools) }])) } : {};
 }
 
 function readHeader(headers: Record<string, unknown> | undefined, name: string): string | null {

@@ -1,22 +1,23 @@
 import { MAX_CONTEXT_MCP_TOOLS, readMcpContextDetail, type McpContextDetail } from "@hosty/agent-provider-runtime/harness/context-mcp";
-import { INSTRUCTION_SOURCES, LOCAL_BPE_ESTIMATOR, validInstructionTexts, type InstructionText, type LocalContextSources } from "@hosty/agent-provider-runtime/harness/context-sources";
+import { INSTRUCTION_SOURCES, LOCAL_BPE_ESTIMATOR, validInstructionTexts, type InstructionSource, type InstructionText, type LocalContextSources } from "@hosty/agent-provider-runtime/harness/context-sources";
 import { estimateLocalTokens } from "./local-context-estimator.js";
 
 const record = (v: unknown): Record<string, unknown> | undefined => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
 
-export function estimateInstructionSources(prompt: string | undefined, sources?: InstructionText[]): Pick<LocalContextSources, "instructions" | "omittedInstructions"> {
+export function estimateInstructionSources(prompt: string | undefined, sources?: InstructionText[], route?: string,
+  totals = new Map<InstructionSource, number | undefined>()): Pick<LocalContextSources, "instructions" | "omittedInstructions"> {
   const text = prompt?.trim();
-  if (!text) return { instructions: [], omittedInstructions: 0 };
-  const blocks = validInstructionTexts(sources) && sources.map(s => s.text).join("\n\n") === text
-    ? sources : [{ source: INSTRUCTION_SOURCES[2], text }];
-  const instructions: LocalContextSources["instructions"] = [];
-  let omittedInstructions = 0;
+  const blocks: InstructionText[] = !text ? [] : validInstructionTexts(sources) && sources.map(s => s.text).join("\n\n") === text
+    ? [...sources] : [{ source: INSTRUCTION_SOURCES[2], text }];
+  if (route) blocks.push({ source: "runtime", text: route });
   for (const block of blocks) {
     const tokens = estimateLocalTokens(block.text);
-    if (tokens === undefined) omittedInstructions++;
-    else instructions.push({ source: block.source, tokens });
+    const previous = totals.get(block.source);
+    if (tokens === undefined) totals.set(block.source, undefined);
+    else if (previous !== undefined || !totals.has(block.source)) totals.set(block.source, (previous ?? 0) + tokens);
   }
-  return { instructions, omittedInstructions };
+  const instructions = [...totals].flatMap(([source, tokens]) => tokens === undefined ? [] : [{ source, tokens }]);
+  return { instructions, omittedInstructions: totals.size - instructions.length };
 }
 
 /** Pinned app-server 0.162.1 inventory, not a model request or loaded-context diagnostic. */

@@ -5,6 +5,8 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { WorkspaceSessionActions } from "@/lib/use-workspace-session-actions";
 import { FeedbackInbox } from "./feedback-inbox";
 import { WorkspaceSectionHeading } from "./workspace-section-heading";
+import type { WorkspaceNativeThread } from "@/lib/native-subagents";
+import type { AttachmentDirectory } from "./workspace-session-controls";
 import { WorkspaceSessions } from "./workspace-sessions";
 import { WorkspaceReview, type ReviewChoice } from "./workspace-review";
 import { Cast, ChevronDown, FileDiff, FolderGit2, GitBranch, MoreHorizontal, Pencil, RefreshCw } from "lucide-react";
@@ -41,8 +43,10 @@ function readPendingAction(workspaceId: string): PendingAction | null {
     return value && ["complete", "resume", "pause", "defer", "delete", "close"].includes(value.kind) && typeof value.requestId === "string" && Number.isSafeInteger(value.expectedRevision) ? value : null;
   } catch { return null; }
 }
-export function WorkspaceDetails({ workspace, title, sessionId, running, refresh, workspaceDeletion, deletingSessionIds, onReview, onSessionSelected, onSessionPicked, onDeleteSession, sessionActions, chats, appMetadata = [] }: {
+export function WorkspaceDetails({ workspace, attachmentDirectory, title, nativeThreads, sessionId, running, refresh, workspaceDeletion, deletingSessionIds, onReview, onSessionSelected, onSessionPicked, onDeleteSession, sessionActions, chats, appMetadata = [] }: {
   workspace: DevelopmentWorkspace; title: string; sessionId?: string; running?: boolean; appMetadata?: readonly ContextApp[];
+  nativeThreads?: readonly WorkspaceNativeThread[];
+  attachmentDirectory?: AttachmentDirectory;
   sessionActions?: WorkspaceSessionActions; chats?: readonly AssistantSession[];
   onSessionPicked?: (sessionId: string) => void; onDeleteSession?: (sessionId: string) => Promise<void>;
   onSessionSelected?: (session: AssistantSession) => void;
@@ -197,7 +201,7 @@ export function WorkspaceDetails({ workspace, title, sessionId, running, refresh
     </div>
     <div className="space-y-4 p-4 [&>[data-workspace-section]~[data-workspace-section]]:border-t [&>[data-workspace-section]~[data-workspace-section]]:pt-4">
       {deletionError && <p role="alert" className="text-sm text-destructive-foreground">{deletionError}</p>}
-      <WorkspaceSessions deletingSessionIds={deletingSessionIds} workspaceDeleting={deletingWorkspace || state.state === "deleting"} chats={chats} now={now} actions={sessionActions} workspace={workspace} sessionId={sessionId} running={running} refresh={refresh} onSelect={onSessionSelected} onPick={onSessionPicked} onDelete={onDeleteSession} />
+      <WorkspaceSessions attachmentDirectory={attachmentDirectory} nativeThreads={nativeThreads} deletingSessionIds={deletingSessionIds} workspaceDeleting={deletingWorkspace || state.state === "deleting"} chats={chats} now={now} actions={sessionActions} workspace={workspace} sessionId={sessionId} running={running} refresh={refresh} onSelect={onSessionSelected} onPick={onSessionPicked} onDelete={onDeleteSession} />
       {trees.some(tree => tree.apps.length || tree.consumers?.length) && <div data-workspace-section className="space-y-3"><WorkspaceSectionHeading informationLabel="About using apps on this Core" information={<WorkspaceConsumers trees={trees} />}>Used by</WorkspaceSectionHeading>
       <WorkspaceActivation key={workspace.id} workspaceId={workspace.id} workspaceName={workspace.name || workspace.owner.label || title} appMetadata={workspaceAppMetadata} apps={[...new Map(trees.flatMap(tree => tree.apps).map(app => [app.appId, app])).values()]}
         disabled={busy || recovering} canUse={workflowIsActive(state)} refresh={refresh} /></div>}
@@ -275,7 +279,7 @@ export function WorkspaceDetails({ workspace, title, sessionId, running, refresh
     {confirmDelete && <WorkspaceDelete key={workspace.id} workspaceId={workspace.id} name={workspace.name ?? title}
       pendingRequestId={discardOperation?.id ?? (pending?.kind === "delete" ? pending.requestId : undefined)}
       sessionIds={onDeleteSession ? workspaceSessionIds(workspace) : undefined}
-      onSubmit={command => workspaceRemovals.run(workspace.id, workspace.name || title, command)}
+      onSubmit={command => workspaceRemovals.run(workspace.id, workspace.name || title, command, workspaceSessionIds(workspace))}
       onClose={() => setConfirmDelete(false)} refresh={refresh} />}
 
   </aside>;

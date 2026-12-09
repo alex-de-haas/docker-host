@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { navigationItems, workspaceCounts, workspaceSessionIds } from "./workspace-navigation";
+import { groupWorkspaceActivity, navigationItems, workspaceActivityRows, workspaceCounts, workspaceSessionIds } from "./workspace-navigation";
 import type { DevelopmentWorkspace, WorkspaceParticipation } from "./development-api";
 import type { AssistantSession } from "./assistant-api";
 const now = Date.parse("2026-10-25T20:00:00Z");
@@ -18,6 +18,20 @@ it("counts the originating chat and its execution once and keeps separately conf
   const native = { ...participant("native", "running"), kind: "execution", activityGroup: "origin-group" };
   expect(workspaceCounts(workspace([chat, native]), [], now).working).toBe(1);
   expect(workspaceCounts(workspace([chat, native, { ...native, sessionId: "another-execution" }]), [], now).working).toBe(2);
+});
+
+it("retains standalone activity for missing, detached, ambiguous and mismatched chat origins", () => {
+  const chat = { ...participant("origin", "idle", true), activityGroup: "origin" };
+  const execution = { ...chat, canOpen: false, kind: "execution", sessionId: "native" };
+  const fragments = [execution, { ...execution, sessionId: "without-origin", activityGroup: null },
+    { ...execution, sessionId: "detached-origin", activityGroup: "detached" },
+    { ...execution, sessionId: "ambiguous-origin", activityGroup: "ambiguous" },
+    { ...execution, sessionId: "different-owner", userId: "other" },
+    chat, { ...chat, sessionId: "detached", attached: false, activityGroup: "detached" },
+    { ...chat, sessionId: "a1", activityGroup: "ambiguous" }, { ...chat, sessionId: "a2", activityGroup: "ambiguous" }];
+  const groups = groupWorkspaceActivity(workspaceActivityRows(workspace(fragments), [], now));
+  expect(groups.chats[0]?.executions.map(row => row.binding.sessionId)).toEqual(["native"]);
+  expect(groups.standalone.map(row => row.binding.sessionId)).toEqual(["without-origin", "detached-origin", "ambiguous-origin", "different-owner"]);
 });
 
 it("counts each current participant once across simultaneous work, attention, and failure without exposing private tabs", () => {

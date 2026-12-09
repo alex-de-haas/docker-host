@@ -50,8 +50,28 @@ export function workspaceCounts(workspace: DevelopmentWorkspace, sessions: reado
   }
   return counts;
 }
+type ActivityRow = ReturnType<typeof workspaceActivityRows>[number];
+
+/** Match only a unique Core origin; legacy or detached origins can leave standalone activity. */
+export function groupWorkspaceActivity(rows: ActivityRow[]) {
+  const chats = rows.filter(row => row.binding.kind !== "execution").map(row => ({ row, executions: [] as ActivityRow[] }));
+  const origins = new Map<string, (typeof chats)[number] | null>();
+  for (const chat of chats) {
+    const group = chat.row.binding.activityGroup;
+    if (group) origins.set(group, origins.has(group) ? null : chat);
+  }
+  const standalone: ActivityRow[] = [];
+  for (const row of rows) {
+    if (row.binding.kind !== "execution") continue;
+    const origin = row.binding.activityGroup && origins.get(row.binding.activityGroup);
+    if (origin && origin.row.binding.userId === row.binding.userId) origin.executions.push(row);
+    else standalone.push(row);
+  }
+  return { chats, standalone };
+}
 export type NavigationItem = { key: string; label: string; at: number; counts: ActivityCounts; workspace?: DevelopmentWorkspace; session?: AssistantSession; matches: AssistantSession[]; search: string };
-export function navigationItems(workspaces: readonly DevelopmentWorkspace[], sessions: readonly AssistantSession[], now = Date.now()): NavigationItem[] {
+export function navigationItems(workspaces: readonly DevelopmentWorkspace[], sessions: readonly AssistantSession[], now = Date.now(),
+  hiddenSessionIds?: ReadonlySet<string>): NavigationItem[] {
   const listedWorkspaces = workspaces.filter(w => w.workflow.state !== "deleted");
   // Only an accessible chat in a listed workspace is represented by its workspace row.
   // Session-side source history alone must not hide chats after removal or lost access.
@@ -64,7 +84,7 @@ export function navigationItems(workspaces: readonly DevelopmentWorkspace[], ses
       search: [label, ...workspace.participation?.sessions.filter(s => s.attached).map(s => s.title) ?? [], ...chats.flatMap(s => [s.title, ...s.contextApps?.map(a => a.displayName) ?? [], ...s.appIds ?? []])].join(" ").toLowerCase() };
   });
   for (const session of sessions) {
-    if (represented.has(session.id)) continue;
+    if (represented.has(session.id) || hiddenSessionIds?.has(session.id)) continue;
     const counts = emptyCounts(); countStatus(counts, observedSessionStatus(session), lastSeenStatus(session));
     const label = session.title?.trim() || "Untitled session";
     items.push({ key: `session:${session.id}`, label, session, counts, at: promptTime(session.lastUserPromptAt), matches: [],

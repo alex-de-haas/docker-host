@@ -48,6 +48,7 @@ describe("codex harness adapter", () => {
     delete process.env.HOSTY_TEST_PREDICTION_VERSION;
     delete process.env.HOSTY_TEST_EXTERNAL_SANDBOX;
     delete process.env.HOSTY_TEST_CONTEXT_CATALOG;
+    delete process.env.HOSTY_TEST_WORKSPACE_APPS;
     delete process.env.HOSTY_TEST_SKILL_ROOTS;
     delete process.env.HOSTY_TEST_REJECT_SKILL_ROOTS;
     delete process.env.HOSTY_TEST_STALLED_CODEX_RPC;
@@ -93,6 +94,19 @@ describe("codex harness adapter", () => {
       thread: resumeHarnessSessionId ?? "thread-fake-1" });
   });
 
+  it.each([[undefined, "present"], ["existing-native-thread", "present"], [undefined, "absent"], [undefined, "unavailable"], [undefined, "disconnected"]] as const)(
+    "keeps workspace preparation on the admitted Core route (resume %s, catalog %s)", async (resumeHarnessSessionId, catalog) => {
+      process.env.HOSTY_TEST_WORKSPACE_APPS = catalog;
+      run = new CodexHarnessAdapter({ dataDir: authDir }).start({ sessionId: "workspace-route", cwd: process.cwd(), resumeHarnessSessionId,
+        mcpServers: { test_core: { workspacePreparation: true, url: "http://localhost/mcp", headers: { authorization: "Bearer fixture" } } },
+        onEvent: event => events.push(event) });
+      run.send("hello");
+      await waitFor(() => events.find(event => event.type === "result" || event.type === "error"), "workspace routing");
+      expect(events.filter(event => event.type === "error")).toEqual([]);
+      expect(events.some(event => event.type === "notice" && event.message.includes("workspace tool filtering is unavailable")))
+        .toBe(catalog === "unavailable" || catalog === "disconnected");
+    });
+
   it("leaves native skill roots unchanged when an isolated home has no skill export", async () => {
     process.env.HOSTY_TEST_SKILL_ROOTS = "[]";
     run = new CodexHarnessAdapter({ dataDir: authDir }).start({ sessionId: "no-skills", cwd: process.cwd(),
@@ -132,6 +146,29 @@ describe("codex harness adapter", () => {
     events = []; run.send("local-context");
     const second = await waitFor(snapshot, "reconfigured context");
     expect(second).toMatchObject({ usage: { usedTokens: 123, sources: { instructions: [{ source: "runtime", tokens: 2 }] } } });
+  });
+
+  it.each([true, false])("preserves sent source estimates when replacing workspace tools (initial route %s)", async initiallyScoped => {
+    const servers = { test_core: { workspacePreparation: true, url: "http://localhost/mcp", headers: { authorization: "Bearer fixture" } } };
+    const sources = [{ source: "platform" as const, text: "hello" }, { source: "runtime" as const, text: "hello world" }, { source: "operator" as const, text: "world" }];
+    run = new CodexHarnessAdapter({ dataDir: authDir }).start({ sessionId: "source-estimates", cwd: process.cwd(),
+      mcpServers: initiallyScoped ? servers : {}, systemPrompt: sources.map(s => s.text).join("\n\n"),
+      instructionSources: sources, onEvent: e => events.push(e) });
+    const sentSources = async () => {
+      events = [];
+      run!.send("local-context");
+      const event = await waitFor(() => events.filter(e => e.type === "context_usage").findLast(e => e.usage?.sources?.catalog.state === "complete"), "source estimates");
+      await waitFor(() => events.some(e => e.type === "result"), "completed turn");
+      return event.type === "context_usage" ? event.usage?.sources?.instructions : undefined;
+    };
+    const initial = await sentSources();
+    expect(initial).toEqual([{ source: "platform", tokens: 1 }, { source: "runtime", tokens: expect.any(Number) }, { source: "operator", tokens: 1 }]);
+    expect(initial![1]!.tokens > 2).toBe(initiallyScoped);
+    expect(await run.setMcpServers(servers)).toBe(true);
+    const replaced = await sentSources();
+    expect(replaced).toEqual([initial![0], { source: "runtime", tokens: expect.any(Number) }, initial![2]]);
+    if (initiallyScoped) expect(replaced).toEqual(initial);
+    else expect(replaced![1]!.tokens).toBeGreaterThan(initial![1]!.tokens);
   });
 
   async function waitReal(probe: () => boolean): Promise<void> {

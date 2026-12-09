@@ -1,8 +1,8 @@
 ---
 created: 2026-10-25
-updated: 2026-11-23
+updated: 2026-12-09
 summary: Core workspaces support concurrent private sessions, permission-based source access, attributable activity and independent conversation lifetimes.
-components: [apps/core, apps/harness]
+components: [apps/core, apps/harness, apps/codex-provider]
 ---
 
 # Multiple Sessions In A Shared Workspace
@@ -39,9 +39,18 @@ children using that admission. Core records the preparation request, run, known 
 worktree in workspace participation. The source and lease receipts retain the native actor.
 Additional repositories prepared by the same verified conversation share its logical workspace.
 
-Harness presents the accessible conversation and separate native execution activity. A viewer can
-open their own originating chat. A native execution row carries its current or last-known state.
-Workspace activity counts group the chat with its identified native execution.
+For hosted Codex runs, the provider identifies the reviewed Core tool in the agent's instructions.
+When the Codex Apps catalog also advertises the Hosty connector's workspace preparation tool, the
+provider disables that duplicate for the thread. Native children inherit the thread configuration.
+If the catalog is unavailable, the run reports the filtering limitation and retains the Core routing
+instruction. Independent external clients can continue preparing their own workspaces.
+
+Harness shows each attached conversation once. Expanding a chat reveals native executions that Core
+links to that chat and owner. For the selected chat, the panel also shows native child threads
+observed in the loaded transcript, with their parent and current or last-known status. Accessible
+Harness child chats in the workspace have links to their own conversations and their parent.
+Executions with an unresolved origin appear under Agent activity. Workspace activity counts group
+the chat with its identified native execution.
 
 The owner can choose **Recover originating chat** in the workspace attachment dialog to restore an
 existing association from matching evidence. Harness derives the provider installation, session and
@@ -129,8 +138,11 @@ independent; unsent local files survive session switches in the current document
 and text drafts survive reload. Sessions stays reachable through the workspace details button beside
 conversation status and execution mode, including on narrow screens. There is no top session tab bar.
 The plus in Sessions creates a new session directly; the adjacent link icon opens **Attach session**.
-The attachment modal lists only the current user's unattached, inactive chats, with loading/empty/error
-states and Cancel/Attach actions. Successful attachment closes it and opens the selected chat; Cancel
+The attachment dialog uses the same Core participation inventory as the sidebar and the owner's
+current Harness session list. A free, inactive chat can be attached. A busy chat remains visible
+with its availability reason. The dialog lists already attached chats with links to their workspace.
+Participation updates and changes to a chat's status update the choices while the dialog is open.
+Successful attachment closes it and opens the selected chat; Cancel
 returns focus to the menu trigger. Uncertain requests retain their exact retry inside the modal or
 in the Sessions section after dismissal.
 The **Sessions** section on the right lists attached chats and their owners/activity, with No sessions
@@ -164,12 +176,15 @@ covers retained evidence and retry behavior.
 Session-owned unfinished resources still need explicit Finish when deleting only a chat. Workspace Delete
 coordinates removal of its attached resources under workspace management authority, including resources
 created by another user. It accepts dirty source and retained leases without requiring Pause or Complete.
-An unchecked option includes all attached sessions owned by the viewer in this Harness installation,
-including ones they have not opened. With this option selected, Harness reads the current authorized
-attachment list from Core and saves the selected session IDs before starting workspace deletion.
-After Core confirms workspace removal, Harness deletes those sessions through its normal owner-checked API.
-A failed session deletion leaves that history available for retry. Other participants' histories
-are retained.
+Selecting **Also delete all my attached sessions** includes all attached sessions owned by the
+viewer in this Harness installation, including unopened chats. Core records the exact selection
+when it accepts the request. The owning Harness installation receives the selection and records
+local session removals independently of workspace cleanup. Both operations can resume after the
+browser disconnects. Other participants keep their histories.
+
+In the Harness page that submits the request, selected chats stay out of the standalone sidebar
+rows while workspace and session updates arrive separately. When the checkbox is clear, retained
+chats appear as standalone rows once the workspace leaves the list.
 
 Automatic retention protects attached development chats, including completed workspaces. Detached
 chats become eligible for ordinary-chat retention only after Core confirms resource reconciliation.
@@ -183,16 +198,23 @@ fresh consumer checks.
 - Verify native preparation across two repositories and two admitted sessions of one chat. Exercise
   legacy repair using the authenticated owner route, repeated requests, different users, detached
   bindings and independent verification of the provider generation and preparation receipt.
+- Check the hosted Codex workspace route on new and resumed threads, with and without a duplicate
+  connector tool. Cover a catalog outage, unrelated tools and disabled Core workspace preparation.
 - Verify highlighted sidebar selection, retained drafts, no top session tabs, and narrow-screen access.
   Confirm Delete targets the chosen own chat, preserves source, and restores row actions on failure.
   Exercise workspace deletion from both entry points with the option enabled and disabled, including
-  multiple own chats, another participant's private chat and partial failure.
+  multiple own chats, another participant's private chat and partial failure. Verify that selected
+  chats stay out of the standalone sidebar when the workspace update arrives before the session
+  list refresh.
   Verify that retained terminal runs with unresolved outcomes use the same confirmation and that an
   unverified execution continues to hold its resource claims.
 - The `agent-providers` integration suite reinstalls the provider after a successful turn, confirms
   its installation ID changed and checks that the owner can delete the old chat and read a sibling chat.
-- Verify direct creation from the plus and attachment from its adjacent icon, excluding bound/active chats;
-  preserve private chat boundaries, retry identity, dialog focus return and workspace-switch isolation.
+- Verify attachment choices when local session metadata disagrees with Core, when a busy chat becomes
+  idle and when participation is unavailable. Check links to bound chats, exact recovery retries,
+  focus return and workspace-switch isolation.
+- Exercise the activity disclosure with one and multiple native executions, a private conversation,
+  an unresolved origin and accessible child chats. Check navigation and workspace activity counts.
 
 - Continue dirty external and hosted allocations through a replacement session: review through MCP,
   commit through the session API, merge the updated target with the current lease, and recover the same
