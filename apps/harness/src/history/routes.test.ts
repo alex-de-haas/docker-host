@@ -36,12 +36,14 @@ it("advertises Core-compatible namespaced extension metadata over the mediated c
   expect(response.status).toBe(200);
   const capabilities = await response.json() as HistoryCapabilities;
   expect(capabilities).toMatchObject({ version: 1, entryKinds: expect.arrayContaining(["extension"]), maxPageSize: 200, snapshotLifetimeSeconds: 900 });
-  expect(capabilities.extensions).toHaveLength(1);
-  const extension = capabilities.extensions[0]!;
   // Core requires namespace/name with a dotted namespace, even when no extension entries exist.
-  expect(extension.name).toMatch(/^[^/]*\.[^/]+\/[^/]+$/);
-  expect(extension).toMatchObject({ name: "hosty.harness/prompt-suggestion", version: 1,
+  for (const extension of capabilities.extensions) expect(extension.name).toMatch(/^[^/]*\.[^/]+\/[^/]+$/);
+  expect(capabilities.extensions.find(extension => extension.name === "hosty.harness/prompt-suggestion")).toMatchObject({ version: 1,
     schema: { type: "object", required: ["suggestionId", "text", "state"] } });
+  expect(capabilities.extensions.find(extension => extension.name === "hosty.harness/command-result")).toMatchObject({ version: 1,
+    schema: { type: "object", required: ["callId", "status"], properties: {
+      status: { enum: ["completed", "failed", "cancelled", "unknown"] }, exitCode: { type: "integer" }, durationMs: { type: "integer" },
+    } } });
   expect(validate).toHaveBeenCalledTimes(2);
   expect(validate.mock.calls[0]![2]).toMatchObject({ method: "GET", operation: "capabilities", path: "/capabilities" });
   expect(Buffer.from(validate.mock.calls[0]![2].body).toString()).toBe("");
