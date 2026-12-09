@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-11-21
+updated: 2026-12-09
 summary: A shared library of Core, Git and app skill packages with stable selections, current-file exports and platform context for native agents.
 components: [apps/core, apps/cli, apps/harness]
 ---
@@ -27,6 +27,10 @@ use rows separated by thin dividers and scroll independently while the filter, *
 and **Install selected** stay visible. Back restores the source form; rediscovering the same source and
 commit preserves selected packages. Cancel closes the whole dialog and preserves its draft.
 Successful installation closes it and refreshes the catalog. Private Git uses the acting administrator's existing Source connection.
+The active button shows progress until the request settles. Update and check results appear in a
+dismissible toast with counts for changed, removed and already-current skills. A failed check
+retains the error beside the affected skill. If the catalog reload fails after an update, the toast
+reports the confirmed outcome and prompts the administrator to refresh the list.
 Connection ownership and revocation are checked by Core; secrets are absent from catalog results.
 There is no manual archive upload, package editor, personal library or automatic update.
 

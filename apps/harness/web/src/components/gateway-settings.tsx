@@ -5,7 +5,8 @@ import { AgentProfiles } from "@/components/agent-profiles";
 import { SpeechSettingsPanel } from "./speech-settings";
 import { PromptTemplatesSettings } from "@/components/prompt-templates-settings";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
+import { ActionButton, useActionToast } from "./action-feedback";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
@@ -29,6 +30,12 @@ import {
 } from "@/lib/api";
 
 type SettingsSection = "tasks" | "profiles" | "sources" | "skills" | "prompt" | "access" | "templates" | "speech" | "agent-launch";
+const saveMessages = {
+  workflowPrompt: { name: "Development workflow", result: "saved for new sessions." },
+  systemPrompt: { name: "Common instructions", result: "saved for new sessions." },
+  retention: { name: "Retention settings", result: "saved for the next daily cleanup." },
+  immediateHandoffs: { name: "Received prompt settings", result: "saved." },
+};
 
 export function GatewaySettings({
   section = "profiles",
@@ -39,9 +46,9 @@ export function GatewaySettings({
   const [templatesVisited, setTemplatesVisited] = useState(section === "templates");
   const [data, setData] = useState<SettingsResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
-  const [feedbackAppId, setFeedbackAppId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const toast = useActionToast();
+  const [saving, setSaving] = useState<keyof typeof saveMessages | null>(null);
+  const busy = saving !== null;
   const [prompt, setPrompt] = useState("");
   const [workflow, setWorkflow] = useState("");
   const [ordinaryDays, setOrdinaryDays] = useState("");
@@ -71,37 +78,22 @@ export function GatewaySettings({
     return () => { active = false; };
   }, [needsSettings, data]);
 
-  const refresh = useCallback(async () => {
-    try { setData(await loadSettings()); setError(null); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "Could not refresh MCP access."); }
-  }, []);
-
-  const save = useCallback(async (patch: Partial<Settings>, appId: string | null = null) => {
-    setFeedbackAppId(appId);
-    setBusy(true);
-    setError(null);
-    setStatus(null);
+  async function save<K extends keyof typeof saveMessages>(key: K, value: Settings[K]) {
+    if (busy) return;
+    setSaving(key);
+    const { name, result } = saveMessages[key];
     try {
-      const saved = await saveSettings(patch);
-      setData(saved);
-      const live = saved.harness?.capabilities?.liveReconfigure;
-      const immediate = patch.mcpAutoAllow;
-      setStatus(
-        patch.retention ? "Saved — used by the next daily cleanup sweep." : patch.mcpToolRules
-          ? "Applied to subsequent tool calls. Already running calls continue."
-          : immediate && live
-          ? "Applied to running sessions."
-          : "Saved — applies to the next session.",
-      );
+      setData(await saveSettings({ [key]: value }));
+      toast(`${name} ${result}`);
     } catch (reason: unknown) {
-      setError(reason instanceof Error ? reason.message : "Could not save.");
+      toast(`Could not save ${name.toLowerCase()}. ${reason instanceof Error ? reason.message : String(reason)}`, "error");
     } finally {
       // Re-rendered from confirmed state whatever happened: the browser mutates a control the
       // moment it is used, so a failed save would otherwise leave a value on screen that the
       // persisted policy does not hold.
-      setBusy(false);
+      setSaving(null);
     }
-  }, []);
+  }
 
   return (
     <main className="harness-settings mx-auto flex w-full max-w-7xl flex-col gap-6 p-4 sm:p-6 lg:p-8">
@@ -148,7 +140,7 @@ export function GatewaySettings({
               <FieldDescription>Edit or clear the default process. Plans and specification-driven development are optional. Changes apply when the next agent session starts; permissions and Core completion checks remain enforced.</FieldDescription>
               <Textarea id="workflow-prompt" className="min-h-64 resize-y" value={workflow} maxLength={8000} onChange={event => setWorkflow(event.target.value)} />
               <div className="flex gap-2">
-                <Button size="sm" disabled={busy} onClick={() => void save({ workflowPrompt: workflow })}>Save workflow</Button>
+                <ActionButton size="sm" disabled={busy} busy={saving === "workflowPrompt"} busyLabel="Saving workflow…" onClick={() => void save("workflowPrompt", workflow)}>Save workflow</ActionButton>
                 <Button size="sm" variant="outline" disabled={busy || !data.defaults} onClick={() => setWorkflow(data.defaults!.workflowPrompt)}>Restore default draft</Button>
               </div>
             </Field>
@@ -162,13 +154,14 @@ export function GatewaySettings({
               <FieldDescription>This saved legacy limit is retained for compatibility. Chats attached to a workspace stay protected, including completed workspaces. Detach or delete a stopped chat explicitly; shared source is retained. Previously accepted cleanup requests are recovered with their original identifiers.</FieldDescription>
               <Input id="workspace-retention" type="number" min={1} max={3650} step={1} placeholder="Off" value={completedDays} onChange={event => setCompletedDays(event.target.value)} />
             </Field>
-            <div><Button size="sm" disabled={busy || [ordinaryDays, completedDays].some(value => value !== "" && (!Number.isInteger(Number(value)) || Number(value) < 1 || Number(value) > 3650))}
-              onClick={() => void save({ retention: { ordinaryDays: ordinaryDays === "" ? null : Number(ordinaryDays), completedWorkspaceDays: completedDays === "" ? null : Number(completedDays) } })}>Save retention</Button></div>
+            <div><ActionButton size="sm" busy={saving === "retention"} busyLabel="Saving retention…" disabled={busy || [ordinaryDays, completedDays].some(value => value !== "" && (!Number.isInteger(Number(value)) || Number(value) < 1 || Number(value) > 3650))}
+              onClick={() => void save("retention", { ordinaryDays: ordinaryDays === "" ? null : Number(ordinaryDays), completedWorkspaceDays: completedDays === "" ? null : Number(completedDays) })}>Save retention</ActionButton></div>
             <Field>
               <label htmlFor="immediate-handoffs" className="flex items-center gap-2">
                 <Checkbox id="immediate-handoffs" checked={data.settings.immediateHandoffs === true} disabled={busy}
-                  onCheckedChange={checked => void save({ immediateHandoffs: checked === true })} />
+                  aria-busy={saving === "immediateHandoffs"} onCheckedChange={checked => void save("immediateHandoffs", checked === true)} />
                 Start received prompts immediately
+                {saving === "immediateHandoffs" && <HostyLoader label="Saving" className="size-4" />}
               </label>
               <FieldDescription>Off by default: received prompts wait as drafts. Enabling this also lets authorized apps submit prompts without individual Send confirmation. Tool permissions still apply.</FieldDescription>
             </Field>
@@ -186,24 +179,16 @@ export function GatewaySettings({
               />
             </Field>
             <div className="flex flex-wrap items-center gap-3">
-              <Button
+              <ActionButton
                 size="sm"
                 disabled={busy}
-                onClick={() => void save({ systemPrompt: prompt })}
+                busy={saving === "systemPrompt"}
+                busyLabel="Saving prompt…"
+                onClick={() => void save("systemPrompt", prompt)}
               >
                 Save prompt
-              </Button>
-              {status && (
-                <p role="status" className="text-sm text-muted-foreground">
-                  {status}
-                </p>
-              )}
+              </ActionButton>
             </div>
-            {error && (
-              <Alert variant="destructive">
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            )}
           </FieldGroup>
         </TabsContent>
         <TabsContent
@@ -211,15 +196,7 @@ export function GatewaySettings({
           forceMount
           className="grid gap-7 data-[state=inactive]:hidden"
         >
-          <McpAccess
-            onRefresh={refresh}
-            data={data}
-            busy={busy}
-            error={error}
-            status={status}
-            feedbackAppId={feedbackAppId}
-            onSave={save}
-          />
+          <McpAccess data={data} onSaved={setData} />
         </TabsContent>
         </>}
       </Tabs>

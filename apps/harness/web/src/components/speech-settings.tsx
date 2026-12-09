@@ -1,6 +1,8 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { call } from "@/lib/api";
+import { useActionToast } from "./action-feedback";
+import { HostyLoader } from "../../../../../shared/web/hosty-states";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { sameSpeechChoice, speechKinds, type SpeechChoice, type SpeechKind, type SpeechSettings } from "../../../shared/speech-selection";
 
@@ -9,32 +11,45 @@ const labels = { "speech-to-text": "Dictation", "text-to-speech": "Read aloud" }
 
 export function SpeechSettingsPanel() {
   const [settings, setSettings] = useState<SpeechSettings | null>(null);
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [saving, setSaving] = useState<SpeechKind | null>(null);
+  const toast = useActionToast();
   const lifetime = useRef<AbortController | null>(null);
   useEffect(() => {
     const op = new AbortController(); lifetime.current = op;
     void call("/speech/settings", { signal: op.signal }).then(r => r.json()).then(value => {
       if (!op.signal.aborted) setSettings(value);
-    }).catch(error => { if (!op.signal.aborted) setMessage(error.message); });
+    }).catch(error => { if (!op.signal.aborted) setLoadError(error.message); });
     return () => op.abort();
   }, []);
   async function save(kind: SpeechKind, value: string) {
     const signal = lifetime.current?.signal;
-    if (!settings || busy || !signal || signal.aborted) return;
+    if (!settings || saving || !signal || signal.aborted) return;
     const choice = settings.roles[kind].providers.find(p => identity(p) === value) ?? null;
-    setBusy(true); setMessage("");
+    setSaving(kind);
+    let failure = "";
     try {
       await call("/speech/settings", { method: "PUT", signal, body: JSON.stringify({ account: settings.account, revision: settings.revision, kind, choice }) });
-      if (!signal.aborted) setMessage(labels[kind] + " saved.");
-    } catch (error) { if (!signal.aborted) setMessage(error instanceof Error ? error.message : "Could not save speech settings."); }
-    finally {
-      try {
-        const response = await call("/speech/settings", { signal });
-        const updated = await response.json() as SpeechSettings;
-        if (!signal.aborted) setSettings(updated);
-      } catch (e) { if (!signal.aborted) { setSettings(null); setMessage(e instanceof Error ? e.message : "Could not load speech settings."); } }
-      if (!signal.aborted) setBusy(false);
+    } catch (error) {
+      failure = `Could not save ${labels[kind]}. ${error instanceof Error ? error.message : String(error)}`;
+    }
+    if (signal.aborted) return;
+    const outcome = failure || labels[kind] + " saved.";
+    try {
+      const response = await call("/speech/settings", { signal });
+      const updated = await response.json() as SpeechSettings;
+      if (!signal.aborted) {
+        setSettings(updated);
+        toast(outcome, failure ? "error" : "success");
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        setSettings(null);
+        setLoadError(error instanceof Error ? error.message : "Could not reload speech settings.");
+        toast(outcome + " Speech settings could not be reloaded.", "error");
+      }
+    } finally {
+      if (!signal.aborted) setSaving(null);
     }
   }
   return <section aria-label="Speech" className="max-w-xl space-y-4">
@@ -44,8 +59,8 @@ export function SpeechSettingsPanel() {
       if (!role) return null;
       const missing = role.selected && !role.providers.some(p => sameSpeechChoice(p, role.selected!));
       return <div key={kind} className="space-y-1"><label id={kind} className="text-sm font-medium">{labels[kind]}</label>
-        <Select value={role.selected ? identity(role.selected) : "none"} onValueChange={v => void save(kind, v)} disabled={busy || !role.granted}>
-          <SelectTrigger aria-labelledby={kind}><SelectValue /></SelectTrigger><SelectContent>
+        <Select value={role.selected ? identity(role.selected) : "none"} onValueChange={v => void save(kind, v)} disabled={saving !== null || !role.granted}>
+          <SelectTrigger aria-labelledby={kind} aria-busy={saving === kind}><SelectValue />{saving === kind && <HostyLoader label="Saving" className="size-4" />}</SelectTrigger><SelectContent>
             <SelectItem value="none">Off</SelectItem>
             {missing && role.selected && <SelectItem value={identity(role.selected)} disabled>{role.selected.displayName} (unavailable)</SelectItem>}
             {role.providers.map(p => <SelectItem key={identity(p)} value={identity(p)} disabled={!p.available}>{p.displayName}{p.available ? "" : " (unavailable)"}</SelectItem>)}
@@ -54,7 +69,7 @@ export function SpeechSettingsPanel() {
         {role.granted && !role.providers.length && <p className="text-sm text-muted-foreground">No providers are available.</p>}
       </div>;
     })}
-    {!settings && !message && <p role="status">Loading speech settings…</p>}
-    {message && <p role="status">{message}</p>}
+    {!settings && !loadError && <p role="status">Loading speech settings…</p>}
+    {loadError && <p role="alert" className="text-sm text-destructive">{loadError}</p>}
   </section>;
 }
