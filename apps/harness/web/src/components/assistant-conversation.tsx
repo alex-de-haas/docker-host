@@ -43,7 +43,7 @@ import {
 import { SessionSubagents, ChatLink } from "@/components/session-subagents";
 import { sessionSubagentTranscript } from "@/lib/session-subagents";
 import { orderedHistory, transcriptItems } from "@/lib/transcript-items";
-import { nativeAgentTranscript, nativeAgentKey, nativeSource, receiveTranscriptText, emptyTranscriptStreams } from "@/lib/native-subagents";
+import { nativeAgentTranscript, nativeAgentKey, nativeAgentStatus, nativeSource, receiveTranscriptText, emptyTranscriptStreams } from "@/lib/native-subagents";
 import { NativeSubagents } from "./native-subagents";
 import { feedbackCardForEvent, useFeedbackTranscript } from "@/lib/feedback-transcript";
 import { resolveTranscriptReview, type TranscriptReviewReference } from "@/lib/transcript-edits";
@@ -293,7 +293,9 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     setSession(next);
     setStatus(next.status);
   }, []);
-  useSessionListRefresh(fullPage && ready, sessions, session?.id, setSessions, acceptSelectedSummary);
+  const sessionDirectory = useSessionListRefresh(fullPage && ready, sessions, session?.id, setSessions, acceptSelectedSummary);
+  const attachmentDirectory = { workspaces: inventory.workspaces, loading: inventory.loading,
+    error: inventory.error || sessionDirectory.error, refresh: () => { sessionDirectory.refresh(); inventory.refresh(); } };
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [workspaceToResolve, setWorkspaceToResolve] = useState<string | null>(null);
   const [workspaceVisible, setWorkspaceVisible] = useState(true);
@@ -1714,6 +1716,13 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const attachmentIndex = useMemo(() => indexAttachments(events), [events]);
   const orderedEvents = useMemo(() => orderedHistory(events), [events]);
   const nativeTranscript = useMemo(() => nativeAgentTranscript(orderedEvents, streams.children), [orderedEvents, streams.children]);
+  const nativeThreads = useMemo(() => {
+    if (!session?.id || historyLoading || (requestedSessionId && requestedSessionId !== session.id)) return [];
+    return Array.from(nativeTranscript.agents.values(), agent => {
+      const observed = nativeAgentStatus(agent, connection === "connected" && agent.source.runId !== session.providerStatusContact?.runId);
+      return { key: agent.key, label: agent.label, parent: agent.parentLabel, status: [observed.label, observed.detail].filter(Boolean).join(" · ") };
+    });
+  }, [nativeTranscript.agents, connection, historyLoading, requestedSessionId, session]);
   const sessionTranscript = useMemo(() => sessionSubagentTranscript(nativeTranscript.events, session?.subagents, subagentSnapshotThrough, historyBefore),
     [nativeTranscript.events, session?.subagents, subagentSnapshotThrough, historyBefore]);
   const admissionRequestId = session?.sourceAdmission?.clientRequestId;
@@ -2214,7 +2223,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       </main>
       {fullPage && workspace && <RetainedWorkspacePane narrow={narrowWorkspace} width={columns.widths.details} resizeHandle={<ColumnResizeHandle label="Resize workspace details" side="left" width={columns.widths.details} min={COLUMN_MIN.details} max={columns.maximum.details} defaultWidth={COLUMN_DEFAULTS.details} onResize={width => columns.resize("details", width)} />} open={mobileDetails} visible={workspaceVisible} reviewing={!!review} onClose={() => setMobileDetails(false)}>
         {failuresInDetails && deletionFailures}
-        <WorkspaceDetails deletingSessionIds={deletingSessionIds} workspaceDeletion={workspaceDeletion} chats={listedSessions} onSessionPicked={id => pickSession({ id })} onDeleteSession={remove} sessionActions={workspaceActions} key={workspace.id} workspace={workspace} onSessionSelected={record => { setSessions(current => [record, ...current.filter(s => s.id !== record.id)]); pickSession(record); }} appMetadata={appIconMetadata} title={workspace.name || sessionTitle || "Workspace"} sessionId={session?.id} running={running} refresh={inventory.refresh} onReview={(tree, choice) => openReview(workspace.id, tree, session?.id, choice)} />
+        <WorkspaceDetails attachmentDirectory={attachmentDirectory} nativeThreads={nativeThreads} deletingSessionIds={deletingSessionIds} workspaceDeletion={workspaceDeletion} chats={listedSessions} onSessionPicked={id => pickSession({ id })} onDeleteSession={remove} sessionActions={workspaceActions} key={workspace.id} workspace={workspace} onSessionSelected={record => { setSessions(current => [record, ...current.filter(s => s.id !== record.id)]); pickSession(record); }} appMetadata={appIconMetadata} title={workspace.name || sessionTitle || "Workspace"} sessionId={session?.id} running={running} refresh={inventory.refresh} onReview={(tree, choice) => openReview(workspace.id, tree, session?.id, choice)} />
       </RetainedWorkspacePane>}
       {review && <WorkspaceReview key={`${review.workspaceId}:${review.tree.id}`} workspaceId={review.workspaceId} tree={review.tree}
         choice={review.transcriptChoice ?? reviewChoices[review.tree.id] ?? { view: "session", path: "" }} onChoice={choice => {

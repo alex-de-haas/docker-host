@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { listSessions, type AssistantSession } from "./assistant-api";
 import { subscribeWorkspaceEvents } from "./workspace-events";
 import { activityTime, isWaiting, latestUserPromptAt } from "./attention";
@@ -8,6 +8,9 @@ import { activityTime, isWaiting, latestUserPromptAt } from "./attention";
 export function useSessionListRefresh(enabled: boolean, sessions: AssistantSession[], activeId: string | undefined,
   setSessions: Dispatch<SetStateAction<AssistantSession[]>>, acceptSelected: (summary: AssistantSession) => void) {
   const latest = useRef({ sessions, activeId, acceptSelected });
+  const [error, setError] = useState("");
+  const synchronize = useRef<() => Promise<void>>(undefined);
+  const refreshNow = useCallback(() => { void synchronize.current?.(); }, []);
   useEffect(() => { latest.current = { sessions, activeId, acceptSelected }; }, [sessions, activeId, acceptSelected]);
   useEffect(() => {
     if (!enabled) return;
@@ -19,6 +22,7 @@ export function useSessionListRefresh(enabled: boolean, sessions: AssistantSessi
       try {
         const observed = await listSessions();
         if (cancelled) return;
+        setError("");
         const previous = snapshot.find(row => row.id === selected);
         const summary = observed.find(row => row.id === selected);
         // A status-only notification may arrive while this list request is in flight.
@@ -42,10 +46,11 @@ export function useSessionListRefresh(enabled: boolean, sessions: AssistantSessi
           if (current === snapshot) next.push(...observed.filter(row => !before.has(row.id)));
           return next;
         });
-      } catch {
-        // Retain the known list during an outage; focus or the next tick retries.
+      } catch (cause) {
+        if (!cancelled) setError(cause instanceof Error ? cause.message : "Session status is unavailable.");
       } finally { pending = false; }
     };
+    synchronize.current = refresh;
     const unsubscribe = subscribeWorkspaceEvents("/api/session-summaries/events", refresh, () => {});
     const timer = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
@@ -57,10 +62,11 @@ export function useSessionListRefresh(enabled: boolean, sessions: AssistantSessi
     window.addEventListener("focus", recover);
     document.addEventListener("visibilitychange", recover);
     return () => {
-      cancelled = true; unsubscribe();
+      cancelled = true; synchronize.current = undefined; unsubscribe();
       window.clearInterval(timer);
       window.removeEventListener("focus", recover);
       document.removeEventListener("visibilitychange", recover);
     };
   }, [enabled, setSessions]);
+  return { error, refresh: refreshNow };
 }

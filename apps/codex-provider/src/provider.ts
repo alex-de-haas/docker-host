@@ -20,6 +20,7 @@ export const codexEngine: ProviderEngine<CodexConnections> = {
   },
   startRetainedStorage: startRetainedCacheMigration,
   managedNativeScopes: true,
+  workspaceConnectorRouting: true,
   capabilities: codexCapabilities,
   gitSkillWorkflowTimeoutMs: 240_000,
   settings: codexSettings,

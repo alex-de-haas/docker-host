@@ -28,6 +28,8 @@ export type ProviderEngine<C extends EngineConnections = EngineConnections> = {
   capabilities: AgentCapabilities;
   /** Uses the runtime's native launcher and OS-specific process supervision. */
   managedNativeScopes?: true;
+  /** Request the run's reviewed Core server identity to route duplicate native workspace tools. */
+  workspaceConnectorRouting?: true;
   createConnections: (context: { data: string; cache: string | null; secrets: ConnectionSecrets }) => C;
   /** Start owner-fenced storage maintenance and return a function that drains it on shutdown. */
   startRetainedStorage?: (connections: C, data: string, cache: string, isBusy: (session: string) => Promise<boolean>) => () => Promise<void>;
