@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Haas.Hosty.Core;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -46,6 +47,66 @@ public sealed class RuntimeResourceTests
         Assert.Null(LocalResourceReader.CpuPercent([new(10, 100, 1, 50)], before, 2));
         Assert.Null(LocalResourceReader.CpuPercent([new(11, 100, 20, 50)], before, 2));
         Assert.Null(LocalResourceReader.CpuPercent([new(10, 100, 2, 50)], before, 0));
+    }
+
+    [Fact]
+    public void CpuKeepsCompatibleDeltasWhenOtherProcessesNeedWarmup()
+    {
+        ProcessReading[] before = [new(10, 100, 2, 50), new(11, 200, 3, 60), new(12, 300, 5, 70)];
+        ProcessReading[] after = [new(10, 100, 3, 55), new(11, 201, 10, 60), new(12, 300, 1, 70), new(13, 400, 4, 80)];
+        Assert.Equal(50d, LocalResourceReader.CpuPercent(after, before.ToDictionary(p => p.Pid), 2));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ServiceTreeKeepsReadingsOnlyWhenAnUnreadableChildHasExited(bool exited)
+    {
+        var root = new ProcessReading(10, 100, 2, 50);
+        var child = new ProcessReading(11, 200, 3, 60);
+        var baseline = new Dictionary<int, ProcessReading>();
+        var readings = LocalResourceReader.ReadServiceTree([10, 11, 12], 10, 100, [], baseline, pid => pid switch
+        {
+            10 => new(root),
+            11 => new(child),
+            _ => new(null, Exited: exited)
+        });
+        if (exited) Assert.Equal([root, child], readings?.OrderBy(process => process.Pid));
+        else Assert.Null(readings);
+        Assert.Equal([10, 11], baseline.Keys.Order());
+    }
+
+    [Fact]
+    public async Task ServiceTreeKeepsReadingsAfterAWindowsChildExits()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var root = Process.GetCurrentProcess();
+        using var child = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"))
+        {
+            ArgumentList = { "/d", "/c", "exit", "0" },
+            CreateNoWindow = true,
+            UseShellExecute = false,
+        })!;
+        // Keep the child in the enumerated PID set after it has exited.
+        HashSet<int> ids = [root.Id, child.Id];
+        await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        var readings = LocalResourceReader.ReadServiceTree(ids, root.Id, root.StartTime.ToUniversalTime().Ticks, [], []);
+        Assert.NotNull(readings);
+        Assert.Equal(root.Id, Assert.Single(readings).Pid);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ServiceTreeRequiresTheOriginalRootIdentity(bool exited)
+    {
+        var readings = LocalResourceReader.ReadServiceTree([10, 11], 10, 100, [], [], pid => (pid, exited) switch
+        {
+            (10, true) => new(null, Exited: true),
+            (10, false) => new(new ProcessReading(10, 101, 2, 50)),
+            _ => new(new ProcessReading(11, 200, 3, 60))
+        });
+        Assert.Null(readings);
     }
 
     [Fact]

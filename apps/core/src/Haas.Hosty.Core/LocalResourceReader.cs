@@ -7,6 +7,7 @@ namespace Haas.Hosty.Core;
 
 internal readonly record struct ResourceProcess(int Pid, int Parent, int Group);
 internal readonly record struct ProcessReading(int Pid, long Started, double CpuSeconds, long MemoryBytes);
+internal readonly record struct ProcessObservation(ProcessReading? Reading, bool Exited = false);
 
 internal sealed class LocalResourceReader(LocalCommandProcessRegistry registry, IClock clock, CoreEnvironmentStore? environments = null)
 {
@@ -44,30 +45,17 @@ internal sealed class LocalResourceReader(LocalCommandProcessRegistry registry, 
                 if (process.HasExited) continue;
                 var expectedStart = process.StartTime.ToUniversalTime().Ticks;
                 var ids = SelectTree(processes, process.Id, root.Value.ProcessGroup);
-                var readings = new List<ProcessReading>();
-                var complete = ids.Count > 0;
-                foreach (var id in ids)
-                {
-                    if (!claimed.Add(id)) { complete = false; continue; }
-                    var reading = ReadProcess(id);
-                    if (reading is null || id == process.Id && reading.Value.Started != expectedStart)
-                    {
-                        complete = false;
-                        continue;
-                    }
-                    current[id] = reading.Value;
-                    readings.Add(reading.Value);
-                }
+                var readings = ReadServiceTree(ids, process.Id, expectedStart, claimed, current);
                 samples.Add(new(appId, service, "localCommand", clock.UtcNow,
-                    complete ? CpuPercent(readings, previous, elapsed) : null,
-                    complete ? readings.Sum(r => (double)r.MemoryBytes) : null));
+                    readings is null ? null : CpuPercent(readings, previous, elapsed),
+                    readings?.Sum(r => (double)r.MemoryBytes)));
             }
             catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
             {
                 samples.Add(new(appId, service, "localCommand", clock.UtcNow, null, null));
             }
         }
-        var core = ReadProcess(Environment.ProcessId);
+        var core = ReadProcess(Environment.ProcessId).Reading;
         if (core is { } own)
         {
             current[own.Pid] = own;
@@ -83,7 +71,7 @@ internal sealed class LocalResourceReader(LocalCommandProcessRegistry registry, 
             foreach (var child in children.Where(e => e.Process is not null && e.State is not ("finished" or "stopped")))
             {
                 var identity = child.Process!;
-                var reading = ReadProcess(identity.Pid);
+                var reading = ReadProcess(identity.Pid).Reading;
                 if (reading is not { } observed || observed.Started != identity.StartedAt.UtcTicks) continue;
                 current[observed.Pid] = observed;
                 samples.Add(new("core-environment:" + child.Id, "core", "core", clock.UtcNow,
@@ -97,17 +85,39 @@ internal sealed class LocalResourceReader(LocalCommandProcessRegistry registry, 
         return samples;
     }
 
+    internal static List<ProcessReading>? ReadServiceTree(HashSet<int> ids, int rootId, long rootStart,
+        HashSet<int> claimed, Dictionary<int, ProcessReading> current, Func<int, ProcessObservation>? readProcess = null)
+    {
+        readProcess ??= ReadProcess;
+        var readings = new List<ProcessReading>();
+        var complete = ids.Contains(rootId);
+        foreach (var id in ids)
+        {
+            if (!claimed.Add(id)) { complete = false; continue; }
+            var observation = readProcess(id);
+            if (observation.Exited && id != rootId) continue;
+            if (observation.Reading is not { } reading || id == rootId && reading.Started != rootStart)
+            {
+                complete = false;
+                continue;
+            }
+            current[id] = reading;
+            readings.Add(reading);
+        }
+        return complete ? readings : null;
+    }
+
     internal static double? CpuPercent(IReadOnlyList<ProcessReading> current,
         IReadOnlyDictionary<int, ProcessReading> previous, double elapsed)
     {
         if (elapsed <= 0 || current.Count == 0) return null;
-        double seconds = 0;
+        double? seconds = null;
         foreach (var item in current)
         {
-            // Warm up new/reused PIDs instead of treating their lifetime CPU as one interval.
+            // Warm up new/reused PIDs without losing deltas from the rest of the tree.
             if (!previous.TryGetValue(item.Pid, out var before) || before.Started != item.Started ||
-                item.CpuSeconds < before.CpuSeconds) return null;
-            seconds += item.CpuSeconds - before.CpuSeconds;
+                item.CpuSeconds < before.CpuSeconds) continue;
+            seconds = (seconds ?? 0) + (item.CpuSeconds - before.CpuSeconds);
         }
         return seconds / elapsed * 100;
     }
@@ -128,17 +138,31 @@ internal sealed class LocalResourceReader(LocalCommandProcessRegistry registry, 
         return result;
     }
 
-    private static ProcessReading? ReadProcess(int pid)
+    private static ProcessObservation ReadProcess(int pid)
     {
-        try
+        Process process;
+        try { process = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return new(null, Exited: true); }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException) { return default; }
+
+        using (process)
         {
-            using var process = Process.GetProcessById(pid);
-            process.Refresh();
-            return new(pid, process.StartTime.ToUniversalTime().Ticks, process.TotalProcessorTime.TotalSeconds, process.WorkingSet64);
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException)
-        {
-            return null;
+            try
+            {
+                process.Refresh();
+                return new(new ProcessReading(pid, process.StartTime.ToUniversalTime().Ticks,
+                    process.TotalProcessorTime.TotalSeconds, process.WorkingSet64));
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException)
+            {
+                // A descendant can exit between listing the tree and opening its counters.
+                // Keep a gap for failures where the process may still be alive.
+                try { return new(null, Exited: process.HasExited); }
+                catch (Exception probe) when (probe is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException)
+                {
+                    return default;
+                }
+            }
         }
     }
 
