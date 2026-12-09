@@ -3,10 +3,13 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DevelopmentNavigation } from "./development-navigation";
-import type { AssistantSession } from "@/lib/assistant-api";
-import { changeTotals, developmentRequest, type DevelopmentWorkspace } from "@/lib/development-api";
+import { listSessions, type AssistantSession } from "@/lib/assistant-api";
+import { changeTotals, developmentRequest, DevelopmentRequestError, type DevelopmentWorkspace } from "@/lib/development-api";
+import { subscribeWorkspaceEvents } from "@/lib/workspace-events";
 import type { DeleteDetails, DeleteProgress } from "./workspace-delete";
+vi.mock("@/lib/assistant-api", () => ({ listSessions: vi.fn() }));
 vi.mock("@/lib/development-api", async original => ({ ...await original<object>(), developmentRequest: vi.fn() }));
+vi.mock("@/lib/workspace-events", () => ({ subscribeWorkspaceEvents: vi.fn(() => () => {}) }));
 let root: Root; let container: HTMLDivElement;
 beforeEach(() => { vi.clearAllMocks(); vi.mocked(developmentRequest).mockReset(); localStorage.clear(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} }); container = document.createElement("div"); document.body.append(container); root = createRoot(container); });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); });
@@ -357,19 +360,93 @@ it("keeps attached sessions by default and brings them back into the list after 
   expect(document.activeElement).toBe(container.querySelector('[aria-label="New session"]'));
 });
 
-it("commits the attached-chat selection in the same server request as workspace deletion", async () => {
-  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+it("keeps selected chats out of the sidebar while workspace and chat updates arrive separately", async () => {
+  const second = { ...disposable, id: "second", title: "Second disposable chat" };
+  const retained = { ...disposable, id: "detached", title: "Concurrently detached chat" };
+  const unrelated = { ...disposable, id: "unrelated", title: "Unrelated chat" };
+  const ownChats = [disposable, second, retained];
+  const workspace = deletableWorkspace({ participation: { id: "target", revision: 1, role: "owner", members: [], eligibleUsers: [],
+    sessions: ownChats.map(chat => ({ appId: "hosty.harness", userId: "viewer", sessionId: chat.id, title: chat.title!,
+      attached: true, canOpen: true, viewerPath: null, status: "idle", activityAt: null })) } });
   const onDelete = vi.fn();
+  let workspaces = [workspace];
+  const render = () => root.render(<DevelopmentNavigation sessions={[...ownChats, unrelated]} workspaces={workspaces}
+    onPick={vi.fn()} onNew={vi.fn()} onDelete={onDelete} />);
+  const rows = () => [...container.querySelectorAll("nav button span.block[title]")].map(node => node.textContent);
+  let requestId = "";
+  let respond!: (progress: DeleteProgress) => void;
+  let sync!: () => Promise<void | boolean>;
+  let reconcile!: (records: AssistantSession[]) => void;
+  vi.mocked(subscribeWorkspaceEvents).mockImplementationOnce((_url, refresh) => { sync = refresh; return () => {}; });
+  vi.mocked(listSessions).mockRejectedValueOnce(new Error("Session inventory is temporarily unavailable"))
+    .mockImplementationOnce(() => new Promise(resolve => { reconcile = resolve; }));
   vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails())
-    .mockImplementationOnce(async (_path, body) => deletionProgress(body!.requestId as string, "removed") as never);
-  await act(async () => root.render(<DevelopmentNavigation sessions={[disposable]} workspaces={[workspace]}
-    onPick={vi.fn()} onNew={vi.fn()} onDelete={onDelete} />));
+    .mockImplementationOnce((_path, body) => {
+      requestId = body!.requestId as string;
+      return new Promise(resolve => { respond = resolve as typeof respond; });
+    });
+  await act(async () => render());
   await click("Delete workspace Target workspace");
   const checkbox = document.querySelector<HTMLButtonElement>('[role="checkbox"]')!;
   expect(checkbox.getAttribute("aria-checked")).toBe("false");
   await act(async () => checkbox.click());
   await click("Delete");
   expect(developmentRequest).toHaveBeenLastCalledWith("/target/delete", { requestId: expect.any(String), removeAttachedSessions: true });
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(rows()).toEqual([unrelated.title, workspace.name]);
+
+  workspaces = [];
+  await act(async () => render());
+  expect(rows()).toEqual([unrelated.title]);
+  await act(async () => respond({ ...deletionProgress(requestId, "removed"), attachedChatDelivery: "pending" }));
+  vi.mocked(developmentRequest).mockResolvedValueOnce({ ...deletionProgress(requestId, "removed"), attachedChatDelivery: "pending" });
+  await act(async () => { await sync(); });
+  expect(listSessions).not.toHaveBeenCalled();
+  expect(rows()).toEqual([unrelated.title]);
+
+  vi.mocked(developmentRequest).mockResolvedValueOnce({ ...deletionProgress(requestId, "removed"), attachedChatDelivery: "accepted" });
+  await act(async () => { await expect(sync()).rejects.toThrow("Session inventory is temporarily unavailable"); });
+  expect(developmentRequest).toHaveBeenLastCalledWith(`/target/delete/status?requestId=${requestId}`, undefined, expect.any(AbortSignal));
+  expect(rows()).toEqual([unrelated.title]);
+  let rechecking!: Promise<void | boolean>;
+  await act(async () => { rechecking = sync(); });
+  expect(rows()).toEqual([unrelated.title]);
+  await act(async () => { reconcile([retained, unrelated]); await rechecking; });
+  expect(rows()).toEqual([retained.title, unrelated.title]);
   expect(onDelete).not.toHaveBeenCalled();
+});
+
+it("reconciles an accepted chat removal without waiting for workspace events", async () => {
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+  let workspaces = [workspace];
+  const render = () => root.render(<DevelopmentNavigation sessions={[disposable]} workspaces={workspaces}
+    onPick={vi.fn()} onNew={vi.fn()} onDelete={vi.fn()} onRefresh={() => { workspaces = []; render(); }} />);
+  vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails())
+    .mockImplementationOnce(async (_path, body) => ({
+      ...deletionProgress(body!.requestId as string, "removed"), attachedChatDelivery: "accepted",
+    }) as never);
+  vi.mocked(listSessions).mockResolvedValueOnce([]);
+  await act(async () => render());
+  await click("Delete workspace Target workspace");
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+  await click("Delete");
+  expect(listSessions).toHaveBeenCalledOnce();
+  expect(subscribeWorkspaceEvents).not.toHaveBeenCalled();
+  expect(container.textContent).not.toContain(workspace.name);
+  expect(container.textContent).not.toContain(disposable.title);
+});
+
+it("restores standalone chats and offers recovery when workspace deletion is refused", async () => {
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+  const render = (workspaces: DevelopmentWorkspace[]) => root.render(<DevelopmentNavigation sessions={[disposable]} workspaces={workspaces}
+    onPick={vi.fn()} onNew={vi.fn()} onDelete={vi.fn()} />);
+  vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails())
+    .mockRejectedValueOnce(new DevelopmentRequestError("Workspace is in use.", "workspace_in_use", 409));
+  await act(async () => render([workspace]));
+  await click("Delete workspace Target workspace");
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+  await click("Delete");
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Workspace is in use.");
+  await act(async () => render([]));
+  expect(container.textContent).toContain(disposable.title);
+  expect(container.textContent).toContain("Retry deletion");
 });

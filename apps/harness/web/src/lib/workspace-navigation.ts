@@ -51,7 +51,8 @@ export function workspaceCounts(workspace: DevelopmentWorkspace, sessions: reado
   return counts;
 }
 export type NavigationItem = { key: string; label: string; at: number; counts: ActivityCounts; workspace?: DevelopmentWorkspace; session?: AssistantSession; matches: AssistantSession[]; search: string };
-export function navigationItems(workspaces: readonly DevelopmentWorkspace[], sessions: readonly AssistantSession[], now = Date.now()): NavigationItem[] {
+export function navigationItems(workspaces: readonly DevelopmentWorkspace[], sessions: readonly AssistantSession[], now = Date.now(),
+  hiddenSessionIds?: ReadonlySet<string>): NavigationItem[] {
   const listedWorkspaces = workspaces.filter(w => w.workflow.state !== "deleted");
   // Only an accessible chat in a listed workspace is represented by its workspace row.
   // Session-side source history alone must not hide chats after removal or lost access.
@@ -64,7 +65,7 @@ export function navigationItems(workspaces: readonly DevelopmentWorkspace[], ses
       search: [label, ...workspace.participation?.sessions.filter(s => s.attached).map(s => s.title) ?? [], ...chats.flatMap(s => [s.title, ...s.contextApps?.map(a => a.displayName) ?? [], ...s.appIds ?? []])].join(" ").toLowerCase() };
   });
   for (const session of sessions) {
-    if (represented.has(session.id)) continue;
+    if (represented.has(session.id) || hiddenSessionIds?.has(session.id)) continue;
     const counts = emptyCounts(); countStatus(counts, observedSessionStatus(session), lastSeenStatus(session));
     const label = session.title?.trim() || "Untitled session";
     items.push({ key: `session:${session.id}`, label, session, counts, at: promptTime(session.lastUserPromptAt), matches: [],

@@ -1,13 +1,16 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { listSessions } from "./assistant-api";
 import { developmentRequest, DevelopmentRequestError } from "./development-api";
+import { subscribeWorkspaceEvents } from "./workspace-events";
 
 export type DeleteCommand = { requestId: string; captureSessions?: true; returnTargets?: string[] };
 export type DeleteProgress = {
   workspaceId: string; requestId: string; state: "pending" | "removed" | "review-required"; error?: string;
   trees: { id: string; state: string }[]; resources: { id: string; kind: string; state: string }[];
   activity?: { kind: string; reference: string; state: string; detail?: string }[];
+  attachedChatDelivery?: "pending" | "accepted" | null;
 };
 
 const deletePrefix = "hosty.workspace.delete.";
@@ -36,18 +39,72 @@ export function clearDeleteCommand(workspaceId: string) {
   catch { /* Core preserves the deletion receipt independently. */ }
 }
 
-type Failure = { label: string; error: string; retry: DeleteCommand };
+type Failure = { label: string; error: string; retry: DeleteCommand; sessionIds: readonly string[] };
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const requestRefused = (error: unknown) => error instanceof DevelopmentRequestError && error.status &&
+  error.status < 500 && ![408, 429].includes(error.status);
+
+async function reconcileChatDelivery(statusPath: string, progress: DeleteProgress, candidates: readonly string[], signal: AbortSignal):
+  Promise<{ progress: DeleteProgress; removed: string[] }> {
+  const check = async () => {
+    signal.throwIfAborted();
+    if (progress.attachedChatDelivery === "pending") {
+      progress = await developmentRequest<DeleteProgress>(statusPath, undefined, AbortSignal.any([signal, AbortSignal.timeout(8_000)]));
+    }
+    if (progress.attachedChatDelivery === "pending" && progress.state !== "review-required") return;
+    // A fresh list after delivery also restores chats detached before Core captured its selection.
+    const visible = progress.attachedChatDelivery === "accepted" && progress.state !== "review-required"
+      ? await listSessions(AbortSignal.any([signal, AbortSignal.timeout(8_000)])) : null;
+    const visibleIds = new Set(visible?.map(row => row.id));
+    return { progress, removed: visible ? candidates.filter(id => !visibleIds.has(id)) : [] };
+  };
+  if (progress.attachedChatDelivery === "accepted") {
+    try {
+      const result = await check();
+      if (result) return result;
+    } catch (error) {
+      if (signal.aborted || requestRefused(error)) throw error;
+      // A transient read failure can recover through the existing stream's retry.
+    }
+  }
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const cleanup = () => { signal.removeEventListener("abort", abort); unsubscribe(); };
+    const abort = () => { cleanup(); reject(signal.reason); };
+    const unsubscribe = subscribeWorkspaceEvents("/api/development-workspaces/events", async () => {
+      try {
+        const result = await check();
+        if (signal.aborted || !result) return;
+        cleanup();
+        resolve(result);
+      } catch (error) {
+        if (signal.aborted) return;
+        if (!requestRefused(error)) throw error;
+        cleanup();
+        reject(error);
+      }
+    }, () => {});
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
 
 export function useWorkspaceDeletion(refresh: () => void) {
-  const running = useRef(new Set<string>());
-  const [pending, setPending] = useState<ReadonlyMap<string, DeleteCommand>>(() => new Map());
+  const running = useRef(new Map<string, AbortController>());
+  const [pending, setPending] = useState<ReadonlyMap<string, readonly string[]>>(() => new Map());
+  const [removedSessionIds, setRemovedSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   const [failures, setFailures] = useState<ReadonlyMap<string, Failure>>(() => new Map());
+  useEffect(() => {
+    const requests = running.current;
+    return () => { for (const request of requests.values()) request.abort(); };
+  }, []);
 
-  function run(workspaceId: string, label: string, command: DeleteCommand) {
+  function run(workspaceId: string, label: string, command: DeleteCommand, sessionIds: readonly string[] = []) {
     if (running.current.has(workspaceId)) return;
-    running.current.add(workspaceId);
-    setPending(current => new Map(current).set(workspaceId, command));
+    const controller = new AbortController();
+    const { signal } = controller;
+    const candidates = command.captureSessions ? sessionIds : [];
+    running.current.set(workspaceId, controller);
+    setPending(current => new Map(current).set(workspaceId, candidates));
     setFailures(current => {
       const next = new Map(current);
       next.delete(workspaceId);
@@ -58,14 +115,15 @@ export function useWorkspaceDeletion(refresh: () => void) {
       let retry = command;
       try {
         const path = "/" + workspaceId + "/delete";
+        const statusPath = (requestId: string) => path + "/status?requestId=" + encodeURIComponent(requestId);
         let progress: DeleteProgress;
         try {
           progress = await developmentRequest<DeleteProgress>(path, { requestId: command.requestId, ...(command.captureSessions ? { removeAttachedSessions: true } : {}), ...(command.returnTargets ? { returnTargets: command.returnTargets } : {}) });
         } catch (error) {
-          if (error instanceof DevelopmentRequestError && error.status && error.status < 500 && ![408, 429].includes(error.status)) throw error;
+          if (requestRefused(error)) throw error;
           // A lost response can follow a committed removal. Verify the original receipt.
           const observed = await developmentRequest<DeleteProgress>(
-            path + "/status?requestId=" + encodeURIComponent(command.requestId), undefined, AbortSignal.timeout(8_000),
+            statusPath(command.requestId), undefined, AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
           ).catch(() => null);
           if (!observed || observed.state === "review-required") throw error;
           progress = observed;
@@ -76,22 +134,33 @@ export function useWorkspaceDeletion(refresh: () => void) {
           storeDeleteCommand(workspaceId, retry);
         }
         if (progress.state === "review-required") throw new Error(progress.error || "Workspace deletion needs review.");
+        if (candidates.length && progress.attachedChatDelivery) {
+          // Keep the sidebar quiet while Core and Harness reconcile their separate inventories.
+          const result = await reconcileChatDelivery(statusPath(retry.requestId), progress, candidates,
+            AbortSignal.any([signal, AbortSignal.timeout(45_000)]));
+          progress = result.progress;
+          if (progress.state === "review-required") throw new Error(progress.error || "Workspace deletion needs review.");
+          const { removed } = result;
+          if (!signal.aborted && removed.length) setRemovedSessionIds(current => new Set([...current, ...removed]));
+        }
         if (progress.state === "removed") clearDeleteCommand(workspaceId);
       } catch (error) {
-        setFailures(current => new Map(current).set(workspaceId, { label, error: message(error), retry }));
+        if (!signal.aborted) setFailures(current => new Map(current).set(workspaceId, { label, error: message(error), retry, sessionIds: candidates }));
       } finally {
         running.current.delete(workspaceId);
-        setPending(current => {
-          const next = new Map(current);
-          next.delete(workspaceId);
-          return next;
-        });
-        refresh();
+        if (!signal.aborted) {
+          setPending(current => {
+            const next = new Map(current);
+            next.delete(workspaceId);
+            return next;
+          });
+          refresh();
+        }
       }
     })();
   }
 
-  return { run, pending, failures };
+  return { run, pending, failures, hiddenSessionIds: new Set([...removedSessionIds, ...[...pending.values()].flat()]) };
 }
 
 export type WorkspaceDeletion = ReturnType<typeof useWorkspaceDeletion>;

@@ -119,8 +119,8 @@ export async function listAppNames(): Promise<Record<string, string>> {
   return Object.fromEntries((body.apps ?? []).map((app) => [app.server, app.displayName]));
 }
 
-export async function listSessions(): Promise<AssistantSession[]> {
-  const body = (await (await call("/sessions")).json()) as { sessions?: AssistantSession[] };
+export async function listSessions(signal?: AbortSignal): Promise<AssistantSession[]> {
+  const body = (await (await call("/sessions", { cache: "no-store", signal })).json()) as { sessions?: AssistantSession[] };
   return body.sessions ?? [];
 }
 

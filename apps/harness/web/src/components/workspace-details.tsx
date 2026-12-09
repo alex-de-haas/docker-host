@@ -275,7 +275,7 @@ export function WorkspaceDetails({ workspace, title, sessionId, running, refresh
     {confirmDelete && <WorkspaceDelete key={workspace.id} workspaceId={workspace.id} name={workspace.name ?? title}
       pendingRequestId={discardOperation?.id ?? (pending?.kind === "delete" ? pending.requestId : undefined)}
       sessionIds={onDeleteSession ? workspaceSessionIds(workspace) : undefined}
-      onSubmit={command => workspaceRemovals.run(workspace.id, workspace.name || title, command)}
+      onSubmit={command => workspaceRemovals.run(workspace.id, workspace.name || title, command, workspaceSessionIds(workspace))}
       onClose={() => setConfirmDelete(false)} refresh={refresh} />}
 
   </aside>;
