@@ -5,6 +5,7 @@ import { ChevronDown, Info, RefreshCw } from "lucide-react";
 import { HostyLoader } from "../../../../../shared/web/hosty-states";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { ActionButton, useActionToast } from "./action-feedback";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Field, FieldGroup, FieldLabel, FieldSet, FieldLegend } from "@/components/ui/field";
@@ -66,13 +67,15 @@ function ModeSelect({ value, label, disabled, change, inherit }: { value: Choice
     <SelectContent><SelectGroup>{(inherit || value === "inherit") && <SelectItem value="inherit" disabled={!inherit}>Use default</SelectItem>}{value === "mixed" && <SelectItem value="mixed" disabled>Mixed</SelectItem>}<SelectItem value="ask">Ask</SelectItem><SelectItem value="run">Do not ask</SelectItem></SelectGroup></SelectContent></Select>;
 }
 
-export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: boolean; error: string | null; status: string | null;
-  feedbackAppId: string | null; onRefresh: () => Promise<void>; onSave: (patch: Partial<Settings>, appId: string) => Promise<void> }) {
+export function McpAccess({ data, onSaved }: { data: SettingsResponse; onSaved: (loaded: SettingsResponse) => void }) {
+  const toast = useActionToast();
   const [base, setBase] = useState(data);
   const [latest, setLatest] = useState(data);
   const [draft, setDraft] = useState(() => initial(data));
   const [catalogs, setCatalogs] = useState<ToolCatalog[]>(data.toolCatalogs ?? []);
-  const [dirty, setDirty] = useState(false), [busy, setBusy] = useState(false), [loading, setLoading] = useState(true);
+  const [dirty, setDirty] = useState(false), [busy, setBusy] = useState(false);
+  const [discovery, setDiscovery] = useState<"initial" | "refresh" | null>("initial");
+  const loading = discovery !== null;
   const [error, setError] = useState(""), [status, setStatus] = useState(""), [review, setReview] = useState<Review | null>(null);
   const pending = useRef<{ input: unknown; review?: Review } | null>(null);
   const mounted = useRef(true);
@@ -101,7 +104,7 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
       }
       if (result.unavailable?.length) setError(`Could not load tools for ${result.unavailable.join(", ")}. Existing choices are preserved.`);
     }).catch(cause => { if (active) setError(cause instanceof Error ? cause.message : String(cause)); })
-      .finally(() => { if (active) setLoading(false); });
+      .finally(() => { if (active) setDiscovery(null); });
     return () => { active = false; mounted.current = false; abort.abort(); };
   }, []);
   const [previousData, setPreviousData] = useState(data);
@@ -116,21 +119,23 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
   }, [dirty]);
   const change = (next: Draft) => { setDraft(next); setDirty(true); setStatus(""); pending.current = null; };
   const refresh = async () => {
-    setLoading(true); setError("");
+    setDiscovery("refresh"); setError("");
     try {
       const result = await (await call("/settings/tools")).json() as { catalogs: ToolCatalog[]; unavailable?: string[] };
       setCatalogs(result.catalogs);
-      if (result.unavailable?.length) setError(`Could not load tools for ${result.unavailable.join(", ")}. Existing choices are preserved.`);
+      let warning = result.unavailable?.length ? `Could not load tools for ${result.unavailable.join(", ")}. Existing choices are preserved.` : "";
       const loaded = await loadSettings(); setLatest(loaded);
       if (!pending.current) {
         if (dirty && hasDraftConflict(initial(base), draft, initial(loaded))) {
-          setError("These settings changed in another client. Your draft is preserved. Discard it to load current values before editing again.");
+          warning = "These settings changed in another client. Your draft is preserved. Discard it to load current values before editing again.";
         } else {
           setBase(loaded); setDraft(dirty ? rebaseDraft(initial(base), draft, initial(loaded)) : initial(loaded));
         }
       }
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { setLoading(false); }
+      if (warning) setError(warning);
+      toast(warning || "MCP tools refreshed.", warning ? "error" : "success");
+    } catch (cause) { toast(`Could not refresh MCP tools. ${cause instanceof Error ? cause.message : String(cause)}`, "error"); }
+    finally { setDiscovery(null); }
   };
   const mode = (catalog: ToolCatalog, tool: string): Choice => {
     const rule = draft.rules[keyOf(catalog.provider, tool)];
@@ -169,6 +174,7 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
   };
   const save = async () => {
     setBusy(true); setError(""); setStatus("");
+    let accessSaved = false;
     const targets = base.providers.flatMap(p => {
       const value = draft.access[p.appId];
       return value && (value.enabled !== (p.offered === true) || !equal([...value.denied].sort(), [...p.deniedTools ?? []].sort()))
@@ -197,6 +203,7 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
         const savedAccess = (previous: SettingsResponse) => ({ ...previous, providers: previous.providers.map(p => ({ ...p,
           offered: draft.access[p.appId]?.enabled ?? p.offered, deniedTools: draft.access[p.appId]?.denied ?? p.deniedTools })) });
         setBase(savedAccess); setLatest(savedAccess);
+        accessSaved = true;
         pending.current = null; setReview(null); setStatus("Access saved. Saving Harness preferences…");
       }
       const defaults = Object.fromEntries(Object.entries(draft.defaults).filter(([id, value]) => !equal(value, base.settings.mcpDefaults?.[id]) || draft.resetProviders.includes(id)));
@@ -204,8 +211,14 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
         (!equal(value, base.settings.mcpToolRules?.[key]) || draft.resetProviders.includes(JSON.parse(key)[0]))));
       await call("/settings/mcp/preferences", { method: "PUT", body: JSON.stringify({ revision: base.mcpRevision, defaults, rules,
         resetProviders: draft.resetProviders, removeRules: Object.keys(base.settings.mcpToolRules ?? {}).filter(key => !Object.hasOwn(draft.rules, key) && (base.settings.mcpToolRules?.[key]?.mode !== "disabled" || localPolicy(JSON.parse(key)[0]))) }) });
-      const loaded = await loadSettings(); setLatest(loaded); setBase(loaded); setDraft(initial(loaded)); setDirty(false); setReview(null);
-      setStatus("Saved. Changes apply to subsequent tool calls."); await onRefresh();
+      setDirty(false); setReview(null); setStatus("");
+      try {
+        const loaded = await loadSettings(); setLatest(loaded); setBase(loaded); setDraft(initial(loaded)); onSaved(loaded);
+        toast("MCP access settings saved. Changes apply to subsequent tool calls.");
+      } catch (cause) {
+        const message = `MCP access settings saved. Refresh tools to reload the current settings. ${cause instanceof Error ? cause.message : String(cause)}`;
+        setError(message); toast(message, "error");
+      }
     } catch (cause) {
       if (popup && !pending.current?.review) popup.close();
       // A definitive refusal/expiry cannot have applied this request. Unknown transport or
@@ -213,7 +226,9 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
       if (cause instanceof ApiError && [400, 401, 403, 404, 409, 410].includes(cause.status)) {
         pending.current = null; setReview(null);
       }
-      setError(cause instanceof Error ? cause.message : String(cause));
+      const message = `${accessSaved ? "Core access saved. " : ""}Could not confirm MCP preferences. ${cause instanceof Error ? cause.message : String(cause)}`;
+      if (cause instanceof ApiError && cause.status === 409) setError(cause.message);
+      setStatus(""); toast(message, "error");
     }
     finally { setBusy(false); }
   };
@@ -226,8 +241,8 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
   return <FieldGroup>
     <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2"><h2 className="text-lg font-semibold tracking-[-0.01em]">MCP & tools</h2>
       <Popover><PopoverTrigger asChild><Button variant="ghost" size="icon" aria-label="About new tools"><Info /></Button></PopoverTrigger><PopoverContent>New Core tools require approval. Application tools inherit their provider default. Select Ask to review each call to a tool.</PopoverContent></Popover></div>
-      <Button variant="outline" disabled={busy || loading} onClick={() => void refresh()}><RefreshCw data-icon="inline-start" />{loading ? "Loading…" : "Refresh tools"}</Button></div>
-    {loading && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><HostyLoader label={null} className="size-4" />Loading tools…</p>}
+      <ActionButton variant="outline" busy={discovery === "refresh"} busyLabel="Refreshing tools…" disabled={busy || loading} onClick={() => void refresh()}><RefreshCw data-icon="inline-start" />Refresh tools</ActionButton></div>
+    {discovery === "initial" && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><HostyLoader label={null} className="size-4" />Loading tools…</p>}
     {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
     {base.discovery !== "ok" && <Alert><AlertDescription>Core is unavailable. Existing access choices are unchanged.</AlertDescription></Alert>}
     <p className="text-sm text-muted-foreground">Task, subagent, and profile and skill rules apply to the next provider turn. General Core and application tool connections keep their supported live updates.</p>
@@ -276,6 +291,6 @@ export function McpAccess({ data, onRefresh }: { data: SettingsResponse; busy: b
     <div className="flex flex-wrap items-center justify-end gap-3"><p role="status" className="mr-auto text-sm text-muted-foreground">{status || (dirty ? "Unsaved changes" : "")}</p>
       {review && <Button variant="outline" asChild><a href={review.approvalUrl} target="_blank" rel="noopener noreferrer">Open Core confirmation</a></Button>}
       <Button variant="outline" disabled={busy || loading || !dirty} onClick={() => { setBase(latest); setDraft(initial(latest)); setDirty(false); pending.current = null; setReview(null); setError(""); }}>Discard</Button>
-      <Button disabled={busy || loading || !dirty || base.discovery !== "ok"} onClick={() => void save()}>{busy ? "Saving…" : "Save"}</Button></div>
+      <ActionButton busy={busy} busyLabel="Saving…" disabled={loading || !dirty || base.discovery !== "ok"} onClick={() => void save()}>Save</ActionButton></div>
   </FieldGroup>;
 }
