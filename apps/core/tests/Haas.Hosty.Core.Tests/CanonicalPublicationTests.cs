@@ -34,7 +34,7 @@ public sealed partial class CoreLifecycleServiceTests
         var credential = await BrowserAuthorityFixture.Grant(host, consumer.Id, f.W.Owner.UserId);
         var agents = host.Services.GetRequiredService<CoreAgentExecution>();
         var session = owner.SessionId;
-        var tools = new[] { "pr_connections", "pr_list", "pr_configure", "pr_commit", "pr_publish" };
+        var tools = new[] { "pr_connections", "pr_list", "pr_status", "pr_configure", "pr_commit", "pr_publish", "workflow_complete", "workflow_resume" };
         using var client = host.CreateClient();
         async Task StartRun(AppRecord origin)
         {
@@ -59,6 +59,33 @@ public sealed partial class CoreLifecycleServiceTests
         await StartRun(consumer);
         var listed = await Call("pr_connections", new { });
         Assert.Equal("connection", Assert.Single(listed.GetProperty("connections").EnumerateArray()).GetProperty("id").GetString());
+        var query = new { input = new { worktreeId = f.W.Id } };
+        var setup = await Call("pr_status", query);
+        Assert.Equal("unconfigured", setup.GetProperty("state").GetString());
+        Assert.Contains("pr_configure", setup.GetProperty("nextStep").GetString());
+        Assert.Contains("verified primary email", setup.GetProperty("commitAuthor").GetString());
+        Assert.Null(await f.Service.ReadInspectionRecordAsync(f.W.Id, default));
+        var missing = await DirectEnvironmentHttpTests.Tool(client, "pr_status", new { input = new { worktreeId = new string('0', 64) } });
+        Assert.True(missing.GetProperty("isError").GetBoolean());
+        Assert.Equal("workspace_not_found", missing.GetProperty("structuredContent").GetProperty("code").GetString());
+        var completion = new WorkspaceWorkflowCommand(Guid.NewGuid().ToString(), 0);
+        var blocked = await DirectEnvironmentHttpTests.Tool(client, "workflow_complete",
+            new { input = new { workspaceId = f.W.WorkspaceId, input = completion } });
+        Assert.True(blocked.GetProperty("isError").GetBoolean());
+        Assert.Equal("workspace_in_use", blocked.GetProperty("structuredContent").GetProperty("code").GetString());
+        foreach (var workflow in new[] { "workflow_complete", "workflow_resume" })
+        {
+            // A stale revision shows that old clients sending false reached the transition.
+            var stale = new WorkspaceWorkflowCommand(Guid.NewGuid().ToString(), long.MaxValue);
+            foreach (var confirm in new[] { false, true })
+            {
+                var legacy = await DirectEnvironmentHttpTests.Tool(client, workflow,
+                    new { input = new { workspaceId = f.W.WorkspaceId, input = stale, confirm } });
+                Assert.True(legacy.GetProperty("isError").GetBoolean());
+                Assert.Equal(confirm ? "workspace_workflow_invalid" : "workspace_revision_conflict",
+                    legacy.GetProperty("structuredContent").GetProperty("code").GetString());
+            }
+        }
         var configure = new { input = new { worktreeId = f.W.Id, input = new { requestId = Guid.NewGuid().ToString(), connectionId = "connection" } } };
         using var writeDenied = await Send("pr_configure", configure);
         Assert.Equal(HttpStatusCode.Forbidden, writeDenied.StatusCode);
@@ -70,6 +97,9 @@ public sealed partial class CoreLifecycleServiceTests
         await StartRun(consumer);
         var configured = await Call("pr_configure", configure);
         Assert.Equal(owner, configured.GetProperty("owner").Deserialize(CoreJson.TypeInfo<WorkspaceOwner>()));
+        var status = await Call("pr_status", query);
+        Assert.Equal("connection", status.GetProperty("connectionId").GetString());
+        Assert.Equal("unpublished", status.GetProperty("observation").GetProperty("state").GetString());
         var saved = await f.Service.ReadInspectionRecordAsync(f.W.Id, default);
         Assert.Equal(new CoreAppPermissionSource(consumer.Id, consumer.InstalledAt), saved!.PermissionSource);
         var publications = await Call("pr_list", new { input = new { workspaceId = f.W.WorkspaceId } });
@@ -91,6 +121,8 @@ public sealed partial class CoreLifecycleServiceTests
         await f.F.Apps.UpsertAppAsync(consumer with { GrantedCorePermissions = [CoreAppPermissions.AgentProviders], PermissionRevision = "revoked" });
         using var revoked = await Send("pr_connections", new { });
         Assert.Equal(HttpStatusCode.Forbidden, revoked.StatusCode);
+        using var revokedStatus = await Send("pr_status", query);
+        Assert.Equal(HttpStatusCode.Forbidden, revokedStatus.StatusCode);
         Assert.Equal("unavailable", (await f.Service.ObserveAsync(f.W.Id, null, default)).Observation!.State);
     }
 

@@ -1,6 +1,6 @@
 ---
 created: 2026-10-16
-updated: 2026-12-08
+updated: 2026-12-09
 summary: Core coordinates pause, verified completion and explicit workspace deletion while protecting source used by Core or ordinary applications.
 components: [apps/core, apps/harness]
 ---
@@ -38,6 +38,10 @@ administrator app identity. Reads require reviewed workspace inspection permissi
 Authorized attached sessions have equivalent workflow routes beneath its existing workspace API.
 Commands carry a UUID `requestId` and `expectedRevision`. Replaying a completed request returns its
 current durable outcome; uncertain requests must retain their original identity and arguments.
+The `workflow_complete` and `workflow_resume` MCP tools take the workspace ID and this command.
+Only `workflow_pause` advertises `confirm` for the second step of a coordinated pause.
+Older clients can still send `confirm: false` on complete and resume. Sending `true` on
+either operation returns `workspace_workflow_invalid`.
 
 ## Coordinated Pause
 

@@ -11,7 +11,7 @@ import type { HistoryChange, HistoryChangePage, HistoryExportSnapshot } from "@h
 import { attachmentFile } from "./attachments.js";
 import { ProviderError } from "@hosty-sdk/app/providers";
 import { SessionStore } from "../sessions/store.js";
-import { fingerprint, fold, project, searchable, PROMPT_SUGGESTION_EXTENSION } from "./projection.js";
+import { COMMAND_RESULT_EXTENSION, fingerprint, fold, project, searchable, PROMPT_SUGGESTION_EXTENSION } from "./projection.js";
 import { fail, missing, uuid, revision, id, HistoryStorage, type HistoryState, type Snapshot, type SourceConversation } from "./storage.js";
 
 export type HistoryActor = Pick<MediatedProviderInvocation, "userId" | "principalId" | "hostRole">;
@@ -30,6 +30,9 @@ export class HistoryService {
     extensions: [{ name: PROMPT_SUGGESTION_EXTENSION, version: 1, schema: { type: "object", required: ["suggestionId", "text", "state"], properties: {
       suggestionId: { type: "string" }, answerSeq: { type: "integer" }, text: { type: "string" },
       state: { enum: ["available", "selected-for-draft", "dismissed", "superseded"] }, resolvedAt: { type: "string" },
+    } } }, { name: COMMAND_RESULT_EXTENSION, version: 1, schema: { type: "object", required: ["callId", "status"], properties: {
+      callId: { type: "string" }, status: { enum: ["completed", "failed", "cancelled", "unknown"] },
+      exitCode: { type: "integer" }, durationMs: { type: "integer", minimum: 0 }, summary: { type: "string" },
     } } }], maxPageSize: 200, snapshotLifetimeSeconds: 900, changeRetentionSeconds: 604800 };
   constructor(readonly sessions: SessionStore, readonly provider: ProviderRef, private readonly now: () => number = Date.now) {
     this.storage = new HistoryStorage(sessions.dataDir, sessions.workspaceRoot);

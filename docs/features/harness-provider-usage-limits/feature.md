@@ -1,6 +1,6 @@
 ---
 created: 2026-10-28
-updated: 2026-11-25
+updated: 2026-12-09
 summary: Optional connection-level quota and credit observations for Codex and Claude, with bounded diagnostics, retained snapshots and shared Limits controls.
 components: [apps/harness, packages/agent-provider-runtime, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider]
 ---
@@ -86,8 +86,11 @@ updates preserve account editor fields.
 Harness `GET /api/connections/{id}/usage` reads the public provider operation; its existing
 `?refresh=true` remains accepted. The shared event transport admits
 `/api/connections/{id}/usage/events` using actor-bound, expiring one-use tickets. One server
-subscription samples provider snapshots every two seconds per observed connection. These reads
-share the provider's one-minute refresh guard instead of launching a diagnostic every two seconds.
+subscription reads an initial snapshot and samples every 30 seconds for the same credential and
+connection. A new listener joins an in-flight read or starts a fresh one. Each sample checks
+the current actor, connection access and exact provider operation.
+A failed check delivers an unavailable snapshot. Native updates become visible on the next sample,
+and manual refresh reads the current snapshot with the same provider-side one-minute refresh guard.
 The browser shares subscriptions, closes hidden-page streams, and reloads on reconnect/visibility.
 Sequence ordering and request guards prevent a late HTTP response from replacing newer stream data.
 
@@ -191,7 +194,8 @@ live model turn. No new child Core is created for this existing authorized live 
   scope, nonfatal errors, timeouts, cleanup and account invalidation.
 - Connection tests cover coalescing, exclusive credential claims, rename/replacement/revocation,
   stale persistence and late results; subscriptions stop at the last consumer.
-- HTTP/stream tests verify administrator authentication and ticket admission. UI tests cover
+- HTTP/stream tests verify administrator authentication at admission and after role revocation.
+  Cover sampling frequency, listeners joining after a permission change and different ticket lifetimes. UI tests cover
   unsupported/local control visibility, unavailable recovery, countdown rollover, bounded bars, absolute
   times and HTTP/stream ordering.
 - Cold public usage reads return quota rows without a model turn or persisted session. Repeated

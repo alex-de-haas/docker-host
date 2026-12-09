@@ -44,8 +44,8 @@ public sealed class CoreHttpHarness : IAsyncDisposable
     internal static async Task<CoreHttpHarness> StartAsync(IClock? clock = null, Action<IServiceCollection>? configure = null,
         string environmentName = "Production", Action<WebApplication>? map = null)
     {
-        var dataRoot = Path.Combine(Path.GetTempPath(), $"hosty-core-http-tests-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dataRoot);
+        // Git for Windows uses this root for deeply nested linked-worktree metadata.
+        var dataRoot = Directory.CreateTempSubdirectory("hh-").FullName;
 
         // Rooted at the temp dir: everything downstream (CoreDataPaths, stores) resolves
         // HostyCoreRuntimeConfig from DI, so this reroutes all state.

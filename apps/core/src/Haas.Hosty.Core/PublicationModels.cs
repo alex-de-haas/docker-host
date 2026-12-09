@@ -48,7 +48,16 @@ internal sealed record PublicationOperation(string Id, string Kind, string Finge
     PublicationCommand Input, string? Error = null, PublicationIdentity? Author = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkspaceOwner? Actor = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ErrorCode = null);
-internal sealed record PublicationRecord
+[JsonDerivedType(typeof(PublicationRecord))]
+[JsonDerivedType(typeof(UnconfiguredPublication))]
+internal abstract record CorePublicationStatus;
+internal sealed record UnconfiguredPublication(string WorktreeId) : CorePublicationStatus
+{
+    public string State => "unconfigured";
+    public string NextStep => "Select a connection with pr_connections. When authorized, call pr_configure with input.worktreeId, input.input.connectionId and a fresh UUID in input.input.requestId.";
+    public string CommitAuthor => "pr_commit requires the user's configured Git identity or the selected account's accessible, verified primary email.";
+}
+internal sealed record PublicationRecord : CorePublicationStatus
 {
     // Core verifies that the worktree id binds its allocation owner and repository on read.
     // A delegated publisher may belong to another session while using this same user's connection.

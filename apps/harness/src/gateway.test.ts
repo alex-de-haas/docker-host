@@ -231,6 +231,32 @@ describe("gateway", () => {
     return fetch(`${origin}${pathName}`, { ...init, headers });
   }
 
+  it("includes the current session details in a workspace creation response", async () => {
+    vi.spyOn(directory, "readApps").mockResolvedValue([{ id: "notes", displayName: "Notes" }]);
+    const record = await manager.createSession({ createdBy: "user_admin", appIds: ["notes"] });
+    const creation = vi.spyOn(manager, "newWorkspaceSession").mockResolvedValue(record);
+    const core = createServer((request, response) => {
+      request.resume();
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ active: true, userId: "user_admin", hostRole: "host.admin" }));
+    });
+    await new Promise<void>(resolve => core.listen(0, "127.0.0.1", resolve));
+    process.env.HOSTY_CORE_ORIGIN = `http://127.0.0.1:${(core.address() as AddressInfo).port}`;
+    process.env.HOSTY_APP_SERVICE_TOKEN = "workspace-creation-fixture";
+    const command = { workspaceId: "a".repeat(64), requestId: randomUUID(), expectedRevision: 1 };
+    try {
+      const result = await fetch(origin + "/api/workspace-sessions", { method: "POST",
+        headers: { authorization: "Bearer hostyg_fixture", origin, "content-type": "application/json" },
+        body: JSON.stringify(command) });
+      expect(result.status).toBe(200);
+      expect(creation).toHaveBeenCalledWith("user_admin", "hostyg_fixture", expect.objectContaining(command));
+      const details = { id: record.id, createdBy: "user_admin", appContext: { revision: 0, resolution: "ok",
+        apps: [expect.objectContaining({ id: "notes", displayName: "Notes", available: true })] } };
+      expect(await result.json()).toMatchObject(details);
+      expect(await (await call("/api/sessions/" + record.id)).json()).toMatchObject(details);
+    } finally { await new Promise<void>(resolve => core.close(() => resolve())); }
+  });
+
   it("reports unavailable session storage to administrators without hiding healthy chats or exposing payloads", async () => {
     const healthy = await manager.createSession({ createdBy: "user_admin", title: "Healthy" });
     const damaged = await manager.createSession({ createdBy: "user_admin", title: "Never expose this private title" });
@@ -555,15 +581,17 @@ describe("gateway", () => {
       { report: (action: string, details: Record<string, string>) => reports.push({ action, details }) } as unknown as AuditReporter,
       dataDir,
     );
-    const record = await reporting.createSession({ createdBy: "user_author" });
+    try {
+      const record = await reporting.createSession({ createdBy: "user_author" });
 
-    await expect(reporting.deleteSession(record.id, "user_deleter")).rejects.toMatchObject({ status: 404 });
-    await reporting.deleteSession(record.id, "user_author");
+      await expect(reporting.deleteSession(record.id, "user_deleter")).rejects.toMatchObject({ status: 404 });
+      await reporting.deleteSession(record.id, "user_author");
 
-    const deletion = reports.find((entry) => entry.action === "ai_session_deleted");
-    // Both, deliberately: the transcript is unrecoverable afterwards, and "who removed it" is a
-    // different question from "whose session was it".
-    expect(deletion?.details).toMatchObject({ sessionId: record.id, deletedBy: "user_author", createdBy: "user_author" });
+      const deletion = reports.find((entry) => entry.action === "ai_session_deleted");
+      // Both, deliberately: the transcript is unrecoverable afterwards, and "who removed it" is a
+      // different question from "whose session was it".
+      expect(deletion?.details).toMatchObject({ sessionId: record.id, deletedBy: "user_author", createdBy: "user_author" });
+    } finally { await reporting.shutdown(); }
   });
 
   it("releases a subscription that finishes after its browser connection closes", async () => {

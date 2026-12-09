@@ -1,10 +1,12 @@
 import { shouldRetainToolOutput } from "../harness/tool-result.js";
+import { sanitizeCommandResult } from "../harness/command-result.js";
 import { createHash } from "node:crypto";
 import type { HistoryData, HistoryEntry, HistoryPart, ProviderRef } from "@hosty-sdk/app/history";
 import type { SessionRecord, StoredEvent } from "../sessions/store.js";
 import { historicalSuggestions } from "../sessions/suggestion-history.js";
 
 export const PROMPT_SUGGESTION_EXTENSION = "hosty.harness/prompt-suggestion";
+export const COMMAND_RESULT_EXTENSION = "hosty.harness/command-result";
 export const fingerprint = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const fold = (value: string): string => value.normalize("NFKC").toLowerCase().replaceAll("ß", "ss").replaceAll("ς", "σ");
 export function searchable(entry: HistoryEntry): string {
@@ -69,6 +71,16 @@ export function project(record: SessionRecord, events: StoredEvent[], provider: 
       add(event, { kind: "tool_result", callId: event.toolUseId, parts: [{ type: "text", text: event.output, format: "plain" }], outcome,
         disclosure: event.truncated === true ? "truncated" : "complete",
         ...(typeof event.durationMs === "number" && Number.isFinite(event.durationMs) && event.durationMs >= 0 ? { durationMs: event.durationMs } : {}) }, { kind: "tool" });
+    } else if (event.type === "command_result") {
+      const command = sanitizeCommandResult(event);
+      if (!command) continue;
+      finish("complete");
+      const { toolUseId, status, exitCode, durationMs, summary } = command;
+      add(event, { kind: "extension", name: COMMAND_RESULT_EXTENSION, version: 1,
+        payload: { callId: toolUseId, status, ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}), ...(summary ? { summary } : {}) },
+        fallbackText: `Command ${status}${exitCode === undefined ? "" : ` (exit code ${exitCode})`}`,
+        disclosure: "complete" }, { kind: "tool" });
     } else if (event.type === "result" || event.type === "error") {
       finish(event.type === "result" && event.status === "success" ? "complete" : "interrupted");
       if (event.type === "result" && event.usage && typeof event.usage === "object") {

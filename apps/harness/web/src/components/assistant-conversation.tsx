@@ -148,7 +148,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   // startup reads just as we do for an explicitly requested conversation.
   const selectionIntent = useRef(0);
   const requestedDraftRef = useRef<{ sessionId: string; text: string; sourceAppId: string } | null>(null);
-  const [requestedSessionId, setRequestedSessionId] = useState<string | null>(null);
+  const [requestedSession, setRequestedSession] = useState<string | AssistantSession | null>(null);
+  const requestedSessionId = typeof requestedSession === "string" ? requestedSession : requestedSession?.id;
   // Retain the expected message-selected session even if fetching it fails.
   const [surfaceSessionId, setSurfaceSessionId] = useState<string | null>(null);
   const [session, setSession] = useState<AssistantSession | null>(null);
@@ -1147,7 +1148,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     setWithoutAppDetails(false);
     requestedSessionRef.current = null;
     selectedRoute.current = null;
-    setRequestedSessionId(null);
+    setRequestedSession(null);
     setSurfaceSessionId(null);
     setMobileDetails(false);
     setHistoryOpen(!fullPage);
@@ -1191,16 +1192,18 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const workspaceDeletion = useWorkspaceDeletion(inventory.refresh);
   const deletingSessionIds = deletingIds;
 
-  const pickSession = (record: Pick<AssistantSession, "id">) => {
-    if (deletingSessionIds.has(record.id)) return;
+  const selectSession = (selection: string | AssistantSession) => {
+    const id = typeof selection === "string" ? selection : selection.id;
+    if (deletingSessionIds.has(id)) return;
     selectionIntent.current++;
     setSelectedWorkspaceId(null); setWorkspaceToResolve(null);
-    selectedRoute.current = fullPage ? record.id : null;
-    requestedSessionRef.current = record.id;
+    selectedRoute.current = fullPage ? id : null;
+    requestedSessionRef.current = id;
     setSurfaceSessionId(null);
-    setRequestedSessionId(record.id);
+    setRequestedSession(selection);
     setMobileSessions(false); setMobileDetails(false); setReview(null);
   };
+  const pickSession = (record: Pick<AssistantSession, "id">) => selectSession(record.id);
 
   const clearActiveConversation = useCallback(() => {
     selectionIntent.current++;
@@ -1208,7 +1211,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     rememberHistory();
     activeHistory.current = null;
     requestedSessionRef.current = null; selectedRoute.current = null;
-    setRequestedSessionId(null); setSurfaceSessionId(null); setSession(null);
+    setRequestedSession(null); setSurfaceSessionId(null); setSession(null);
     setStatus("idle"); setEvents([]); setStreams(emptyTranscriptStreams()); setInput(""); setPending([]); setUploaded([]);
     setPendingSend(null); setError(null);
   }, [rememberHistory]);
@@ -1223,9 +1226,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       void navigateSelection(null, target.id);
     }
   };
-  const workspaceActions = useWorkspaceSessionActions(workspace, inventory.refresh, record => {
-    setSessions(current => [record, ...current.filter(s => s.id !== record.id)]); pickSession(record);
-  });
+  const workspaceActions = useWorkspaceSessionActions(workspace, inventory.refresh, selectSession, () => selectionIntent.current);
   useEffect(() => {
     if (!fullPage) return;
     const onPop = () => {
@@ -1234,7 +1235,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       const id = params.get("session"), target = params.get("workspace");
       rememberWorkSelection(id ? { sessionId: id } : target ? { workspaceId: target } : {});
       setSelectedWorkspaceId(target); setWorkspaceToResolve(target); setMobileSessions(!id && !target);
-      if (id) { requestedSessionRef.current = id; setRequestedSessionId(id); }
+      if (id) { requestedSessionRef.current = id; setRequestedSession(id); }
       else if (!target) void navigateSelection(null);
     };
     window.addEventListener("popstate", onPop);
@@ -1251,7 +1252,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       setSessions(records);
       const record = rememberedWorkspaceSession(target, records);
       if (record) {
-        requestedSessionRef.current = record.id; setRequestedSessionId(record.id);
+        requestedSessionRef.current = record.id; setRequestedSession(record.id);
       }
       const route = new URL(window.location.href);
       for (const key of ["hosty_launch", "hosty_theme", "hosty_theme_preference"]) route.searchParams.delete(key);
@@ -1261,18 +1262,19 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   }, [workspaceToResolve, ready, inventory.loading, inventory.error, inventory.workspaces, ui]);
 
   const startNew = useCallback(async () => {
-    selectionIntent.current++;
+    const intent = ++selectionIntent.current;
     setError(null);
     try {
       const record = await createSession({});
       setSessions((current) => [record, ...current]);
+      if (selectionIntent.current !== intent) return;
       setHistoryOpen(false);
       setSelectedWorkspaceId(null); setWorkspaceToResolve(null);
       attach(record); setReview(null); setMobileSessions(false);
       await navigateSelection(record.id);
       return record;
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (selectionIntent.current === intent) setError(cause instanceof Error ? cause.message : String(cause));
     }
   }, [attach, setHistoryOpen, navigateSelection]);
 
@@ -1289,7 +1291,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         const requested = params.get("session");
         if (requested && /^[a-zA-Z0-9-]+$/.test(requested)) {
           requestedSessionRef.current = requested;
-          setRequestedSessionId(requested); setMobileSessions(false);
+          setRequestedSession(requested); setMobileSessions(false);
         }
         // Listed separately from the health probe because a failure means different things: no
         // harness is a state to show, while no *list* is not knowledge of an empty fleet of sessions.
@@ -1413,7 +1415,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         } : null;
         requestedSessionRef.current = data.sessionId;
         setSurfaceSessionId(data.sessionId);
-        setRequestedSessionId(data.sessionId);
+        setRequestedSession(data.sessionId);
         return;
       }
 
@@ -1445,10 +1447,11 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   // Shell can create a session after the initial list was fetched. Resolve the requested id
   // through the authenticated API, and never replace a newer request with an older response.
   useEffect(() => {
-    if (!requestedSessionId || !ready) return;
+    if (!requestedSession || !ready) return;
     let cancelled = false;
     const draft = requestedDraftRef.current;
-    void getSession(requestedSessionId).then(async record => {
+    const details = typeof requestedSession === "string" ? getSession(requestedSession) : Promise.resolve(requestedSession);
+    void details.then(async record => {
       if (cancelled) return;
       if (record.id !== requestedSessionId) throw new Error("The requested session is unavailable.");
       setSessions(current => {
@@ -1476,13 +1479,13 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       requestedDraftRef.current = null;
       setHistoryOpen(false);
       requestedSessionRef.current = null;
-      setRequestedSessionId(null);
+      setRequestedSession(null);
       composerRef.current?.focus();
     }).catch(cause => {
-      if (!cancelled) { requestedSessionRef.current = null; setError(cause instanceof Error ? cause.message : String(cause)); setRequestedSessionId(null); }
+      if (!cancelled) { requestedSessionRef.current = null; setError(cause instanceof Error ? cause.message : String(cause)); setRequestedSession(null); }
     });
     return () => { cancelled = true; };
-  }, [attach, requestedSessionId, ready, setHistoryOpen, navigateSelection, fullPage]);
+  }, [attach, requestedSession, requestedSessionId, ready, setHistoryOpen, navigateSelection, fullPage]);
 
   // Written on change rather than on unload: a closed laptop, a crashed tab and a navigation away all
   // skip unload handlers, and those are exactly the cases where the text matters most.
@@ -2226,7 +2229,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       </main>
       {fullPage && workspace && <RetainedWorkspacePane narrow={narrowWorkspace} width={columns.widths.details} resizeHandle={<ColumnResizeHandle label="Resize workspace details" side="left" width={columns.widths.details} min={COLUMN_MIN.details} max={columns.maximum.details} defaultWidth={COLUMN_DEFAULTS.details} onResize={width => columns.resize("details", width)} />} open={mobileDetails} visible={workspaceVisible} reviewing={!!review} onClose={() => setMobileDetails(false)}>
         {failuresInDetails && deletionFailures}
-        <WorkspaceDetails attachmentDirectory={attachmentDirectory} nativeThreads={nativeThreads} deletingSessionIds={deletingSessionIds} workspaceDeletion={workspaceDeletion} chats={listedSessions} onSessionPicked={id => pickSession({ id })} onDeleteSession={remove} sessionActions={workspaceActions} key={workspace.id} workspace={workspace} onSessionSelected={record => { setSessions(current => [record, ...current.filter(s => s.id !== record.id)]); pickSession(record); }} appMetadata={appIconMetadata} title={workspace.name || sessionTitle || "Workspace"} sessionId={session?.id} running={running} refresh={inventory.refresh} onReview={(tree, choice) => openReview(workspace.id, tree, session?.id, choice)} />
+        <WorkspaceDetails attachmentDirectory={attachmentDirectory} nativeThreads={nativeThreads} deletingSessionIds={deletingSessionIds} workspaceDeletion={workspaceDeletion} chats={listedSessions} onSessionPicked={selectSession} onDeleteSession={remove} sessionActions={workspaceActions} key={workspace.id} workspace={workspace} onSessionSelected={selectSession} appMetadata={appIconMetadata} title={workspace.name || sessionTitle || "Workspace"} sessionId={session?.id} running={running} refresh={inventory.refresh} onReview={(tree, choice) => openReview(workspace.id, tree, session?.id, choice)} />
       </RetainedWorkspacePane>}
       {review && <WorkspaceReview key={`${review.workspaceId}:${review.tree.id}`} workspaceId={review.workspaceId} tree={review.tree}
         choice={review.transcriptChoice ?? reviewChoices[review.tree.id] ?? { view: "session", path: "" }} onChoice={choice => {

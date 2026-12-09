@@ -1,6 +1,6 @@
 ---
 created: 2026-10-31
-updated: 2026-11-26
+updated: 2026-12-09
 summary: Provider-owned conversation history with Core API/MCP read, sharing, lexical search, attachment access and explicit consumer-bound exports.
 components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -26,6 +26,11 @@ tool calls/results, usage and supported events. A text-only provider needs no to
 Capabilities declare supported kinds, namespaced versioned extensions, page bounds, snapshot lifetime
 and change retention. Provider-specific execution state remains private. Unknown extensions are not
 implicitly interpreted or shared.
+
+Harness exposes stored command outcomes as the version-one `hosty.harness/command-result` extension.
+Its call ID links the status to the tool invocation. Exit code, duration and test totals appear when
+the provider supplied them. Text output remains in the ordinary tool result. Recipients see command
+metadata when the share includes the extension and the entry.
 
 With managed cache storage, Harness writes new query pages under `history-query-pages` in the
 session store's cache root. It reads active legacy pages in place and applies the same expiry,
@@ -88,6 +93,8 @@ inventory never implies deletion, and unavailable authority never restores an ol
 
 ## Testing Expectations
 
+- Verify command result metadata survives history projection and remains subject to explicit
+  extension disclosure when sharing. Cover empty command output and absent native exit codes.
 - Verify an empty registry, independently named text-only and richer providers, schema/extension
   negotiation, exact origin/tool authority, current source ACLs and bounded API/MCP parity.
 - Cover private-by-default access, fixed and future selection, named recipients, no resharing,

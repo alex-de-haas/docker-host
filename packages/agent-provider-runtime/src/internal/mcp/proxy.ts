@@ -18,7 +18,7 @@
 // and the proxy has no business knowing which.
 
 import type { McpToolPolicy } from "./policy.js";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
@@ -225,10 +225,25 @@ export class McpProxy {
       return true;
     }
 
+    // Native clients restart their RPC counter on initialize. A stateless target such as Core
+    // has no session header to distinguish two clients of the same run. Issue a downstream-only
+    // namespace on that handshake. The route-specific prefix lets us strip it without keeping
+    // a table of clients which may disappear without closing their connection.
+    const localPrefix = "hosty." + createHmac("sha256", registration.key).update(appId).digest("base64url") + ".";
+    const clientId = request.headers["mcp-session-id"];
+    const localSession = typeof clientId === "string" && clientId.startsWith(localPrefix);
+    if (localSession && request.method === "DELETE") {
+      response.writeHead(405, { allow: "POST, GET" }).end();
+      return true;
+    }
     if (this.policy && request.method === "POST" && body) {
       let rpc: { id?: string | number; method?: string; params?: { name?: string; arguments?: unknown } };
       try { rpc = JSON.parse(body.toString("utf8")); if (!rpc || Array.isArray(rpc)) throw new Error(); }
       catch { sendJson(response, 400, { message: "A single JSON-RPC request is required." }); return true; }
+      if (rpc.method === "initialize" && rpc.id !== undefined) {
+        await this.forward(request, response, target, token.token, body, localSession, localPrefix + randomUUID());
+        return true;
+      }
       if (rpc.method === "tools/list" || rpc.method === "tools/call") {
         const abort = new AbortController();
         const close = () => { if (!response.writableEnded) abort.abort(); };
@@ -251,7 +266,7 @@ export class McpProxy {
               if (!currentUrl || currentUrl !== target.url || identity !== (await this.identity?.(appId) ?? target.url)) throw new Error("Provider changed while the call waited. Discover its tools again.");
               if ((await this.deniedTools?.(appId) ?? []).includes(toolName)) throw new Error("Core has disabled this tool.");
             };
-            const dispatchGuard = await this.policy.authorize(sessionId, appId, identity, JSON.stringify([request.headers["mcp-session-id"] ?? "", rpc.id]),
+            const dispatchGuard = await this.policy.authorize(sessionId, appId, identity, JSON.stringify([clientId ?? "", rpc.id]),
               toolName, rpc.params.arguments ?? {}, abort.signal, revalidate);
             token = await this.mint(sessionId, appId);
             if (!token) throw new Error("Session delegation expired before dispatch.");
@@ -264,7 +279,7 @@ export class McpProxy {
               result: { content: [{ type: "text", text: JSON.stringify(coordinated.result) }] } });
             else {
               const bearer = token.token;
-              const forward = () => this.forward(request, response, target, bearer, body);
+              const forward = () => this.forward(request, response, target, bearer, body, localSession);
               await (this.dispatch ? this.dispatch(sessionId, forward) : forward());
             }
           }
@@ -274,7 +289,7 @@ export class McpProxy {
         return true;
       }
     }
-    await this.forward(request, response, target, token.token, body);
+    await this.forward(request, response, target, token.token, body, localSession);
     return true;
   }
 
@@ -284,9 +299,12 @@ export class McpProxy {
     target: ProxyTarget,
     token: string,
     body: Buffer | undefined,
+    localSession: boolean,
+    handshakeId?: string,
   ): Promise<void> {
     const headers: Record<string, string> = { authorization: `Bearer ${token}` };
     for (const name of FORWARDED_REQUEST_HEADERS) {
+      if (localSession && name === "mcp-session-id") continue;
       const value = request.headers[name];
       if (typeof value === "string") {
         headers[name] = value;
@@ -325,6 +343,7 @@ export class McpProxy {
         outgoing[name] = value;
       }
     }
+    if (handshakeId && upstream.ok && !outgoing["mcp-session-id"]) outgoing["mcp-session-id"] = handshakeId;
     response.writeHead(upstream.status, outgoing);
 
     if (!upstream.body) {

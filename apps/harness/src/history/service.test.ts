@@ -66,6 +66,26 @@ it("keeps other administrators out and excludes native state, tool inputs and ac
   expect(page.coverage.state).toBe("partial");
 });
 
+it("retains native command outcomes when output is absent and shares metadata with explicit disclosure", async () => {
+  const name = "hosty.harness/command-result";
+  await event(3, "tool_use", { toolName: "Command", toolUseId: "test-1", input: { command: "private-input" } });
+  await event(4, "command_result", { toolUseId: "test-1", status: "failed", exitCode: 2, durationMs: 16,
+    summary: "1 failed", stderr: "private-detail" });
+  await event(5, "tool_result", { toolUseId: "test-1", status: "failed", output: "null" });
+  await event(6, "command_result", { toolUseId: "test-2", status: "unknown", summary: "private-summary" });
+  const page = await history.read(owner, { conversation: ref() });
+  expect(page.entries.filter(e => e.data.kind === "tool_result")).toHaveLength(1);
+  expect((await history.get(owner, { entry: entry(4) })).data).toEqual({ kind: "extension", name, version: 1,
+    payload: { callId: "test-1", status: "failed", exitCode: 2, durationMs: 16, summary: "1 failed" },
+    fallbackText: "Command failed (exit code 2)", disclosure: "complete" });
+  expect((await history.get(owner, { entry: entry(6) })).data).toMatchObject({ payload: { callId: "test-2", status: "unknown" } });
+  expect(JSON.stringify(page)).not.toMatch(/private-input|private-detail|private-summary/);
+  await share({ selection: { entryIds: [entry(4).id] } });
+  await expect(history.get(recipient, { entry: entry(4) })).rejects.toMatchObject({ code: "not_found" });
+  await share({ selection: { entryIds: [entry(4).id] }, extensions: [name] });
+  expect((await history.get(recipient, { entry: entry(4) })).data).toMatchObject({ name, payload: { exitCode: 2 } });
+});
+
 it("retains suggestion choices in owned exports and shares them only with explicit extension disclosure", async () => {
   await event(3, "prompt_suggestion_created", { suggestionId: "suggestion", sessionId: record.id, userId: owner.userId,
     attemptId: "native-attempt", answerSeq: 2, text: "Review <script>literally</script>", contextKey: "private-context" });
@@ -368,6 +388,7 @@ it("serves accepted attachment generations after cache removal and preserves ear
 it("deletes a corrupt shard using its trusted monotonic revision and revokes access", async () => {
   await share();
   await event(3, "user_message", { text: "advance metadata revision" });
+  await sessions.settleObservers();
   const state = await history.storage.read(), pointer = state.partitions![record.id]!;
   expect(BigInt(pointer.revision)).toBeGreaterThan(1n);
   await writeFile(path.join(history.storage.root, "partitions", `${pointer.hash}.json`), "\0");

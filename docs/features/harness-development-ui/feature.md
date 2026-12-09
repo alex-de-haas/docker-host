@@ -669,6 +669,10 @@ repository instructions, Core permissions and worktree/resource checks remain in
 text. A newly started provider client receives the current instructions; an already running client
 is not silently reconfigured in the middle of its session.
 
+The default workflow uses `pr_status` to check a published head and its reviews. It directs agents
+to individual jobs and comments when the summary warrants investigation. For PowerShell, the host
+guidance shows ripgrep file filters and recommends running independent checks in separate commands.
+
 The same settings page provides separate ordinary-chat and completed-workspace expiry, each with
 Off. The completed-workspace value is a legacy compatibility policy and defaults to Off; it never
 starts deletion of an attached session or shared workspace. Conversations do not display retention
