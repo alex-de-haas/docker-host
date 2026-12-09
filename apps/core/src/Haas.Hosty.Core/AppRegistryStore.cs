@@ -1218,21 +1218,24 @@ internal sealed record AppSummary(
 
         // A surface with no reachable endpoint yields no URL, which is how a stopped app's tab knows
         // to say so instead of embedding nothing.
-        AppSurfaceSummary? Surface(AppSurfaceContract? surface, string? fallbackLabel)
-            => surface is null
-                ? null
-                : new AppSurfaceSummary(
-                    Label: surface.Label ?? fallbackLabel,
-                    Path: surface.Path,
-                    EmbeddedUrl: BuildUiUrl(ResolveEndpointUrl(endpoints, surface.EndpointKey ?? ui!.EndpointKey), surface.Path),
-                    Service: ResolveEndpoint(endpoints, surface.EndpointKey ?? ui!.EndpointKey)?.Service,
-                    Icon: surface.Icon, Endpoint: ResolveEndpoint(endpoints, surface.EndpointKey ?? ui!.EndpointKey)?.Key);
+        AppSurfaceSummary? Surface(AppSurfaceContract? surface, bool settings = false)
+        {
+            if (surface is null) return null;
+            var endpoint = ResolveEndpoint(endpoints, surface.EndpointKey ?? ui!.EndpointKey);
+            var origin = ResolveEndpointOpenUrl(endpoint);
+            // Settings may target a tab or section through the route's query or fragment.
+            var url = settings && UiSurfaceRoutes.Valid(surface.Path) && Uri.TryCreate(origin, UriKind.Absolute, out var basis)
+                ? new Uri(basis, surface.Path).AbsoluteUri
+                : BuildUiUrl(origin, surface.Path);
+            return new AppSurfaceSummary(Label: surface.Label ?? app.DisplayName, Path: surface.Path,
+                EmbeddedUrl: url, Service: endpoint?.Service, Icon: surface.Icon, Endpoint: endpoint?.Key);
+        }
 
-        var settingsSurface = Surface(ui?.Settings, app.DisplayName);
+        var settingsSurface = Surface(ui?.Settings, settings: true);
         var panelSurfaces = (ui?.Panels ?? [])
             .Select(panel =>
             {
-                var surface = Surface(panel, app.DisplayName)!;
+                var surface = Surface(panel)!;
                 return surface with { PanelId = PanelIdentity.Resolve(panel, surface.Endpoint), FeedbackComposer = panel.FeedbackComposer, AssistantKey = panel.AssistantKey };
             })
             .DistinctBy(panel => panel.PanelId, StringComparer.Ordinal)

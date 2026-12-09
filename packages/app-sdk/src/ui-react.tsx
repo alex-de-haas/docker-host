@@ -1,5 +1,6 @@
 "use client";
 import { StandaloneChrome, StandaloneHeader, useStandalonePreferences } from "./ui-standalone-react";
+import { currentLaunchMode } from "./launch-mode-browser";
 import { bindFeedbackClient } from "./feedback-client";
 export { HostyFeedbackLauncher, useHostyFeedback } from "./feedback-workspace";
 import { FeedbackCapture } from "./feedback-react";
@@ -105,7 +106,8 @@ export function HostyPanelWorkspace({ children, workspaceId = DEFAULT_WORKSPACE,
   const state = useSyncExternalStore(host?.subscribeSnapshot ?? noop, host?.getSnapshot ?? (() => empty), () => empty);
   const unsupported = state.error?.code.startsWith("unsupported") === true;
   const standalone = launcherLayout === "topbar";
-  const topbar = standalone && !unsupported && (chrome.navigation === "show" || chrome.tools.enabled && chrome.tools.launcher !== "hide");
+  const settingsHref = standalone && state.bootstrap?.settingsHref && currentLaunchMode() === "standalone" ? state.bootstrap.settingsHref : null;
+  const topbar = standalone && !unsupported && (!!settingsHref || chrome.navigation === "show" || chrome.tools.enabled && chrome.tools.launcher !== "hide");
   const preferences = useStandalonePreferences();
   const workspace = state.workspaces?.find(w => w.workspaceId === workspaceId);
   const workspaceTools = state.tools.filter(t => t.workspaceId === workspaceId);
@@ -240,7 +242,7 @@ export function HostyPanelWorkspace({ children, workspaceId = DEFAULT_WORKSPACE,
   return <div ref={root} className={`hosty-panel-workspace ${topbar ? "hosty-panel-topbar" : ""} ${className}`} data-hosty-panel-layout={stacked ? "stacked" : drawer ? "drawer" : "dock"}
     style={{ "--hosty-panel-width": `${width}px`, ...(unsupported && !topbar ? { display: "contents" } : {}) } as CSSProperties}>
     <SdkChromeStyles /><style>{styles}</style>
-    {topbar && <StandaloneHeader panels={state.catalog} selected={selectedKey} expanded={expanded} chooserOpen={chooser} canNavigate={standardNavigation}
+    {topbar && <StandaloneHeader panels={state.catalog} selected={selectedKey} expanded={expanded} chooserOpen={chooser} canNavigate={standardNavigation} settingsHref={settingsHref}
       onSelect={panel => void select(panel)} onChoose={() => { setError(null); setChooser(true); void host?.refresh(); }}
       attention={panel => workspaceTools.some(t => t.key === panelKey(panel.panel) && t.attention > 0)} />}
     <div ref={content} className="hosty-panel-document" style={unsupported ? { display: "contents" } : undefined} inert={expanded && drawer}>{children}</div>
@@ -330,8 +332,8 @@ const styles = `
 .hosty-panel-topbar{display:grid!important;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:44px minmax(0,1fr)}
 .hosty-standalone-header{grid-column:1/-1;grid-row:1;display:flex;align-items:center;gap:16px;padding:0 10px;background:var(--hs-bg);border-bottom:1px solid var(--hs-border);min-width:0}
 .hosty-standalone-identity{display:flex;align-items:center;gap:8px;min-width:0;flex:1}.hosty-standalone-identity strong{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hosty-standalone-identity>img{width:22px;height:22px;object-fit:contain;flex:none}
-.hosty-standalone-header button{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:6px;min-height:30px;padding:5px 8px;color:inherit;background:transparent;font:500 13px/20px var(--hs-font);cursor:pointer;white-space:nowrap;flex:none}
-.hosty-standalone-header button:hover,.hosty-standalone-header button[aria-expanded=true]{background:var(--hs-brand-soft)}.hosty-standalone-header button:disabled{opacity:.5;cursor:not-allowed}
+.hosty-standalone-header :is(button,.hosty-standalone-settings){position:relative;display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box;border:0;border-radius:6px;min-height:30px;padding:5px 8px;color:inherit;background:transparent;font:500 13px/20px var(--hs-font);cursor:pointer;white-space:nowrap;flex:none;text-decoration:none}
+.hosty-standalone-header :is(button,.hosty-standalone-settings):hover,.hosty-standalone-header button[aria-expanded=true]{background:var(--hs-brand-soft)}.hosty-standalone-header button:disabled{opacity:.5;cursor:not-allowed}
 .hosty-standalone-tools,.hosty-pinned-tools{display:flex;align-items:center;gap:4px;min-width:0}.hosty-standalone-tools{max-width:70%}.hosty-pinned-tools{overflow:auto;padding:3px;scrollbar-width:thin}.hosty-pinned-tools button>span:not(.hosty-panel-attention){max-width:150px;overflow:hidden;text-overflow:ellipsis}
 .hosty-panel-topbar>.hosty-panel-document{grid-column:1;grid-row:2}.hosty-panel-topbar>.hosty-panel-body{grid-column:2;grid-row:2;width:var(--hosty-panel-width)}
 .hosty-panel-workspace.hosty-panel-topbar[data-hosty-panel-layout=drawer]>.hosty-panel-body{top:44px}.hosty-panel-topbar>.hosty-panel-backdrop{top:44px}
@@ -340,7 +342,7 @@ const styles = `
 .hosty-panel-workspace.hosty-panel-topbar[data-hosty-panel-layout=stacked]>.hosty-panel-body{grid-column:1/-1;grid-row:3;height:auto;width:auto}
 .hosty-tool-chooser.hosty-tool-menu{position:fixed;inset:48px 8px auto auto;margin:0;width:min(360px,calc(100vw - 16px));max-height:calc(100dvh - 64px);padding:12px;border-radius:12px}.hosty-tool-chooser.hosty-tool-menu::backdrop{background:transparent}
 .hosty-tool-menu li>.hosty-tool-pin{flex:0 0 36px;display:grid;place-items:center;padding:8px}.hosty-tool-menu li>.hosty-tool-pin[aria-pressed=true]{background:var(--hs-brand-soft);color:var(--hs-brand-edge)}.hosty-tool-menu .hosty-tool-option{min-width:0}.hosty-tool-menu .hosty-tool-option :is(strong,span){display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-@media(max-width:600px){.hosty-standalone-header{gap:6px}.hosty-pinned-tools button>span:not(.hosty-panel-attention){display:none}.hosty-standalone-tools{max-width:55%}.hosty-standalone-identity strong{font-size:13px}}
+@media(max-width:600px){.hosty-standalone-header{gap:6px}.hosty-pinned-tools button>span:not(.hosty-panel-attention),.hosty-standalone-settings>span{display:none}.hosty-standalone-tools{max-width:55%}.hosty-standalone-identity strong{font-size:13px}}
 
 .hosty-panel-viewport{flex:1;min-height:0;min-width:0}
 .hosty-app-layout{display:flex;width:100%;height:100%;min-width:0;min-height:0}.hosty-app-content{flex:1;min-width:0;min-height:0;overflow:auto}

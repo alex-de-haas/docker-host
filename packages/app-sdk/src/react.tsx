@@ -2,6 +2,7 @@
 import { exchangeAppCode } from "./app-code-exchange";
 import { captureChromeHints } from "./ui-composition";
 import { replaceConsumedUrl } from "./consumed-url";
+import { currentLaunchMode, readStoredLaunchMode } from "./launch-mode-browser";
 
 // React slice: the client identity bridge — probe, silent recovery, and the fallback
 // cards. Prop-less by design: the app id and browser-reachable Core origin arrive in the
@@ -20,7 +21,6 @@ import {
   buildCoreOpenUrl,
   decideRecoveryAction,
   detectLaunchMode,
-  normalizeLaunchMode,
   readRecoveryParams,
   resolveLaunchMode,
   LAUNCH_MODE_ATTRIBUTE,
@@ -125,28 +125,6 @@ function beginNavigationSignIn(openUrl: string, appId: string, protocol: AppAuth
     if (state) { try { window.sessionStorage.removeItem(`${APP_AUTH_ATTEMPT_PREFIX}${state}`); } catch { /* Popup fallback. */ } }
     return false;
   }
-}
-
-function readStoredLaunchMode(): string | null {
-  try {
-    return window.sessionStorage.getItem(LAUNCH_MODE_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-/** The mode already applied to the document, or a fresh resolution when nothing applied one. */
-function currentLaunchMode(): AppLaunchMode {
-  const applied = typeof document === "undefined" ? null : normalizeLaunchMode(document.documentElement.getAttribute(LAUNCH_MODE_ATTRIBUTE));
-  if (applied) {
-    return applied;
-  }
-
-  return resolveLaunchMode({
-    param: new URL(window.location.href).searchParams.get(LAUNCH_MODE_PARAM),
-    stored: readStoredLaunchMode(),
-    heuristic: detectLaunchMode(window),
-  }).mode;
 }
 
 /**
