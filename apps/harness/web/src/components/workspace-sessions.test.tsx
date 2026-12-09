@@ -17,9 +17,13 @@ const workspace = (): DevelopmentWorkspace => ({ id: "workspace", state: "active
   sessions: [{ appId: "assistant", userId: "owner", sessionId: "first", title: "Private owner chat", attached: true, canOpen: false, viewerPath: null, status: "running", activityAt: new Date().toISOString() },
     { appId: "assistant", userId: "member", sessionId: "second", title: "My chat", attached: true, canOpen: true, viewerPath: "/assistant?session=second", status: "idle", activityAt: null }],
 } });
-function SessionList({ space, select, refresh = () => {} }: { space: DevelopmentWorkspace; select: (s: AssistantSession) => void; refresh?: () => void }) {
+function SessionList({ space, select, refresh = () => {}, sessions = [], others = [], onPick, loading = false, error = "", reload = () => {} }: {
+  space: DevelopmentWorkspace; select: (s: AssistantSession) => void; refresh?: () => void; sessions?: AssistantSession[];
+  others?: DevelopmentWorkspace[]; onPick?: (sessionId: string) => void; loading?: boolean; error?: string; reload?: () => void;
+}) {
   const actions = useWorkspaceSessionActions(space, refresh, select);
-  return <WorkspaceSessions workspace={space} refresh={refresh} actions={actions} onSelect={select} />;
+  return <WorkspaceSessions workspace={space} refresh={refresh} actions={actions} onSelect={select} chats={sessions} onPick={onPick}
+    attachmentDirectory={{ workspaces: [space, ...others], refresh: reload, loading, error }} />;
 }
 const button = (text: string) => [...(document.querySelector('[role="dialog"]') ?? document).querySelectorAll("button")].find(b => b.textContent === text || b.getAttribute("aria-label") === text)!;
 beforeEach(() => {
@@ -46,22 +50,52 @@ it("shows lost contact for the originating chat and its single execution while p
   rows.push({ ...rows[1]!, kind: "execution", canOpen: false, sessionId: "native", title: "Native execution" });
   const mine: AssistantSession = { id: "second", title: "My chat", status: "running", createdAt: rows[1]!.activityAt!, providerStatusContact: { runId: "native", reason: "unavailable", observedAt: rows[1]!.activityAt! } };
   await act(async () => root.render(<WorkspaceSessions workspace={space} chats={[mine]} refresh={() => {}} />));
-  const [other, own, native] = container.querySelectorAll("li");
+  const [other, own] = container.querySelectorAll('ul[aria-label="Chats"] > li');
   expect(other?.textContent).toContain("Owner · running");
   expect(own?.textContent).toContain("Last seen running · ");
-  expect(native?.textContent).toContain("Last seen running · ");
+  expect(container.textContent).not.toContain("Native execution");
+  await act(async () => button("Activity for My chat").click());
+  expect(own?.querySelector('ul[aria-label="Agent executions"]')?.textContent).toContain("Last seen running · ");
 });
 
-it("shows native execution as activity alongside the selectable originating chat", async () => {
+it("preserves native activity with no origin as a separate non-selectable entry", async () => {
   const selected = vi.fn(), space = workspace();
   space.participation!.sessions[0] = { ...space.participation!.sessions[0]!, kind: "execution", title: "Native agent execution" };
   await act(async () => root.render(<WorkspaceSessions workspace={space} refresh={() => {}} onPick={selected} />));
-  expect(container.textContent).toContain("Agent execution");
+  expect(container.textContent).toContain("Agent activity");
+  expect(container.querySelector('ul[aria-label="Agent executions"]')?.textContent).toContain("Native agent execution");
   expect(container.textContent).not.toContain("Private chat");
   expect(container.querySelector('button[aria-label="Open session Native agent execution"]')).toBeNull();
   const chat = space.participation!.sessions.find(s => s.canOpen)!;
   await act(async () => container.querySelector<HTMLButtonElement>(`button[aria-label="Open session ${chat.title}"]`)!.click());
   expect(selected).toHaveBeenCalledWith(chat.sessionId);
+});
+
+it("reveals multiple executions, attributed native threads and links to accessible child chats", async () => {
+  const pick = vi.fn(), space = workspace(), bindings = space.participation!.sessions;
+  const originating = { ...bindings[1]!, activityGroup: "origin" };
+  bindings[1] = originating;
+  const run = { ...originating, canOpen: false, kind: "execution", title: "Native execution" };
+  bindings.unshift({ ...run, appId: "provider", sessionId: "run1" }, { ...run, appId: "provider", sessionId: "run2" });
+  bindings.push({ ...originating, sessionId: "child", title: "Test child", activityGroup: "other" });
+  const chat = { id: "second", title: "My chat", status: "running", createdAt: "" };
+  const chats = [chat, { ...chat, id: "child", title: "Test child", parentSessionId: chat.id }, { ...chat, id: "unattached", title: "Unrelated child", parentSessionId: chat.id }];
+  const threads = [{ key: "t", label: "Read repo", parent: "Main agent", status: "Unknown · Last known: running" }];
+  await act(async () => root.render(<WorkspaceSessions workspace={space} sessionId={chat.id} chats={chats} nativeThreads={threads} onPick={pick} refresh={() => {}} />));
+  expect(container.textContent).not.toContain("Read repo");
+  await act(async () => button("Activity for My chat").click());
+  expect(container.querySelectorAll('ul[aria-label="Chats"] > li')).toHaveLength(3);
+  expect(container.querySelectorAll('ul[aria-label="Agent executions"] > li')).toHaveLength(2);
+  expect(container.querySelector('ul[aria-label="Native subagents"]')?.textContent).toContain("Read repoMain agent · Unknown · Last known: running");
+  const child = container.querySelector<HTMLAnchorElement>('ul[aria-label="Child chats"] a')!;
+  expect(child.textContent).toBe("Test child");
+  await act(async () => child.click());
+  expect(pick).toHaveBeenCalledWith("child");
+  expect(container.textContent).not.toContain("Unrelated child");
+  const parent = container.querySelector<HTMLAnchorElement>('a[href="?session=second"]')!;
+  await act(async () => parent.click());
+  expect(pick).toHaveBeenCalledWith(chat.id);
+  expect(button("Activity for Private owner chat")).toBeUndefined();
 });
 
 it("persists uncertain new-session requests and retries the exact ID after remount", async () => {
@@ -197,21 +231,29 @@ it("keeps empty session controls visible and explains owner names on focus", asy
   await act(async () => button("About workspace sessions").focus());
   expect(document.querySelector('[role="tooltip"]')?.textContent).toContain("profile used for that attempt");
 });
-it("attaches only idle unbound chats from the sidebar without creating a new session", async () => {
-  const select = vi.fn(), refresh = vi.fn();
-  const free = { id: "free", title: "Available chat", status: "idle", workspaceAssociation: null } as AssistantSession;
-  vi.mocked(listSessions).mockResolvedValue([
-    free, { ...free, id: "elsewhere", title: "Bound elsewhere", workspaceAssociation: { id: "other", revision: 1 } },
+it("uses Core bindings across workspaces and explains why active chats cannot attach", async () => {
+  const select = vi.fn(), refresh = vi.fn(), reload = vi.fn();
+  const free = { id: "free", title: "Available chat", status: "idle", workspaceAssociation: { id: "former", revision: 1 } } as AssistantSession;
+  const sessions = [
+    free, { ...free, id: "elsewhere", title: "Bound elsewhere", workspaceAssociation: null },
     { ...free, id: "second", title: "Current chat" },
     ...["running", "suggesting", "awaiting_approval", "awaiting_question"].map(status => ({ ...free, id: status, title: status, status })),
     ...["cancelled", "abandoned", "failed"].map(status => ({ ...free, id: status, title: status, status })),
-  ]);
+  ];
+  const other = workspace(); other.id = "other"; other.name = "Other project";
+  other.participation!.sessions = [{ ...other.participation!.sessions[1]!, sessionId: "elsewhere" }];
+  vi.mocked(listSessions).mockResolvedValue(sessions);
   vi.mocked(workspaceAction).mockResolvedValueOnce({ workspace: { id: "workspace" } });
-  await act(async () => root.render(<SessionList space={workspace()} select={select} refresh={refresh} />));
+  await act(async () => root.render(<SessionList space={workspace()} select={select} refresh={refresh} reload={reload} sessions={sessions} others={[other]} />));
   await openAttach();
+  expect(reload).toHaveBeenCalledOnce();
   expect(document.querySelector('[role="dialog"]')).not.toBeNull();
   await act(async () => document.querySelector('[role="combobox"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
-  expect([...document.querySelectorAll('[role="option"]')].map(node => node.textContent)).toEqual(["Available chat", "cancelled", "abandoned", "failed"]);
+  const options = [...document.querySelectorAll('[role="option"]')];
+  expect(options.filter(node => node.getAttribute("aria-disabled") !== "true").map(node => node.textContent)).toEqual(["Available chat", "cancelled", "abandoned", "failed"]);
+  expect(options.filter(node => node.getAttribute("aria-disabled") === "true").map(node => node.textContent)).toEqual(
+    ["running", "suggesting", "awaiting_approval", "awaiting_question"].map(title => title + " · Available when the current turn ends"));
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Bound elsewhereOpen Other project");
   await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click());
   await act(async () => button("Attach session").click());
   expect(workspaceAction).toHaveBeenCalledWith("free", "attach", expect.objectContaining({ workspaceId: "workspace", expectedRevision: 4 }));
@@ -221,10 +263,11 @@ it("attaches only idle unbound chats from the sidebar without creating a new ses
   await vi.waitFor(() => expect(document.activeElement).toBe(button("Attach session")));
 });
 it("keeps the exact uncertain attachment request after dismissing the modal", async () => {
-  vi.mocked(listSessions).mockResolvedValue([{ id: "free", title: "Available chat", status: "idle" } as AssistantSession]);
+  const sessions = [{ id: "free", title: "Available chat", status: "idle" } as AssistantSession];
+  vi.mocked(listSessions).mockResolvedValue(sessions);
   vi.mocked(workspaceAction).mockRejectedValueOnce(new Error("Response lost"));
   const select = vi.fn();
-  await act(async () => root.render(<SessionList space={workspace()} select={select} />));
+  await act(async () => root.render(<SessionList space={workspace()} select={select} sessions={sessions} />));
   await openAttach(); await chooseSession("Available chat");
   await act(async () => button("Attach session").click());
   const original = vi.mocked(workspaceAction).mock.calls[0];
@@ -236,17 +279,62 @@ it("keeps the exact uncertain attachment request after dismissing the modal", as
   expect(vi.mocked(workspaceAction).mock.calls[1]).toEqual(original);
   expect(button("New session in workspace").disabled).toBe(false);
 });
-it("discards an attachment picker when its workspace changes, including a late candidate response", async () => {
-  let resolve!: (sessions: AssistantSession[]) => void;
-  vi.mocked(listSessions).mockReturnValueOnce(new Promise(r => { resolve = r; }));
-  await act(async () => root.render(<SessionList space={workspace()} select={() => {}} />));
+it("discards an open attachment picker when the selected workspace changes", async () => {
+  await act(async () => root.render(<SessionList space={workspace()} select={() => {}} loading />));
   await openAttach(); expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Loading sessions");
   await act(async () => root.render(<SessionList space={{ ...workspace(), id: "other" }} select={() => {}} />));
-  await act(async () => resolve([{ id: "late", title: "Old candidate", status: "idle" } as AssistantSession]));
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   await openAttach();
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain("No unattached idle sessions");
-  expect(document.body.textContent).not.toContain("Old candidate");
+});
+
+it("reconciles an open choice with Core updates and opens the attached chat in its workspace", async () => {
+  const pick = vi.fn(), space = workspace(), other = workspace();
+  other.id = "elsewhere"; other.name = "Other workspace"; other.participation!.sessions = [];
+  const session = { id: "chat", title: "Working chat", status: "running" } as AssistantSession;
+  const render = (status: string, others: DevelopmentWorkspace[]) => act(async () => root.render(
+    <SessionList space={space} select={vi.fn()} sessions={[{ ...session, status }]} others={others} onPick={pick} />));
+  await render("running", [other]); await openAttach();
+  expect(button("Attach session").disabled).toBe(true);
+  await render("idle", [other]); await chooseSession("Working chat"); expect(button("Attach session").disabled).toBe(false);
+  await render("running", [other]);
+  expect(button("Attach session").disabled).toBe(true); await act(async () => button("Attach session").click());
+  expect(workspaceAction).not.toHaveBeenCalled();
+  await render("idle", [other]); await chooseSession("Working chat");
+  await render("idle", [{ ...other, participation: null }]);
+  expect(button("Attach session").disabled).toBe(true); expect(document.querySelector('[role="dialog"]')?.textContent).toContain("associations are unavailable");
+  other.participation!.sessions.push({ ...space.participation!.sessions[1]!, sessionId: "chat" });
+  await render("idle", [other]); expect(button("Attach session").disabled).toBe(true);
+  await act(async () => document.querySelector("details summary")!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+  await act(async () => button("Open Other workspace").click());
+  expect(pick).toHaveBeenCalledWith("chat"); expect(workspaceAction).not.toHaveBeenCalled(); expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it("keeps other workspaces attachable during a discard and respects any remaining projected bindings", async () => {
+  const space = workspace(), deleting = workspace(), legacy = workspace(), select = vi.fn();
+  deleting.id = "deleting"; deleting.name = "Discard in progress";
+  deleting.workflow = legacy.workflow = { state: "deleting", revision: 1 };
+  legacy.id = "legacy"; legacy.participation = null;
+  deleting.participation!.sessions = [{ ...space.participation!.sessions[1]!, sessionId: "bound" }];
+  const free = { id: "free", title: "Available chat", status: "idle" } as AssistantSession;
+  const sessions = [free, { ...free, id: "bound", title: "Known participant" }];
+  vi.mocked(listSessions).mockResolvedValue(sessions);
+  vi.mocked(workspaceAction).mockResolvedValueOnce({ workspace: { id: space.id } });
+  await act(async () => root.render(<SessionList space={space} sessions={sessions} others={[legacy, deleting]} select={select} />));
+  await openAttach();
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Known participantOpen Discard in progress");
+  await chooseSession("Available chat");
+  await act(async () => button("Attach session").click());
+  expect(workspaceAction).toHaveBeenCalledWith(free.id, "attach", expect.objectContaining({ workspaceId: space.id, expectedRevision: 4 }));
+});
+
+it("can recover an unbound active originating chat with its existing context", async () => {
+  const session = { id: "chat", title: "Originating chat", status: "running" } as AssistantSession;
+  await act(async () => root.render(<SessionList space={workspace()} sessions={[session]} select={vi.fn()} />));
+  await openAttach(); await act(async () => button("Recover originating chat").click());
+  await chooseSession("Originating chat");
+  await act(async () => button("Recover association").click());
+  expect(workspaceAction).toHaveBeenCalledWith("chat", "recover-origin", expect.objectContaining({ workspaceId: "workspace", expectedRevision: 4 }));
 });
 
 async function openSessionMenu(title: string) {

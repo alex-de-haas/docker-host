@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { toCodexMcpConfig, tokenEnvVar } from "./codex-mcp.js";
+import { toCodexMcpConfig, tokenEnvVar, workspaceConnectorPolicy } from "./codex-mcp.js";
 
 const server = (url: string, bearer?: string) => ({
   type: "http",
@@ -8,6 +8,17 @@ const server = (url: string, bearer?: string) => ({
 });
 
 describe("toCodexMcpConfig", () => {
+  it("uses the registered connector and raw operation keys for only Hosty workspace preparation", () => {
+    const tool = (id: string, namespace: string, name: string) => ({ name, _meta: { connector_id: id, connector_name: namespace } });
+    const catalog = [
+      tool("hosty_team", "Hosty", "hosty_team_prepare_workspace"), tool("hosty_team", "Hosty", "hosty_backup_prepare_workspace"),
+      tool("hosty_team", "Hosty", "prepare_workspace_extra"), tool("other", "Other", "prepare_workspace"),
+      tool("other.hosty", "Hosty", "Hosty.prepare_workspace"), tool("other.hosty", "Hosty", "list_workspaces"),
+    ];
+    const policy = workspaceConnectorPolicy({ data: [{ name: "codex_apps", tools: Object.fromEntries(catalog.entries()) }] });
+    expect(policy).toEqual({ apps: { hosty_team: { tools: { hosty_team_prepare_workspace: { enabled: false } } },
+      "other.hosty": { tools: { "Hosty.prepare_workspace": { enabled: false } } } } });
+  });
   it("writes the shape Codex itself produces", () => {
     // Asserted against what `codex mcp add --url … --bearer-token-env-var …` wrote to config.toml on
     // 0.147.0, not against documentation: `url` and `bearer_token_env_var` under `mcp_servers.<name>`.
