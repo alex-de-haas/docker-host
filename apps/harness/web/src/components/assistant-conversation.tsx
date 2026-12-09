@@ -111,6 +111,7 @@ const EMPTY_COMPOSER_FILES: OutboxFile[] = [];
 const HISTORY_CACHE_SIZE = 4;
 const HISTORY_CACHE_EVENT_LIMIT = 400;
 const HISTORY_CACHE_PAYLOAD_LIMIT = 4 * 1024 * 1024;
+const HISTORY_LOAD_THRESHOLD_PX = 96;
 
 type ConversationHistory = {
   id: string;
@@ -182,16 +183,6 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const historyScrollAnchor = useRef<{ viewport: HTMLElement; top: number; height: number } | null>(null);
   const scrollTop = useRef(0);
 
-  useLayoutEffect(() => {
-    const anchor = historyScrollAnchor.current;
-    historyScrollAnchor.current = null;
-    if (anchor?.viewport.isConnected) {
-      const growth = anchor.viewport.scrollHeight - anchor.height;
-      // The viewport may already be anchored by the browser.
-      if (anchor.viewport.scrollTop === anchor.top) anchor.viewport.scrollTop = anchor.top + growth;
-      scrollTop.current = anchor.viewport.scrollTop;
-    }
-  }, [events]);
   const transcriptRequestIds = useMemo(() => new Set(events.flatMap(event => event.type === "user_message" && typeof event.clientRequestId === "string" ? [event.clientRequestId] : [])), [events]);
   const [streams, setStreams] = useState(emptyTranscriptStreams);
   const streamed = streams.root;
@@ -796,8 +787,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       const current = new Set(history.events.map(event => event.seq));
       const older = page.events.filter(event => !current.has(event.seq));
       history.before = page.before;
+      if (viewport) historyScrollAnchor.current = { viewport, top: viewport.scrollTop, height: viewport.scrollHeight };
       if (older.length) {
-        if (viewport) historyScrollAnchor.current = { viewport, top: viewport.scrollTop, height: viewport.scrollHeight };
         history.events = [...older, ...history.events].sort((a, b) => a.seq - b.seq);
         setEvents(history.events.slice());
       }
@@ -810,6 +801,18 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       if (!signal.aborted && activeHistory.current === history) setLoadingOlder(false);
     }
   }, []);
+
+  useLayoutEffect(() => {
+    const anchor = historyScrollAnchor.current;
+    historyScrollAnchor.current = null;
+    if (!anchor?.viewport.isConnected) return;
+    const { viewport, top, height } = anchor;
+    // The browser may already have preserved the reading position during the prepend.
+    if (viewport.scrollTop === top) viewport.scrollTop = top + (viewport.scrollHeight - height);
+    scrollTop.current = viewport.scrollTop;
+    // A page of hidden events advances the cursor without producing another scroll event.
+    if (historyBefore !== null && viewport.scrollTop <= HISTORY_LOAD_THRESHOLD_PX) void loadOlderHistory(viewport);
+  }, [historyBefore, loadOlderHistory]);
 
   const rememberHistory = useCallback(() => {
     const history = activeHistory.current;
@@ -1910,7 +1913,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                 const currentTop = viewport.scrollTop;
                 const previousTop = scrollTop.current;
                 scrollTop.current = currentTop;
-                if (currentTop < previousTop && currentTop <= 96 && !olderHistoryError) void loadOlderHistory(viewport);
+                if (currentTop < previousTop && currentTop <= HISTORY_LOAD_THRESHOLD_PX && !olderHistoryError) void loadOlderHistory(viewport);
               }}>
                 <MessageScrollerContent className="mx-auto w-full max-w-[760px] gap-4 p-3 sm:p-4">
 
