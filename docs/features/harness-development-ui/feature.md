@@ -119,13 +119,20 @@ remain available through Harness's development tools; its former operator creati
 Sessions places one mixed list on the left: authorized non-deleted workspaces and accessible conversations
 not represented by those workspace rows. Each workspace occupies one row, including external and
 sessionless workspaces. Its attached accessible conversations appear in Sessions in the right-hand
-workspace details instead of separate list rows. The center shows the selected conversation;
+workspace details. The center shows the selected conversation;
 workspaces without an accessible chat leave the center empty. Conversations whose workspace is
 absent, deleted or inaccessible remain individually reachable. Workspace membership is resolved
 before search/activity filtering, so filtering a workspace does not ungroup its chats.
 Other users' disclosed activity contributes to independent Working, Needs
 attention and Failed counts without exposing private conversation links. Unknown/stopping metadata
 has a separate indication.
+
+The pin button moves a conversation or workspace to **Pinned** at the top of the list.
+An attached chat has a **Pin session** action in its workspace menu. Its pinned row opens that
+chat within the workspace. The compact history picker also shows pinned chats first.
+Each group keeps its usual order and follows the active search and filters. Pins persist for
+the signed-in user in this browser, including across renames and reloads. Pinned rows offer
+the usual delete action.
 
 Create app and New session are available together in Sessions. Create app is available before selecting
 a workspace or conversation; it creates an empty conversation and opens the existing form without
@@ -1087,6 +1094,8 @@ records the startup/recovery measurements; Linux and Windows lifecycle checks ar
 - Verify workspace-row trash opens the existing target-specific dialog without switching the
   selected chat or deleting anything before confirmation. Cover manage permission, Cancel/focus,
   pending-request recovery, retained results and accessible chats after workspace removal.
+- Verify pinning and unpinning ordinary chats, workspaces and attached chats, opening the
+  selected chat, per-user persistence, and normal deletion of pinned items.
 - Run browser acceptance with `HOSTY_WORK_BROWSER=1 HOSTY_WORK_SHELL_BROWSER=1 npm run test:integration -- harness-local`.
   Supply an installed Playwright module through `HOSTY_WORK_PLAYWRIGHT_MODULE` and an available
   Chrome browser. The fixture uses normal child-Core password authentication, synthetic chats and

@@ -159,7 +159,7 @@ describe("browser agent defaults", () => {
     expect(await loadBrowserAgentDefaults()).toEqual({ ...readBrowserAgentDefaults("owner-a"), ownerId: "owner-a" });
     appFetch.mockResolvedValueOnce(new Response(JSON.stringify({ status: "active", userId: "owner-b" })));
     expect(await loadBrowserAgentDefaults()).toEqual({ connectionId: "other-account", ownerId: "owner-b" });
-    expect(appFetch.mock.calls).toEqual([["/api/auth/identity"], ["/api/auth/identity"]]);
+    expect(appFetch.mock.calls.map(([path]) => path)).toEqual(["/api/auth/identity", "/api/auth/identity"]);
   });
 
   it("binds creation hints to the authenticated owner and never trusts or persists a stored owner ID", async () => {

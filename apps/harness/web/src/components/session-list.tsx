@@ -1,11 +1,12 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
-import { Check, Diamond, Loader2, Pencil, Trash2, X } from "lucide-react";
+import { Check, Diamond, Loader2, Pencil, Pin, Trash2, X } from "lucide-react";
 import { AppContextIcons } from "@/components/app-context-icons";
 import { isWaiting, observedSessionStatus } from "@/lib/attention";
 import { cn } from "@/lib/utils";
+import { useNavigationPins } from "@/lib/navigation-pins";
 import type { AssistantSession } from "@/lib/assistant-api";
 
 // The session picker. Its own file since rows became editable: a row is now a composite — open,
@@ -13,6 +14,7 @@ import type { AssistantSession } from "@/lib/assistant-api";
 
 export function SessionList({
   sessions,
+  userId,
   activeId,
   onPick,
   onRename,
@@ -20,12 +22,14 @@ export function SessionList({
   deletingSessionIds,
 }: {
   sessions: AssistantSession[];
+  userId?: string | null;
   activeId: string | null;
   onPick: (session: AssistantSession) => void;
   onRename: (sessionId: string, title: string) => Promise<void>;
   onDelete: (sessionId: string) => Promise<void>;
   deletingSessionIds?: ReadonlySet<string>;
 }) {
+  const { pins, togglePin } = useNavigationPins(userId);
   // Which row is being renamed, not what it says: the input owns its own text, so a reordering of
   // the list mid-edit cannot move someone's half-typed name onto another session.
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -40,12 +44,18 @@ export function SessionList({
     return <p className="p-3 text-xs text-muted-foreground">No sessions yet. Start a new session when you’re ready.</p>;
   }
 
+  const pinnedSessions = sessions.filter(record => pins.has(`session:${record.id}`));
+  const orderedSessions = pinnedSessions.length
+    ? [...pinnedSessions, ...sessions.filter(record => !pins.has(`session:${record.id}`))]
+    : sessions;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto p-2">
-      {sessions.map((record) => {
+      {!!pinnedSessions.length && <h3 className="px-2 py-1 text-xs font-medium text-muted-foreground">Pinned</h3>}
+      {orderedSessions.map((record, index) => {
         const status = observedSessionStatus(record);
-        return <div
-          key={record.id}
+        const pinned = index < pinnedSessions.length;
+        const pinLabel = pinned ? "Unpin" : "Pin";
+        const row = <div
           className={cn(
             "group flex items-center gap-1 rounded-md pr-1 transition-colors hover:bg-muted",
             record.id === activeId && "bg-muted",
@@ -128,6 +138,16 @@ export function SessionList({
                 </div>
                 <AppContextIcons ids={record.appIds ?? []} apps={record.contextApps} />
               </button>
+              {userId && <button
+                type="button"
+                aria-label={`${pinLabel} ${record.title || "session"}`}
+                title={`${pinLabel} session`}
+                onClick={() => togglePin(`session:${record.id}`)}
+                className={cn("shrink-0 rounded-md p-1.5 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-brand",
+                  !pinned && "[@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100")}
+              >
+                <Pin className="size-3.5" aria-hidden />
+              </button>}
               {/* Kept out of the row button rather than inside it: a button within a button is invalid,
                   and the rename must not double as "open this session". Focus reveals it too, so it is
                   reachable without a pointer. */}
@@ -150,6 +170,11 @@ export function SessionList({
             </>
           )}
         </div>;
+        return <Fragment key={record.id}>
+          {!!pinnedSessions.length && index === pinnedSessions.length &&
+            <h3 className="mt-2 border-t px-2 pt-2 pb-1 text-xs font-medium text-muted-foreground">Other sessions</h3>}
+          {row}
+        </Fragment>;
       })}
     </div>
   );
