@@ -1,4 +1,5 @@
 import { WorkerJournal } from "./internal/worker/journal.js";
+import { installNativeSchema } from "./internal/worker/native-journal-storage.js";
 import { sameProvider } from "./provider-ref.js";
 import { needsSupervisor } from "./attempt-supervisor.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -10,6 +11,7 @@ import type { AgentConfiguration, AgentSession, AgentSessionCreate, AgentRunInpu
 import { AgentApiError } from "@hosty-sdk/app/agent";
 import type { AgentApprovalResponse, AgentQuestionResponse } from "@hosty-sdk/app/agent";
 import { durableMkdir } from "./internal/persistence.js";
+import { PublicReplay } from "./public-replay.js";
 import { InstallationHistory } from "./history.js";
 
 export type Actor = { userId: string; principalId: string; callerAppId: string; callerInstallation: string };
@@ -21,11 +23,11 @@ export type RunRecord = {
   hash: string; input?: AgentRunInput; admissionRef: string; snapshot: AgentRunSnapshot;
   retiredDecisionIds?: string[];
   decisionDeliveries?: Record<string, import("./decision-continuation.js").DecisionDelivery>;
-  events: AgentEvent[]; firstSequence: string; controls: Record<string, ControlRecord>;
+  readonly events: AgentEvent[]; replayBytes: number; firstSequence: string; controls: Record<string, ControlRecord>;
   nativeMessageIds?: Record<string, string>;
   blockingQuestionSince?: Record<string, string>;
   workspaceRelease?: { requestId: string; state: "pending" | "released" };
-  nativeSequence: number; nativeRevision: number; nativeUsageSequence?: number; nativeGeneration?: string; privateRequest?: unknown;
+  nativeSequence: number; nativeRevision: number; nativeGeneration?: string; privateRequest?: unknown;
   cancelFence?: boolean; decisionsFenced?: boolean; reservedFor?: { runId: string; requestId: string; decisionId: string; configurationRevision: string }; startIntent?: boolean; nativeMessageId?: string; completedAt?: string; workspaces?: Array<{ id: string; revision: string; path: string; leaseId: string; leasePending?: boolean }>; decisionLinks?: Record<string, string>; proxyDecisions?: string[]; deadline?: string;
 };
 export type SessionRecord = {
@@ -44,7 +46,7 @@ const occupied = (record: SessionRecord) => !!record.session.activeRun || Object
 const notAdmitted = { status: "cancelled", error: {
   code: "run_not_admitted", message: "The original request was fenced before native admission.", retryable: false,
 } } as const;
-type StoredVersion = { version: number; runs: Map<string, string> };
+type StoredVersion = { version: number; sessionBody: string; runs: Map<string, string> };
 
 function maintenanceDue(record: SessionRecord): boolean {
   return !!record.retirement || Object.values(record.runs).some(needsSupervisor);
@@ -53,6 +55,7 @@ function maintenanceDue(record: SessionRecord): boolean {
 /** Each installation commits its session, immutable run identities and public delivery together. */
 export class ProviderStore {
   history!: InstallationHistory;
+  private replay!: PublicReplay;
   readonly databasePath: string;
   private readonly lockPath: string;
   private tail: Promise<unknown> = Promise.resolve();
@@ -65,7 +68,10 @@ export class ProviderStore {
     await durableMkdir(this.directory);
     this.history = new InstallationHistory(this.databasePath, this.provider);
     closeSync(openSync(this.lockPath, "a", 0o600));
-    this.history.database(db => db.exec(`
+    this.replay = new PublicReplay(this.history, this.maxReplayBytes);
+    this.history.database(db => {
+      const existingLayout = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('execution_runs','native_attempts') LIMIT 1").get();
+      db.exec(`
       CREATE TABLE IF NOT EXISTS execution_sessions (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, installation TEXT NOT NULL, occupied INTEGER NOT NULL,
         due INTEGER NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL
@@ -89,7 +95,11 @@ export class ProviderStore {
       CREATE TABLE IF NOT EXISTS replay_expiry (run TEXT PRIMARY KEY, expires INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS expired_replays ON replay_expiry(expires);
       CREATE TABLE IF NOT EXISTS archived_runs (id TEXT PRIMARY KEY);
-    `));
+      `);
+      this.replay.initialize(db, this.directory, existingLayout);
+      // Finished attempts may never start another supervisor after the upgrade.
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_attempts'").get()) installNativeSchema(db);
+    });
     await this.reclaimExpiredReplay();
   }
   private expiredIds(): string[] {
@@ -157,11 +167,11 @@ export class ProviderStore {
         for (const item of items) {
           const runId = String(item.id), bytes = String(item.body);
           const run: RunRecord = JSON.parse(bytes);
-          record.runs[runId] = run;
+          record.runs[runId] = this.replay.attach(run);
           runs.set(runId, bytesHash(bytes));
         }
         db.exec("COMMIT");
-        this.versions.set(record, { version: Number(row.revision), runs });
+        this.versions.set(record, { version: Number(row.revision), sessionBody: String(row.body), runs });
         return record;
       } catch (error) { db.exec("ROLLBACK"); throw error; }
     });
@@ -183,25 +193,34 @@ export class ProviderStore {
         .run(this.providerKey(record.session.ref.provider), record.id, JSON.stringify(record));
     });
   }
-  async save(record: SessionRecord, discarded?: { run: string; admission: string; request: string }[]): Promise<void> {
+  async save(record: SessionRecord, discarded?: { run: string; admission: string; request: string }[], projected?: { runId: string; through: number }): Promise<void> {
     const baseline = this.versions.get(record);
     const revision = baseline?.version ?? 0;
     const digests = new Map<string, string>();
     const { runs, ...session } = record;
+    const sessionBody = JSON.stringify(session);
     try {
       this.history.commitSession(record, db => {
+        if (record.deleted) db.prepare("DELETE FROM public_replay WHERE run IN (SELECT id FROM execution_runs WHERE session=?)").run(record.id);
         for (const item of discarded ?? []) {
+          db.prepare("DELETE FROM public_replay WHERE run=?").run(item.run);
           this.history.discardDelivery(db, record.owner, record.id, item.run, item.admission, item.request);
           WorkerJournal.discardPayload(db, item.run);
         }
         const existing = db.prepare("SELECT revision FROM execution_sessions WHERE id=?").get(record.id);
         if (Number(existing?.revision ?? 0) !== revision)
           throw new AgentApiError("state_changed", "The retained execution changed. Read its current revision.", 409, true);
-        db.prepare(`INSERT INTO execution_sessions(id,owner,installation,occupied,due,revision,body) VALUES(?,?,?,?,?,?,?)
-          ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,installation=excluded.installation,occupied=excluded.occupied,
-            due=excluded.due,revision=excluded.revision,body=excluded.body`)
-          .run(record.id, this.ownerKey(record.owner), this.providerKey(record.session.ref.provider),
-            Number(occupied(record)), Number(maintenanceDue(record)), revision + 1, JSON.stringify(session));
+        const active = Number(occupied(record)), due = Number(maintenanceDue(record));
+        if (baseline?.sessionBody === sessionBody) {
+          db.prepare("UPDATE execution_sessions SET occupied=?,due=?,revision=? WHERE id=?")
+            .run(active, due, revision + 1, record.id);
+        } else {
+          db.prepare(`INSERT INTO execution_sessions(id,owner,installation,occupied,due,revision,body) VALUES(?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,installation=excluded.installation,occupied=excluded.occupied,
+              due=excluded.due,revision=excluded.revision,body=excluded.body`)
+            .run(record.id, this.ownerKey(record.owner), this.providerKey(record.session.ref.provider),
+              active, due, revision + 1, sessionBody);
+        }
         const update = db.prepare(`INSERT INTO execution_runs(id,session,due,reserved_source,body) VALUES(?,?,?,?,?)
           ON CONFLICT(id) DO UPDATE SET body=excluded.body,due=excluded.due,reserved_source=excluded.reserved_source WHERE execution_runs.session=excluded.session`);
         for (const [id, run] of Object.entries(runs)) {
@@ -210,7 +229,7 @@ export class ProviderStore {
           digests.set(id, digest);
           if (baseline?.runs.get(id) === digest) continue;
           const completed = Date.parse(run.completedAt ?? "");
-          if (run.events.length && run.snapshot.stopConfirmed && Number.isFinite(completed)) {
+          if (run.replayBytes && run.snapshot.stopConfirmed && Number.isFinite(completed)) {
             const expires = Math.max(completed, Date.parse(run.snapshot.observedAt) || completed) + this.replayRetentionMs;
             db.prepare("INSERT OR REPLACE INTO replay_expiry(run,expires) VALUES(?,?)").run(id, expires);
           } else db.prepare("DELETE FROM replay_expiry WHERE run=?").run(id);
@@ -225,8 +244,16 @@ export class ProviderStore {
           if (digests.has(id)) continue;
           db.prepare("INSERT OR IGNORE INTO archived_runs(id) VALUES(?)").run(id);
           db.prepare("DELETE FROM replay_expiry WHERE run=?").run(id);
+          db.prepare("DELETE FROM public_replay WHERE run=?").run(id);
           db.prepare("DELETE FROM execution_runs WHERE id=? AND session=?").run(id, record.id);
         }
+        if (projected) {
+          const run = runs[projected.runId];
+          if (!run || run.nativeSequence < projected.through) throw new Error("Cannot compact an uncommitted native projection.");
+          WorkerJournal.compactProjected(db, projected.runId, projected.through);
+        }
+      }, (db, scope) => {
+        for (const run of Object.values(runs)) this.replay.commit(db, scope, run);
       });
     } catch (error) {
       if (error instanceof AgentApiError) throw error;
@@ -234,7 +261,8 @@ export class ProviderStore {
         code: (error as {errcode?: number}).errcode });
       throw new AgentApiError("storage_unavailable", "The execution transaction could not be confirmed.", 503, true);
     }
-    this.versions.set(record, { version: revision + 1, runs: digests });
+    for (const run of Object.values(runs)) this.replay.committed(run);
+    this.versions.set(record, { version: revision + 1, sessionBody, runs: digests });
 
   }
   async create(id: string, actor: Actor, body: string, input: AgentSessionCreate, configuration: ConfigurationRecord, onFresh?: () => void): Promise<AgentSession> {
@@ -289,10 +317,14 @@ export class ProviderStore {
   }
   private expireReplay(run: RunRecord, now = Date.now()): boolean {
     const completed = Date.parse(run.completedAt ?? ""), observed = Date.parse(run.snapshot.observedAt);
-    if (!run.snapshot.stopConfirmed || !Number.isFinite(completed) || now - Math.max(completed, Number.isFinite(observed) ? observed : completed) < this.replayRetentionMs || !run.events.length) return false;
+    if (!run.snapshot.stopConfirmed || !Number.isFinite(completed) || now - Math.max(completed, Number.isFinite(observed) ? observed : completed) < this.replayRetentionMs || !run.replayBytes) return false;
     // Native/session context, pending decisions and mutation tombstones have independent lifetimes.
-    run.events = []; run.firstSequence = increment(run.snapshot.lastSequence); return true;
+    this.clearReplay(run); return true;
   }
+  clearReplay(run: RunRecord): void { this.replay.clear(run); }
+  replayAfter(run: RunRecord, sequence: string, limit: number): AgentEvent[] { return this.replay.after(run, sequence, limit); }
+  replayAt(run: RunRecord, sequence: string): AgentEvent | undefined { return this.replay.at(run, sequence); }
+
   async pruneReplay(id: string, actor?: Actor): Promise<void> {
     // Active output cannot be TTL-pruned. Do not put observers behind a busy native writer.
     const current = await this.run(id, actor);
@@ -327,10 +359,10 @@ export class ProviderStore {
 
   makeRun(session: SessionRecord, id: string, actor: VerifiedOperation, body: string, input?: AgentRunInput): RunRecord {
     if (this.history.database(db => !!db.prepare("SELECT id FROM execution_runs WHERE id=? UNION ALL SELECT id FROM archived_runs WHERE id=? LIMIT 1").get(id, id))) throw new AgentApiError("request_conflict", "Run identity is already retained.", 409);
-    return { hash: bytesHash(body), admissionRef: actor.admissionRef, input, events: [], firstSequence: "1", controls: {}, nativeSequence: 0, nativeRevision: -1,
+    return this.replay.attach({ hash: bytesHash(body), admissionRef: actor.admissionRef, input, replayBytes: 0, firstSequence: "1", controls: {}, nativeSequence: 0, nativeRevision: -1,
       snapshot: { ref: { provider: this.provider, id }, sessionId: session.id, generation: randomUUID(), revision: "1", state: "queued", phase: "preparing", stopConfirmed: false,
         freshness: "current", observedAt: new Date().toISOString(), configurationRevision: session.session.configurationRevision, lastSequence: "0", cursor: "", pending: [],
-        effects: { certainty: "known", unresolvedCallIds: [] }, messages: [], tools: [], decisions: [], coverage: { messages: "complete", tools: "complete", decisions: "complete" }, admissionRef: actor.admissionRef } };
+        effects: { certainty: "known", unresolvedCallIds: [] }, messages: [], tools: [], decisions: [], coverage: { messages: "complete", tools: "complete", decisions: "complete" }, admissionRef: actor.admissionRef } });
   }
   private decisionHistory(record: RunRecord, type: AgentEvent["type"], data: Record<string, unknown>): void {
     if (!type.startsWith("decision.") || typeof data.decisionId !== "string") return;
@@ -373,16 +405,14 @@ export class ProviderStore {
     record.snapshot.cursor = this.cursor(record.snapshot.generation, record.snapshot.lastSequence);
     const event: AgentEvent = { schemaVersion: "agent-event.1", runId: record.snapshot.ref.id, generation: record.snapshot.generation, sequence: record.snapshot.lastSequence,
       revision: record.snapshot.revision, occurredAt: record.snapshot.observedAt, type, source,
-      data: type === "run.updated" ? { snapshot: structuredClone(record.snapshot) } : data };
-    if (Buffer.byteLength(JSON.stringify(event)) > 1024 * 1024) {
+      data: type === "run.updated" ? { snapshot: structuredClone(record.snapshot) } : structuredClone(data) };
+    const bytes = Buffer.byteLength(JSON.stringify(event));
+    if (bytes > 1024 * 1024) {
       Object.assign(record.snapshot, previous);
       throw new AgentApiError("event_budget", "Persisted output exceeds the event allowance; reconcile execution before continuing.", 413);
     }
-    record.events.push(event);
+    this.replay.append(record, event, bytes);
     this.history.stage(record, { kind: "event", event, cursor: record.snapshot.cursor });
-    let size = Buffer.byteLength(JSON.stringify(record.events));
-    while (size > this.maxReplayBytes && record.events.length) { record.events.shift(); size = Buffer.byteLength(JSON.stringify(record.events)); }
-    record.firstSequence = record.events[0]?.sequence ?? increment(record.snapshot.lastSequence);
     return event;
   }
   lifecycle(record: RunRecord): void {

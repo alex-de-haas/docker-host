@@ -26,6 +26,16 @@ const stream = (value: string, split = 19): Response => {
 const collect = async <T>(items: AsyncIterable<T>): Promise<T[]> => { const result: T[] = []; for await (const item of items) result.push(item); return result; };
 
 describe("independent agent request boundary", () => {
+  it("accepts optional child display names in snapshots and events and rejects malformed labels", () => {
+    const source = { agentId: "child", parentAgentId: "root" };
+    const validate = (displayName?: unknown) => {
+      const agent = { ...source, state: "running", displayName };
+      validateAgentRunSnapshot({ ...snapshot(), agents: [agent] });
+      validateAgentEvent({ ...event("1", "agent.updated", { agent }), source });
+    };
+    for (const name of [undefined, "Review harness", "😀".repeat(128)]) expect(() => validate(name)).not.toThrow();
+    for (const name of [5, "  ", "first\nsecond", "😀".repeat(129)]) expect(() => validate(name)).toThrow();
+  });
   it("accepts a minimal session without conversation, Harness defaults, skills or MCP", () => {
     const parsed = validateAgentRequest("PUT", `/sessions/${sessionId}`, JSON.stringify({ configuration }));
     expect(parsed).toMatchObject({ operation: "sessions.create", sessionId, input: { configuration } });

@@ -230,7 +230,6 @@ function workspaceConversation(record: Pick<SessionRecord, "id" | "title">) {
 export class SessionManager {
   feedbackAction?: (sessionId: string, action: string, input: Record<string, unknown>, credential?: string) => Promise<unknown>;
 
-  taskUsage?: (record: SessionRecord, runId: string, usage: NonNullable<import("../agent-providers/compatibility.js").WorkerReceipt["usage"]>) => Promise<void>;
   taskDecisionProjections?: (owner: string) => Promise<Array<{ id: string; kind: "recovery"; sessionId: string; taskId?: string; title: string; createdAt: string; revision?: number; available: boolean; error?: string }>>;
   taskAction?: (sessionId: string, action: string, input: Record<string, unknown>, credential?: string, dispatchGuard?: () => Promise<void>) => Promise<unknown>;
   readonly mcpPolicy: McpToolPolicy;
@@ -643,7 +642,7 @@ export class SessionManager {
         return { input: { text, ...(attachments.length ? { attachments } : {}) },
           selection: { model: session.record.executionSelection?.model ?? null, reasoningEffort: session.record.executionSelection?.reasoningEffort ?? null },
           resources: await this.providerWorktreeResources(session),
-          mcp: currentMcp, limits: { maxDurationMs: 24 * 60 * 60 * 1000 } };
+          mcp: currentMcp };
       },
       unavailable: error => {
         if (state.runId && !state.run?.stopConfirmed && this.providerStates.get(options.sessionId) === state)
@@ -1547,25 +1546,19 @@ export class SessionManager {
         const context = projection.snapshot.latestContext;
         if (context) await append(`context:${context.sequence}`, { type: "context_usage",
           usage: context.usage as import("../harness/context-usage.js").ContextUsage | null });
-        if (projection.snapshot.executionUsage && (!historyClock || value.run?.ref.id !== projection.snapshot.ref.id
-          || value.run.executionUsage?.sequence !== projection.snapshot.executionUsage.sequence)) {
-          const usage = projection.snapshot.executionUsage, sequence = Number(usage.sequence);
-          if (!Number.isSafeInteger(sequence)) throw new AppContextError(502, "provider_usage_invalid", "The provider execution usage exceeds the supported accounting range.");
-          await this.taskUsage?.(session.record, projection.snapshot.ref.id, { ...usage, sequence });
-        }
         if (projection.snapshot.selection) await append(`selection:${createHash("sha256").update(JSON.stringify(projection.snapshot.selection)).digest("hex")}`,
           { type: "execution_model", requested: projection.snapshot.selection.requested, reported: projection.snapshot.selection.effective });
         if (projectStatus && !projection.snapshot.stopConfirmed && ["queued", "running"].includes(projection.snapshot.state)
           && projection.snapshot.freshness === "current" && !projection.pending.length && session.record.status !== "suggesting") await setObservedStatus("running");
-        if (projectStatus && !historyClock && !projection.snapshot.stopConfirmed &&
-          (projection.snapshot.state === "unknown" || projection.snapshot.freshness !== "current")) {
-          const runId = projection.snapshot.ref.id;
-          if (session.record.providerStatusContact?.runId !== runId) {
-            const contact = { reason: "unavailable" as const, runId, observedAt: projection.snapshot.observedAt };
-            session.record.providerStatusContact = contact;
-            this.fanOut(session, { type: "session_status", seq: session.record.lastEventSeq, ts: contact.observedAt, transient: true,
-              status: session.record.status, providerStatusContact: contact });
-          }
+        const previousContact = session.record.providerStatusContact;
+        const observed = projection.snapshot;
+        // History replay can carry an old running state. Native exit remains conclusive across replay.
+        const directStatus = projectStatus && !history && (item.kind === "snapshot" || item.event.type === "run.updated");
+        if (observed.stopConfirmed || directStatus && observed.freshness === "current" && observed.state !== "unknown") {
+          delete session.record.providerStatusContact;
+        } else if (projectStatus && !historyClock && previousContact?.runId !== observed.ref.id
+          && (observed.state === "unknown" || observed.freshness !== "current")) {
+          session.record.providerStatusContact = { reason: "unavailable", runId: observed.ref.id, observedAt: observed.observedAt };
         }
         if (projectStatus && projection.snapshot.stopConfirmed) {
           if (session.record.taskExecutionId) session.record.taskRun = { started: true, exitConfirmed: true };
@@ -1592,6 +1585,9 @@ export class SessionManager {
         }
         await this.store.saveRecord(session.record);
         session.record.providerExecution = await this.store.commitProviderObservation(id, next);
+        if (session.record.providerStatusContact !== previousContact)
+          this.fanOut(session, { type: "session_status", seq: session.record.lastEventSeq, ts: observed.observedAt, transient: true,
+            status: session.record.status, providerStatusContact: session.record.providerStatusContact ?? null });
         const current = this.providerStates.get(id);
         if (current && current.runId === next.runId) {
           current.run = structuredClone(projection.snapshot); current.cursor = projection.cursor; current.historyClock = historyClock;

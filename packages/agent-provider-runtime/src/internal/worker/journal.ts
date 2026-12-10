@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { isAgentDisplayName } from "@hosty-sdk/app/agent";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { MAX_EVENT_BYTES, REPLAY_MS, WorkerApiError, safeIdentity, terminal, type WorkerEvent, type WorkerReceipt, type WorkerRecovery, type WorkerRunRequest } from "./contracts.js";
@@ -7,43 +8,47 @@ import { readHarnessEventSource, nativeEventIdentity } from "../harness/adapter.
 import type { HarnessEvent } from "../harness/adapter.js";
 import { sanitizeToolResult } from "../harness/tool-result.js";
 import { sanitizeCommandResult } from "../harness/command-result.js";
-import { sanitizeWorkerCommandFrame, sanitizeWorkerCommandReceipt } from "./command-events.js";
+import { compactProjected, digest, installNativeSchema, legacyRun, readFrames, readHead, transaction, writeHead, type NativeHead, type StoredRun } from "./native-journal-storage.js";
+export { digest } from "./native-journal-storage.js";
 import { durableMkdir, durableWriteFile, isUncertainWrite, retrySharingViolation } from "../persistence.js";
 
-type StoredRun = { version: 1; hash: string; receipt: WorkerReceipt; events: WorkerEvent[]; bytes: number; replayExpired?: boolean; controls: Record<string, { hash: string; applied: boolean }> };
-export const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-
-type UsageClock = { at: number; active: boolean; carry: number };
+function normalizedWorkerEvent(event: HarnessEvent): HarnessEvent | null {
+  const source = readHarnessEventSource(event.source);
+  if (event.type === "command_result" || event.type === "tool_result") {
+    const normalized = event.type === "tool_result" ? sanitizeToolResult(event) : sanitizeCommandResult(event);
+    if (!normalized) return null;
+    event = { ...normalized, ...(source ? { source } : {}) };
+  }
+  if (event.type === "agent_status") {
+    event = { ...event };
+    if (!isAgentDisplayName(event.displayName)) delete event.displayName;
+    for (const field of ["prompt", "response"] as const) {
+      const text = event[field];
+      if (typeof text === "string" && Buffer.byteLength(text) > 64 * 1024) {
+        event[field] = new TextDecoder().decode(Buffer.from(text).subarray(0, 64 * 1024), { stream: true });
+        event[field === "prompt" ? "promptTruncated" : "responseTruncated"] = true;
+      }
+    }
+  }
+  // Match coordinator transcript privacy before any durable Worker copy is written.
+  if ((event.type === "approval_request" || event.type === "tool_use")
+    && ["hosty:development: environment_setup", "mcp__hosty-workspaces__environment_setup"].includes(event.toolName)
+    && event.input && typeof event.input === "object" && !Array.isArray(event.input))
+    event = { ...event, input: { ...event.input, password: "[redacted]" } };
+  return event;
+}
 
 /** Atomic per-run records retain acceptance tombstones independently from bounded replay data. */
 export class WorkerJournal {
   readonly generation = randomUUID();
   private tail: Promise<unknown> = Promise.resolve();
-  private readonly usageClocks = new Map<string, UsageClock>();
-  private readonly chargedClocks = new WeakMap<StoredRun, UsageClock>();
   private readonly uncertain = new Set<string>();
-  private activeState(state: WorkerReceipt["state"]) { return ["accepted", "running", "parking", "cancelling"].includes(state); }
-  private charge(record: StoredRun, next = record.receipt.state): void {
-    const now = performance.now(), anchor = this.usageClocks.get(record.receipt.runId);
-    const usage = record.receipt.usage ??= { sequence: 0, activeMs: 0, unknown: true };
-    const elapsed = anchor?.active ? Math.max(0, now - anchor.at) + anchor.carry : anchor?.carry ?? 0;
-    const whole = Math.floor(elapsed);
-    usage.activeMs += whole; usage.sequence++;
-    // Commit the clock only with its durable charge. A failed write must not lose elapsed usage.
-    this.chargedClocks.set(record, { at: now, active: this.activeState(next), carry: elapsed - whole });
-  }
-  async sample(id: string): Promise<void> {
-    await retrySharingViolation(async () => {
-      const record = await this.load(id); if (terminal(record.receipt.state)) return;
-      this.charge(record); await this.save(record);
-    });
-  }
   private listeners = new Map<string, Set<() => void>>();
   constructor(private readonly directory: string, private readonly replayMs = REPLAY_MS, private readonly maxBytes = MAX_EVENT_BYTES, private readonly boundary: "container" | "local" = "local", private readonly databasePath?: string) {}
   private database?: DatabaseSync;
   close(): void { this.database?.close(); this.database = undefined; }
   static discardPayload(db: DatabaseSync, run: string): void {
-    for (const table of ["native_attempts", "native_observations"]) {
+    for (const table of ["native_frames", "native_attempts", "native_observations"]) {
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
         db.prepare(`DELETE FROM ${table} WHERE id=?`).run(run);
     }
@@ -53,15 +58,10 @@ export class WorkerJournal {
     if (!this.databasePath) return;
     if (!this.database) {
       const database = new DatabaseSync(this.databasePath);
-      database.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
-        CREATE TABLE IF NOT EXISTS native_attempts (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS native_observations (id TEXT PRIMARY KEY, payload TEXT NOT NULL);`);
-      if (database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='discarded_deliveries'").get()) {
-        for (const table of ["native_attempts", "native_observations"])
-          database.exec(`CREATE TRIGGER IF NOT EXISTS ${table}_discard_fence BEFORE INSERT ON ${table}
-            WHEN EXISTS(SELECT 1 FROM discarded_deliveries WHERE run=NEW.id)
-            BEGIN SELECT RAISE(ABORT, 'The original attempt was discarded'); END`);
-      }
+      try {
+        database.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON");
+        installNativeSchema(database);
+      } catch (error) { database.close(); throw error; }
       this.database = database;
     }
     return this.database;
@@ -91,44 +91,64 @@ export class WorkerJournal {
     if (!safeIdentity(id)) throw new WorkerApiError(400, "invalid_run_id", "Invalid run identity.");
     return path.join(this.directory, id + ".json");
   }
-  async load(id: string, normalizeReplay = true): Promise<StoredRun> {
+  private expired(record: NativeHead): boolean {
+    return terminal(record.receipt.state) && record.receipt.state !== "parked"
+      && Date.now() - Date.parse(record.receipt.updatedAt) > this.replayMs;
+  }
+  private async read(id: string, frames: "none" | "all" | number, normalizeReplay: boolean): Promise<StoredRun> {
     if (this.uncertain.has(id)) throw new WorkerApiError(503, "run_storage_uncertain", "Reopen the Worker to reconcile the retained execution before reporting its admission.");
     try {
       const db = this.db;
-      const bytes = db ? db.prepare("SELECT payload FROM native_attempts WHERE id = ?").get(id)?.payload
-        : await retrySharingViolation(() => readFile(this.file(id), "utf8"));
-      if (bytes === undefined) throw new WorkerApiError(404, "run_not_found", "Run not found.");
-      const record = JSON.parse(String(bytes)) as StoredRun;
-      if (record.version !== 1 || record.receipt.runId !== id || !Array.isArray(record.events) || !record.controls) throw new Error("Invalid worker journal record.");
-      // Normalize retained command metadata and bounded tool output before replay; discard envelope fields.
-      record.events = record.events.flatMap(frame => {
-        const normalized = sanitizeWorkerCommandFrame(frame);
-        return normalized ? [normalized] : [];
-      });
-      record.receipt = sanitizeWorkerCommandReceipt(record.receipt);
-      record.bytes = record.events.reduce((bytes, frame) => bytes + Buffer.byteLength(JSON.stringify(frame)), 0);
-      if (normalizeReplay && terminal(record.receipt.state) && record.receipt.state !== "parked" && Date.now() - Date.parse(record.receipt.updatedAt) > this.replayMs) {
-        record.events = []; record.bytes = 0; record.replayExpired = true;
+      let record: StoredRun;
+      if (db) {
+        const get = () => {
+          const head = readHead(db, id);
+          if (!head) return;
+          const events = frames === "none" ? [] : readFrames(db, id, frames === "all" ? undefined : frames);
+          return Object.assign(head, { events });
+        };
+        const found = frames === "none" ? get() : transaction(db, get, true);
+        if (!found) throw new WorkerApiError(404, "run_not_found", "Run not found.");
+        record = found;
+      } else {
+        record = legacyRun(await retrySharingViolation(() => readFile(this.file(id), "utf8")), id);
+        if (typeof frames === "number") record.events = record.events.filter(frame => frame.sequence > frames);
       }
+      if (!db && normalizeReplay && this.expired(record)) { record.events = []; record.bytes = 0; record.replayExpired = true; }
       return record;
-    }
-    catch (error) {
+    } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new WorkerApiError(404, "run_not_found", "Run not found.");
       if (error instanceof WorkerApiError) throw error;
       throw new WorkerApiError(503, "run_storage_unavailable", "The retained execution record requires storage recovery. Its identity cannot be resubmitted.");
+    }
+  }
+  load(id: string, normalizeReplay = true): Promise<StoredRun> { return this.read(id, "all", normalizeReplay); }
+  metadata(id: string): Promise<NativeHead> { return this.read(id, "none", true); }
+  loadAfter(id: string, afterSequence: number): Promise<StoredRun> { return this.read(id, afterSequence, true); }
+  static compactProjected(db: DatabaseSync, id: string, through: number): void { compactProjected(db, id, through); }
+  async compactProjected(id: string, through: number): Promise<void> {
+    const db = this.db;
+    if (db) transaction(db, () => compactProjected(db, id, through));
+  }
+  async hasEvent(id: string, event: HarnessEvent): Promise<boolean> {
+    const normalized = normalizedWorkerEvent(event);
+    if (!normalized) return false;
+    const hash = digest(normalized);
+    if (this.db) return !!this.db.prepare("SELECT 1 FROM native_frames WHERE id=? AND event_hash=? LIMIT 1").get(id, hash);
+    return (await this.load(id)).events.some(frame => digest(frame.event) === hash);
+  }
+  private notify(id: string): void {
+    for (const listener of this.listeners.get(id) ?? []) {
+      try { listener(); } catch { console.warn("[worker] A retained event observer failed after commit."); }
     }
   }
   private async save(record: StoredRun): Promise<void> {
     const id = record.receipt.runId;
     if (this.uncertain.has(id)) throw new WorkerApiError(503, "run_storage_uncertain", "Reopen the Worker to reconcile the retained execution before another write.");
     try {
-      if (this.db) this.db.prepare("INSERT INTO native_attempts (id, payload) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload").run(id, JSON.stringify(record));
+      if (this.db) transaction(this.db, () => writeHead(this.db!, record));
       else await durableWriteFile(this.file(id), JSON.stringify(record));
-      const clock = this.chargedClocks.get(record);
-      if (clock) { this.usageClocks.set(id, clock); this.chargedClocks.delete(record); }
-      for (const listener of this.listeners.get(id) ?? []) {
-        try { listener(); } catch { console.warn("[worker] A retained event observer failed after commit."); }
-      }
+      this.notify(id);
     } catch (error) {
       if (isUncertainWrite(error)) this.uncertain.add(id);
       throw error;
@@ -142,7 +162,7 @@ export class WorkerJournal {
       if (!file.endsWith(".json")) continue;
       if (!safeIdentity(file.slice(0, -5)) || this.historicalRuns.has(file.slice(0, -5))) continue;
       let record: StoredRun;
-      try { record = await this.load(file.slice(0, -5)); }
+      try { record = await this.read(file.slice(0, -5), "none", false); }
       catch (error) {
         if (only && error instanceof WorkerApiError && error.status === 404) continue;
         if (!(error instanceof WorkerApiError) || error.code !== "run_storage_unavailable") throw error;
@@ -150,13 +170,12 @@ export class WorkerJournal {
         console.warn("[worker] Retained execution requires storage recovery.", { runId: file.slice(0, -5), code: error.code });
         continue;
       }
+      let dirty = false;
       if (!terminal(record.receipt.state)) {
-        const usage = record.receipt.usage ??= { sequence: 0, activeMs: 0, unknown: true };
-        if (this.activeState(record.receipt.state)) usage.unknown = true;
-        usage.sequence++;
+        dirty = true;
         record.receipt.exitConfirmed = this.boundary === "container" && record.receipt.boundary === "container";
         const calls = new Set<string>(); let unknownCall = false;
-        for (const { event } of record.events) {
+        for (const { event } of this.db ? (await this.load(record.receipt.runId)).events : record.events) {
           if (event.type === "native_effect" && event.state === "settled") calls.delete(nativeEventIdentity(event.source, event.id));
           if (event.type === "tool_use") {
             if (event.toolUseId) calls.add(nativeEventIdentity(event.source, event.toolUseId));
@@ -176,8 +195,9 @@ export class WorkerJournal {
         if (!parked) record.receipt.pending = [];
         record.receipt.revision++; record.receipt.updatedAt = new Date().toISOString();
       }
-      if (record.receipt.state !== "parked" && Date.now() - Date.parse(record.receipt.updatedAt) > this.replayMs) { record.events = []; record.bytes = 0; record.replayExpired = true; }
-      await this.save(record);
+      if (!record.replayExpired && this.expired(record)) { record.events = []; record.bytes = 0; record.replayExpired = true; dirty = true; }
+      // The legacy file backend also rewrites records on reopen to scrub old command envelopes.
+      if (dirty || !this.db) await this.save(record);
     }
   }
   async prune(): Promise<void> {
@@ -186,7 +206,7 @@ export class WorkerJournal {
         if (!file.endsWith(".json")) continue;
         if (!safeIdentity(file.slice(0, -5)) || this.historicalRuns.has(file.slice(0, -5))) continue;
         let record: StoredRun;
-        try { record = await this.load(file.slice(0, -5), false); }
+        try { record = await this.read(file.slice(0, -5), "none", false); }
         catch (error) {
           if (error instanceof WorkerApiError && error.code === "run_storage_unavailable") continue;
           throw error;
@@ -199,21 +219,26 @@ export class WorkerJournal {
   }
   async accept(id: string, request: WorkerRunRequest): Promise<{ receipt: WorkerReceipt; fresh: boolean }> {
     const hash = digest(request);
-    const previous = await this.load(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
+    const previous = await this.read(id, "none", true).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
     if (previous) {
       if (previous.hash !== hash) throw new WorkerApiError(409, "run_conflict", "Run identity already has different input.");
       return { receipt: previous.receipt, fresh: false };
     }
     const time = new Date().toISOString();
     const receipt: WorkerReceipt = { runId: id, conversationId: request.conversationId, generation: this.generation,
-      boundary: this.boundary, usage: { sequence: 1, activeMs: 0, unknown: false }, state: "accepted", revision: 0, selection: request.selection, createdAt: time, updatedAt: time };
+      boundary: this.boundary, state: "accepted", revision: 0, selection: request.selection, createdAt: time, updatedAt: time };
     // Provider credentials and MCP callback configuration are never retained in the journal.
-    await this.save({ version: 1, hash, receipt, events: [], bytes: 0, controls: {} });
-    this.usageClocks.set(id, { at: performance.now(), active: true, carry: 0 });
+    try { await this.save({ version: 1, hash, receipt, events: [], bytes: 0, controls: {} }); }
+    catch (error) {
+      if (!this.db || (error as { errcode?: number }).errcode !== 1555) throw error;
+      const accepted = await this.metadata(id);
+      if (accepted.hash !== hash) throw new WorkerApiError(409, "run_conflict", "Run identity already has different input.");
+      return { receipt: accepted.receipt, fresh: false };
+    }
     return { receipt, fresh: true };
   }
   async update(id: string, state: WorkerReceipt["state"], error?: string): Promise<WorkerReceipt> {
-    const record = await this.load(id); this.charge(record, state); record.receipt.state = state;
+    const record = await this.read(id, "none", true); record.receipt.state = state;
     if (terminal(state)) { if (state !== "parked") record.receipt.pending = []; record.receipt.exitConfirmed = state !== "interrupted"; }
     record.receipt.revision++; record.receipt.updatedAt = new Date().toISOString();
     if (error) record.receipt.error = error;
@@ -221,7 +246,7 @@ export class WorkerJournal {
   }
   async recordWriterScope(id: string, closed: boolean): Promise<void> {
     await this.exclusive(async () => {
-      const record = await this.load(id);
+      const record = await this.read(id, "none", true);
       if (record.receipt.writerScopeClosed === closed || record.receipt.writerScopeClosed === true) return;
       record.receipt.writerScopeClosed = closed;
       record.receipt.revision++;
@@ -236,7 +261,7 @@ export class WorkerJournal {
       || input.consumerExitConfirmed !== true || typeof input.actorId !== "string" || !input.actorId.trim() || input.actorId.length > 512)
       throw new WorkerApiError(400, "recovery_invalid", "Review the exact run and confirm that its agent and commands have stopped.");
     const hash = digest({ kind: "recover", ...input });
-    let record = await this.load(id).catch(error => {
+    let record = await this.read(id, "none", true).catch(error => {
       if (error instanceof WorkerApiError && error.code === "run_not_found") return null;
       throw error;
     });
@@ -272,55 +297,58 @@ export class WorkerJournal {
     await this.save(record);
     return record.receipt;
   }
-  async append(id: string, event: HarnessEvent): Promise<WorkerEvent | null> {
-    const source = readHarnessEventSource(event.source), child = source && source.agentId !== "root";
-    if (event.type === "command_result" || event.type === "tool_result") {
-      const normalized = event.type === "tool_result" ? sanitizeToolResult(event) : sanitizeCommandResult(event);
-      if (!normalized) return null;
-      event = { ...normalized, ...(source ? { source } : {}) };
+  async append(id: string, input: HarnessEvent): Promise<WorkerEvent | null> {
+    const event = normalizedWorkerEvent(input);
+    if (!event) return null;
+    const db = this.db;
+    if (db) {
+      const frame = transaction(db, () => {
+        const head = readHead(db, id);
+        if (!head) throw new WorkerApiError(404, "run_not_found", "Run not found.");
+        delete head.replayExpired;
+        const frame = this.applyEvent(head, event);
+        writeHead(db, head, frame);
+        return frame;
+      });
+      this.notify(id);
+      return frame;
     }
-    if (event.type === "agent_status") {
-      event = { ...event };
-      for (const field of ["prompt", "response"] as const) {
-        const text = event[field];
-        if (typeof text === "string" && Buffer.byteLength(text) > 64 * 1024) {
-          event[field] = new TextDecoder().decode(Buffer.from(text).subarray(0, 64 * 1024), { stream: true });
-          event[field === "prompt" ? "promptTruncated" : "responseTruncated"] = true;
-        }
-      }
-    }
-    // Match coordinator transcript privacy before any durable Worker copy is written.
-    if ((event.type === "approval_request" || event.type === "tool_use")
-      && ["hosty:development: environment_setup", "mcp__hosty-workspaces__environment_setup"].includes(event.toolName)
-      && event.input && typeof event.input === "object" && !Array.isArray(event.input))
-      event = { ...event, input: { ...event.input, password: "[redacted]" } };
     const record = await this.load(id);
-    this.charge(record);
+    const frame = this.applyEvent(record, event);
+    record.events.push(frame);
+    await this.save(record);
+    return frame;
+  }
+  private applyEvent(record: NativeHead, event: HarnessEvent): WorkerEvent {
+    const id = record.receipt.runId;
+    const source = readHarnessEventSource(event.source), child = source && source.agentId !== "root";
     const frame: WorkerEvent = { runId: id, generation: record.receipt.generation, sequence: record.receipt.revision + 1, event };
     const bytes = Buffer.byteLength(JSON.stringify(frame));
     if (bytes > 1024 * 1024 || record.bytes + bytes > this.maxBytes) throw new WorkerApiError(413, "event_limit", "Run event retention limit exceeded.");
     const snapshot = record.receipt.snapshot ??= {};
     if (event.type === "assistant_text" && !child) {
-      const text = snapshot.text ? snapshot.text + "\n\n" + event.text : event.text;
-      if (Buffer.byteLength(text) > 1024 * 1024) throw new WorkerApiError(413, "result_limit", "Final response exceeds the snapshot limit.");
-      snapshot.text = text;
+      const previous = this.databasePath ? record.resultBytes ?? 0 : Buffer.byteLength(snapshot.text ?? "");
+      const size = previous + (previous ? 2 : 0) + Buffer.byteLength(event.text);
+      if (size > 1024 * 1024) throw new WorkerApiError(413, "result_limit", "Final response exceeds the snapshot limit.");
+      if (this.databasePath) record.resultBytes = size;
+      else snapshot.text = snapshot.text ? snapshot.text + "\n\n" + event.text : event.text;
     }
     if (event.type === "native_effect") {
       const identity = nativeEventIdentity(source, event.id);
       if (event.state === "settled") delete record.receipt.effects?.[identity];
       else (record.receipt.effects ??= {})[identity] = event.state;
     }
-    if (event.type === "context_usage" && !child) snapshot.contextUsage = frame;
+    if (!this.databasePath && event.type === "context_usage" && !child) snapshot.contextUsage = frame;
     if (event.type === "harness_session" && !child) snapshot.nativeSessionId = event.harnessSessionId;
-    if ((event.type === "result" || event.type === "error") && !child) snapshot.result = event;
+    if (!this.databasePath && (event.type === "result" || event.type === "error") && !child) snapshot.result = event;
     // A message-delivered question has no native callback left to answer.
     if (event.type === "approval_request" || event.type === "question_request" && event.delivery !== "message") (record.receipt.pending ??= []).push(frame);
-    record.bytes += bytes; record.events.push(frame); record.receipt.revision = frame.sequence;
-    record.receipt.updatedAt = new Date().toISOString(); await this.save(record); return frame;
+    record.bytes += bytes; record.receipt.revision = frame.sequence;
+    record.receipt.updatedAt = new Date().toISOString(); return frame;
   }
   async control(id: string, controlId: string, value: unknown, apply: (record: StoredRun) => Promise<void>, validate?: () => void): Promise<boolean> {
     if (!safeIdentity(controlId)) throw new WorkerApiError(400, "invalid_control", "Invalid control identity.");
-    const record = await this.load(id), hash = digest(value), previous = record.controls[controlId];
+    const record = await this.read(id, "none", true), hash = digest(value), previous = record.controls[controlId];
     if (previous) { if (previous.hash !== hash) throw new WorkerApiError(409, "control_conflict", "Control identity has different input."); if (!previous.applied) throw new WorkerApiError(409, "control_uncertain", "Decision delivery is uncertain; inspect the run before another decision."); return false; }
     validate?.();
     // Persist intent before touching a native process. An uncertain control is never replayed.
@@ -332,7 +360,7 @@ export class WorkerJournal {
     await this.save(record); return true;
   }
   async controlOutcome(id: string, controlId: string): Promise<{ state: "missing" | "unknown" | "applied" }> {
-    const control = (await this.load(id)).controls[controlId];
+    const control = (await this.read(id, "none", true)).controls[controlId];
     return { state: control ? control.applied ? "applied" : "unknown" : "missing" };
   }
   subscribe(id: string, listener: () => void): () => void {

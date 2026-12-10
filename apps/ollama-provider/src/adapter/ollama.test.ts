@@ -778,6 +778,25 @@ it("rejects invalid tool arguments and bounds the model loop", async () => {
   ).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it("continues a turn across multiple model calls totaling more than fifteen minutes", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const f = fixture((_body, index) => {
+    vi.setSystemTime(Date.now() + 4 * 60_000);
+    return index < 4 ? tool("discover_tools", { query: "fixture" }) : answer("Finished");
+  });
+  let onTerminal!: (event: HarnessEvent) => void;
+  const terminal = new Promise<HarnessEvent>(resolve => { onTerminal = resolve; });
+  const { run } = await start(f, {
+    isAutoAllowed: () => true,
+    onEvent: event => {
+      if (event.type === "result" || event.type === "error") onTerminal(event);
+    },
+  });
+  run.send("Check the available tools");
+  expect(await terminal).toMatchObject({ type: "result", status: "success" });
+  expect(f.chats).toHaveLength(5);
+});
+
 it("avoids a tool process for an empty conversation directory and observes instructions created on the next turn", async () => {
   const { OllamaContext } = await import("./context.js");
   const root = await directory(), executor = new OllamaExecutor(root);

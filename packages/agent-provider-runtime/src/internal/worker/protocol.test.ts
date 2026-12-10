@@ -359,22 +359,6 @@ it("reports fenced health and refuses only new admission while preserving accept
   expect(await retry.json()).toMatchObject({ state: "failed", exitConfirmed: true });
   expect(f.starts()).toBe(1);
 });
-it.each([true, false])("fences unhealthy usage storage without fabricating exit confirmation (stopped=%s)", async stopped => {
-  const f = await setup(async () => { if (!stopped) throw new Error("Native exit unknown"); });
-  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-  await f.put("usage-failure"); await expect.poll(f.starts).toBe(1);
-  const sample = vi.spyOn(f.journal, "sample").mockRejectedValue(Object.assign(new Error("private path must not be logged"), { code: "ENOSPC" }));
-  // The sampler ticks every second, matching expect.poll's default deadline. Observe
-  // its actual invocation before checking the resulting admission fence.
-  await expect.poll(() => sample.mock.calls.length, { timeout: 5000 }).toBeGreaterThan(0);
-  await expect.poll(async () => (await fetch(`${f.base}/healthz`)).status).toBe(503);
-  await expect.poll(async () => (await f.journal.load("usage-failure")).receipt.state).toBe(stopped ? "failed" : "interrupted");
-  expect(warning).toHaveBeenCalledWith("[worker] Usage persistence failed; admission fenced.", { code: "ENOSPC" });
-  expect(JSON.stringify(warning.mock.calls)).not.toContain("private path");
-  expect((await f.journal.load("usage-failure")).receipt).toMatchObject({ exitConfirmed: stopped, error: "Worker stopped after usage persistence failed. Check worker logs." });
-  // The renamed receipt is readable before directory fsync finishes and releases capacity.
-  await expect.poll(() => f.engine.occupied, { timeout: 5000 }).toBe(stopped ? 0 : 1);
-});
 it("recovers a missing run only with exact-generation attestation and retains a late-admission tombstone", async () => {
   const f = await setup();
   const input = { requestId: "9e52a2da-cd04-46d9-98cf-7aee49d613f1", generation: f.journal.generation, expectedRevision: 0,

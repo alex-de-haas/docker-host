@@ -60,6 +60,7 @@ export function nativeAgentStatusIdentity(event: NativeAgentStatusEvent): string
 /** These are public, child-attributed facts. A completed message alone may be a progress report. */
 export type NativeAgentDetailsEvent = {
   type: "native_agent_details"; sourceSequence: string;
+  displayName?: string;
   prompt?: string; promptTruncated?: boolean;
   result?: string; resultTruncated?: boolean; resultMessageId?: string;
 };
@@ -80,7 +81,8 @@ export function nativeAgentDetails(item: AgentWatchItem): Array<{ source: AgentS
       ? (item.event.data.snapshot as AgentRunSnapshot).agents : item.event.type === "agent.updated"
         ? [item.event.data.agent as NonNullable<AgentRunSnapshot["agents"]>[number]] : [];
     for (const agent of agents ?? []) {
-      add(agent, { ...(agent.prompt ? { prompt: agent.prompt, ...(agent.promptTruncated ? { promptTruncated: true } : {}) } : {}),
+      add(agent, { ...(agent.displayName ? { displayName: agent.displayName } : {}),
+        ...(agent.prompt ? { prompt: agent.prompt, ...(agent.promptTruncated ? { promptTruncated: true } : {}) } : {}),
         ...(agent.response ? { result: agent.response, ...(agent.responseTruncated ? { resultTruncated: true } : {}) } : {}) });
     }
   }

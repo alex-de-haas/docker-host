@@ -80,6 +80,7 @@ function applyAgentDetails(agent: NativeAgent, details: AssistantEvent[]) {
   // Apply backfilled records in native order. A later clipped copy of the same text cannot
   // replace an already retained complete copy. A changed response owns its own message ID.
   for (const update of details.sort(compareSequence)) {
+    if (typeof update.displayName === "string" && update.displayName.trim()) agent.label = update.displayName.trim();
     if (typeof update.prompt === "string" && update.prompt && !(update.promptTruncated && !agent.promptTruncated && agent.prompt?.startsWith(update.prompt))) {
       agent.prompt = update.prompt;
       agent.promptTruncated = update.promptTruncated === true;
@@ -231,5 +232,5 @@ export function nativeAgentStatus(agent: NativeAgent, connected: boolean): { lab
   const stale = !confirmedTerminal && (event.freshness !== "current" || !connected);
   if (stale || state === "unknown") return { label: "Unknown", detail: lastKnown ? `Last known: ${lastKnown.toLowerCase()}`
     : states[state] && state !== "unknown" ? `Last known: ${states[state].toLowerCase()}` : "Observation unavailable", failed: false };
-  return { label: states[state] ?? "Unknown", detail: !stopped && ["succeeded", "failed", "cancelled"].includes(state) ? "Stop unconfirmed" : undefined, failed: state === "failed" };
+  return { label: states[state] ?? "Unknown", failed: state === "failed" };
 }

@@ -63,7 +63,7 @@ export class TaskService {
       return this.policies.reserve(session.taskContext.taskRef.id, session.taskExecutionId);
     };
     this.adoptions = new TaskAdoptions(this.store, manager);
-    manager.taskDecisionProjections = async owner => [...await this.adoptions.projections(owner), ...await this.controls.projections(owner), ...await this.sources.projections(owner), ...await this.attention.projections(owner)];
+    manager.taskDecisionProjections = async owner => [...await this.adoptions.projections(owner), ...await this.sources.projections(owner), ...await this.attention.projections(owner)];
     this.store.afterCreate = (state, task) => { if (!task.parentTaskRef && task.assignee?.kind === "app") this.policies.ensure(state, task, task.assignee.executor); };
     this.store.beforeReopen = (state, task) => this.policies.reopen(state, task);
     this.store.beforeChild = (state, parent) => this.policies.child(state, parent);
@@ -78,10 +78,6 @@ export class TaskService {
       return this.sources.beforeLaunch(input, id, sessionId, authority);
     };
     this.executor.receiptChanged = async (input, receipt) => { await this.policies.observe(input.taskRef.id, receipt.executionId, receipt); await this.sources.writers.observe(receipt.executionId, receipt); };
-    manager.taskUsage = async (record, runId, usage) => {
-      if (record.taskExecutionId && record.taskContext && (record.providerExecution?.runId ?? record.workerRun?.id) === runId)
-        await this.policies.segmentUsage(record.taskContext.taskRef.id, record.taskExecutionId, runId, usage);
-    };
     this.timer = setInterval(() => { void this.tick(); }, 2000); this.timer.unref();
     this.unsubscribe = this.store.subscribe(() => { queueMicrotask(() => { void this.tick(); }); });
     manager.taskAction = (id, action, input, credential, dispatchGuard) => this.tool(id, action, input, credential, dispatchGuard);
@@ -89,7 +85,7 @@ export class TaskService {
   close(): Promise<void> {
     this.closed = true;
     this.manager.taskDecisionProjections = undefined;
-    clearInterval(this.timer); this.unsubscribe(); this.manager.taskAction = undefined; this.manager.taskUsage = undefined; this.manager.beforeTaskDecisionResume = undefined;
+    clearInterval(this.timer); this.unsubscribe(); this.manager.taskAction = undefined; this.manager.beforeTaskDecisionResume = undefined;
     for (const stop of this.streams) stop();
     this.streams.clear();
     return Promise.allSettled([...this.jobs.values(), ...this.workflowJobs.values()]).then(() => {});

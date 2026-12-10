@@ -1,10 +1,19 @@
 import { shouldRetainToolOutput } from "./tool-output-policy.js";
+import { isAgentDisplayName } from "@hosty-sdk/app/agent";
 import type { HarnessEvent, HarnessEventSource, NativeObservationCheckpoint } from "@hosty/agent-provider-runtime/harness/adapter";
 import { codexCommandResult, commandToolUseId } from "./command-result.js";
 import { toolResult } from "@hosty/agent-provider-runtime/harness/tool-result";
 
 const object = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const identity = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value);
+function taskName(agentPath: unknown): string | undefined {
+  if (typeof agentPath !== "string" || agentPath.length > 4096 || !agentPath.startsWith("/root/")) return;
+  const parts = agentPath.slice(6).split("/");
+  if (parts.some(part => !part || /[^A-Za-z0-9_-]/.test(part))) return;
+  const task = parts.at(-1)!.replace(/[_-]+/g, " ").trim();
+  return isAgentDisplayName(task) ? task[0]!.toUpperCase() + task.slice(1) : undefined;
+}
+
 function assignment(items: Array<Record<string, unknown> | null>): string | undefined {
   const inputs = items.filter(item => item?.type === "userMessage");
   const content = inputs.length === 1 ? inputs[0]?.content : undefined;
@@ -12,7 +21,7 @@ function assignment(items: Array<Record<string, unknown> | null>): string | unde
   return content.map(object).flatMap(block => block?.type === "text" && typeof block.text === "string" ? [block.text] : []).join("\n");
 }
 
-type ChildObservation = { child: string; parent: string; root: string; rootTurn: string; parentTurn: string; turn: number; id: string; kind: string };
+type ChildObservation = { child: string; parent: string; root: string; rootTurn: string; parentTurn: string; turn: number; id: string; kind: string; displayName?: string };
 
 export const CODEX_CHILD_METADATA_TIMEOUT_MS = 5_000;
 /** Pinned0.167 typed observations; reading history never starts or resumes a native thread. */
@@ -24,6 +33,7 @@ export class CodexChildren {
   private readonly closedTurns = new Set<number>();
   private readonly spawned = new Map<number, Set<string>>();
   private readonly verified = new Map<number, Set<string>>();
+  private readonly taskNames = new Map<string, string>();
   private readonly activityRevisions = new Map<string, number>();
   private readonly activeAssignments = new Set<string>();
   private assignmentReads = 0;
@@ -42,16 +52,18 @@ export class CodexChildren {
       if (Array.isArray(saved.sources) && saved.sources.length <= 256) for (const raw of saved.sources) {
         const source = object(raw);
         if (source && identity(source.agentId) && identity(source.parentAgentId) && identity(source.parentToolCallId)
-          && !this.sources.has(source.agentId)) this.sources.set(source.agentId, {
-            agentId: source.agentId, parentAgentId: source.parentAgentId, parentToolCallId: source.parentToolCallId,
-          });
+          && !this.sources.has(source.agentId)) {
+          this.sources.set(source.agentId, { agentId: source.agentId, parentAgentId: source.parentAgentId, parentToolCallId: source.parentToolCallId });
+          if (isAgentDisplayName(source.taskName)) this.taskNames.set(source.agentId, source.taskName);
+        }
       }
       for (const entry of saved.items) {
         const e = object(entry);
         if (e && [e.child, e.parent, e.root, e.rootTurn, e.parentTurn, e.id].every(identity)
           && Number.isSafeInteger(e.turn) && ["interacted", "interrupted", "completed"].includes(String(e.kind))) {
           const value = { child: String(e.child), parent: String(e.parent), root: String(e.root), rootTurn: String(e.rootTurn),
-            parentTurn: String(e.parentTurn), turn: Number(e.turn), id: String(e.id), kind: String(e.kind) };
+            parentTurn: String(e.parentTurn), turn: Number(e.turn), id: String(e.id), kind: String(e.kind),
+            ...(isAgentDisplayName(e.displayName) ? { displayName: e.displayName } : {}) };
           this.unmatched.set(JSON.stringify([value.parent, value.parentTurn, value.id, value.kind, value.child]), value);
         }
       }
@@ -59,7 +71,9 @@ export class CodexChildren {
     this.restored = true;
   }
   private savePending(): void {
-    this.checkpoint?.write({ attempt: this.runId, items: [...this.unmatched.values(), ...this.awaitingCommit.values()], sources: [...this.sources.values()].slice(0, 256) });
+    if (!this.checkpoint) return;
+    const sources = [...this.sources.values()].slice(0, 256).map(source => ({ ...source, taskName: this.taskNames.get(source.agentId) }));
+    this.checkpoint.write({ attempt: this.runId, items: [...this.unmatched.values(), ...this.awaitingCommit.values()], sources });
   }
   correlate(child: string, parent: string, parentTurn: string, turn: number): void {
     this.restore();
@@ -68,7 +82,7 @@ export class CodexChildren {
     for (const [key, item] of this.unmatched) {
       if (item.child !== child || item.parent !== parent || item.parentTurn !== parentTurn || item.turn !== turn) continue;
       this.observeItem({ threadId: parent, turnId: parentTurn,
-        item: { type: "subAgentActivity", id: item.id, agentThreadId: child, kind: item.kind } }, item.root, item.rootTurn, turn, parentTurn);
+        item: { type: "subAgentActivity", id: item.id, agentThreadId: child, kind: item.kind } }, item.root, item.rootTurn, turn, parentTurn, item.displayName);
       this.unmatched.delete(key); this.awaitingCommit.set(key, item); changed = true;
     }
     if (changed) this.savePending();
@@ -77,7 +91,7 @@ export class CodexChildren {
   observe(params: Record<string, unknown>, rootThread: string, rootTurn: string, turn: number): void {
     this.observeItem(params, rootThread, rootTurn, turn);
   }
-  private observeItem(params: Record<string, unknown>, rootThread: string, rootTurn: string, turn: number, verifiedParentTurn?: string): void {
+  private observeItem(params: Record<string, unknown>, rootThread: string, rootTurn: string, turn: number, verifiedParentTurn?: string, restoredName?: string): void {
     this.restore();
     const item = object(params.item), parent = params.threadId;
     if (!item || item.type !== "subAgentActivity" || !identity(item.id) || !identity(item.agentThreadId)
@@ -87,11 +101,13 @@ export class CodexChildren {
     const parentSource = this.sources.get(parent), expectedParent = parentSource?.agentId ?? "root";
     let source = this.sources.get(item.agentThreadId);
     if (source && source.parentAgentId !== expectedParent) { this.incomplete("Conflicting native child lineage was omitted."); return; }
+    const displayName = restoredName ?? taskName(item.agentPath);
     if (!source && item.kind !== "started") {
       const key = JSON.stringify([parent, params.turnId, item.id, item.kind, item.agentThreadId]);
       if (this.unmatched.has(key)) return;
       if (this.unmatched.size + this.awaitingCommit.size >= 256) { this.incomplete("Additional native child observations exceeded the bounded inventory."); return; }
-      this.unmatched.set(key, { parent, parentTurn: params.turnId, child: item.agentThreadId, id: item.id, kind: String(item.kind), root: rootThread, rootTurn, turn });
+      this.unmatched.set(key, { parent, parentTurn: params.turnId, child: item.agentThreadId, id: item.id, kind: String(item.kind), root: rootThread, rootTurn, turn,
+        ...(displayName ? { displayName } : {}) });
       this.savePending();
       return;
     }
@@ -106,6 +122,7 @@ export class CodexChildren {
     if (this.activities.has(key)) return;
     if (this.activities.size >= 2048) { this.incomplete("Additional native child activities exceeded the bounded inventory."); return; }
     this.activities.add(key);
+    if (displayName) this.taskNames.set(source.agentId, displayName);
     if (item.kind === "started" || item.kind === "interacted" || item.kind === "interrupted") {
       if (item.kind !== "interrupted") {
         this.verified.get(turn)?.delete(source.agentId);
@@ -119,7 +136,7 @@ export class CodexChildren {
     }
     // Completed means AgentStatus::Completed in the pinned producer. Interrupted is
     // an observation of the native control, never process-tree exit confirmation.
-    this.emit({ type: "agent_status", ...source, source,
+    this.emit({ type: "agent_status", ...source, source, ...(displayName ? { displayName } : {}),
       state: item.kind === "completed" ? "succeeded" : item.kind === "interrupted" ? "unknown" : "running", stopConfirmed: false });
     const assignmentKey = JSON.stringify([turn, source.agentId]);
     if (item.kind === "started") this.readAssignment(source, rootTurn, turn, assignmentKey);
@@ -180,10 +197,19 @@ export class CodexChildren {
         // Neither inherited earlier turns nor hook prompts are child assignments.
         if (this.activityRevisions.get(activityKey) === revision) {
           const items = childTurn.items.map(object);
+          let displayName: string | undefined;
+          if (!this.taskNames.has(source.agentId)) {
+            const subagent = object(object(thread.source)?.subagent);
+            const spawn = object(subagent?.thread_spawn);
+            if (spawn?.parent_thread_id === parent) displayName = taskName(spawn.agent_path);
+            if (displayName) this.taskNames.set(source.agentId, displayName);
+            else if (isAgentDisplayName(thread.agentNickname)) displayName = thread.agentNickname;
+          }
           const prompt = revision === 1 ? assignment(items) : undefined;
           const answer = items.findLast(item => item?.type === "agentMessage" && item.phase === "final_answer" && item.delivery !== "async");
           const response = typeof answer?.text === "string" ? answer.text : undefined;
-          if (prompt || response) this.emit({ type: "agent_status", ...source, state: "succeeded", stopConfirmed: false, source,
+          if (displayName || prompt || response) this.emit({ type: "agent_status", ...source, state: "succeeded", stopConfirmed: false, source,
+            ...(displayName ? { displayName } : {}),
             ...(prompt ? { prompt } : {}), ...(response ? { response } : {}) });
         }
         for (const value of childTurn.items) {

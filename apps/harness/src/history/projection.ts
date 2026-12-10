@@ -18,6 +18,7 @@ export type ProjectedEntry = Omit<HistoryEntry, "revision" | "sequence">;
 export function project(record: SessionRecord, events: StoredEvent[], provider: ProviderRef): ProjectedEntry[] {
   const entries: ProjectedEntry[] = [];
   const suggestions = historicalSuggestions(events);
+  const attachments = new Map<string, StoredEvent>();
   const add = (event: StoredEvent, data: HistoryData, actor: HistoryEntry["actor"]) => entries.push({
     ref: { conversation: { provider, id: record.id }, id: `event-${event.seq}` }, createdAt: event.ts,
     updatedAt: event.ts, actor, data,
@@ -30,14 +31,16 @@ export function project(record: SessionRecord, events: StoredEvent[], provider: 
     assistant = undefined;
   };
   for (const event of events) {
-    if (event.type === "user_message" && typeof event.text === "string") {
+    if (event.type === "attachment_added" && typeof event.name === "string" && !attachments.has(event.name)) {
+      attachments.set(event.name, event);
+    } else if (event.type === "user_message" && typeof event.text === "string") {
       finish("interrupted");
       const parts: HistoryPart[] = [{ type: "text", text: event.text, format: "plain" }];
       const displayNames = event.attachmentDisplayNames && typeof event.attachmentDisplayNames === "object" && !Array.isArray(event.attachmentDisplayNames)
         ? event.attachmentDisplayNames as Record<string, unknown> : {};
       for (const name of Array.isArray(event.attachments) ? event.attachments : []) {
         if (typeof name !== "string" || !name || /[\\/\u0000-\u001f]/.test(name) || name.startsWith(".")) continue;
-        const added = events.find(e => e.type === "attachment_added" && e.name === name && e.seq <= event.seq);
+        const added = attachments.get(name);
         const displayName = displayNames[name];
         const label = typeof displayName === "string" && displayName.length > 0 && displayName.length <= 255 && !/[\\/\u0000-\u001f\u007f]/u.test(displayName) ? displayName : name;
         parts.push({ type: "attachment", attachmentId: name, name: label, revision: String(added?.seq ?? event.seq), mediaType: "application/octet-stream",
@@ -86,7 +89,9 @@ export function project(record: SessionRecord, events: StoredEvent[], provider: 
       if (event.type === "result" && event.usage && typeof event.usage === "object") {
         const counts = event.usage as Record<string, unknown>;
         const count = (key: string) => typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && Number(counts[key]) >= 0 ? Number(counts[key]) : undefined;
-        add(event, { kind: "usage", scope: "turn", source: "provider-reported", inputTokens: count("inputTokens"), outputTokens: count("outputTokens"), estimated: false }, { kind: "system" });
+        const inputTokens = count("inputTokens"), outputTokens = count("outputTokens");
+        add(event, { kind: "usage", scope: "turn", source: "provider-reported", estimated: false,
+          ...(inputTokens === undefined ? {} : { inputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) }, { kind: "system" });
       }
     }
   }

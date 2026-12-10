@@ -80,6 +80,11 @@ export type AgentRunInput = {
 export type AgentRunState = "queued" | "running" | "waiting_for_input" | "succeeded" | "failed" | "cancelled" | "unknown";
 export type AgentRunPhase = "preparing" | "executing" | "waiting" | "finalizing" | "cancelling" | "parked" | "interrupted" | "terminal";
 export type AgentSource = { agentId: string; parentAgentId?: string; parentToolCallId?: string };
+/** Optional human-readable child label. Correlation always uses the source IDs. */
+export function isAgentDisplayName(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 256 && value.trim().length > 0
+    && [...value].length <= 128 && !/[\u0000-\u001f\u007f]/.test(value);
+}
 export type AgentPendingDecision = {
   id: string; revision: Revision; kind: "approval" | "question"; delivery: "continue_run" | "next_turn";
   source?: AgentSource; title?: string; toolCallId?: string; toolName?: string; input?: unknown;
@@ -102,6 +107,7 @@ export type AgentRunSnapshot = {
   agents?: Array<AgentSource & {
     state: AgentRunState;
     stopConfirmed?: boolean;
+    displayName?: string;
     /** Native assignment and final answer, when the provider can attribute them to this child. */
     prompt?: string;
     response?: string;
