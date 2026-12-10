@@ -281,6 +281,8 @@ public sealed class McpHttpTests
         var all = await CallToolAsync(client, admin, "search_audit", new { });
         Assert.Equal(2, all.GetProperty("entries").GetArrayLength());
         Assert.False(all.GetProperty("window").GetProperty("rangeClamped").GetBoolean());
+        Assert.Equal(0, all.GetProperty("window").GetProperty("skippedInvalidRecords").GetInt32());
+        Assert.False(all.TryGetProperty("warning", out _));
 
         // The pair: a filter that matches beside the same filter that does not. Either alone is
         // satisfied by a search that ignores its arguments entirely.
@@ -301,29 +303,52 @@ public sealed class McpHttpTests
     }
 
     [Theory]
-    [InlineData(true, "audit_record_invalid")]
-    [InlineData(false, "audit_read_failed")]
-    public async Task AuditSearchReportsStorageFailuresWithoutDisclosingContents(bool malformed, string expectedCode)
+    [InlineData("com.example.absent")]
+    [InlineData("com.example.single", "app.lifecycle.start")]
+    [InlineData("com.example.pair", "app.lifecycle.stop", "app.lifecycle.update")]
+    public async Task AuditSearchReturnsReadableMatchesAndFlagsSkippedRecords(string resourceId, params string[] expectedActions)
+    {
+        await using var harness = await CoreHttpHarness.StartAsync();
+        var audit = harness.Services.GetRequiredService<AuditStore>();
+        var paths = harness.Services.GetRequiredService<CoreDataPaths>();
+        var at = harness.Services.GetRequiredService<IClock>().UtcNow;
+        await audit.AppendAsync(Entry("app.lifecycle.update", "com.example.pair", "accepted", at));
+        await File.AppendAllTextAsync(paths.AuditLogPath, "private-audit-canary\nnull\n");
+        await audit.AppendAsync(Entry("app.lifecycle.start", "com.example.single", "succeeded", at));
+        await audit.AppendAsync(Entry("app.lifecycle.stop", "com.example.pair", "succeeded", at));
+        var admin = await SeedSessionAsync(harness, "host.admin");
+        using var client = harness.CreateClient();
+        await InitializeAsync(client, admin);
+
+        var result = await CallToolAsync(client, admin, "search_audit",
+            new { resourceId, actionPrefix = "app.lifecycle", limit = 3 });
+
+        Assert.Equal(expectedActions, result.GetProperty("entries").EnumerateArray()
+            .Select(entry => entry.GetProperty("action").GetString()));
+        var window = result.GetProperty("window");
+        Assert.Equal(expectedActions.Length, window.GetProperty("returned").GetInt32());
+        Assert.Equal(2, window.GetProperty("skippedInvalidRecords").GetInt32());
+        Assert.True(window.GetProperty("truncated").GetBoolean());
+        var warning = result.GetProperty("warning");
+        Assert.Equal("audit_record_invalid", warning.GetProperty("code").GetString());
+        Assert.True(Guid.TryParseExact(warning.GetProperty("diagnosticId").GetString(), "N", out _));
+        Assert.DoesNotContain("private-audit-canary", result.GetRawText());
+        Assert.DoesNotContain(paths.AuditLogPath, result.GetRawText());
+    }
+
+    [Fact]
+    public async Task AuditSearchReportsUnreadableStorageWithoutDisclosingItsPath()
     {
         await using var harness = await CoreHttpHarness.StartAsync();
         var admin = await SeedSessionAsync(harness, "host.admin");
         using var client = harness.CreateClient();
         var paths = harness.Services.GetRequiredService<CoreDataPaths>();
-        if (malformed)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(paths.AuditLogPath)!);
-            await File.WriteAllTextAsync(paths.AuditLogPath, "private-audit-canary\n");
-        }
-        else
-        {
-            Directory.CreateDirectory(paths.AuditLogPath);
-        }
+        Directory.CreateDirectory(paths.AuditLogPath);
 
         var error = ReadToolError(await CallAsync(client, admin, "tools/call",
             new { name = "search_audit", arguments = new { limit = 1, resourceId = "test-filter" } }));
-        Assert.Equal(expectedCode, error.GetProperty("code").GetString());
+        Assert.Equal("audit_read_failed", error.GetProperty("code").GetString());
         Assert.True(Guid.TryParseExact(error.GetProperty("diagnosticId").GetString(), "N", out _));
-        Assert.DoesNotContain("private-audit-canary", error.GetRawText());
         Assert.DoesNotContain(paths.AuditLogPath, error.GetRawText());
     }
 

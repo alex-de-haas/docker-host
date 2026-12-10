@@ -663,7 +663,7 @@ internal static class CoreJson
 [JsonSerializable(typeof(AssistantAccessBatchPlan))]
 [JsonSerializable(typeof(AppDirectoryResponse))]
 [JsonSerializable(typeof(McpAuditSearch))]
-[JsonSerializable(typeof(McpAuditFailure))]
+[JsonSerializable(typeof(McpAuditDiagnostic))]
 [JsonSerializable(typeof(McpUpdatePlan))]
 [JsonSerializable(typeof(AppDirectoryInterface))]
 [JsonSerializable(typeof(AppUpdateAvailabilityResponse))]

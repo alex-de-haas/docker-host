@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-12-05
+updated: 2026-12-10
 summary: Canonical Core tools group platform features and mediate provider-owned tasks, sessions and history with current authority and conservative Harness policy migration.
 components: [apps/core, apps/harness]
 ---
@@ -188,7 +188,11 @@ case-insensitive. The timestamp range includes both endpoints and excludes futur
 | `limit` | Effective result limit, clamped to 1–200; default 50 |
 | `limitClamped` | The requested limit was outside those bounds |
 | `returned` | Number of entries in this result |
-| `truncated` | The result limit or 20,000-record scan ceiling was reached, or retained history has been discarded |
+| `skippedInvalidRecords` | Number of unreadable records encountered while scanning |
+| `truncated` | The result limit or 20,000-record scan ceiling was reached, unreadable records were skipped, or retained history was discarded |
+
+When a search skips unreadable records, the response includes an `audit_record_invalid` warning
+with a diagnostic ID alongside the readable entries.
 
 Entries are newest **append** first. Concurrent writers and clock adjustments can put timestamps out
 of order, so an old timestamp does not end a search. Truncation is conservative: a retained-history
