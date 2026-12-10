@@ -32,6 +32,34 @@ it("projects the actual0.167 started/completed forms and only the exact complete
   expect(f.events.some(event => event.type === "result" || event.type === "agent_status" && event.stopConfirmed)).toBe(false);
 });
 
+it("reports the task name at launch and keeps it when completed history has a random nickname", async () => {
+  const value = history();
+  const f = fixture({ thread: { ...value.thread, agentNickname: "Atlas" } });
+  const started = activity("started"), completed = activity("completed");
+  f.observe({ ...started, item: { ...started.item, agentPath: "/root/review_harness" } });
+  expect(f.events).toContainEqual(expect.objectContaining({ type: "agent_status", state: "running", displayName: "Review harness" }));
+  f.observe({ ...completed, item: { ...completed.item, agentPath: "" } });
+  await f.observer.finish(1);
+  expect(f.events.some(event => event.type === "agent_status" && event.displayName === "Atlas")).toBe(false);
+});
+
+it.each([
+  { historyPath: "/root/QA_checks", nickname: "eXplorer", expected: "QA checks" },
+  { historyPath: null, nickname: "eXplorer", expected: "eXplorer" },
+  { historyPath: "/root/../etc/passwd", nickname: "invalid\nname", expected: undefined },
+])("recovers only valid native names from the exact child's metadata ($historyPath)", async ({ historyPath, nickname, expected }) => {
+  const value = history();
+  const source = { subagent: { thread_spawn: { parent_thread_id: "root-thread", agent_path: historyPath } } };
+  const f = fixture({ thread: { ...value.thread, source, agentNickname: nickname, name: "Unrelated thread title" } });
+  for (const kind of ["started", "completed"]) {
+    const item = activity(kind);
+    f.observe({ ...item, item: { ...item.item, agentPath: "C:\\Users\\review" } });
+  }
+  await f.observer.finish(1);
+  const names = f.events.flatMap(event => event.type === "agent_status" && event.displayName ? [event.displayName] : []);
+  expect(names).toEqual(expected ? [expected] : []);
+});
+
 it("reads the active assignment before completion and the exact final answer from the verified child turn", async () => {
   const events: HarnessEvent[] = [], prompt = { type: "userMessage", content: [{ type: "text", text: "Check versions" }] };
   const final = { type: "agentMessage", phase: "final_answer", text: "Versions agree" };
@@ -89,8 +117,8 @@ it("does not poison completed history with an earlier interrupted observation", 
 });
 
 it("derives nested lineage only from the exact verified child turn, rejecting stale live child activity", async () => {
-  const spawn = { ...activity("started", "grandchild-spawn", "grandchild-thread").item };
-  const completed = { ...activity("completed", "subagent-completed-grandchild-turn", "grandchild-thread").item };
+  const spawn = { ...activity("started", "grandchild-spawn", "grandchild-thread").item, agentPath: "/root/fixture/check_sources" };
+  const completed = { ...activity("completed", "subagent-completed-grandchild-turn", "grandchild-thread").item, agentPath: spawn.agentPath };
   const f = fixture(history([spawn, completed]));
   f.read.mockImplementation(async id => id === "child-thread" ? history([spawn, completed])
     : { thread: { id, parentThreadId: "child-thread", turns: [{ id: "grandchild-turn", items: [command] }] } });
@@ -99,6 +127,7 @@ it("derives nested lineage only from the exact verified child turn, rejecting st
   expect(f.sources.has("foreign-grandchild")).toBe(false);
   f.observe(activity("completed")); await f.observer.finish(1);
   expect(f.read.mock.calls.map(call => call[0])).toEqual(["child-thread", "grandchild-thread"]);
+  expect(f.events).toContainEqual(expect.objectContaining({ type: "agent_status", agentId: "grandchild-thread", displayName: "Check sources" }));
   expect(f.events).toContainEqual(expect.objectContaining({ type: "command_result", source: expect.objectContaining({ agentId: "grandchild-thread", parentAgentId: "child-thread" }) }));
 });
 
@@ -192,13 +221,16 @@ it("correlates a retained completion after the adapter is reconstructed", async 
   const checkpoint = { read: () => saved, write: (value: unknown) => { saved = structuredClone(value); } };
   const reader = vi.fn(async () => history());
   const build = (sink: HarnessEvent[]) => new CodexChildren("attempt", new Map(), reader, event => sink.push(event), () => true, undefined, checkpoint);
-  build(firstEvents).observe(activity("completed"), "root-thread", "root-turn", 1);
+  const completed = activity("completed");
+  build(firstEvents).observe({ ...completed, item: { ...completed.item, agentPath: "/root/check_storage" } }, "root-thread", "root-turn", 1);
   expect(firstEvents).toEqual([]);
   const successor = build(events);
-  successor.observe(activity("started"), "root-thread", "root-turn", 1);
+  const started = activity("started");
+  successor.observe({ ...started, item: { ...started.item, agentPath: "" } }, "root-thread", "root-turn", 1);
   await successor.finish(1);
   expect(events.filter(event => event.type === "command_result")).toEqual([expect.objectContaining({ exitCode: 0, source: expect.objectContaining({ parentAgentId: "root" }) })]);
   expect(events.filter(event => event.type === "notice")).toEqual([]);
+  expect(events).toContainEqual(expect.objectContaining({ type: "agent_status", state: "succeeded", displayName: "Check storage" }));
   expect(saved).toMatchObject({ items: [] });
 });
 

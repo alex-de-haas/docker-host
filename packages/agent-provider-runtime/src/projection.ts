@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { AgentApiError } from "@hosty-sdk/app/agent";
+import { AgentApiError, isAgentDisplayName } from "@hosty-sdk/app/agent";
 import type { AgentPendingDecision, AgentToolBlock, AgentSource, AgentRunState } from "@hosty-sdk/app/agent";
 import type { HarnessEventSource } from "./internal/harness/adapter.js";
 import type { WorkerEvent, WorkerReceipt } from "./internal/worker/contracts.js";
@@ -94,6 +94,8 @@ export function projectEvent(store: ProviderStore, session: SessionRecord, recor
       const statusSource = publicSource({ agentId: event.agentId, parentAgentId: event.parentAgentId, parentToolCallId: event.parentToolCallId });
       const agents = snapshot.agents ??= [], existing = agents.find(item => item.agentId === statusSource.agentId);
       const update: NonNullable<typeof snapshot.agents>[number] = { ...statusSource, state: event.state, stopConfirmed: event.stopConfirmed === true };
+      const name = isAgentDisplayName(event.displayName) ? event.displayName : existing?.displayName;
+      if (name) update.displayName = name;
       const entry = existing ?? { ...update };
       Object.assign(entry, update);
       if (!existing) agents.push(entry);

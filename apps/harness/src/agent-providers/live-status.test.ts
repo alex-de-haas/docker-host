@@ -24,7 +24,7 @@ it("writes earlier records before a live completion while the state page is dela
     const tool = f.emit(runId, "tool.completed", { toolCallId: "cmd", name: "Bash", state: "completed", output: fullOutput });
     const setup = f.emit(runId, "tool.completed", { toolCallId: "setup", name: "mcp__hosty-workspaces__environment_setup", state: "completed", output: "fixture-private-output" });
     const child = { agentId: "child", parentAgentId: "root", parentToolCallId: "spawn" };
-    const assignment = f.emit(runId, "agent.updated", { agent: { ...child, state: "succeeded", stopConfirmed: true, prompt: "Recovered assignment" } }, child);
+    const assignment = f.emit(runId, "agent.updated", { agent: { ...child, state: "succeeded", stopConfirmed: true, displayName: "Reviewer", prompt: "Recovered assignment" } }, child);
     const reply = f.emit(runId, "result.available", { result: { status: "succeeded", text: "Recovered child reply" } }, child);
     const terminal = f.complete(runId, "Finished during catch-up");
     const epoch = "fixture-history";
@@ -74,7 +74,7 @@ it("writes earlier records before a live completion while the state page is dela
     expect(reopened.filter(e => e.type === "tool_result").map(e => [e.output, e.truncated])).toEqual([[fullOutput, undefined]]);
     expect(reopened.filter(e => e.type === "assistant_text").map(e => e.text)).toContain("Complete earlier message");
     expect(reopened.filter(e => e.type === "native_agent_details")).toMatchObject([
-      { providerSource: child, prompt: "Recovered assignment" }, { providerSource: child, result: "Recovered child reply" }]);
+      { providerSource: child, displayName: "Reviewer", prompt: "Recovered assignment" }, { providerSource: child, result: "Recovered child reply" }]);
     expect(reopened.filter(e => e.type === "native_agent_status")).toMatchObject([{ providerSource: child, state: "succeeded", stopConfirmed: true }]);
     expect(reopened.some(e => e.text === "Excerpt" || e.output === "fixture-private-output" || e.toolOutput === "fixture-private-output")).toBe(false);
     expect(f.controls).toHaveLength(0);
