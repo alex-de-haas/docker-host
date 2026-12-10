@@ -9,6 +9,7 @@ import { useNavigationPins } from "@/lib/navigation-pins";
 import { WorkspaceRowStatus } from "./workspace-row-status";
 import { WorkspaceActivityCounts } from "./workspace-activity-counts";
 import { SessionActivityIndicator, SessionRowStatus } from "./session-row-status";
+import { SessionListNotice, type SessionListStatus } from "./session-list";
 import { WorkspaceDelete } from "./workspace-delete";
 import { useWorkspaceDeletion, type WorkspaceDeletion } from "@/lib/workspace-deletion";
 import { Input } from "@/components/ui/input";
@@ -32,8 +33,9 @@ export function WorkspaceDeletionFailures({ deletion, className }: { deletion: W
   </div>);
 }
 
-export function DevelopmentNavigation({ userId, sessions, activeId, workspaces, removals = [], onPick, onNew, onDelete, activeWorkspaceId, onWorkspace, createAppAction, onClose, onRefresh, workspaceDeletion, deletingSessionIds }: {
+export function DevelopmentNavigation({ userId, sessions, listStatus = "ready", activeId, workspaces, removals = [], onPick, onNew, onDelete, activeWorkspaceId, onWorkspace, createAppAction, onClose, onRefresh, workspaceDeletion, deletingSessionIds }: {
   userId?: string | null;
+  listStatus?: SessionListStatus;
   onClose?: () => void; onRefresh?: () => void; removals?: WorkspaceRemoval[];
   workspaceDeletion?: WorkspaceDeletion; deletingSessionIds?: ReadonlySet<string>;
   activeWorkspaceId?: string; onWorkspace?: (workspace: DevelopmentWorkspace, session?: AssistantSession) => void; createAppAction?: ReactNode;
@@ -71,6 +73,7 @@ export function DevelopmentNavigation({ userId, sessions, activeId, workspaces, 
   const rows = navigationItems(workspaces, sessions, now, workspaceRemovals.hiddenSessionIds, pins);
   // Workspace counts already include the activity shown on their pinned chat shortcuts.
   const items = rows.filter(row => !row.parentWorkspace);
+  const showCounts = listStatus === "ready" || items.length > 0;
   const title = "Sessions";
   const matchesState = (item: typeof items[number], state: string) => state === "all" || item.counts[state as "waiting" | "working" | "failed"] > 0;
   const visible = rows.filter(item => matchesState(item, stateFilter) && (!query.trim() || item.search.includes(query.trim().toLowerCase())));
@@ -141,7 +144,7 @@ export function DevelopmentNavigation({ userId, sessions, activeId, workspaces, 
   return <nav aria-label={title} className="flex h-full min-h-0 flex-col">
     <div className="space-y-3 border-b p-3">
       <div className="flex items-center justify-between gap-2">
-        <h1 className="text-sm font-semibold">{title} <span className="ml-1 font-mono text-xs font-normal tabular-nums text-muted-foreground">{items.length}</span></h1>
+        <h1 className="text-sm font-semibold">{title} {showCounts && <span className="ml-1 font-mono text-xs font-normal tabular-nums text-muted-foreground">{items.length}</span>}</h1>
         <div className="flex shrink-0 items-center gap-1">
           {onClose && <Button variant="ghost" size="icon-sm" className="md:hidden" aria-label={`Hide ${title.toLowerCase()}`} title={`Hide ${title.toLowerCase()}`} onClick={onClose}><PanelLeftClose aria-hidden /></Button>}
           {createAppAction}
@@ -161,7 +164,7 @@ export function DevelopmentNavigation({ userId, sessions, activeId, workspaces, 
         const lastRunning = key === "working" ? items.flatMap(item => item.counts.lastSeen ?? []).filter(last => last.status === "running") : [];
         return <Button key={key} size="sm" variant={stateFilter === key ? "secondary" : "ghost"} aria-pressed={stateFilter === key} className="h-7 gap-1 rounded-full px-2 text-xs" onClick={() => setStateFilter(key)}>
           <span aria-hidden="true" className={cn("inline-flex shrink-0", tone, key === "working" && count > 0 && "motion-safe:animate-spin")}><Icon className="size-3.5" /></span>
-          {label}<span className="font-mono text-xs font-normal tabular-nums text-muted-foreground">{count}</span>
+          {label}{showCounts && <span className="font-mono text-xs font-normal tabular-nums text-muted-foreground">{count}</span>}
           {!!lastRunning.length && <span className="text-muted-foreground">· {lastRunning.length} last seen running</span>}
         </Button>;
       })}</div>
@@ -174,8 +177,9 @@ export function DevelopmentNavigation({ userId, sessions, activeId, workspaces, 
       </section>}
       {pinned.length > 0 && other.length > 0 && <h2 className="px-4 pb-1 text-xs font-medium text-muted-foreground">Other sessions and workspaces</h2>}
       {other.map(renderItem)}
-      {!!items.length && !visible.length && <p className="p-3 text-sm text-muted-foreground">No sessions match this search and filter.</p>}
-      {!items.length && <div className="flex flex-col items-center gap-3 p-5 text-center"><HostyMark appId="hosty.harness" tile className="size-12" /><p className="text-sm text-muted-foreground">Start a new session or create an app.</p></div>}
+      {!visible.length && (listStatus !== "ready" ? <SessionListNotice status={listStatus} />
+        : items.length ? <p className="p-3 text-sm text-muted-foreground">No sessions match this search and filter.</p>
+        : <div className="flex flex-col items-center gap-3 p-5 text-center"><HostyMark appId="hosty.harness" tile className="size-12" /><p className="text-sm text-muted-foreground">Start a new session or create an app.</p></div>)}
     </div>
     {removals.length > 0 && <details className="shrink-0 border-t px-3 py-2 text-sm">
       <summary className="cursor-pointer">Cleanup in progress ({removals.length})</summary>

@@ -185,6 +185,22 @@ it.each([true, false])("waits for the first workspace observation before showing
   await act(async () => root.render(<AssistantConversation fullPage={fullPage} />));
   expect(composer()).not.toBeNull(); expect(messageField()?.disabled).toBe(false);
 });
+it("keeps Sessions loading after an empty chat response until workspace inventory arrives", async () => {
+  window.history.replaceState({}, "", "/chats");
+  vi.mocked(api.listSessions).mockResolvedValue([]);
+  controls.workspaces = []; controls.loading = true;
+  await act(async () => root.render(<AssistantConversation fullPage />));
+
+  const navigation = container.querySelector('nav[aria-label="Sessions"]')!;
+  expect(controls.inventoryEnabled).toContain(true);
+  expect(navigation.querySelector('[role="status"]')?.textContent).toContain("Loading sessions");
+  expect(navigation.textContent).not.toContain("Start a new session or create an app.");
+
+  controls.workspaces = [workspace("Project workspace", "external")]; controls.loading = false;
+  await act(async () => root.render(<AssistantConversation fullPage />));
+  expect(workspaceButton("Project workspace")).toBeDefined();
+  expect(navigation.textContent).not.toContain("Loading sessions");
+});
 it("disables Ask from an already open review when its workspace closes", async () => {
   await act(async () => root.render(<AssistantConversation fullPage />));
   await writeDraft("Keep this draft");

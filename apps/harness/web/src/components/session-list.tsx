@@ -12,8 +12,17 @@ import type { AssistantSession } from "@/lib/assistant-api";
 // The session picker. Its own file since rows became editable: a row is now a composite — open,
 // rename, and the waiting marker — rather than one button, and the page was carrying it.
 
+export type SessionListStatus = "loading" | "ready" | "unavailable";
+
+export function SessionListNotice({ status }: { status: Exclude<SessionListStatus, "ready"> }) {
+  return <p role="status" className="flex items-center gap-2 p-3 text-sm text-muted-foreground">
+    {status === "loading" ? <><Loader2 className="size-4 motion-safe:animate-spin" aria-hidden />Loading sessions…</> : "Session list unavailable."}
+  </p>;
+}
+
 export function SessionList({
   sessions,
+  listStatus = "ready",
   userId,
   activeId,
   onPick,
@@ -22,6 +31,7 @@ export function SessionList({
   deletingSessionIds,
 }: {
   sessions: AssistantSession[];
+  listStatus?: SessionListStatus;
   userId?: string | null;
   activeId: string | null;
   onPick: (session: AssistantSession) => void;
@@ -41,6 +51,7 @@ export function SessionList({
   const deleting = useRef(false);
 
   if (sessions.length === 0) {
+    if (listStatus !== "ready") return <SessionListNotice status={listStatus} />;
     return <p className="p-3 text-xs text-muted-foreground">No sessions yet. Start a new session when you’re ready.</p>;
   }
 
