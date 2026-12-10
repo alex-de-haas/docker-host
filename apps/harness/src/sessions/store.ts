@@ -317,6 +317,10 @@ export class SessionStore {
   // Parsed transcripts of recently used chats, keyed by their physical generation.
   private readonly eventCache = new Map<string, { generation: string; events: StoredEvent[] }>();
   private readonly unsupported = new Set<string>();
+  private readonly transcriptGenerations = new WeakMap<SessionRecord | StoredEvent[], string>();
+
+  /** Physical generation verified at this read. A concurrent append can give two snapshots different stamps. */
+  transcriptGeneration(snapshot: SessionRecord | StoredEvent[]): string | undefined { return this.transcriptGenerations.get(snapshot); }
 
   recoveryIssues(): { sessionId: string; code: SessionStorageError["code"]; message: string }[] {
     return [...this.issues.values()].map(({ sessionId, code, message }) => ({ sessionId, code, message }));
@@ -768,11 +772,13 @@ export class SessionStore {
         return { ...record, storageRecovery: { state: "required", code: "session_format_unsupported", message: UNSUPPORTED_FORMAT },
           lastUserPromptAt: latestUserPromptAt(null, record.lastUserPromptAt), appIds: record.appIds ?? [], appContextRevision: record.appContextRevision ?? 0 };
       }
+      let generation: string | undefined;
       try {
         if (record.agentConsumerVersion === PROVIDER_TRANSCRIPT_VERSION) this.providerTranscripts.add(id);
         const journal = await this.journalTail(id);
         // A removal accepted while this read was in flight hides the transcript; that is not damage.
         if (await this.deleted(id)) return null;
+        if (!journal.repair) generation = journal.generation;
         const journalHigh = journal.high;
         if (record.lastEventSeq > journalHigh && !(record.lastEventSeq === journalHigh + 1 && record.appContextEvent?.seq === record.lastEventSeq))
           throw this.problem(id, new Error("checkpoint exceeds retained transcript"), "The checkpoint references missing transcript input. Preserve this conversation for recovery.");
@@ -787,7 +793,9 @@ export class SessionStore {
       } catch (error) {
         const issue = this.problem(id, error); record.storageRecovery = { state: "required", code: issue.code, message: issue.message };
       }
-      return { ...record, lastUserPromptAt: latestUserPromptAt(null, record.lastUserPromptAt), appIds: record.appIds ?? [], appContextRevision: record.appContextRevision ?? 0 };
+      const snapshot = { ...record, lastUserPromptAt: latestUserPromptAt(null, record.lastUserPromptAt), appIds: record.appIds ?? [], appContextRevision: record.appContextRevision ?? 0 };
+      if (generation && !record.storageRecovery) this.transcriptGenerations.set(snapshot, generation);
+      return snapshot;
     });
   }
   async listRecordInventory(): Promise<{ records: SessionRecord[]; unavailableIds: string[] }> {
@@ -975,9 +983,11 @@ export class SessionStore {
     return this.serialize(id, async () => {
       if (await this.deleted(id)) return [];
       const events = await this.transcriptEvents(id);
-      if (!events.length || events.at(-1)!.seq <= afterSeq) return [];
       // Content recovery records can target an earlier message, so a resumed read folds the complete transcript.
-      return applyProviderHistoryContent(events).filter(event => event.seq > afterSeq);
+      const result = !events.length || events.at(-1)!.seq <= afterSeq ? [] : applyProviderHistoryContent(events).filter(event => event.seq > afterSeq);
+      const cached = this.eventCache.get(id);
+      if (afterSeq === 0 && cached?.events === events) this.transcriptGenerations.set(result, cached.generation);
+      return result;
     });
   }
   async readSuggestionEvents(id: string): Promise<StoredEvent[]> {
