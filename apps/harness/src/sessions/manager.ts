@@ -1557,15 +1557,15 @@ export class SessionManager {
           { type: "execution_model", requested: projection.snapshot.selection.requested, reported: projection.snapshot.selection.effective });
         if (projectStatus && !projection.snapshot.stopConfirmed && ["queued", "running"].includes(projection.snapshot.state)
           && projection.snapshot.freshness === "current" && !projection.pending.length && session.record.status !== "suggesting") await setObservedStatus("running");
-        if (projectStatus && !historyClock && !projection.snapshot.stopConfirmed &&
-          (projection.snapshot.state === "unknown" || projection.snapshot.freshness !== "current")) {
-          const runId = projection.snapshot.ref.id;
-          if (session.record.providerStatusContact?.runId !== runId) {
-            const contact = { reason: "unavailable" as const, runId, observedAt: projection.snapshot.observedAt };
-            session.record.providerStatusContact = contact;
-            this.fanOut(session, { type: "session_status", seq: session.record.lastEventSeq, ts: contact.observedAt, transient: true,
-              status: session.record.status, providerStatusContact: contact });
-          }
+        const previousContact = session.record.providerStatusContact;
+        const observed = projection.snapshot;
+        // History replay can carry an old running state. Native exit remains conclusive across replay.
+        const directStatus = projectStatus && !history && (item.kind === "snapshot" || item.event.type === "run.updated");
+        if (observed.stopConfirmed || directStatus && observed.freshness === "current" && observed.state !== "unknown") {
+          delete session.record.providerStatusContact;
+        } else if (projectStatus && !historyClock && previousContact?.runId !== observed.ref.id
+          && (observed.state === "unknown" || observed.freshness !== "current")) {
+          session.record.providerStatusContact = { reason: "unavailable", runId: observed.ref.id, observedAt: observed.observedAt };
         }
         if (projectStatus && projection.snapshot.stopConfirmed) {
           if (session.record.taskExecutionId) session.record.taskRun = { started: true, exitConfirmed: true };
@@ -1592,6 +1592,9 @@ export class SessionManager {
         }
         await this.store.saveRecord(session.record);
         session.record.providerExecution = await this.store.commitProviderObservation(id, next);
+        if (session.record.providerStatusContact !== previousContact)
+          this.fanOut(session, { type: "session_status", seq: session.record.lastEventSeq, ts: observed.observedAt, transient: true,
+            status: session.record.status, providerStatusContact: session.record.providerStatusContact ?? null });
         const current = this.providerStates.get(id);
         if (current && current.runId === next.runId) {
           current.run = structuredClone(projection.snapshot); current.cursor = projection.cursor; current.historyClock = historyClock;
