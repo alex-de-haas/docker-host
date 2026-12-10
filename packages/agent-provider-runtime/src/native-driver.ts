@@ -232,8 +232,7 @@ export class NativeExecution implements ExecutionDriver {
         await this.store.exclusive(async () => {
           const native = await this.journal.load(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; }); if (!native) return;
           const { session, record } = await this.store.run(id);
-          if (record.nativeRevision === native.receipt.revision && record.nativeUsageSequence === native.receipt.usage?.sequence) return;
-          record.nativeUsageSequence = native.receipt.usage?.sequence;
+          if (record.nativeRevision === native.receipt.revision) return;
           for (const frame of native.events) projectEvent(this.store, session, record, frame);
           projectReceipt(this.store, session, record, native.receipt); await this.store.save(session);
         });

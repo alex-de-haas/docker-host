@@ -85,13 +85,6 @@ it("does not admit settlement through a storage-failure quarantine", async () =>
   expect((await f.journal.load(f.id)).events.some(frame => frame.event.type === "native_effect" && frame.event.state === "settled")).toBe(false);
 });
 
-it("keeps usage-storage-failure shutdown fully closed to native callbacks", async () => {
-  const f = await fixture(); await start(f); await proposed(f);
-  f.stop.mockImplementation(async () => { f.emit({ type: "native_effect", id: "known-call", state: "settled" }); });
-  await f.engine.close("Usage persistence failed", false);
-  expect((await f.journal.load(f.id)).receipt.effects).toEqual({ "known-call": "started" });
-});
-
 it("drains the real Codex file-change terminal into its durable journal on healthy shutdown", async () => {
   process.env.HOSTY_HARNESS_CODEX_COMMAND = path.join(import.meta.dirname, "../../test/fake-codex-server.mjs");
   const directory = await mkdtemp(path.join(os.tmpdir(), "hosty-real-codex-close-"));
@@ -113,27 +106,21 @@ it("drains the real Codex file-change terminal into its durable journal on healt
 });
 
 
-it("revokes healthy-close settlement when the actual in-flight usage timer fails after close begins", async () => {
+it("keeps an ordinary running turn quiet on disk while waiting for the model", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-  const f = await fixture(); await start(f); await proposed(f);
-  let sampled!: () => void, rejectSample!: (error: Error) => void;
-  const sampleEntered = new Promise<void>(resolve => { sampled = resolve; });
-  const failedSample = new Promise<never>((_resolve, reject) => { rejectSample = reject; });
-  vi.spyOn(f.journal, "sample").mockImplementation(async () => { sampled(); return failedSample; });
-  await vi.advanceTimersByTimeAsync(1000); await sampleEntered;
-  f.stop.mockImplementation(async () => { f.emit({ type: "native_effect", id: "known-call", state: "settled" }); });
-  const closing = f.engine.close();
+  const f = await fixture(); await start(f);
+  const reads = vi.spyOn(f.journal, "load"), writes = vi.fn();
+  const unsubscribe = f.journal.subscribe(f.id, writes);
   try {
-    expect(f.engine.available).toBe(false);
-    // The real timer callback still owns journal.exclusive. Its failure must
-    // revoke ordinary-close permission before the ordered effect capture runs.
-    rejectSample(new Error("synthetic in-flight usage persistence failure"));
-    await closing;
-    const record = await f.journal.load(f.id);
-    expect(record.receipt.effects).toEqual({ "known-call": "started" });
-    expect(record.events.some(frame => frame.event.type === "native_effect" && frame.event.state === "settled")).toBe(false);
-    expect(f.stop).toHaveBeenCalledTimes(1);
-  } finally { rejectSample(new Error("fixture cleanup")); await closing; }
+    await vi.advanceTimersByTimeAsync(60_000);
+    await f.journal.exclusive(async () => {});
+    expect(reads).not.toHaveBeenCalled();
+    expect(writes).not.toHaveBeenCalled();
+  } finally { unsubscribe(); }
+  f.emit({ type: "assistant_text", text: "Done" });
+  f.emit({ type: "result", status: "success" });
+  await vi.waitFor(async () => expect((await f.journal.load(f.id)).receipt.state).toBe("completed"));
+  expect((await f.journal.load(f.id)).events.map(frame => frame.event)).toContainEqual({ type: "assistant_text", text: "Done" });
 });
 
 

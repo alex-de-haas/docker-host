@@ -28,24 +28,7 @@ export class WorkerEngine {
   private readonly drainingTerminals = new Set<string>();
   private starts = new Set<Promise<void>>();
   private closing = false;
-  private usagePersistenceFailed = false;
-  private readonly usageTimer: NodeJS.Timeout;
-  constructor(readonly journal: WorkerJournal, private readonly execution: WorkerExecution, private readonly capacity: number) {
-    this.usageTimer = setInterval(() => {
-      void this.journal.exclusive(async () => { for (const id of this.admitted) if (!this.quarantined.has(id)) await this.journal.sample(id); }).catch(error => {
-        // A failed durable sample cannot become successful usage or exit evidence. The journal
-        // already retries transient sharing violations before this permanent admission fence.
-        this.usagePersistenceFailed = true;
-        this.healthyCloseEffects.clear(); this.healthyClosing.clear();
-        if (!this.closing) {
-          console.warn("[worker] Usage persistence failed; admission fenced.", { code: journalErrorCode(error) });
-          void this.close("Worker stopped after usage persistence failed. Check worker logs.", false)
-            .catch(error => console.warn("[worker] Shutdown finalization remains unconfirmed.", { code: journalErrorCode(error) }));
-        }
-      });
-    }, 1000);
-    this.usageTimer.unref();
-  }
+  constructor(readonly journal: WorkerJournal, private readonly execution: WorkerExecution, private readonly capacity: number) {}
 
   get occupied(): number { return this.admitted.size; }
   ownsExecution(id: string): boolean { return this.active.has(id) || this.admitted.has(id); }
@@ -291,16 +274,16 @@ export class WorkerEngine {
     if (pending) return pending;
     // Storage failures fence immediately. Healthy close first preserves callbacks
     // admitted before close, then captures/fences behind those durable writes.
-    const captureHealthy = healthyShutdown && !this.quarantined.has(id) && !this.usagePersistenceFailed;
+    const captureHealthy = healthyShutdown && !this.quarantined.has(id);
     if (captureHealthy) this.healthyClosing.add(id); else this.quarantined.add(id);
     const finalization = (async () => {
       if (captureHealthy) {
         try {
           await this.journal.exclusive(async () => {
             try {
-              if (this.healthyClosing.has(id) && !this.usagePersistenceFailed && !this.quarantined.has(id)) {
+              if (this.healthyClosing.has(id) && !this.quarantined.has(id)) {
                 const receipt = (await this.journal.load(id)).receipt;
-                if (this.healthyClosing.has(id) && !this.usagePersistenceFailed && !this.quarantined.has(id))
+                if (this.healthyClosing.has(id) && !this.quarantined.has(id))
                   this.healthyCloseEffects.set(id, new Set(Object.keys(receipt.effects ?? {})));
               }
             } finally { this.quarantined.add(id); }
@@ -521,10 +504,10 @@ export class WorkerEngine {
     active.request.autoAllowedPrefixes = prefixes;
     return { applied: await active.run.setMcpServers(servers) };
   }
-  async close(reason = "Worker is shutting down.", healthyShutdown = true): Promise<void> {
-    this.closing = true; clearInterval(this.usageTimer);
+  async close(reason = "Worker is shutting down."): Promise<void> {
+    this.closing = true;
     await Promise.allSettled([...this.starts]);
-    await Promise.allSettled([...this.active].map(([id, active]) => active.collecting ? this.finishSuggestion(id) : this.fail(id, reason, healthyShutdown)));
+    await Promise.allSettled([...this.active].map(([id, active]) => active.collecting ? this.finishSuggestion(id) : this.fail(id, reason, true)));
     await this.journal.exclusive(async () => {});
   }
 }

@@ -22,7 +22,7 @@ import { OllamaStore, type OllamaState, type Effect } from "./state.js";
 import { OllamaContext } from "./context.js";
 import { ollamaMcpContextDetail } from "./context-mcp.js";
 import { LOCAL_TOOLS, OllamaMcp, schemaValidator } from "./tools.js";
-import { OLLAMA_ACTIVE_EXECUTION_BUDGET_MS } from "./limits.js";
+import { OLLAMA_MCP_REQUEST_TIMEOUT_MS } from "./limits.js";
 
 export const OLLAMA_CAPABILITIES: HarnessCapabilities = {
   usage: { snapshots: true, events: false, kinds: [] },
@@ -107,8 +107,6 @@ class OllamaRun implements HarnessRun {
   private catalogRevision = -1;
   private model = "";
   private details!: ModelDetails;
-  private waitingMs = 0;
-  private startedAt = 0;
   private toolCount = 0;
   private cleanupError: unknown;
   constructor(
@@ -188,16 +186,6 @@ class OllamaRun implements HarnessRun {
   private emit(event: HarnessEvent) {
     this.options.onEvent(event);
   }
-  private signal(): AbortSignal {
-    const remaining =
-      OLLAMA_ACTIVE_EXECUTION_BUDGET_MS - (Date.now() - this.startedAt - this.waitingMs);
-    if (remaining <= 0)
-      throw new Error("Ollama active execution time budget reached.");
-    return AbortSignal.any([
-      this.controller.signal,
-      AbortSignal.timeout(remaining),
-    ]);
-  }
   private async save() {
     await this.store.save(this.state);
   }
@@ -215,14 +203,12 @@ class OllamaRun implements HarnessRun {
     this.state.pending = { id, kind, ...(effectId ? { effectId } : {}) };
     await this.save();
     this.controller.signal.throwIfAborted();
-    const started = Date.now();
     try {
       return await new Promise((resolve, reject) => {
         this.pending = { id, kind, resolve, reject };
         this.emit(event);
       });
     } finally {
-      this.waitingMs += Date.now() - started;
       delete this.state.pending;
     }
   }
@@ -285,8 +271,6 @@ class OllamaRun implements HarnessRun {
   }
   private async turn(text: string): Promise<void> {
     this.controller.signal.throwIfAborted();
-    this.startedAt = Date.now();
-    this.waitingMs = 0;
     this.toolCount = 0;
     const release = await this.store.acquire();
     try {
@@ -341,7 +325,7 @@ class OllamaRun implements HarnessRun {
         });
       }
       this.state.resource = resource;
-      const catalog = await this.client.models(this.signal());
+      const catalog = await this.client.models(this.controller.signal);
       this.model =
         this.options.model ?? this.state.model ?? catalog.defaultModel ?? "";
       if (
@@ -353,7 +337,7 @@ class OllamaRun implements HarnessRun {
         );
       this.state.model = this.model;
       await this.save();
-      this.details = await this.client.details(this.model, this.signal());
+      this.details = await this.client.details(this.model, this.controller.signal);
       if (
         this.options.reasoningEffort != null &&
         !this.details.thinking.some(
@@ -376,11 +360,11 @@ class OllamaRun implements HarnessRun {
               : String(this.details.defaultThinking)),
         },
       });
-      await this.context.initialize(this.signal(), this.options.resource?.kind === "conversation");
+      await this.context.initialize(this.controller.signal, this.options.resource?.kind === "conversation");
       this.state.messages.push({ role: "user", content: text });
       await this.save();
       for (let step = 0; step < 32; step++) {
-        const signal = this.signal();
+        const signal = this.controller.signal;
         signal.throwIfAborted();
         if (this.catalogRevision !== this.revision) {
           await this.mcp.load(this.servers, signal);
@@ -400,7 +384,7 @@ class OllamaRun implements HarnessRun {
           this.model,
           this.details,
           this.options.reasoningEffort,
-          this.signal(),
+          this.controller.signal,
           (text) => {
             if (text) this.emit({ type: "assistant_delta", text });
           },
@@ -530,7 +514,7 @@ class OllamaRun implements HarnessRun {
         this.model,
         this.details,
         null,
-        this.signal(),
+        this.controller.signal,
         () => {},
       );
       if (
@@ -638,7 +622,7 @@ class OllamaRun implements HarnessRun {
         typeof instructionPath === "string" &&
         !remote &&
         name !== "read_skill" &&
-        (await this.context.forPath(instructionPath, this.signal()))
+        (await this.context.forPath(instructionPath, this.controller.signal))
       ) {
         await finish(
           "failed",
@@ -651,7 +635,7 @@ class OllamaRun implements HarnessRun {
         const preview = await this.executor.execute(
           "inspect_patch",
           args,
-          this.signal(),
+          this.controller.signal,
         );
         if (!preview.ok) {
           await finish("failed", preview.error);
@@ -746,12 +730,11 @@ class OllamaRun implements HarnessRun {
           { name: remote.name, arguments: args },
           undefined,
           {
-            signal: this.signal(),
-            // This hop includes a provider-owned human approval, not just upstream
-            // execution. Keep it within the finite run budget; the MCP proxy
-            // separately bounds the actual upstream response to two minutes.
-            timeout: OLLAMA_ACTIVE_EXECUTION_BUDGET_MS,
-            maxTotalTimeout: OLLAMA_ACTIVE_EXECUTION_BUDGET_MS,
+            signal: this.controller.signal,
+            // This request includes provider-owned human approval. The MCP proxy
+            // separately bounds the upstream response.
+            timeout: OLLAMA_MCP_REQUEST_TIMEOUT_MS,
+            maxTotalTimeout: OLLAMA_MCP_REQUEST_TIMEOUT_MS,
             resetTimeoutOnProgress: false,
           },
         );
@@ -769,7 +752,7 @@ class OllamaRun implements HarnessRun {
         const result = await this.executor.execute(
           name,
           args,
-          this.signal(),
+          this.controller.signal,
           expectedHash,
         );
         if (name === "run_command")

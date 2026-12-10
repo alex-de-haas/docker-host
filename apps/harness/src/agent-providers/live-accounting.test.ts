@@ -12,7 +12,7 @@ function gate() {
 }
 
 it.each(["full snapshot", "earlier detail events"] as const)(
-  "restores accounting from %s after the state summary has confirmed completion", async evidence => {
+  "restores context from %s after completion while discarding legacy active-time counters", async evidence => {
     const f = await publicProviderFixture(true);
     const rangeRequested = gate(), allowRange = gate(), allowDuplicate = gate(), duplicateRead = gate();
     try {
@@ -20,8 +20,6 @@ it.each(["full snapshot", "earlier detail events"] as const)(
       await f.manager.postMessage(chat.id, "Run the task", f.credential, [], { clientRequestId: randomUUID(), actorUserId: f.owner });
       await vi.waitFor(() => expect(f.activeHistoryStreams()).toBe(1));
       const { sessionId, runId } = f.starts[0]!, initial = f.snapshot(runId);
-      const taskUsage = vi.fn(async () => {});
-      f.manager.taskUsage = taskUsage;
       f.disconnectHistory();
 
       const executionUsage = { sequence: "8", activeMs: 1250, unknown: false };
@@ -40,7 +38,7 @@ it.each(["full snapshot", "earlier detail events"] as const)(
       items.push({ kind: "event", cursor: full.cursor, event: { schemaVersion: "agent-event.1",
         type: "run.updated", source: { agentId: "root" }, runId, generation: full.generation,
         revision: full.revision, occurredAt: full.observedAt, sequence: full.lastSequence, data: { snapshot: full } } });
-      // The state endpoint supplies terminal lifecycle fields before it returns accounting or result detail by range.
+      // The state endpoint supplies terminal lifecycle fields before it returns context or result detail by range.
       const summary: AgentRunSnapshot = {
         ref: terminal.ref, sessionId, generation: terminal.generation, revision: terminal.revision,
         lastSequence: terminal.lastSequence, cursor: terminal.cursor, configurationRevision: terminal.configurationRevision,
@@ -74,11 +72,12 @@ it.each(["full snapshot", "earlier detail events"] as const)(
       expect(fromSummary?.run).toMatchObject({ stopConfirmed: true, state: "succeeded", lastSequence: terminal.lastSequence });
       expect(fromSummary?.run?.executionUsage).toBeUndefined();
       expect(fromSummary?.run?.latestContext).toBeUndefined();
-      expect(taskUsage).not.toHaveBeenCalled();
       allowRange.release();
       // The chat's queue writes the caught-up records in order; wait until the terminal record is written too.
       await vi.waitFor(async () => {
-        expect((await f.store.readHistoryRun(chat.id, runId))?.snapshot).toMatchObject({ executionUsage, latestContext });
+        const projection = (await f.store.readHistoryRun(chat.id, runId))?.snapshot;
+        expect(projection).toMatchObject({ latestContext });
+        expect(projection?.executionUsage).toBeUndefined();
         expect((await f.store.readEvents(chat.id)).filter(event => event.type === "result" && event.status === "success")).toHaveLength(1);
       }, { timeout: 5000 });
       allowDuplicate.release();
@@ -87,12 +86,11 @@ it.each(["full snapshot", "earlier detail events"] as const)(
       const reopened = new SessionStore(f.store.dataDir), current = await reopened.readProviderExecution(chat.id);
       expect((await reopened.readRecord(chat.id))?.status).toBe("idle");
       expect(current?.run).toMatchObject({ stopConfirmed: true, state: "succeeded", revision: terminal.revision,
-        lastSequence: terminal.lastSequence, executionUsage, latestContext });
+        lastSequence: terminal.lastSequence, latestContext });
+      expect(current?.run?.executionUsage).toBeUndefined();
       const events = await reopened.readEvents(chat.id);
       expect(events.filter(event => event.type === "context_usage").map(event => event.usage)).toEqual([usage]);
       expect(events.filter(event => event.type === "result" && event.status === "success")).toHaveLength(1);
-      expect(taskUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: chat.id }), runId,
-        { ...executionUsage, sequence: 8 });
       expect(f.controls).toHaveLength(0);
       expect(f.starts).toHaveLength(1);
     } finally {
@@ -155,7 +153,7 @@ it("holds a newer live context until the delayed earlier range is written, then 
       const record = await f.store.readRecord(chat.id);
       expect(record?.providerHistoryContact).toBeUndefined();
       expect((await f.store.readProviderExecution(chat.id))?.run).toMatchObject({
-        state: "running", lastSequence: context.sequence, cursor: "cursor-" + context.sequence, latestContext, executionUsage,
+        state: "running", lastSequence: context.sequence, cursor: "cursor-" + context.sequence, latestContext,
       });
     }, { timeout: 5000 });
     const events = await f.store.readEvents(chat.id);

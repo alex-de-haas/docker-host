@@ -39,6 +39,7 @@ describe("SessionManager public provider integration", () => {
       }, { timeout: 5000 });
       const started = f.starts[index]!;
       expect(started.sessionId).toBe(f.starts[0]!.sessionId);
+      expect(started.input).not.toHaveProperty("limits.maxDurationMs");
       expect(started.input).toMatchObject({ continuation: turn.continuation, input: { text: expect.stringContaining("conversation context"),
         attachments: [{ owner: f.provider, mediaType: "image/png", sizeBytes: png.length, digest }] } });
       const messages = (await f.store.readEvents(chat.id)).filter(event => event.type === "user_message");

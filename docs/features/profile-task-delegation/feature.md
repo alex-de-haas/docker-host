@@ -1,6 +1,6 @@
 ---
 created: 2026-11-04
-updated: 2026-12-08
+updated: 2026-12-10
 summary: Harness task trees select saved profiles or scoped configurations, retain execution history and coordinate optional source access through Core.
 components: [apps/harness, apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -100,10 +100,9 @@ simultaneous native executions including the coordinator, delegation depth three
 and two retries per task. A root pause fences new work and parks active execution. Resume verifies
 the original checkpoints before clearing the owner pause. Stop cannot be reversed by Resume.
 
-Optional active-time limits use monotonic Worker segment counters and retain overshoot. Parked wait
-time does not consume active execution time. Unknown usage remains visible; monetary caps are
-rejected because no exact provider-independent enforcement is available. Replays and reassignment
-do not reset counts. Agents cannot modify owner limits or grant their own mode approval.
+Harness starts provider turns without a duration cap. It ignores active-time caps saved by earlier versions and continues
+to enforce the configured concurrency, delegation and retry limits. Monetary caps require exact
+provider-independent enforcement and are rejected. Only the owner can change limits or grant mode approval.
 
 Independent recovery phases keep a pending permission in one phase from blocking executor polling.
 Concurrent foreground/recovery delegation shares its in-flight request. Persistent requests and

@@ -1,6 +1,6 @@
 ---
 created: 2026-09-17
-updated: 2026-12-08
+updated: 2026-12-10
 summary: Harness discovers independent local agent providers and pins qualified accounts while provider applications own credentials, native execution and history.
 components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime]
 ---
@@ -300,9 +300,8 @@ decisions and effect receipts remain distinct inputs. Public Ollama execution ac
 UTF-8 text attachments and rejects images/binary documents; its current per-attachment text limit
 is 32,000 bytes. A vision-capable model alone does not enable image delivery.
 
-Execution has limits of 32 model steps, 64 tool calls and 15 active minutes per turn, excluding
-decision waits. Model requests have a five-minute deadline; commands default to two minutes and
-allow at most five. Output is bounded and marked when truncated. Effective context is at most
+Each Ollama turn can use up to 32 model steps and 64 tool calls. Each model request has a
+five-minute deadline. Commands default to two minutes and allow at most five. Output is bounded and marked when truncated. Effective context is at most
 32,768 tokens and no greater than the model's advertised limit, with an 8,192 fallback. Requests
 reserve output space and compact older complete turns without dropping their tail. Oversized
 current input or failed compaction stops explicitly; reported model usage remains distinct from

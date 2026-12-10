@@ -30,17 +30,11 @@ function mergeRows<T>(snapshot: T[] | undefined, current: T[] | undefined, key: 
   return [...(snapshot ?? []).filter(entry => !later(key(entry))), ...(kept ?? [])];
 }
 
-function mergeCounters(target: AgentRunSnapshot, other: Pick<AgentRunSnapshot, "latestContext" | "executionUsage">): boolean {
-  let changed = false;
-  if (other.executionUsage && (!target.executionUsage || BigInt(other.executionUsage.sequence) > BigInt(target.executionUsage.sequence))) {
-    target.executionUsage = other.executionUsage;
-    changed = true;
-  }
-  if (other.latestContext && (!target.latestContext || BigInt(other.latestContext.sequence) > BigInt(target.latestContext.sequence))) {
-    target.latestContext = other.latestContext;
-    changed = true;
-  }
-  return changed;
+function mergeContext(target: AgentRunSnapshot, other: AgentRunSnapshot): boolean {
+  if (!other.latestContext) return false;
+  if (target.latestContext && BigInt(other.latestContext.sequence) <= BigInt(target.latestContext.sequence)) return false;
+  target.latestContext = other.latestContext;
+  return true;
 }
 
 export function reconcileHistoryProjection(current: AgentRunSnapshot, prior: HistoryProjectionClock | undefined, item: AgentWatchItem, compact: boolean) {
@@ -55,8 +49,8 @@ export function reconcileHistoryProjection(current: AgentRunSnapshot, prior: His
     const later = (key: string) => BigInt(clock.changes[key] ?? "0") > at;
     const lifecycle = at >= BigInt(clock.lifecycle);
     const details = !compact && at >= BigInt(clock.details);
-    const accounting = mergeCounters(next, incoming);
-    if (!lifecycle && !details && !accounting) return;
+    const contextChanged = mergeContext(next, incoming);
+    if (!lifecycle && !details && !contextChanged) return;
     if (lifecycle) {
       next.state = incoming.state; next.phase = incoming.phase; next.stopConfirmed = incoming.stopConfirmed;
       if (incoming.writerScopeClosed !== undefined && next.writerScopeClosed !== true) next.writerScopeClosed = incoming.writerScopeClosed;
@@ -83,8 +77,8 @@ export function reconcileHistoryProjection(current: AgentRunSnapshot, prior: His
   } else if (item.kind === "event") {
     const { event } = item, key = eventSlot(event);
     const usable = key && at > BigInt(clock.changes[key] ?? clock.details);
-    const counter = event.type === "usage.updated" || event.type === "context.updated";
-    if (!ahead && !usable && !counter) return;
+    const context = event.type === "context.updated";
+    if (!ahead && !usable && !context) return;
     // The reducer needs an earlier frontier to read an independently positioned fact.
     const base = ahead ? current : { ...current, lastSequence: String(at - 1n), revision: event.revision };
     // Restore later context after reduction, once the snapshot has its current watermark again.
@@ -96,9 +90,8 @@ export function reconcileHistoryProjection(current: AgentRunSnapshot, prior: His
       next.lastSequence = current.lastSequence; next.cursor = current.cursor;
       next.revision = current.revision; next.observedAt = current.observedAt;
     }
-    mergeCounters(next, current);
-    if (!ahead && counter && next.executionUsage?.sequence === current.executionUsage?.sequence
-      && next.latestContext?.sequence === current.latestContext?.sequence) return;
+    mergeContext(next, current);
+    if (!ahead && context && next.latestContext?.sequence === current.latestContext?.sequence) return;
   } else return;
   return { clock, projection: createAgentRunProjection(next) };
 }

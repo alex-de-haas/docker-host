@@ -50,7 +50,7 @@ try {
   injectFailure = true;
   starts.get("damaged").onEvent({ type: "assistant_text", text: "unsaved output" });
   await wait(() => stops.get("damaged") === 1);
-  await new Promise(resolve => setTimeout(resolve, 1200)); // Cross a real usage-sampling tick under default Node rejection handling.
+  await new Promise(resolve => setImmediate(resolve)); // Allow Node to surface unhandled rejections.
   assert.equal(engine.available, true);
   assert.equal(engine.occupied, exitMode === "confirmed" ? 1 : 2);
   assert.equal(releases.get("damaged") ?? 0, exitMode === "confirmed" ? 1 : 0);
