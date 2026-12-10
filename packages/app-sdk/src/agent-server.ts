@@ -1,4 +1,4 @@
-import { AgentApiError, AGENT_EVENT_VERSION, type AgentAttachmentChunk, type AgentCancelInput, type AgentCapabilities, type AgentConfiguration,
+import { AgentApiError, AGENT_EVENT_VERSION, isAgentDisplayName, type AgentAttachmentChunk, type AgentCancelInput, type AgentCapabilities, type AgentConfiguration,
   type AgentConfigurationCreate, type AgentControlReceipt, type AgentEvent, type AgentMcpSelection, type AgentOperation,
   type AgentPendingDecision, type AgentProviderRef, type AgentResponseInput, type AgentRunControlInput, type AgentRunInput,
   type AgentRunSnapshot, type AgentSession, type AgentSessionCreate } from "./agent.js";
@@ -243,6 +243,7 @@ function source(value: unknown): void { if (!object(value) || !opaque(value.agen
 function validateChildAgent(agent: unknown): void {
   source(agent);
   if (!object(agent) || !["queued", "running", "waiting_for_input", "succeeded", "failed", "cancelled", "unknown"].includes(String(agent.state))
+    || agent.displayName !== undefined && !isAgentDisplayName(agent.displayName)
     || [agent.stopConfirmed, agent.promptTruncated, agent.responseTruncated].some(flag => flag !== undefined && typeof flag !== "boolean")
     || [agent.prompt, agent.response].some(text => text !== undefined && (typeof text !== "string" || text.length > 65536 && [...text].length > 65536))) responseProblem("Invalid child agent observation.");
 }

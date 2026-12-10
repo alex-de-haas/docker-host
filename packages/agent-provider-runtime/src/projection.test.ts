@@ -30,10 +30,11 @@ describe("bounded public native projection", () => {
   it("retains a child's assignment and response across status-only updates, bounding snapshot and journal independently", async () => {
     const f = await fixture();
     const status = { type: "agent_status", ...child, source: child } as const;
-    f.append({ ...status, state: "running", prompt: "Inspect fixtures" });
+    f.append({ ...status, state: "running", displayName: "Fixture reviewer", prompt: "Inspect fixtures" });
     f.append({ ...status, state: "succeeded", response: "Fixtures passed" });
     f.append({ ...status, state: "succeeded", stopConfirmed: true });
-    expect(f.record.snapshot.agents?.[0]).toMatchObject({ prompt: "Inspect fixtures", response: "Fixtures passed", state: "succeeded", stopConfirmed: true });
+    expect(f.record.snapshot.agents?.[0]).toMatchObject({ displayName: "Fixture reviewer", prompt: "Inspect fixtures", response: "Fixtures passed", state: "succeeded", stopConfirmed: true });
+    expect(f.record.events.at(-1)?.data.agent).toMatchObject({ displayName: "Fixture reviewer", stopConfirmed: true });
     const response = "🌷".repeat(20_000);
     for (let i = 0; i < 4; i++) {
       const source = { agentId: "child-" + i, parentAgentId: "root" };

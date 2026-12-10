@@ -538,7 +538,7 @@ it("keeps replayed child output and live deltas attributed, with actionable appr
   expect(childButton.textContent).toContain("Running");
   expect(container.textContent).not.toContain("Private child findings"); expect(container.textContent).toContain("Root summary");
   await act(async () => childButton.click());
-  expect(panel.textContent).toContain("Prompt unavailable.");
+  expect(Array.from(panel.querySelectorAll("dt"), dt => dt.textContent)).toEqual(["Final response"]);
   expect(panel.textContent).toContain("No final response recorded.");
   expect(panel.textContent).toContain("Launch by Main agent");
   expect(panel.querySelector('[data-slot="tool-activity"]')).toBeNull();
@@ -575,10 +575,13 @@ it("keeps replayed child output and live deltas attributed, with actionable appr
   expect(groupButton.textContent).toContain("1 unknown");
   await act(async () => groupButton.click());
   expect(panel.textContent).toContain("Last known: running");
-  await act(async () => emit(14, "native_agent_status", { providerSource: source, state: "succeeded", freshness: "current", stopConfirmed: true }));
-  await connect(); expect(panel.textContent).toContain("Completed");
-  await act(async () => emit(15, "native_agent_details", { providerSource: source, prompt: "Compare storage engines.", result: "Use SQLite.", resultTruncated: true }));
-  await act(async () => panel.querySelector<HTMLButtonElement>('button[aria-label^="Storage research:"]')!.click());
+  await act(async () => emit(14, "native_agent_status", { providerSource: source, state: "succeeded", freshness: "current", stopConfirmed: false }));
+  await connect();
+  expect(groupButton.textContent).toContain("1 completed");
+  expect(panel.textContent).toContain("Completed");
+  expect(panel.textContent).not.toMatch(/stop unconfirmed/i);
+  await act(async () => emit(15, "native_agent_details", { providerSource: source, displayName: "Review storage", prompt: "Compare storage engines.", result: "Use SQLite.", resultTruncated: true }));
+  await act(async () => panel.querySelector<HTMLButtonElement>('button[aria-label^="Review storage:"]')!.click());
   expect(panel.querySelectorAll("dd")[0]?.textContent).toBe("Compare storage engines.");
   expect(panel.querySelectorAll("dd")[1]?.textContent).toBe("Use SQLite.");
   expect(panel.textContent).toContain("Final response (partial)");

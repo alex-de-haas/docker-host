@@ -29,6 +29,22 @@ describe("native agent transcript", () => {
     expect(result.agents.get(nativeAgentKey(nested))?.parentLabel).toBe("Subagent 1");
   });
 
+  it("uses the latest provider name for a child and its nested agents' parent label", () => {
+    const root = { ...source, agentId: "root", parentAgentId: undefined, parentToolCallId: undefined };
+    const nested = { ...source, agentId: "grandchild", parentAgentId: "child", parentToolCallId: "nested-launch", parentTranscriptToolUseId: undefined };
+    const input = [
+      event(1, "tool_use", { providerSource: root, toolName: "Agent", toolUseId: "parent", input: { description: "Audit the UI" } }),
+      child(2, "native_agent_details", { displayName: "Trace UI", sourceSequence: "8" }),
+      child(3, "native_agent_status", { state: "running", sourceSequence: "9" }),
+      child(4, "native_agent_details", { displayName: "First name", sourceSequence: "3" }),
+      child(5, "native_agent_details", { result: "Checked", sourceSequence: "12" }),
+      child(6, "native_agent_status", { providerSource: nested, state: "succeeded" }),
+    ];
+    const { agents } = nativeAgentTranscript(input);
+    expect(agents.get(nativeAgentKey(source))).toMatchObject({ label: "Trace UI", result: "Checked" });
+    expect(agents.get(nativeAgentKey(nested))).toMatchObject({ label: "Subagent 2", parentLabel: "Trace UI" });
+  });
+
   it("joins only a child's actual launch, never a later send or an unclaimed tool", () => {
     const primary = { ...source, agentId: "root", parentAgentId: undefined, parentToolCallId: undefined };
     const input = [event(1, "tool_use", { providerSource: primary, toolName: "Agent: spawn", toolUseId: "parent", input: { prompt: "Original task" } }),
@@ -104,7 +120,7 @@ describe("native agent transcript", () => {
     const events = [child(1, "native_agent_status", { state: "running", freshness: "current" }), child(2, "native_agent_status", { state: "unknown", lastKnownState: "running", freshness: "unavailable", stopConfirmed: false })];
     expect(nativeAgentStatus(group(events).agents[0]!, true)).toMatchObject({ label: "Unknown", detail: "Last known: running" });
     events.push(child(3, "native_agent_status", { state: "succeeded", freshness: "current", stopConfirmed: true }));
-    expect(nativeAgentStatus(group(events).agents[0]!, false)).toMatchObject({ label: "Completed", detail: undefined });
+    expect(nativeAgentStatus(group(events).agents[0]!, false)).toEqual({ label: "Completed", failed: false });
   });
 
   it.each(["succeeded", "failed", "cancelled"])("preserves confirmed %s outcomes when the provider observation becomes unavailable", state => {

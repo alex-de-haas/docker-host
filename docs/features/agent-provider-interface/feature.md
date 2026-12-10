@@ -451,19 +451,28 @@ Ollama advertises no native subagents. Unsupported concurrency guarantees are re
 child output does not replace the root result, and inclusive usage is not counted again as separate
 child consumption.
 
-A child entry in `agent.updated` and the run inventory can include `prompt` and `response`.
+A child entry in `agent.updated` and the run inventory can include `displayName`, `prompt` and `response`.
+The optional display name labels the child in the transcript and allows up to 128 Unicode code points.
+The provider's agent ID identifies
+the child even when several children share a name.
+Codex uses the last segment of the native agent path for this label. For example,
+`/root/review_harness` appears as **Review harness**. When the path is unavailable,
+the adapter can recover the name from the child's thread history or use its native nickname.
 Installation history retains each observed change. The first-party providers publish up to 64 KiB
-of UTF-8 per field and set `promptTruncated` or `responseTruncated` when clipped. The compact
+of UTF-8 for each prompt and response and set `promptTruncated` or `responseTruncated` when clipped. The compact
 inventory has a shared 128 KiB budget for these fields and can omit text still available in the
 event history. Providers with status-only observations can omit both fields.
 
 Harness retains the public provider, installation, run, generation and agent ancestry with
 messages, streamed text, tool calls/results, approvals and questions. Its replay reducer applies
 `agent.updated` as well as snapshot inventories. The chat shows one collapsed row per parent in a
-qualified run, with a bot icon, child count and status counts. Expanding a child shows its delegated prompt, observed final response and separately
-attributed activity. A uniquely linked launch can provide the prompt in older conversations.
-Progress messages stay in activity until the provider identifies a final response. Missing details
-are labelled unavailable and truncated text is labelled partial. Child text streams are independent
+qualified run, with a bot icon, child count and status counts. The row and its summary show the
+provider's current outcome as Completed, Failed or Cancelled regardless of stop confirmation.
+The child row uses the provider's name when available, followed by the launch description or
+a numbered label. Expanding it shows the observed final response and separately attributed
+activity. The Prompt field appears when the provider supplies the assignment or a uniquely
+linked launch contains it. Progress messages stay in activity until the provider identifies a
+final response. Truncated text is labelled partial. Child text streams are independent
 of the main response. Approval and question controls stay visible in the
 main conversation with their child attribution. These observations do not create business tasks.
 A lost connection, interrupted run or missing current child inventory shows an unknown/last-known

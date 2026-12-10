@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { isAgentDisplayName } from "@hosty-sdk/app/agent";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { MAX_EVENT_BYTES, REPLAY_MS, WorkerApiError, safeIdentity, terminal, type WorkerEvent, type WorkerReceipt, type WorkerRecovery, type WorkerRunRequest } from "./contracts.js";
@@ -20,6 +21,7 @@ function normalizedWorkerEvent(event: HarnessEvent): HarnessEvent | null {
   }
   if (event.type === "agent_status") {
     event = { ...event };
+    if (!isAgentDisplayName(event.displayName)) delete event.displayName;
     for (const field of ["prompt", "response"] as const) {
       const text = event[field];
       if (typeof text === "string" && Buffer.byteLength(text) > 64 * 1024) {

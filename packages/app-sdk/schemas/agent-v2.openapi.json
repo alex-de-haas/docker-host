@@ -4809,6 +4809,12 @@
           "stopConfirmed": {
             "type": "boolean"
           },
+          "displayName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000-\\u001f\\u007f]+$"
+          },
           "prompt": {
             "type": "string",
             "maxLength": 65536
