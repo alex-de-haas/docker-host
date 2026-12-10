@@ -11,7 +11,7 @@ import type { AgentResponseInput, AgentRunControlInput, AgentPendingDecision, Ag
 import { AgentApiError } from "@hosty-sdk/app/agent";
 import type { DecisionAnswers, DecisionRecord } from "@hosty-sdk/app/decisions";
 import { WorkerEngine } from "./internal/worker/engine.js";
-import { WorkerJournal, digest } from "./internal/worker/journal.js";
+import { WorkerJournal } from "./internal/worker/journal.js";
 import { WorkerApiError, type WorkerRunRequest } from "./internal/worker/contracts.js";
 import { prepareNativeInput, type NativeInputPreparer } from "./engine.js";
 import type { ProviderConnections } from "./internal/connections/registry.js";
@@ -102,7 +102,7 @@ export class NativeExecution implements ExecutionDriver {
       if (session.retirement?.runId === id || run.reservedFor || run.snapshot.stopConfirmed) continue;
       await this.reconcileOwnedStop(id).catch(() => {});
       if (this.ownedAttempt && session.session.activeRun?.id === id) {
-        const native = await this.journal.load(id).catch(error => {
+        const native = await this.journal.metadata(id).catch(error => {
           if (error instanceof WorkerApiError && error.status === 404) return null;
           throw error;
         });
@@ -208,7 +208,7 @@ export class NativeExecution implements ExecutionDriver {
     finally { this.admittedPreparations.delete(runId); }
   }
   private async failBeforeStart(id: string, message: string, cancelled = false): Promise<void> {
-    const native = await this.journal.load(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
+    const native = await this.journal.metadata(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
     if (native) { await this.synchronize(id); return; }
     await this.store.exclusive(async () => { const { session, record } = await this.store.run(id); if (record.snapshot.stopConfirmed) return;
       const stopped = cancelled || record.decisionsFenced || record.snapshot.phase === "cancelling";
@@ -230,11 +230,15 @@ export class NativeExecution implements ExecutionDriver {
       do {
         this.syncAgain.delete(id);
         await this.store.exclusive(async () => {
-          const native = await this.journal.load(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; }); if (!native) return;
           const { session, record } = await this.store.run(id);
-          if (record.nativeRevision === native.receipt.revision) return;
+          const native = await this.journal.loadAfter(id, record.nativeSequence).catch(error => {
+            if (error instanceof WorkerApiError && error.status === 404) return null;
+            throw error;
+          });
+          if (!native || record.nativeRevision === native.receipt.revision) return;
           for (const frame of native.events) projectEvent(this.store, session, record, frame);
-          projectReceipt(this.store, session, record, native.receipt); await this.store.save(session);
+          projectReceipt(this.store, session, record, native.receipt);
+          await this.store.save(session, undefined, { runId: id, through: record.nativeSequence });
         });
         const { record } = await this.store.run(id);
         if (record.snapshot.stopConfirmed && !record.reservedFor) await this.observeWriterClosure(id, record);
@@ -248,7 +252,7 @@ export class NativeExecution implements ExecutionDriver {
   }
   async cancel(id: string, requestId: string): Promise<void> {
     this.mcp.close(id);
-    const native = await this.journal.load(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
+    const native = await this.journal.metadata(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
     if (native) await this.engine.cancel(id, requestId);
     else await this.failBeforeStart(id, "Cancelled before native admission.", true);
     // A preparing start observes the durable cancelling phase before native admission.
@@ -273,7 +277,7 @@ export class NativeExecution implements ExecutionDriver {
       const allowed = input.response.decision === "allow";
       if (await dispatch(() => this.mcp.resolve(id, input.decisionId, allowed))) return;
     }
-    const native = await this.journal.load(id), frame = native.receipt.pending?.find(frame => {
+    const native = await this.journal.metadata(id), frame = native.receipt.pending?.find(frame => {
       const event = frame.event; return event.type === "approval_request" && event.approvalId === input.decisionId || event.type === "question_request" && event.questionId === input.decisionId;
     });
     if (!frame) throw new AgentApiError("stale_decision", "The native request is no longer pending.", 409);
@@ -292,7 +296,7 @@ export class NativeExecution implements ExecutionDriver {
       await this.engine.park(id, { controlId: input.requestId, eventId: frame.sequence, expectedRevision: native.receipt.revision, id: input.decisionId });
     } else if (input.command === "barrier") {
       // Public event sequence and native sequence are distinct domains. Match the exact projected acknowledgement.
-      const event = record.events.find(event => event.sequence === input.acknowledgedSequence), toolId = event?.data.toolCallId;
+      const event = this.store.replayAt(record, input.acknowledgedSequence), toolId = event?.data.toolCallId;
       const frame = native.events.find(frame => frame.event.type === "tool_result" && publicToolId(frame.event.toolUseId, publicSource(frame.event.source).agentId) === toolId);
       if (!frame && input.kind !== "source_rebind" && input.kind !== "limits") throw new AgentApiError("barrier_pending", "The exact native acknowledgement is unavailable.", 409);
       await this.engine.barrier(id, { controlId: input.requestId, expectedRevision: native.receipt.revision, barrierId: input.barrierId, kind: input.kind,
@@ -313,7 +317,7 @@ export class NativeExecution implements ExecutionDriver {
   }
   async retirementEvidence(run: RunRecord): Promise<{ nativeGeneration: string; nativeRevision: number }> {
     const id = run.snapshot.ref.id;
-    const native = await this.journal.load(id).catch(error => {
+    const native = await this.journal.metadata(id).catch(error => {
       if (error instanceof WorkerApiError && error.status === 404) return null;
       throw error;
     });
@@ -333,7 +337,7 @@ export class NativeExecution implements ExecutionDriver {
   }
 
   private async reconcileOwnedStop(id: string, requestId = stableUuid(`${id}:native-stop-proof`)): Promise<void> {
-    const { record } = await this.store.run(id), native = await this.journal.load(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
+    const { record } = await this.store.run(id), native = await this.journal.metadata(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
     if (record.snapshot.stopConfirmed) return;
     if (!native || native.receipt.state !== "interrupted" || native.receipt.exitConfirmed)
       throw new AgentApiError("exit_unconfirmed", "The retained native execution is not eligible for provider-owned stop reconciliation.", 409);
@@ -341,7 +345,7 @@ export class NativeExecution implements ExecutionDriver {
     const evidence = await TrackedNativeProcesses.readEvidence(this.data, id, record.snapshot.generation, this.ownedAttempt === id, true);
     if (!evidence.targetStopped) throw new AgentApiError("exit_unconfirmed", "Awaiting the native target's exit receipt.", 409);
     await this.journal.exclusive(async () => {
-      if ((await this.journal.load(id)).receipt.state === "interrupted")
+      if ((await this.journal.metadata(id)).receipt.state === "interrupted")
         await this.journal.update(id, record.decisionsFenced ? "cancelled" : "failed", "The original execution supervisor exited.");
     });
     await this.synchronize(id);
@@ -355,9 +359,7 @@ export class NativeExecution implements ExecutionDriver {
         checkpoint: { ...checkpoint, flush: async () => { await Promise.all(writes); } },
         emit: event => {
           const write = this.journal.exclusive(async () => {
-            const current = await this.journal.load(id);
-            const identity = digest(event);
-            if (!current.events.some(frame => digest(frame.event) === identity)) await this.journal.append(id, event);
+            if (!await this.journal.hasEvent(id, event)) await this.journal.append(id, event);
           });
           writes.push(write);
           void write.catch(() => {});
