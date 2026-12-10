@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { verifyLegacyQuiescence } from "./provider-cutover.js";
+import { DatabaseSync } from "node:sqlite";
+import { acquireAttemptScope } from "./attempt-supervisor.js";
+import { withDrainedAttemptScopes, verifyLegacyQuiescence } from "./provider-cutover.js";
 
 it("rejects an active old writer and an orphan journal, then accepts confirmed closure without changing old data", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "provider-cutover-"));
@@ -39,4 +41,32 @@ it("rejects an active old writer and an orphan journal, then accepts confirmed c
     await verifyLegacyQuiescence(root);
     expect(await readFile(file, "utf8")).toBe(JSON.stringify(record));
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it("waits for detached attempts before converting their event storage", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "provider-scope-cutover-"));
+  const directory = path.join(root, "attempt-scopes-v2");
+  const sessions = path.join(root, "agent-sessions");
+  await mkdir(directory);
+  const db = new DatabaseSync(":memory:");
+  const run = randomUUID();
+  db.exec("CREATE TABLE execution_runs(id TEXT PRIMARY KEY, due INTEGER)");
+  db.prepare("INSERT INTO execution_runs VALUES(?,1)").run(run);
+  const owner = acquireAttemptScope(directory, run)!;
+  let converted = false;
+  try {
+    expect(() => withDrainedAttemptScopes(db, sessions, () => { converted = true; })).toThrow("still running");
+    expect(converted).toBe(false);
+    owner.close();
+    withDrainedAttemptScopes(db, sessions, () => {
+      expect(acquireAttemptScope(directory, run)).toBeUndefined();
+      converted = true;
+    });
+    expect(converted).toBe(true);
+    acquireAttemptScope(directory, run)!.close();
+  } finally {
+    if (owner.isOpen) owner.close();
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });

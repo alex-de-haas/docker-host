@@ -8,11 +8,11 @@ const stream = vi.hoisted(() => ({ changed: null as null | (() => Promise<void>)
 vi.mock("@/lib/api", () => ({ call: vi.fn(), ApiError: class extends Error { status = 409; } }));
 vi.mock("@/lib/workspace-events", () => ({ subscribeWorkspaceEvents: (_url: string, callback: () => Promise<void>) => { stream.changed = callback; return stream.stop; } }));
 let root: Root, container: HTMLDivElement;
-let policy: { revision: number; limitsRevision: number; limits: { maxConcurrentExecutions: number; maxDelegationDepth: number; maxDescendants: number; maxRetriesPerTask: number; maxActiveSeconds: number | null; maxCost: null }; paused: boolean; stopRequested: boolean; descendantCount: number; reservations: Record<string, { held: boolean; activeMs: number }> };
+let policy: { revision: number; limitsRevision: number; limits: { maxConcurrentExecutions: number; maxDelegationDepth: number; maxDescendants: number; maxRetriesPerTask: number; maxCost: null }; paused: boolean; stopRequested: boolean; descendantCount: number; reservations: Record<string, { held: boolean }> };
 const button = (text: string) => [...container.querySelectorAll("button")].find(b => b.textContent === text)!;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); stream.changed = null;
-  policy = { revision: 1, limitsRevision: 1, limits: { maxConcurrentExecutions: 4, maxDelegationDepth: 3, maxDescendants: 50, maxRetriesPerTask: 2, maxActiveSeconds: 1, maxCost: null },
+  policy = { revision: 1, limitsRevision: 1, limits: { maxConcurrentExecutions: 4, maxDelegationDepth: 3, maxDescendants: 50, maxRetriesPerTask: 2, maxCost: null },
     paused: false, stopRequested: false, descendantCount: 0, reservations: {} };
   vi.mocked(call).mockImplementation(async () => Response.json(policy));
   container = document.createElement("div"); document.body.append(container); root = createRoot(container);
@@ -25,12 +25,12 @@ async function edit(value: string) {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
-it("refreshes running usage while preserving unsaved limits and their reviewed revision", async () => {
+it("refreshes reservations while preserving unsaved limits and their reviewed revision", async () => {
   await act(async () => root.render(<TaskLimits rootId="root" />)); await edit("7");
-  policy = { ...policy, revision: 5, limitsRevision: 2, limits: { ...policy.limits, maxConcurrentExecutions: 2 }, reservations: { run: { held: false, activeMs: 1250 } } };
+  policy = { ...policy, revision: 5, limitsRevision: 2, limits: { ...policy.limits, maxConcurrentExecutions: 2 }, reservations: { first: { held: true }, second: { held: true } } };
   await act(async () => { await stream.changed!(); });
   expect(container.querySelector<HTMLInputElement>("input")!.value).toBe("7");
-  expect(container.textContent).toContain("Time budget reached");
+  expect(container.textContent).toContain("Active · 0 subtasks · 2 reserved executions");
   await act(async () => button("Save limits").click());
   const sent = vi.mocked(call).mock.calls.find(([, options]) => options?.method === "PUT")!;
   expect(sent[0]).toBe("/task-orchestration/v1/roots/root/limits");

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { AgentApiError } from "@hosty-sdk/app/agent";
+import { AgentApiError, isAgentDisplayName } from "@hosty-sdk/app/agent";
 import type { AgentPendingDecision, AgentToolBlock, AgentSource, AgentRunState } from "@hosty-sdk/app/agent";
 import type { HarnessEventSource } from "./internal/harness/adapter.js";
 import type { WorkerEvent, WorkerReceipt } from "./internal/worker/contracts.js";
@@ -94,6 +94,8 @@ export function projectEvent(store: ProviderStore, session: SessionRecord, recor
       const statusSource = publicSource({ agentId: event.agentId, parentAgentId: event.parentAgentId, parentToolCallId: event.parentToolCallId });
       const agents = snapshot.agents ??= [], existing = agents.find(item => item.agentId === statusSource.agentId);
       const update: NonNullable<typeof snapshot.agents>[number] = { ...statusSource, state: event.state, stopConfirmed: event.stopConfirmed === true };
+      const name = isAgentDisplayName(event.displayName) ? event.displayName : existing?.displayName;
+      if (name) update.displayName = name;
       const entry = existing ?? { ...update };
       Object.assign(entry, update);
       if (!existing) agents.push(entry);
@@ -196,10 +198,6 @@ export function projectReceipt(store: ProviderStore, session: SessionRecord, rec
   const hadUnresolvedAtExit = snapshot.stopConfirmed && snapshot.effects.unresolvedCallIds.length > 0;
   const before = valueHash([snapshot.state, snapshot.phase, snapshot.stopConfirmed, snapshot.writerScopeClosed, snapshot.pending, snapshot.effects, snapshot.selection, snapshot.agents]);
   record.nativeRevision = receipt.revision; record.nativeGeneration = receipt.generation;
-  if (receipt.usage && Number.isSafeInteger(receipt.usage.sequence) && receipt.usage.sequence >= 0 && (!snapshot.executionUsage || BigInt(receipt.usage.sequence) > BigInt(snapshot.executionUsage.sequence))) {
-    snapshot.executionUsage = { sequence: String(receipt.usage.sequence), activeMs: receipt.usage.activeMs, unknown: receipt.usage.unknown };
-    store.emit(record, "usage.updated", { execution: structuredClone(snapshot.executionUsage) });
-  }
   snapshot.stopConfirmed = receipt.exitConfirmed === true;
   if (receipt.writerScopeClosed !== undefined && snapshot.writerScopeClosed !== true)
     snapshot.writerScopeClosed = receipt.writerScopeClosed;

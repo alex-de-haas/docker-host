@@ -663,6 +663,67 @@ it.each(["deleted", "retained", "unavailable", "route missing"])("reconciles a l
 });
 
 const navigationTitles = () => [...container.querySelectorAll('nav[aria-label="Sessions"] button span.block[title]')].map(node => node.textContent);
+
+it.each(["empty", "populated"])("waits for the initial Sessions response before showing the %s list", async outcome => {
+  const listing = Promise.withResolvers<api.AssistantSession[]>();
+  vi.mocked(api.listSessions).mockReturnValueOnce(listing.promise);
+  window.history.replaceState({}, "", "/chats");
+  await act(async () => root.render(<ChatsPage />));
+
+  const navigation = container.querySelector('nav[aria-label="Sessions"]')!;
+  const emptyMessage = "Start a new session or create an app.";
+  expect(navigation.querySelector('[role="status"]')?.textContent).toContain("Loading sessions");
+  expect(navigation.textContent).not.toContain(emptyMessage);
+  expect(navigation.querySelector("h1")?.textContent).not.toContain("0");
+
+  const rows = outcome === "empty" ? [] : [record];
+  await act(async () => listing.resolve(rows));
+  expect(navigation.textContent).not.toContain("Loading sessions");
+  expect(navigation.querySelector("h1")?.textContent).toContain(String(rows.length));
+  expect(navigationTitles()).toEqual(rows.map(row => row.title));
+  expect(navigation.textContent?.includes(emptyMessage)).toBe(outcome === "empty");
+});
+
+it("keeps a failed initial Sessions request distinct from an empty response on recovery", async () => {
+  const visible = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  try {
+    vi.mocked(api.listSessions).mockRejectedValue(new Error("Session directory unavailable"));
+    window.history.replaceState({}, "", "/chats");
+    await act(async () => root.render(<ChatsPage />));
+    const navigation = container.querySelector('nav[aria-label="Sessions"]')!;
+    expect(navigation.textContent).not.toContain("Loading sessions");
+    expect(navigation.textContent).not.toContain("Start a new session or create an app.");
+
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(navigation.textContent).toContain("Start a new session or create an app.");
+  } finally { visible.mockRestore(); }
+});
+
+it.each(["cached", "unavailable"])("opens compact history while refreshing a previously %s list", async previous => {
+  localStorage.setItem("hosty.assistant.session", record.id);
+  if (previous === "unavailable") vi.mocked(api.listSessions).mockRejectedValueOnce(new Error("Offline"));
+  await render();
+
+  const refresh = Promise.withResolvers<api.AssistantSession[]>();
+  const refreshList = vi.fn(() => refresh.promise);
+  vi.mocked(api.listSessions).mockImplementation(refreshList);
+  await act(async () => button("Session history")!.click());
+  expect(container.textContent).not.toContain("No sessions yet");
+  if (previous === "cached") expect(button("Rename Conversation")).not.toBeNull();
+  else expect([...container.querySelectorAll('[role="status"]')].some(node => node.textContent?.includes("Loading sessions"))).toBe(true);
+
+  await act(async () => button("Back to conversation")!.click());
+  await act(async () => button("Session history")!.click());
+  expect(refreshList).toHaveBeenCalledOnce();
+  expect(container.textContent).not.toContain("No sessions yet");
+
+  await act(async () => refresh.resolve([]));
+  expect(container.textContent).toContain("No sessions yet");
+  expect(container.textContent).not.toContain("Loading sessions");
+  expect(button("Rename Conversation")).toBeNull();
+});
+
 it("updates an untitled chat header from the first live message without reopening the conversation", async () => {
   record = { ...record, title: null, lastEventSeq: 0, updatedAt: "2026-11-13T10:00:00Z" };
   vi.mocked(api.listSessions).mockResolvedValue([record]);
@@ -1289,6 +1350,52 @@ it("keeps compact selection separate and exposes all creation actions before a w
   await act(async () => button("Create app")!.click());
   expect(api.createSession).toHaveBeenCalledOnce();
   expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(api.postMessage).not.toHaveBeenCalled();
+});
+
+it("shows new session creation immediately, blocks duplicate clicks, and clears feedback when creation settles", async () => {
+  window.history.replaceState({}, "", "/chats");
+  let reject!: (error: Error) => void;
+  let finish!: (value: api.AssistantSession) => void;
+  vi.mocked(api.createSession)
+    .mockImplementationOnce(() => new Promise((_resolve, rejectCreation) => { reject = rejectCreation; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => root.render(<ChatsPage />));
+
+  const sidebar = button("New session")!;
+  const navigationPane = sidebar.closest("nav")!.parentElement!;
+  const center = container.querySelector<HTMLButtonElement>('[aria-label="Workspace center"] button')!;
+  await act(async () => {
+    sidebar.click();
+    center.click();
+  });
+  expect(api.createSession).toHaveBeenCalledOnce();
+  expect(sidebar.disabled).toBe(true);
+  expect(sidebar.getAttribute("aria-busy")).toBe("true");
+  expect(sidebar.querySelector('[class*="animate-spin"]')).not.toBeNull();
+  expect(center.disabled).toBe(true);
+  expect(center.getAttribute("aria-busy")).toBe("true");
+  expect(center.textContent).toBe("Creating session…");
+  expect(navigationPane.classList.contains("hidden")).toBe(false);
+  expect(container.querySelector("#workspace-chat")).toBeNull();
+
+  await act(async () => reject(new Error("Could not create session")));
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Could not create session");
+  expect(sidebar.disabled).toBe(false);
+  expect(sidebar.getAttribute("aria-busy")).not.toBe("true");
+  expect(center.disabled).toBe(false);
+  expect(center.getAttribute("aria-busy")).not.toBe("true");
+  expect(center.textContent).toBe("New session");
+
+  await act(async () => center.click());
+  expect(api.createSession).toHaveBeenCalledTimes(2);
+  expect(center.getAttribute("aria-busy")).toBe("true");
+  await act(async () => finish({ ...record, id: "created-session", title: "Created session" }));
+  expect(container.querySelector("#workspace-chat")?.getAttribute("aria-label")).toBe("Created session");
+  expect(window.location.search).toBe("?session=created-session");
+  expect(sidebar.disabled).toBe(false);
+  expect(sidebar.getAttribute("aria-busy")).not.toBe("true");
+  expect(navigationPane.classList.contains("hidden")).toBe(true);
   expect(api.postMessage).not.toHaveBeenCalled();
 });
 

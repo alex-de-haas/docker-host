@@ -62,9 +62,11 @@ export function SubagentExchange({ prompt, result, promptTruncated, resultTrunca
   prompt?: string; result?: string; promptTruncated?: boolean; resultTruncated?: boolean;
 }) {
   return <dl className="flex min-w-0 flex-col gap-1 text-sm">
-    <dt className="text-xs font-medium text-muted-foreground">Prompt{promptTruncated && " (partial)"}</dt>
-    <dd className="whitespace-pre-wrap wrap-anywhere">{prompt ?? "Prompt unavailable."}</dd>
-    <dt className="mt-2 text-xs font-medium text-muted-foreground">Final response{resultTruncated && " (partial)"}</dt>
+    {prompt?.trim() && <>
+      <dt className="text-xs font-medium text-muted-foreground">Prompt{promptTruncated && " (partial)"}</dt>
+      <dd className="whitespace-pre-wrap wrap-anywhere">{prompt}</dd>
+    </>}
+    <dt className="mt-2 text-xs font-medium text-muted-foreground first:mt-0">Final response{resultTruncated && " (partial)"}</dt>
     <dd className="min-w-0 wrap-anywhere">{result ? <Markdown text={result} /> : "No final response recorded."}</dd>
   </dl>;
 }

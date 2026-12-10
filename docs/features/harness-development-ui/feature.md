@@ -1,6 +1,6 @@
 ---
 created: 2026-10-16
-updated: 2026-12-09
+updated: 2026-12-10
 summary: Harness combines conversations and workspace groups in Sessions, with shared navigation, multi-repository details, environment previews and verified lifecycle actions.
 components: [apps/harness, apps/core, apps/shell, packages/app-sdk]
 ---
@@ -123,11 +123,16 @@ workspace details. The center shows the selected conversation;
 workspaces without an accessible chat leave the center empty. Conversations whose workspace is
 absent, deleted or inaccessible remain individually reachable. Workspace membership is resolved
 before search/activity filtering, so filtering a workspace does not ungroup its chats.
+The list shows a loading indicator during its initial read. The empty message appears only after
+a successful read finds no entries. Existing rows stay visible during background refreshes.
 Other users' disclosed activity contributes to independent Working, Needs
 attention and Failed counts without exposing private conversation links. Unknown/stopping metadata
 has a separate indication.
 
 The pin button moves a conversation or workspace to **Pinned** at the top of the list.
+When a pinned conversation creates a workspace, the workspace takes its place in **Pinned**.
+Opening that row opens the workspace with its chat and details. The transfer also applies
+when the browser first sees the workspace after a reload.
 An attached chat has a **Pin session** action in its workspace menu. Its pinned row opens that
 chat within the workspace. The compact history picker also shows pinned chats first.
 Each group keeps its usual order and follows the active search and filters. Pins persist for
@@ -136,8 +141,9 @@ the usual delete action.
 
 Create app and New session are available together in Sessions. Create app is available before selecting
 a workspace or conversation; it creates an empty conversation and opens the existing form without
-sending a provider message. New session creates an unattached chat; the plus in Sessions
-creates a chat in that workspace. One search and the All, Needs attention, Working and
+sending a provider message. New session creates an unattached chat. The plus in the workspace
+controls creates a chat in that workspace. New session actions show progress immediately and
+prevent repeated submissions while creation is pending. One search and the All, Needs attention, Working and
 Failed filters apply to the mixed rows. Workspace search also matches disclosed session titles and
 app context; a matching accessible chat title selects that chat. Both full-page paths share saved
 conversation/workspace selection, with explicit URL selection taking precedence and legacy path
@@ -1094,8 +1100,9 @@ records the startup/recovery measurements; Linux and Windows lifecycle checks ar
 - Verify workspace-row trash opens the existing target-specific dialog without switching the
   selected chat or deleting anything before confirmation. Cover manage permission, Cancel/focus,
   pending-request recovery, retained results and accessible chats after workspace removal.
-- Verify pinning and unpinning ordinary chats, workspaces and attached chats, opening the
-  selected chat, per-user persistence, and normal deletion of pinned items.
+- Verify that a new workspace inherits its originating chat's pin once, including after reload.
+  Cover pinning and unpinning ordinary chats, workspaces and explicitly pinned attached chats,
+  opening the selected chat, per-user persistence and normal deletion of pinned items.
 - Run browser acceptance with `HOSTY_WORK_BROWSER=1 HOSTY_WORK_SHELL_BROWSER=1 npm run test:integration -- harness-local`.
   Supply an installed Playwright module through `HOSTY_WORK_PLAYWRIGHT_MODULE` and an available
   Chrome browser. The fixture uses normal child-Core password authentication, synthetic chats and

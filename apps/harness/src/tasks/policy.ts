@@ -5,18 +5,18 @@ import { TaskStore, fingerprint, uuid } from "./store.js";
 
 export type TaskLimits = {
   maxConcurrentExecutions: number; maxDelegationDepth: number; maxDescendants: number;
-  maxRetriesPerTask: number; maxActiveSeconds: number | null;
+  maxRetriesPerTask: number;
   maxCost: { currency: "USD"; micros: number } | null;
 };
 export const defaultTaskLimits: TaskLimits = {
   maxConcurrentExecutions: 4, maxDelegationDepth: 3, maxDescendants: 50, maxRetriesPerTask: 2,
-  maxActiveSeconds: null, maxCost: null,
+  maxCost: null,
 };
 export type TaskRootState = {
   rootTaskRef: TaskRef; owner: string; generation: number; revision: number;
   limits: TaskLimits; limitsRevision: number; descendantCount: number;
   paused: boolean; stopRequested: boolean;
-  reservations: Record<string, { held: boolean; taskId: string; sequence: number; activeMs: number; usageUnknown?: boolean; segments?: Record<string, { sequence: number; activeMs: number; unknown: boolean }> }>;
+  reservations: Record<string, { held: boolean; taskId: string }>;
 };
 type Defaults = { revision: number; values: TaskLimits };
 type PolicyMutation = { requestId: string; expectedRevision: number; values: TaskLimits };
@@ -24,22 +24,44 @@ const error = (code: string, message: string, status = 409): never => { throw ne
 const rootKey = (id: string) => "root:" + id;
 
 export function taskLimits(value: unknown): TaskLimits {
-  const v = value as TaskLimits;
-  if (!v || typeof v !== "object" || Object.keys(v).length !== 6
-    || !["maxConcurrentExecutions", "maxDelegationDepth", "maxDescendants", "maxRetriesPerTask"].every(key =>
-      Number.isSafeInteger(v[key as keyof TaskLimits]) && Number(v[key as keyof TaskLimits]) >= (key === "maxConcurrentExecutions" ? 1 : 0))
-    || v.maxActiveSeconds !== null && (!Number.isSafeInteger(v.maxActiveSeconds) || v.maxActiveSeconds < 1))
-    return error("limits_invalid", "Supply nonnegative integer limits, concurrency at least one, and optional positive active seconds.", 400);
-  if (v.maxCost !== null) return error("unsupported_budget", "The installed providers cannot enforce an exact monetary cap.", 422);
-  return structuredClone(v);
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return error("limits_invalid", "Supply task limits.", 400);
+  const { maxActiveSeconds, ...limits } = value as TaskLimits & { maxActiveSeconds?: unknown };
+  if (maxActiveSeconds != null)
+    return error("unsupported_budget", "Execution time limits are no longer supported.", 422);
+  if (Object.keys(limits).length !== Object.keys(defaultTaskLimits).length || !Object.hasOwn(limits, "maxCost")
+    || !(["maxConcurrentExecutions", "maxDelegationDepth", "maxDescendants", "maxRetriesPerTask"] as const).every(key =>
+      Number.isSafeInteger(limits[key]) && limits[key] >= (key === "maxConcurrentExecutions" ? 1 : 0)))
+    return error("limits_invalid", "Supply nonnegative integer limits and concurrency of at least one.", 400);
+  if (limits.maxCost !== null) return error("unsupported_budget", "The installed providers cannot enforce an exact monetary cap.", 422);
+  return limits;
 }
 
-/** All budget reservations share the task aggregate transaction; user settings never reset usage. */
+// Older defaults, roots and saved request receipts include a clock limit and per-run counters.
+function discardRetiredClock<T extends Defaults | TaskRootState>(policy: T): T {
+  const limits = "values" in policy ? policy.values : policy.limits;
+  if ("maxActiveSeconds" in limits) {
+    delete limits.maxActiveSeconds;
+    if ("reservations" in policy) {
+      for (const [id, { held, taskId }] of Object.entries(policy.reservations))
+        policy.reservations[id] = { held, taskId };
+    }
+  }
+  return policy;
+}
+
+/** All execution slot reservations share the task aggregate transaction. */
 export class TaskPolicies {
   constructor(private readonly store: TaskStore) {}
-  defaultsIn(s: TaskState): Defaults { return s.journal?.["task-settings"] as Defaults | undefined ?? { revision: 1, values: { ...defaultTaskLimits } }; }
+  defaultsIn(s: TaskState): Defaults {
+    const saved = s.journal?.["task-settings"] as Defaults | undefined;
+    return saved ? discardRetiredClock(saved) : { revision: 1, values: { ...defaultTaskLimits } };
+  }
   defaults(): Promise<Defaults> { return this.store.transaction(s => this.defaultsIn(s)); }
-  rootIn(s: TaskState, id: string): TaskRootState | undefined { return s.journal?.[rootKey(id)] as TaskRootState | undefined; }
+  rootIn(s: TaskState, id: string): TaskRootState | undefined {
+    const root = s.journal?.[rootKey(id)] as TaskRootState | undefined;
+    return root && discardRetiredClock(root);
+  }
   ensure(s: TaskState, task: TaskRecord, executor: TaskProviderRef): TaskRootState | undefined {
     const root = this.store.find(s, task.rootTaskRef.id);
     const existing = this.rootIn(s, root.ref.id); if (existing) return existing;
@@ -88,10 +110,10 @@ export class TaskPolicies {
     if (!root || root.owner !== owner) return error("task_not_found", "No execution root is visible with this ID.", 404);
     return root;
   }
-  private replay<T>(s: TaskState, owner: string, input: unknown, requestId: string, operation: () => T): T {
+  private replay<T extends Defaults | TaskRootState>(s: TaskState, owner: string, input: unknown, requestId: string, operation: () => T): T {
     const key = "policy-request:" + owner + ":" + uuid(requestId), hash = fingerprint(input);
     const prior = s.journal?.[key] as { hash: string; result: T } | undefined;
-    if (prior) { if (prior.hash !== hash) return error("request_conflict", "Recover the original policy request without changing its input."); return prior.result; }
+    if (prior) { if (prior.hash !== hash) return error("request_conflict", "Recover the original policy request without changing its input."); return discardRetiredClock(prior.result); }
     const result = operation(); (s.journal ??= {})[key] = { hash, result: structuredClone(result) }; return result;
   }
   updateDefaults(owner: string, input: PolicyMutation): Promise<Defaults> {
@@ -145,13 +167,12 @@ export class TaskPolicies {
   reserveIn(s: TaskState, taskId: string, executionId: string): boolean {
       const task = s.tasks.find(t => t.ref.id === taskId); if (!task) return true;
       const root = this.rootIn(s, task.rootTaskRef.id); if (!root) return true;
-      if (root.paused || root.stopRequested || this.budgetReason(root)) return false;
+      if (root.paused || root.stopRequested) return false;
       if (root.reservations[executionId]?.held) return true;
       if (Object.values(root.reservations).filter(r => r.held).length >= root.limits.maxConcurrentExecutions) return false;
       const attempt = task.attempts.at(-1);
       if (attempt?.executionId !== executionId || attempt.cancelRequested || task.cancelRequested) return false;
-      const previous = root.reservations[executionId];
-      root.reservations[executionId] = { ...previous, held: true, taskId, sequence: previous?.sequence ?? 0, activeMs: previous?.activeMs ?? 0 };
+      root.reservations[executionId] = { held: true, taskId };
       root.revision++; return true;
   }
   observe(taskId: string, executionId: string, receipt: TaskExecutionReceipt): Promise<void> {
@@ -161,32 +182,5 @@ export class TaskPolicies {
       if (!root || !reservation) return;
       if (reservation.held && (receipt.stopConfirmed || receipt.nativeStopConfirmed)) { reservation.held = false; root.revision++; }
     });
-  }
-  usage(taskId: string, executionId: string, sequence: number, activeMs: number, unknown = false): Promise<void> {
-    return this.store.transaction(s => {
-      const task = s.tasks.find(t => t.ref.id === taskId); if (!task) return;
-      const root = this.rootIn(s, task.rootTaskRef.id), reservation = root?.reservations[executionId];
-      if (!root || !reservation || sequence <= reservation.sequence) return;
-      if (!Number.isSafeInteger(sequence) || !Number.isSafeInteger(activeMs) || activeMs < reservation.activeMs) return error("usage_invalid", "Usage counters must be monotonic.");
-      reservation.sequence = sequence; reservation.activeMs = activeMs; reservation.usageUnknown = unknown; root.revision++;
-    });
-  }
-  segmentUsage(taskId: string, executionId: string, runId: string, usage: { sequence: number; activeMs: number; unknown: boolean }): Promise<void> {
-    return this.store.transaction(s => {
-      const task = s.tasks.find(t => t.ref.id === taskId); if (!task) return;
-      const root = this.rootIn(s, task.rootTaskRef.id), reservation = root?.reservations[executionId];
-      if (!root || !reservation) return;
-      const previous = reservation.segments?.[runId];
-      if (previous && previous.sequence >= usage.sequence) return;
-      if (previous && usage.activeMs < previous.activeMs) return error("usage_invalid", "A native segment's usage cannot decrease.");
-      (reservation.segments ??= {})[runId] = usage;
-      reservation.sequence++; reservation.activeMs = Object.values(reservation.segments).reduce((sum, segment) => sum + segment.activeMs, 0);
-      reservation.usageUnknown = Object.values(reservation.segments).some(segment => segment.unknown); root.revision++;
-    });
-  }
-  budgetReason(root: TaskRootState): "usage_unknown" | "time_budget" | null {
-    if (root.limits.maxActiveSeconds === null) return null;
-    if (Object.values(root.reservations).some(r => r.usageUnknown)) return "usage_unknown";
-    return Object.values(root.reservations).reduce((sum, r) => sum + r.activeMs, 0) >= root.limits.maxActiveSeconds * 1000 ? "time_budget" : null;
   }
 }

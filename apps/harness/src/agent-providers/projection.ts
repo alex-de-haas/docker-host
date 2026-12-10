@@ -63,6 +63,8 @@ function sameRun(left: AgentRunSnapshot, right: AgentRunSnapshot): void {
 export function createAgentRunProjection(value: AgentRunSnapshot): AgentRunProjection {
   validateSnapshot(value);
   const snapshot = structuredClone(value);
+  // Older providers include cumulative active time. Keep their stream position without retaining the counter.
+  delete snapshot.executionUsage;
   return { snapshot, cursor: snapshot.cursor, messages: snapshot.messages ?? [], tools: snapshot.tools ?? [],
     pending: snapshot.pending, ...(snapshot.result ? { result: snapshot.result } : {}), childResults: [] };
 }
@@ -202,8 +204,6 @@ export function reduceAgentRunProjection(current: AgentRunProjection, item: Agen
     snapshot.agents = agents;
   }
   else if (event.type === "selection.updated" && event.source.parentAgentId === undefined) snapshot.selection = selection(event.data);
-  else if (event.type === "usage.updated" && event.data.execution !== undefined)
-    snapshot.executionUsage = structuredClone(event.data.execution) as AgentRunSnapshot["executionUsage"];
   else if (event.type === "context.updated" && event.source.parentAgentId === undefined)
     snapshot.latestContext = { sequence: event.sequence, usage: structuredClone(event.data.usage) as Record<string, unknown> | null };
   else if (event.type === "control.updated") {

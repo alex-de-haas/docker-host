@@ -5,9 +5,9 @@ import { call, ApiError } from "@/lib/api";
 import { ActionButton, useActionToast } from "./action-feedback";
 import { Input } from "./ui/input";
 
-type Limits = { maxConcurrentExecutions: number; maxDelegationDepth: number; maxDescendants: number; maxRetriesPerTask: number; maxActiveSeconds: number | null; maxCost: null };
+type Limits = { maxConcurrentExecutions: number; maxDelegationDepth: number; maxDescendants: number; maxRetriesPerTask: number; maxCost: null };
 type Root = { revision: number; limitsRevision: number; limits: Limits; paused: boolean; modePaused?: boolean; stopRequested: boolean;
-  descendantCount: number; reservations: Record<string, { held: boolean; activeMs: number; usageUnknown?: boolean }> };
+  descendantCount: number; reservations: Record<string, { held: boolean }> };
 type Policy = Root | { revision: number; values: Limits };
 type Control = "pause" | "resume" | "stop";
 const controlResults: Record<Control, string> = {
@@ -17,7 +17,7 @@ const controlResults: Record<Control, string> = {
 };
 const fields = [
   ["maxConcurrentExecutions", "Concurrent executions", 1], ["maxDelegationDepth", "Delegation depth", 0],
-  ["maxDescendants", "Total subtasks", 0], ["maxRetriesPerTask", "Retries per task", 0], ["maxActiveSeconds", "Active execution seconds (optional)", 1],
+  ["maxDescendants", "Total subtasks", 0], ["maxRetriesPerTask", "Retries per task", 0],
 ] as const;
 export function TaskLimits({ rootId }: { rootId?: string }) {
   const rootEndpoint = rootId ? `/task-orchestration/v1/roots/${encodeURIComponent(rootId)}` : null;
@@ -28,7 +28,7 @@ export function TaskLimits({ rootId }: { rootId?: string }) {
   const busy = active !== null;
   const [pending, setPending] = useState<{ path: string; method: string; input: object; action?: Control } | null>(null);
   const toast = useActionToast();
-  const updateUsage = useEffectEvent((value: Root) => {
+  const updateRoot = useEffectEvent((value: Root) => {
     setRoot(value);
     if (!dirty && !pending) { setValues(value.limits); setRevision(value.limitsRevision); }
   });
@@ -54,7 +54,7 @@ export function TaskLimits({ rootId }: { rootId?: string }) {
       try {
         const value = await (await call(endpoint)).json() as Root;
         if (disposed || own !== generation) return;
-        updateUsage(value);
+        updateRoot(value);
       } catch { /* Explicit refresh retains the actionable error and unsaved form. */ }
     }, () => {});
     return () => { disposed = true; generation++; stop(); };
@@ -103,8 +103,8 @@ export function TaskLimits({ rootId }: { rootId?: string }) {
   };
   return <details className="rounded-lg border p-3"><summary className="cursor-pointer text-sm font-medium">{rootId ? "Root execution limits" : "Task execution defaults"}</summary>
     <div className="mt-3 space-y-3"><p className="text-sm text-muted-foreground">Task sessions run autonomously. Limits are shared by the coordinator and all subtasks. Changing defaults affects new roots.</p>
-      {root && <p className="text-xs text-muted-foreground">{root.stopRequested ? "Stopped" : root.paused || root.modePaused ? "Paused" : root.limits.maxActiveSeconds !== null && Object.values(root.reservations).reduce((sum, r) => sum + r.activeMs, 0) >= root.limits.maxActiveSeconds * 1000 ? "Time budget reached" : "Active"} · {root.descendantCount} subtasks · {Object.values(root.reservations).filter(r => r.held).length} reserved executions · {Math.ceil(Object.values(root.reservations).reduce((sum, r) => sum + r.activeMs, 0) / 1000)} active seconds{Object.values(root.reservations).some(r => r.usageUnknown) ? " · Usage needs recovery" : ""}</p>}
-      {values && <div className="grid gap-3 sm:grid-cols-2">{fields.map(([key, label, min]) => <label key={key} className="space-y-1 text-sm"><span>{label}</span><Input type="number" min={min} step={1} value={values[key] ?? ""} disabled={busy || !!pending} onChange={event => { const value = event.target.value; setValues({ ...values, [key]: key === "maxActiveSeconds" && !value ? null : Number(value) }); setDirty(true); }} /></label>)}</div>}
+      {root && <p className="text-xs text-muted-foreground">{root.stopRequested ? "Stopped" : root.paused || root.modePaused ? "Paused" : "Active"} · {root.descendantCount} subtasks · {Object.values(root.reservations).filter(r => r.held).length} reserved executions</p>}
+      {values && <div className="grid gap-3 sm:grid-cols-2">{fields.map(([key, label, min]) => <label key={key} className="space-y-1 text-sm"><span>{label}</span><Input type="number" min={min} step={1} value={values[key]} disabled={busy || !!pending} onChange={event => { setValues({ ...values, [key]: Number(event.target.value) }); setDirty(true); }} /></label>)}</div>}
       <p className="text-xs text-muted-foreground">A monetary cap is unavailable for the current providers.</p>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex flex-wrap gap-2">

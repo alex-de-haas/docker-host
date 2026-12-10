@@ -45,6 +45,31 @@ async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean): 
   throw new Error("Provider state did not reach the expected condition.");
 }
 describe("native execution behind the public lifecycle", () => {
+  it("releases staged native output only with its public event and cursor, and can retry a failed commit", async () => {
+    const f = await setup(), id = randomUUID();
+    const session = await f.store.load(f.sessionId);
+    session.runs[id] = f.store.makeRun(session, id, actor, "{}");
+    await f.store.save(session);
+    const journal = f.driver.engine.journal;
+    await journal.accept(id, { conversationId: f.sessionId, binding: { connectionId: "connection", connectionRevision: 1, harnessKind: "fixture-engine" },
+      input: "test", selection: { model: null, reasoningEffort: null }, resource: { kind: "conversation", id: f.sessionId }, options: {}, autoAllowedPrefixes: [] });
+    const frame = await journal.append(id, { type: "assistant_delta", text: "pending handoff" });
+    f.store.history.database(db => db.exec("CREATE TRIGGER reject_handoff BEFORE INSERT ON history_facts BEGIN SELECT RAISE(ABORT,'failed handoff'); END"));
+    await expect(f.driver.synchronize(id)).rejects.toMatchObject({ code: "storage_unavailable" });
+    expect((await journal.loadAfter(id, 0)).events).toEqual([frame]);
+    expect((await f.store.run(id)).record.nativeSequence).toBe(0);
+    f.store.history.database(db => db.exec("DROP TRIGGER reject_handoff"));
+
+    await f.driver.synchronize(id);
+    await f.driver.synchronize(id);
+    const { record } = await f.store.run(id);
+    expect(record.nativeSequence).toBe(frame!.sequence);
+    expect((await journal.load(id)).events).toHaveLength(0);
+    const replay = f.store.replayAfter(record, "0", 10).filter(event => event.type === "message.delta");
+    expect(replay).toHaveLength(1);
+    expect(replay[0]?.data.text).toBe("pending handoff");
+  });
+
   it("adds only an explicitly admitted workflow server without selecting a Core MCP target", async () => {
     const f = await setup(), id = randomUUID(), workflow = { executor: { appId: actor.callerAppId, installationId: actor.callerInstallation, key: "workflow" }, sessionId: f.sessionId };
     vi.mocked(f.authority.admit).mockResolvedValue({ ceiling: { workflow } });

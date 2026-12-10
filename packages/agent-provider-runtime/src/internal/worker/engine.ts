@@ -2,6 +2,7 @@ import { SUGGESTION_DEADLINE_MS, suggestionText, successfulResult } from "../har
 import type { HarnessAdapter, HarnessEvent, HarnessRun } from "../harness/adapter.js";
 import { readHarnessEventSource, nativeEventIdentity } from "../harness/adapter.js";
 import { WorkerJournal } from "./journal.js";
+import { taskBarrierMarkers } from "./projected-evidence.js";
 import { WorkerApiError, terminal, safeIdentity, validateRun, validateMcpServers, type WorkerRunRequest, type WorkerControl, type WorkerPark, type WorkerReceipt, type WorkerRecovery } from "./contracts.js";
 
 // A polite RPC acknowledgement cannot postpone owned process shutdown indefinitely.
@@ -28,24 +29,7 @@ export class WorkerEngine {
   private readonly drainingTerminals = new Set<string>();
   private starts = new Set<Promise<void>>();
   private closing = false;
-  private usagePersistenceFailed = false;
-  private readonly usageTimer: NodeJS.Timeout;
-  constructor(readonly journal: WorkerJournal, private readonly execution: WorkerExecution, private readonly capacity: number) {
-    this.usageTimer = setInterval(() => {
-      void this.journal.exclusive(async () => { for (const id of this.admitted) if (!this.quarantined.has(id)) await this.journal.sample(id); }).catch(error => {
-        // A failed durable sample cannot become successful usage or exit evidence. The journal
-        // already retries transient sharing violations before this permanent admission fence.
-        this.usagePersistenceFailed = true;
-        this.healthyCloseEffects.clear(); this.healthyClosing.clear();
-        if (!this.closing) {
-          console.warn("[worker] Usage persistence failed; admission fenced.", { code: journalErrorCode(error) });
-          void this.close("Worker stopped after usage persistence failed. Check worker logs.", false)
-            .catch(error => console.warn("[worker] Shutdown finalization remains unconfirmed.", { code: journalErrorCode(error) }));
-        }
-      });
-    }, 1000);
-    this.usageTimer.unref();
-  }
+  constructor(readonly journal: WorkerJournal, private readonly execution: WorkerExecution, private readonly capacity: number) {}
 
   get occupied(): number { return this.admitted.size; }
   ownsExecution(id: string): boolean { return this.active.has(id) || this.admitted.has(id); }
@@ -53,7 +37,7 @@ export class WorkerEngine {
   async submit(id: string, input: unknown): Promise<WorkerReceipt> {
     validateRun(input);
     // Foreground work preempts optional collection, including Docker's single execution slot.
-    const retry = await this.journal.exclusive(() => this.journal.load(id).catch(error => {
+    const retry = await this.journal.exclusive(() => this.journal.metadata(id).catch(error => {
       if (error instanceof WorkerApiError && error.status === 404) return null; throw error;
     }));
     if (!retry && !this.closing) for (const [otherId, active] of this.active) {
@@ -62,7 +46,7 @@ export class WorkerEngine {
     }
     return this.journal.exclusive(async () => {
       // Observe an existing receipt before admission: a retry is not a new workload.
-      const existing = await this.journal.load(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
+      const existing = await this.journal.metadata(id).catch(error => { if (error instanceof WorkerApiError && error.status === 404) return null; throw error; });
       // Existing accepted identities remain observable during a fence. worker_stopping therefore
       // proves rejection before admission, including when the coordinator repeats an uncertain PUT.
       if (!existing && this.closing) throw new WorkerApiError(503, "worker_stopping", "Worker is stopping.");
@@ -88,7 +72,7 @@ export class WorkerEngine {
       const health = await adapter.probe();
       if (!health.available) throw new Error(health.reason ?? "Provider unavailable.");
       await this.journal.exclusive(async () => {
-        if ((await this.journal.load(id)).receipt.state === "cancelling") {
+        if ((await this.journal.metadata(id)).receipt.state === "cancelling") {
           await this.journal.update(id, "cancelled"); this.admitted.delete(id); this.disabledSuggestions.delete(id); release?.(); release = undefined; return;
         }
         await this.journal.update(id, "running");
@@ -133,8 +117,7 @@ export class WorkerEngine {
           return;
         }
         if (this.closing && !admittedBeforeClose) return;
-        const current = await this.journal.load(id);
-        const state = current.receipt.state;
+        const state = (await this.journal.metadata(id)).receipt.state;
         const draining = state === "cancelled" && this.drainingTerminals.has(id);
         if (terminal(state) && !draining) return;
         let source: HarnessEvent["source"];
@@ -145,7 +128,7 @@ export class WorkerEngine {
         }
         if (draining) {
           lateTerminal = true;
-          await this.drainCompletionTerminals(id, current, [queued]);
+          await this.drainCompletionTerminals(id, [queued]);
           return;
         }
         const active = this.active.get(id);
@@ -156,7 +139,7 @@ export class WorkerEngine {
           if (event.type === "result" || event.type === "error" || event.type === "agent_status"
             || event.type === "tool_result" || event.type === "command_result"
             || event.type === "native_effect" && event.state !== "started") {
-            await this.drainCompletionTerminals(id, current, [queued]);
+            await this.drainCompletionTerminals(id, [queued]);
             return;
           }
           // A native call can already be starting as Stop is accepted. Its start and output
@@ -211,10 +194,10 @@ export class WorkerEngine {
     const active = this.active.get(id);
     if (!active) return;
     clearTimeout(active.collecting);
-    const beforeStop = await this.journal.load(id);
     if (active.run.stopAndWait) {
+      const beforeStop = await this.journal.load(id);
       await active.run.stopAndWait();
-      await this.drainCompletionTerminals(id, beforeStop);
+      await this.drainCompletionTerminals(id, [...this.queuedEvents.get(id) ?? []], beforeStop);
     } else await active.run.stop();
     active.release(); this.active.delete(id); this.disabledSuggestions.delete(id);
   }
@@ -228,8 +211,10 @@ export class WorkerEngine {
     void drained.catch(() => {}).then(() => this.journal.exclusive(async () => { this.drainingTerminals.delete(id); })).catch(() => {});
   }
   /** Accept only correlated observations while finalizing the same native attempt. */
-  private async drainCompletionTerminals(id: string, beforeStop: Awaited<ReturnType<WorkerJournal["load"]>>,
-    queued = [...this.queuedEvents.get(id) ?? []]): Promise<void> {
+  private async drainCompletionTerminals(id: string, queued: Array<{ event: HarnessEvent; consumed: boolean }>,
+    beforeStop?: Awaited<ReturnType<WorkerJournal["load"]>>): Promise<void> {
+    if (!queued.length) return;
+    beforeStop ??= await this.journal.load(id);
     // Native cleanup can emit callbacks while its caller owns the journal lock. Consume only
     // already registered terminal facts here; their queued handlers subsequently become no-ops.
     // Snapshot the queue at stop completion so a later callback cannot reopen a closed execution.
@@ -273,7 +258,7 @@ export class WorkerEngine {
     }
   }
   private async finishSuggestionLocked(id: string, timeout = false): Promise<void> {
-    if (this.quarantined.has(id) || (await this.journal.load(id)).receipt.state !== "suggesting") return;
+    if (this.quarantined.has(id) || (await this.journal.metadata(id)).receipt.state !== "suggesting") return;
     if (timeout) await this.journal.append(id, { type: "prompt_suggestion", text: null, reason: "timeout" });
     await this.stopNative(id);
     await this.journal.update(id, "completed");
@@ -291,16 +276,16 @@ export class WorkerEngine {
     if (pending) return pending;
     // Storage failures fence immediately. Healthy close first preserves callbacks
     // admitted before close, then captures/fences behind those durable writes.
-    const captureHealthy = healthyShutdown && !this.quarantined.has(id) && !this.usagePersistenceFailed;
+    const captureHealthy = healthyShutdown && !this.quarantined.has(id);
     if (captureHealthy) this.healthyClosing.add(id); else this.quarantined.add(id);
     const finalization = (async () => {
       if (captureHealthy) {
         try {
           await this.journal.exclusive(async () => {
             try {
-              if (this.healthyClosing.has(id) && !this.usagePersistenceFailed && !this.quarantined.has(id)) {
-                const receipt = (await this.journal.load(id)).receipt;
-                if (this.healthyClosing.has(id) && !this.usagePersistenceFailed && !this.quarantined.has(id))
+              if (this.healthyClosing.has(id) && !this.quarantined.has(id)) {
+                const receipt = (await this.journal.metadata(id)).receipt;
+                if (this.healthyClosing.has(id) && !this.quarantined.has(id))
                   this.healthyCloseEffects.set(id, new Set(Object.keys(receipt.effects ?? {})));
               }
             } finally { this.quarantined.add(id); }
@@ -344,7 +329,7 @@ export class WorkerEngine {
       || input.kind === "question" && (!input.answers || Array.isArray(input.answers) || typeof input.answers !== "object" || Object.values(input.answers).some(value => typeof value !== "string")))
       throw new WorkerApiError(400, "invalid_control", "Invalid worker decision.");
     return this.journal.exclusive(async () => {
-      const current = await this.journal.load(id);
+      const current = await this.journal.metadata(id);
       const validate = () => {
         const frame = current.receipt.pending?.find(frame => frame.sequence === input.eventId);
         const event = frame?.event;
@@ -360,12 +345,12 @@ export class WorkerEngine {
         const accepted = await (dispatch ? dispatch(answer) : answer());
         if (!accepted) throw new WorkerApiError(409, "stale_control", "Native request is no longer pending.");
       }, validate);
-      return fresh ? this.journal.update(id, (await this.journal.load(id)).receipt.pending?.some(frame => frame.event.type === "approval_request" || frame.event.type === "question_request" && frame.event.blocking !== false) ? "awaiting_input" : "running") : (await this.journal.load(id)).receipt;
+      return fresh ? this.journal.update(id, (await this.journal.metadata(id)).receipt.pending?.some(frame => frame.event.type === "approval_request" || frame.event.type === "question_request" && frame.event.blocking !== false) ? "awaiting_input" : "running") : (await this.journal.metadata(id)).receipt;
     });
   }
   async park(id: string, input: WorkerPark): Promise<WorkerReceipt> {
     const receipt = await this.journal.exclusive(async () => {
-      const stored = await this.journal.load(id), current = stored.receipt;
+      const stored = await this.journal.metadata(id), current = stored.receipt;
       if (Object.values(stored.controls).some(control => !control.applied)) throw new WorkerApiError(409, "control_uncertain", "Reconcile uncertain native delivery before parking.");
       await this.journal.control(id, input.controlId, { kind: "park", ...input }, async () => {}, () => {
         const pending = current.pending ?? [];
@@ -408,14 +393,14 @@ export class WorkerEngine {
           }
         }
         if (current.revision !== input.expectedRevision || !current.snapshot?.nativeSessionId
-          || input.origin !== "coordinator" && (acknowledged?.type !== "tool_result" || acknowledged.status !== "completed" || !acknowledged.output.includes(marker)
+          || input.origin !== "coordinator" && (acknowledged?.type !== "tool_result" || acknowledged.status !== "completed" || !taskBarrierMarkers(acknowledged.output).includes(marker)
             || call?.type !== "tool_use" || !(call.mcp?.tool === expectedTool || call.toolName.endsWith("__" + expectedTool) || call.toolName.endsWith(": " + expectedTool)))
           || unknown || pending.size || current.pending?.length || Object.keys(current.effects ?? {}).length
           || !["running", "completed"].includes(current.state)
           || current.state === "running" && !this.active.get(id)?.run.stopAndWait)
           throw new WorkerApiError(409, "barrier_pending", "Wait for this tool acknowledgement, settled effects and a resumable native checkpoint.");
       });
-      const fresh = (await this.journal.load(id)).receipt;
+      const fresh = (await this.journal.metadata(id)).receipt;
       if (fresh.state === "completed" && fresh.exitConfirmed) return this.journal.update(id, "parked");
       return terminal(fresh.state) || fresh.state === "parking" || fresh.state === "cancelling" ? fresh : this.journal.update(id, "parking");
     });
@@ -444,25 +429,25 @@ export class WorkerEngine {
       });
       if (this.active.get(id) === active) { active.release(); this.active.delete(id); this.admitted.delete(id); this.disabledSuggestions.delete(id); }
     } catch { throw new WorkerApiError(503, "exit_unconfirmed", "Parking could not confirm native execution exit."); }
-    return (await this.journal.load(id)).receipt;
+    return (await this.journal.metadata(id)).receipt;
   }
 
   async cancel(id: string, controlId: string): Promise<WorkerReceipt> {
     if (this.quarantined.has(id)) {
       // An explicit Stop may retry the retained native handle; its sealed receipt stays unavailable.
       if (this.active.has(id)) await this.fail(id, "Cancellation could not durably finalize this execution.");
-      return (await this.journal.load(id)).receipt;
+      return (await this.journal.metadata(id)).receipt;
     }
     const receipt = await this.journal.exclusive(async () => {
       await this.journal.control(id, controlId, { kind: "cancel" }, async record => {
         if (!terminal(record.receipt.state)) record.receipt.pending = [];
       });
-      const current = (await this.journal.load(id)).receipt;
+      const current = (await this.journal.metadata(id)).receipt;
       return terminal(current.state) || current.state === "suggesting" ? current : this.journal.update(id, "cancelling");
     });
     if (receipt.state === "suggesting") {
       await this.finishSuggestion(id);
-      return (await this.journal.load(id)).receipt;
+      return (await this.journal.metadata(id)).receipt;
     }
     const active = this.active.get(id);
     if ((!terminal(receipt.state) || receipt.state === "interrupted" && !receipt.exitConfirmed) && active) {
@@ -480,13 +465,13 @@ export class WorkerEngine {
         }
         await this.stopForCancellation(id, active.run);
         await this.journal.exclusive(async () => {
-          const current = (await this.journal.load(id)).receipt;
+          const current = (await this.journal.metadata(id)).receipt;
           if (!terminal(current.state) || current.state === "interrupted" && !current.exitConfirmed) await this.journal.update(id, "cancelled");
         });
         if (this.active.get(id) === active) { active.release(); this.active.delete(id); this.admitted.delete(id); this.disabledSuggestions.delete(id); }
       } catch { await this.fail(id, "Cancellation could not confirm native execution exit."); }
     }
-    return (await this.journal.load(id)).receipt;
+    return (await this.journal.metadata(id)).receipt;
   }
   async recover(id: string, input: WorkerRecovery): Promise<WorkerReceipt> {
     return this.journal.exclusive(async () => {
@@ -508,7 +493,7 @@ export class WorkerEngine {
       // Change the receipt only after control intent/delivery is persisted; control owns its snapshot.
       // No foreground cancellation: the original answer remains active until its result.
       await this.finishSuggestionLocked(id);
-      return (await this.journal.load(id)).receipt;
+      return (await this.journal.metadata(id)).receipt;
     });
   }
   async configure(id: string, servers: Record<string, unknown>, prefixes: string[] = []): Promise<{ applied: boolean }> {
@@ -521,10 +506,10 @@ export class WorkerEngine {
     active.request.autoAllowedPrefixes = prefixes;
     return { applied: await active.run.setMcpServers(servers) };
   }
-  async close(reason = "Worker is shutting down.", healthyShutdown = true): Promise<void> {
-    this.closing = true; clearInterval(this.usageTimer);
+  async close(reason = "Worker is shutting down."): Promise<void> {
+    this.closing = true;
     await Promise.allSettled([...this.starts]);
-    await Promise.allSettled([...this.active].map(([id, active]) => active.collecting ? this.finishSuggestion(id) : this.fail(id, reason, healthyShutdown)));
+    await Promise.allSettled([...this.active].map(([id, active]) => active.collecting ? this.finishSuggestion(id) : this.fail(id, reason, true)));
     await this.journal.exclusive(async () => {});
   }
 }

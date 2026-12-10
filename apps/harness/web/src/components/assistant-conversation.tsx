@@ -8,6 +8,7 @@ import { APP_SESSION_ENDED, APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-
 import { currentBrowserUserId } from "@/lib/browser-agent-preferences";
 import { SessionAgentSettings, type AgentSettingsNotice } from "@/components/session-agent-settings";
 import { readExecutorDraft, saveExecutorDraft, useExecutorDraft } from "@/lib/executor-draft";
+import { ActionButton } from "@/components/action-feedback";
 import { recoveryIssue, SessionExecutionRecovery, type RecoveryIssue } from "@/components/session-execution-recovery";
 import { StorageRecoveryNotice } from "@/components/storage-recovery-notice";
 import { SessionExecutionIndicator } from "@/components/session-execution-indicator";
@@ -62,7 +63,7 @@ import { WorkspaceReview, type ReviewChoice } from "@/components/workspace-revie
 import type { DevelopmentWorkspace, Worktree } from "@/lib/development-api";
 import { WorkspaceDetails } from "@/components/workspace-details";
 import { useDevelopmentInventory, workflowIsActive } from "@/lib/development-api";
-import { SessionList, SessionTitleInput } from "@/components/session-list";
+import { SessionList, SessionTitleInput, type SessionListStatus } from "@/components/session-list";
 import { hasMessageContent, indexAttachments, takeChosenFiles, takePastedImages } from "@/lib/attachments";
 import { approvalDecisions, cancelledQuestions, questionAnswers, transcriptDecisionId, ToolActivity, TranscriptEvent } from "@/components/transcript";
 import type { QuestionAnswers } from "../../../src/agent-providers/decision-identity";
@@ -178,6 +179,11 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   }, []);
   const [health, setHealth] = useState<HarnessHealth | null>(null);
   const [sessions, setSessions] = useState<AssistantSession[]>([]);
+  const [sessionListStatus, setSessionListStatus] = useState<SessionListStatus>("loading");
+  const acceptSessionList = useCallback<typeof setSessions>(records => {
+    setSessions(records);
+    setSessionListStatus("ready");
+  }, []);
   // Hold an embedder's session request until authentication finishes. Resolve it directly through
   // the API: a session Shell just created may not appear in this tab's initial list.
   const requestedSessionRef = useRef<string | null>(null);
@@ -295,6 +301,9 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const [uploaded, setUploaded] = useState<StoredAttachment[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [historyOpen, setShowSessions] = useState(false);
+  const historyListPending = useRef(false);
+  const [creatingSession, setCreatingSession] = useState(false);
+  const newSessionRequest = useRef<{ intent: number; result: Promise<AssistantSession | undefined> } | null>(null);
   const showSessions = !fullPage && historyOpen;
   const navigationTitle = "Sessions";
   const [openAppCreation, setOpenAppCreation] = useState(false);
@@ -307,6 +316,17 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     }
   }, []);
   const [ready, setReady] = useState(false);
+  const openSessionHistory = async () => {
+    setHistoryOpen(true);
+    if (historyListPending.current) return;
+    historyListPending.current = true;
+    setSessionListStatus("loading");
+    try { acceptSessionList(await listSessions()); }
+    catch (cause) {
+      setSessionListStatus("unavailable");
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally { historyListPending.current = false; }
+  };
   const inventory = useDevelopmentInventory(ready);
   const acceptSelectedSummary = useCallback((summary: AssistantSession) => {
     const selected = sessionSnapshot.current;
@@ -323,7 +343,9 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     setSession(next);
     setStatus(next.status);
   }, []);
-  const sessionDirectory = useSessionListRefresh(fullPage && ready, sessions, session?.id, setSessions, acceptSelectedSummary);
+  const sessionDirectory = useSessionListRefresh(fullPage && ready, sessions, session?.id, acceptSessionList, acceptSelectedSummary);
+  const navigationListStatus = sessionListStatus === "unavailable" || inventory.error ? "unavailable"
+    : !ready || inventory.loading ? "loading" : sessionListStatus;
   const attachmentDirectory = { workspaces: inventory.workspaces, loading: inventory.loading,
     error: inventory.error || sessionDirectory.error, refresh: () => { sessionDirectory.refresh(); inventory.refresh(); } };
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
@@ -1275,6 +1297,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     }
   };
   const workspaceActions = useWorkspaceSessionActions(workspace, inventory.refresh, selectSession, () => selectionIntent.current);
+  const creatingWorkspaceSession = workspaceActions.busy && workspaceActions.pending?.kind === "new";
   useEffect(() => {
     if (!fullPage) return;
     const onPop = () => {
@@ -1297,7 +1320,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       if (cancelled) return;
       setWorkspaceToResolve(null);
       if (!target) { setError("This workspace is unavailable."); return; }
-      setSessions(records);
+      acceptSessionList(records);
       const record = rememberedWorkspaceSession(target, records);
       if (record) {
         requestedSessionRef.current = record.id; setRequestedSession(record.id);
@@ -1307,13 +1330,15 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       ui.reportSurfaceState({ route: `${route.pathname}${route.search}${route.hash}`, state: "ready" });
     }).catch(cause => { if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause)); });
     return () => { cancelled = true; };
-  }, [workspaceToResolve, ready, inventory.loading, inventory.error, inventory.workspaces, ui]);
+  }, [workspaceToResolve, ready, inventory.loading, inventory.error, inventory.workspaces, ui, acceptSessionList]);
 
-  const startNew = useCallback(async () => {
+  const startNew = useCallback(() => {
+    const pending = newSessionRequest.current;
+    if (pending?.intent === selectionIntent.current) return pending.result;
     const intent = ++selectionIntent.current;
     setError(null);
-    try {
-      const record = await createSession({});
+    setCreatingSession(true);
+    const request = createSession({}).then(async record => {
       setSessions((current) => [record, ...current]);
       if (selectionIntent.current !== intent) return;
       setHistoryOpen(false);
@@ -1321,9 +1346,19 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       attach(record); setReview(null); setMobileSessions(false);
       await navigateSelection(record.id);
       return record;
-    } catch (cause) {
-      if (selectionIntent.current === intent) setError(cause instanceof Error ? cause.message : String(cause));
-    }
+    }).catch(cause => {
+      if (selectionIntent.current === intent) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+        setMobileSessions(false);
+      }
+      return undefined;
+    }).finally(() => {
+      if (newSessionRequest.current?.intent !== intent) return;
+      newSessionRequest.current = null;
+      setCreatingSession(false);
+    });
+    newSessionRequest.current = { intent, result: request };
+    return request;
   }, [attach, setHistoryOpen, navigateSelection]);
 
   // The session before the data, as on the settings page: a launch code that has not been spent yet
@@ -1357,7 +1392,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         setHealth(harness);
         // An unavailable listing leaves the list as it was rather than emptying it: "we could not
         // ask" and "there are none" are different statements, and only one of them is knowledge.
-        setSessions(list ?? []);
+        if (list) acceptSessionList(list);
+        else setSessionListStatus("unavailable");
         if (selectionIntent.current !== startupIntent) return;
 
         // Reattach first: the stream replays from seq 0, which rebuilds unresolved approval cards.
@@ -1412,6 +1448,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         attach(created);
       } catch (cause) {
         if (!cancelled) {
+          setSessionListStatus(current => current === "loading" ? "unavailable" : current);
           setError(cause instanceof Error ? cause.message : String(cause));
         }
       } finally {
@@ -1425,7 +1462,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       cancelled = true;
       streamAbortRef.current?.abort();
     };
-  }, [attach, fullPage, navigateSelection]);
+  }, [attach, fullPage, navigateSelection, acceptSessionList]);
 
   /**
    * An "ask the assistant" handed in by the embedder.
@@ -1864,6 +1901,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
 
   return (
     <div className={`harness-conversation flex h-full min-h-0 min-w-0 flex-col overflow-hidden ${review ? "harness-review-active" : ""}`}>
+      <span role="status" className="sr-only">{creatingSession || creatingWorkspaceSession ? "Session creation in progress." : ""}</span>
       <Toast.Provider duration={8_000} label="Session deletion">
         {deletionNotice && <Toast.Root key={deletionNotice.id} open onOpenChange={open => {
           if (!open) setDeletionNotice(current => current?.id === deletionNotice.id ? null : current);
@@ -1882,7 +1920,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       {!failuresInDetails && deletionFailures}
       <div ref={columnsRef} className="flex min-h-0 min-w-0 flex-1">
       {fullPage && <div inert={workspaceModal} style={{ "--navigation-width": `${columns.widths.navigation}px` } as CSSProperties} className={`${review ? "hidden" : mobileSessions ? "block md:block" : "hidden md:block"} relative w-full shrink-0 border-r md:w-[var(--navigation-width)]`}><DevelopmentNavigation removals={inventory.removals} deletingSessionIds={deletingSessionIds} workspaceDeletion={workspaceDeletion} sessions={listedSessions} activeId={session?.id} activeWorkspaceId={workspace?.id} workspaces={inventory.workspaces}
-        userId={viewerUserId} createAppAction={createAppAction} onRefresh={inventory.refresh} onClose={() => setMobileSessions(false)} onWorkspace={pickWorkspace} onNew={() => { setMobileSessions(false); void startNew(); }} onPick={pickSession} onDelete={remove} />
+        listStatus={navigationListStatus} userId={viewerUserId} createAppAction={createAppAction} onRefresh={inventory.refresh} onClose={() => setMobileSessions(false)} onWorkspace={pickWorkspace}
+        creatingSession={creatingSession} onNew={() => void startNew()} onPick={pickSession} onDelete={remove} />
         <ColumnResizeHandle label={`Resize ${navigationTitle.toLowerCase()} list`} side="right" className="hidden md:block"
           width={columns.widths.navigation} min={COLUMN_MIN.navigation} max={columns.maximum.navigation} defaultWidth={COLUMN_DEFAULTS.navigation}
           onResize={width => columns.resize("navigation", width)} />
@@ -1894,11 +1933,13 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         {error && <div className="shrink-0 px-3 py-2"><InlineError message={error} /></div>}
         {!workspace && <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-sm text-muted-foreground">
           <p>Choose a workspace or session, or create an app.</p>
-          <Button variant="outline" disabled={!ready} onClick={() => void startNew()}>New session</Button>
+          <ActionButton variant="outline" disabled={!ready} busy={creatingSession} busyLabel="Creating session…" onClick={() => void startNew()}>New session</ActionButton>
         </div>}
         {workspace && <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-sm text-muted-foreground">
           <p>No accessible chats in this workspace.</p>
-          <Button variant="outline" disabled={workspaceActions.busy || workspaceActions.retry || !workspace.participation || !workflowIsActive(workspace.workflow)} onClick={() => void workspaceActions.command("new")}>New session in workspace</Button>
+          <ActionButton variant="outline" busy={creatingWorkspaceSession} busyLabel="Creating session…"
+            disabled={workspaceActions.busy || workspaceActions.retry || !workspace.participation || !workflowIsActive(workspace.workflow)}
+            onClick={() => void workspaceActions.command("new")}>New session in workspace</ActionButton>
         </div>}
       </div> : <div id="workspace-chat" role="region" aria-label={sessionTitle || "Session conversation"} className="flex min-h-0 flex-1 flex-col">
       <header className="flex flex-wrap shrink-0 items-center gap-2 border-b px-3 py-2">
@@ -1907,7 +1948,9 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           <>
             {session && <Button variant="ghost" size="icon-sm" aria-label="Back to conversation" title="Back to conversation" onClick={() => setHistoryOpen(false)}><ArrowLeft /></Button>}
             <h1 className="min-w-0 flex-1 truncate text-sm font-medium">Session history</h1>
-            <Button variant="ghost" size="sm" disabled={!ready} onClick={() => void startNew()}><MessageSquarePlus data-icon="inline-start" />New session</Button>
+            <ActionButton variant="ghost" size="sm" disabled={!ready} busy={creatingSession} busyLabel="Creating session…" onClick={() => void startNew()}>
+              <MessageSquarePlus data-icon="inline-start" aria-hidden />New session
+            </ActionButton>
           </>
         ) : (
           <>
@@ -1950,11 +1993,11 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                   } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
                   finally { sendingRef.current = false; setSending(false); }
                 }}>Open in Harness</Button>
-                <Button variant="ghost" size="icon-sm" title="Manage sessions" aria-label="Session history" disabled={!ready} onClick={() => {
-                  setHistoryOpen(true);
-                  void listSessions().then(setSessions).catch(cause => setError(cause instanceof Error ? cause.message : String(cause)));
-                }}><History /></Button>
-                <Button variant="ghost" size="icon-sm" title="New session" aria-label="New session" disabled={!ready} onClick={() => void startNew()}><MessageSquarePlus /></Button>
+                <Button variant="ghost" size="icon-sm" title="Manage sessions" aria-label="Session history" disabled={!ready} onClick={() => void openSessionHistory()}><History /></Button>
+                <ActionButton variant="ghost" size="icon-sm" title={creatingSession ? "Creating session…" : "New session"}
+                  aria-label="New session" disabled={!ready} busy={creatingSession} onClick={() => void startNew()}>
+                  {!creatingSession && <MessageSquarePlus aria-hidden />}
+                </ActionButton>
               </div>}
             </div>
           </>
@@ -1984,6 +2027,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
 
       {showSessions ? (
         <SessionList
+          listStatus={sessionListStatus}
+          workspaces={inventory.workspaces}
           userId={viewerUserId}
           sessions={orderSessions(listedSessions)}
           deletingSessionIds={deletingSessionIds}

@@ -1,6 +1,6 @@
 ---
 created: 2026-08-26
-updated: 2026-12-09
+updated: 2026-12-10
 summary: Core's bounded audit trail records security and lifecycle events, constrains exported metadata and searches retained history with explicit limits.
 components: [apps/core]
 ---
@@ -80,24 +80,26 @@ that file belong to a subsequent read.
 Search combines optional resource id, action prefix and outcome filters with an inclusive timestamp
 window, clamped to 60 seconds–30 days. It excludes future timestamps and scans at most 20,000 lines,
 even when no records match. This bound remains necessary because timestamp order cannot justify an
-early stop. A result states its effective range and limit, their clamp flags, returned count and
-`truncated` flag, including when empty.
+early stop. A result states its effective range and limit, their clamp flags, returned count,
+`skippedInvalidRecords` count and `truncated` flag, including when empty.
 
-MCP returns `audit_record_invalid` for undecodable stored records and `audit_read_failed` for
-filesystem read errors. Other service failures return `audit_search_failed`. Each carries a diagnostic
-ID recorded with the failure type in the Core log.
-Argument validation and caller access checks run before the search.
+Search counts undecodable records toward the scan ceiling and continues to collect readable matches.
+If it skips any records, MCP includes an `audit_record_invalid` warning and a diagnostic ID in the
+successful response. Filesystem read errors return `audit_read_failed` and other service failures
+return `audit_search_failed`. Core logs the diagnostic ID for warnings and failures. Argument
+validation and caller access checks run before the search.
 
-`truncated` is true when the result limit or scan ceiling is reached, or the discarded-history marker
-exists. This deliberately conservative signal does not claim that another match definitely exists;
-it says completeness is unproven. An exhaustive search on a host with no discarded history returns
-false. Filtered search cost is bounded by the scan ceiling; recent reads normally touch only the
-blocks needed for the requested records.
+`truncated` is true when the result limit or scan ceiling is reached, a record is skipped, or the
+discarded-history marker exists. The flag means completeness is unproven. Exhausting readable,
+retained history within the bounds returns false when no history has been discarded. The scan
+ceiling bounds filtered search cost. Recent reads normally touch only the blocks needed for the
+requested records.
 
 ## Testing Expectations
 
-- Exercise MCP audit search with a valid filter, an invalid argument, a denied caller and unreadable
-  or malformed stored audit data. Storage failures carry a diagnostic ID also recorded in Core logs.
+- Exercise MCP audit search with a valid filter, an invalid argument and a denied caller. Verify that
+  malformed stored records produce a partial result with a diagnostic ID and unreadable storage
+  returns a tool error with a diagnostic ID.
 - `AuditStoreTests` covers tail reads across block boundaries, a missing final newline, missing logs,
   rotation across both generations, snapshot uniqueness and persisted discarded-history signaling.
 - Search tests pair matches and non-matches for all filters, combine filters, exercise both range and

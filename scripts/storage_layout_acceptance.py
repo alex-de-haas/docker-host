@@ -180,7 +180,8 @@ def check(ctx):
     try:
         update(failed)
     except RuntimeError as error:
-        assert error_code(error) == 'local_command_start_failed', str(error)[:300]
+        # The process can exit during adapter startup or while Core is waiting for readiness.
+        assert error_code(error) in ('local_command_start_failed', 'app_start_service_exited'), str(error)[:300]
     else:
         raise AssertionError('A candidate that overwrote its model and exited before readiness was accepted.')
     wait(lambda: request('/api/apps/' + app_id + '/health')['status'] == 'healthy')

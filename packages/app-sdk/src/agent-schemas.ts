@@ -64,6 +64,7 @@ export const AGENT_SCHEMAS: Record<string, Schema> = {
   ] },
   Source: object({ agentId: id, parentAgentId: id, parentToolCallId: id }, ["agentId"]),
   ChildAgent: object({ agentId: id, parentAgentId: id, parentToolCallId: id, state: { enum: terminalStates }, stopConfirmed: boolean,
+      displayName: { ...text(128), pattern: "^(?=[\\s\\S]*\\S)[^\\u0000-\\u001f\\u007f]+$" },
       prompt: { type: "string", maxLength: 65536 }, response: { type: "string", maxLength: 65536 }, promptTruncated: boolean, responseTruncated: boolean }, ["agentId", "state"], true),
   PendingDecision: object({ id, revision, kind: { enum: ["approval", "question"] }, delivery: { enum: ["continue_run", "next_turn"] }, source: ref("Source"), title: text(65536), toolCallId: id, toolName: text(), input: {},
     questions: list(object({ id, text: text(65536), header: text(1024), allowText: boolean, multiple: boolean, required: boolean,

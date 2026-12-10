@@ -13,6 +13,12 @@ export type HistoryFrame = HistoryObservation & { cursor: string; epoch?: string
 const ownerKey = (owner: HistoryOwner) => JSON.stringify([owner.callerAppId, owner.callerInstallation]);
 const sequenceOf = (item: AgentWatchItem) => item.kind === "snapshot" ? item.snapshot.lastSequence : item.event.sequence;
 
+export function historyScope(provider: AgentProviderRef, owner: HistoryOwner): string {
+  const key = [provider.appId, provider.installationId, provider.key, ownerKey(owner)];
+  if (provider.implementationId != null) key.push(provider.implementationId);
+  return JSON.stringify(key);
+}
+
 const sourceIncomplete = `EXISTS(SELECT 1 FROM history_run_gaps AS g WHERE g.scope=f.scope AND g.session=f.session AND g.run=f.run AND g.generation=f.generation)`;
 
 /** Retained public facts, scoped to both installations. Each installation gets its own ordering and opaque cursor. */
@@ -78,9 +84,7 @@ export class InstallationHistory {
     } finally { if (!this.listeners.size && this.db.isOpen) this.db.close(); }
   }
   private scope(owner: HistoryOwner) {
-    const key = [this.provider.appId, this.provider.installationId, this.provider.key, ownerKey(owner)];
-    if (this.provider.implementationId != null) key.push(this.provider.implementationId);
-    return JSON.stringify(key);
+    return historyScope(this.provider, owner);
   }
   stage(run: RunRecord, item: AgentWatchItem): void {
     const snapshot = item.kind === "snapshot" ? item.snapshot : item.event.type === "run.updated" ? item.event.data.snapshot : undefined;
@@ -125,7 +129,7 @@ export class InstallationHistory {
     db.prepare("DELETE FROM history_run_gaps WHERE scope=? AND session=? AND run=?").run(scope, session, run);
   }
   /** One commit publishes a transition, its operation receipt and every promised delivery fact. */
-  commitSession(session: SessionRecord, write: (db: DatabaseSync) => void): void {
+  commitSession(session: SessionRecord, write: (db: DatabaseSync) => void, publish?: (db: DatabaseSync, scope: string) => void): void {
     const scope = this.scope(session.owner);
     this.database(db => {
       db.exec("BEGIN IMMEDIATE");
@@ -137,6 +141,7 @@ export class InstallationHistory {
           db.prepare("DELETE FROM history_backlog WHERE scope=? AND session=?").run(scope, session.id);
         } else {
           this.append(scope, session);
+          publish?.(db, scope);
         }
         db.exec("COMMIT");
       } catch (error) { db.exec("ROLLBACK"); throw error; }

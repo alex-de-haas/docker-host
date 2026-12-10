@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtemp, readFile, rename, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { WorkerJournal } from "./journal.js";
@@ -22,31 +22,30 @@ async function fixture() {
   const journal = new WorkerJournal(root); await journal.initialize();
   return { journal, root };
 }
-it("retries a temporary Windows sharing violation without changing run identity or usage certainty", async () => {
-  const { journal } = await fixture(), clock = vi.spyOn(performance, "now").mockReturnValue(0);
-  await journal.accept("run", request()); await journal.update("run", "running");
-  clock.mockReturnValue(1000);
+it("retries a temporary Windows sharing violation when saving a state transition", async () => {
+  const { journal } = await fixture();
+  await journal.accept("run", request());
   const before = vi.mocked(rename).mock.calls.length;
   vi.mocked(rename).mockRejectedValueOnce(Object.assign(new Error("sharing violation"), { code: "EPERM" }));
-  await journal.sample("run");
+  await journal.update("run", "running");
   expect(vi.mocked(rename).mock.calls.length - before).toBe(2);
-  expect((await journal.load("run")).receipt).toMatchObject({ state: "running", usage: { activeMs: 1000, unknown: false } });
+  expect((await journal.load("run")).receipt).toMatchObject({ runId: "run", state: "running" });
 });
-it("fences uncertain samples and retains committed usage with explicit uncertainty after restart", async () => {
-  const { journal, root } = await fixture(), clock = vi.spyOn(performance, "now").mockReturnValue(0);
+it("fences an uncertain write and recovers a legacy running receipt after restart", async () => {
+  const { journal, root } = await fixture();
   await journal.accept("run", request()); await journal.update("run", "running");
-  clock.mockReturnValue(1000);
+  const file = path.join(root, "run.json"), legacy = JSON.parse(await readFile(file, "utf8"));
+  legacy.receipt.usage = { sequence: 3, activeMs: 1000, unknown: false };
+  await writeFile(file, JSON.stringify(legacy));
   vi.mocked(rename).mockRejectedValue(Object.assign(new Error("disk unavailable"), { code: "ENOSPC" }));
-  await expect(journal.sample("run")).rejects.toMatchObject({ uncertain: true, cause: { code: "ENOSPC" } });
+  await expect(journal.update("run", "completed")).rejects.toMatchObject({ uncertain: true, cause: { code: "ENOSPC" } });
   await expect(journal.load("run")).rejects.toMatchObject({ code: "run_storage_uncertain" });
-  expect(JSON.parse(await readFile(path.join(root, "run.json"), "utf8")).receipt.usage.activeMs).toBe(0);
+  expect(JSON.parse(await readFile(file, "utf8")).receipt.state).toBe("running");
   vi.mocked(rename).mockImplementation((await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")).rename);
-  clock.mockReturnValue(2000);
-  await expect(journal.sample("run")).rejects.toMatchObject({ code: "run_storage_uncertain" });
   const reopened = new WorkerJournal(root); await reopened.initialize();
-  expect((await reopened.load("run")).receipt).toMatchObject({ state: "interrupted", usage: { activeMs: 0, unknown: true } });
-  await reopened.sample("run");
-  expect((await reopened.load("run")).receipt.usage).toMatchObject({ activeMs: 0, unknown: true });
+  const { receipt } = await reopened.load("run");
+  expect(receipt.state).toBe("interrupted");
+  expect(receipt).not.toHaveProperty("usage");
 });
 
 it("retains every accepted native event at the per-run byte limit and can still commit a terminal receipt", async () => {

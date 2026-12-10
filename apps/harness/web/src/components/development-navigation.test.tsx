@@ -35,14 +35,66 @@ const click = async (name: string) => act(async () => {
   const button = [...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === name || b.textContent === name);
   expect(button).toBeDefined(); button!.click();
 });
-it("separates pins, keeps them through a rename and opens an attached pin in its workspace", async () => {
-  const solo = { ...disposable, id: "solo", title: "Later chat", lastUserPromptAt: "2026-10-25" };
+const pinnedRows = () => [...container.querySelectorAll('section[aria-label="Pinned"] span.text-sm[title]')].map(node => node.textContent);
+
+it("transfers the pinned originating chat to its native workspace when the inventory updates", async () => {
+  const chat = { appId: "hosty.harness", userId: "pin-owner", sessionId: disposable.id, title: disposable.title!,
+    attached: true, canOpen: true, viewerPath: "/chats?session=delete-me", status: "idle", activityAt: null, activityGroup: "origin" };
+  const native = { ...chat, kind: "execution", appId: "example.provider", sessionId: "native-run", title: "Native execution", canOpen: false, viewerPath: null };
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: native.appId, reference: native.sessionId, label: "Provider" },
+    participation: { id: "target", revision: 1, role: "owner", viewerUserId: chat.userId,
+      members: [{ userId: chat.userId, name: "Owner", role: "owner", worktreeIds: [], revoked: false }], sessions: [native, chat], eligibleUsers: [] } });
+  const onWorkspace = vi.fn(), onPick = vi.fn();
+  const render = (workspaces: DevelopmentWorkspace[]) => act(async () => root.render(<DevelopmentNavigation
+    userId={chat.userId} sessions={[disposable]} workspaces={workspaces} activeId={disposable.id}
+    onWorkspace={onWorkspace} onPick={onPick} onNew={vi.fn()} onDelete={vi.fn()} />));
+  await render([]);
+  await click("Pin Disposable chat");
+  expect(pinnedRows()).toEqual([disposable.title]);
+  await render([workspace]);
+  expect(pinnedRows()).toEqual([workspace.name]);
+  expect(container.querySelector("h1")?.textContent).toBe("Sessions 1");
+  expect(container.querySelector('span[title="Disposable chat"]')).toBeNull();
+  const selected = container.querySelector<HTMLButtonElement>('[aria-current="page"]')!;
+  expect(selected.textContent).toContain(workspace.name);
+  await act(async () => selected.click());
+  expect(onWorkspace).toHaveBeenCalledExactlyOnceWith(workspace, undefined);
+  expect(onPick).not.toHaveBeenCalled();
+
+  await act(async () => root.render(null));
+  await render([workspace]);
+  expect(pinnedRows()).toEqual([workspace.name]);
+  await click("Unpin Target workspace");
+  await act(async () => root.render(null));
+  await render([]);
+  expect(pinnedRows()).toEqual([]);
+  expect(container.querySelector('[aria-label="Pin Disposable chat"]')).not.toBeNull();
+  await render([workspace]);
+  expect(pinnedRows()).toEqual([]);
+});
+
+it("consolidates previously saved origin and workspace pins and keeps unrelated pins on load", async () => {
+  const solo = { ...disposable, id: "solo", title: "Other pinned chat", lastUserPromptAt: "2026-10-25" };
   const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+  const prefix = "hosty.harness.navigation-pins.v1.pin-owner:";
+  for (const key of [`session:${disposable.id}`, `workspace:${workspace.id}`, `session:${solo.id}`]) localStorage.setItem(prefix + key, "1");
+  await act(async () => root.render(<DevelopmentNavigation userId="pin-owner" sessions={[disposable, solo]} workspaces={[workspace]}
+    onWorkspace={vi.fn()} onPick={vi.fn()} onNew={vi.fn()} onDelete={vi.fn()} />));
+  expect(pinnedRows()).toEqual([solo.title, workspace.name]);
+  expect(localStorage.getItem(prefix + `session:${disposable.id}`)).toBeNull();
+  await click("Unpin Target workspace");
+  expect(pinnedRows()).toEqual([solo.title]);
+});
+
+it("keeps a pinned chat shortcut when the chat is attached to an independently created workspace", async () => {
+  const solo = { ...disposable, id: "solo", title: "Later chat", lastUserPromptAt: "2026-10-25" };
+  const workspace = deletableWorkspace({ participation: { id: "target", revision: 1, role: "operator", viewerUserId: "pin-owner",
+    members: [], eligibleUsers: [], sessions: [{ appId: "hosty.harness", userId: "pin-owner", sessionId: disposable.id, title: disposable.title!,
+      attached: true, canOpen: true, viewerPath: null, status: "idle", activityAt: null }] } });
   const onWorkspace = vi.fn(), onPick = vi.fn(), onDelete = vi.fn();
   const render = (workspaces: DevelopmentWorkspace[], chat = disposable) => act(async () => root.render(
     <DevelopmentNavigation userId="pin-owner" sessions={[solo, chat]} workspaces={workspaces} activeId={chat.id}
       onWorkspace={onWorkspace} onPick={onPick} onNew={vi.fn()} onDelete={onDelete} />));
-  const pinnedRows = () => [...container.querySelectorAll('section[aria-label="Pinned"] span.text-sm[title]')].map(node => node.textContent);
   await render([]);
   await click("Pin Disposable chat");
   expect(pinnedRows()).toEqual([disposable.title]);

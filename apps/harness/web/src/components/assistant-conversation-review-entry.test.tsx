@@ -10,7 +10,7 @@ import * as api from "@/lib/assistant-api";
 import { WORK_SELECTION_STORAGE_KEY } from "@/lib/work-selection";
 const controls = vi.hoisted(() => ({ workspaces: [] as DevelopmentWorkspace[], loading: false, error: "", inventoryEnabled: [] as boolean[], events: [] as api.AssistantEvent[], capturedReviewAsk: undefined as ((reference: string) => void) | undefined, ui: { reportSurfaceState: vi.fn(), getNavigation: () => ({ entries: [] }), navigate: vi.fn() } }));
 vi.mock("@hosty-sdk/app/ui/react", () => ({ useHostyUi: () => controls.ui }));
-vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(), getHealth: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(), createWorkspaceSession: vi.fn(), listAppNames: vi.fn(), listAgentConnections: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn() }));
+vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(), getHealth: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(), createWorkspaceSession: vi.fn(), workspaceAction: vi.fn(), listAppNames: vi.fn(), listAgentConnections: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn() }));
 vi.mock("@/lib/development-api", async original => ({ ...await original<object>(), developmentRequest: vi.fn(), useDevelopmentInventory: (enabled: boolean) => { controls.inventoryEnabled.push(enabled); return { workspaces: controls.workspaces, loading: controls.loading, error: controls.error, refresh: vi.fn() }; } }));
 const deleteRequestId = "d90249e4-0f99-4813-be28-11c2c9d4861f";
 vi.mock("./workspace-details", () => ({ WorkspaceDetails: ({ workspace, onReview, onSessionPicked, workspaceDeletion }: { workspace: DevelopmentWorkspace; onSessionPicked: (id: string) => void; onReview: (tree: Worktree, choice?: ReviewChoice) => void; workspaceDeletion: WorkspaceDeletion }) => <div>
@@ -185,6 +185,22 @@ it.each([true, false])("waits for the first workspace observation before showing
   await act(async () => root.render(<AssistantConversation fullPage={fullPage} />));
   expect(composer()).not.toBeNull(); expect(messageField()?.disabled).toBe(false);
 });
+it("keeps Sessions loading after an empty chat response until workspace inventory arrives", async () => {
+  window.history.replaceState({}, "", "/chats");
+  vi.mocked(api.listSessions).mockResolvedValue([]);
+  controls.workspaces = []; controls.loading = true;
+  await act(async () => root.render(<AssistantConversation fullPage />));
+
+  const navigation = container.querySelector('nav[aria-label="Sessions"]')!;
+  expect(controls.inventoryEnabled).toContain(true);
+  expect(navigation.querySelector('[role="status"]')?.textContent).toContain("Loading sessions");
+  expect(navigation.textContent).not.toContain("Start a new session or create an app.");
+
+  controls.workspaces = [workspace("Project workspace", "external")]; controls.loading = false;
+  await act(async () => root.render(<AssistantConversation fullPage />));
+  expect(workspaceButton("Project workspace")).toBeDefined();
+  expect(navigation.textContent).not.toContain("Loading sessions");
+});
 it("disables Ask from an already open review when its workspace closes", async () => {
   await act(async () => root.render(<AssistantConversation fullPage />));
   await writeDraft("Keep this draft");
@@ -262,16 +278,53 @@ it.each(["/chats", "/development"])("restores a saved workspace-only Sessions se
   expect(api.createSession).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
 });
 
+it("opens Create app after workspace navigation supersedes a pending New session", async () => {
+  controls.workspaces = [workspace("empty-workspace", "external")];
+  window.history.replaceState({}, "", "/development");
+  let finishNew!: (session: api.AssistantSession) => void;
+  let finishCreateApp!: (session: api.AssistantSession) => void;
+  vi.mocked(api.createSession)
+    .mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishCreateApp = resolve; }));
+  vi.mocked(api.workspaceAction).mockResolvedValueOnce({});
+  await act(async () => root.render(<AssistantConversation fullPage />));
+
+  const newSession = container.querySelector<HTMLButtonElement>('button[aria-label="New session"]')!;
+  await act(async () => newSession.click());
+  await act(async () => workspaceButton("empty-workspace").click());
+  expect(window.location.search).toBe("?workspace=empty-workspace");
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Create app"]')!.click());
+  expect(api.createSession).toHaveBeenCalledTimes(2);
+
+  await act(async () => finishNew({ id: "superseded", title: "Superseded chat", status: "idle", createdAt: "" }));
+  expect(window.location.search).toBe("?workspace=empty-workspace");
+  expect(newSession.getAttribute("aria-busy")).toBe("true");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+  await act(async () => finishCreateApp({ id: "create-app", title: "App creation chat", status: "idle", createdAt: "" }));
+  expect(window.location.search).toBe("?session=create-app");
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Create a local app");
+  expect(api.workspaceAction).toHaveBeenCalledWith("create-app", "app-creation-capabilities");
+  expect(api.postMessage).not.toHaveBeenCalled();
+});
+
 it("opens a new workspace chat from the POST response and reads its details on a later navigation", async () => {
   const target = workspace("empty", "external");
   target.participation = { id: target.id, revision: 1, role: "owner", viewerUserId: "me", members: [], eligibleUsers: [], sessions: [] };
   controls.workspaces = [target];
   window.history.replaceState({}, "", "/development?workspace=empty");
   const created = { id: "created", status: "idle", title: "Workspace chat", createdAt: "", createdBy: "me" };
-  vi.mocked(api.createWorkspaceSession).mockResolvedValue(created);
+  let finish!: (session: api.AssistantSession) => void;
+  vi.mocked(api.createWorkspaceSession).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
   await act(async () => root.render(<AssistantConversation fullPage />));
-  await act(async () => button("New session in workspace").click());
+  const create = button("New session in workspace");
+  await act(async () => create.click());
+  expect(create.disabled).toBe(true);
+  expect(create.getAttribute("aria-busy")).toBe("true");
+  expect(create.textContent).toBe("Creating session…");
   expect(api.createWorkspaceSession).toHaveBeenCalledOnce();
+  await act(async () => finish(created));
+  expect(button("Creating session…")).toBeUndefined();
   expect(api.getSession).not.toHaveBeenCalled();
   expect(window.location.search).toBe("?session=created");
   expect(vi.mocked(api.streamEvents).mock.calls.map(([id]) => id)).toContain("created");
