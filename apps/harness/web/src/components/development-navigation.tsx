@@ -15,6 +15,7 @@ import { useWorkspaceDeletion, type WorkspaceDeletion } from "@/lib/workspace-de
 import { Input } from "@/components/ui/input";
 import { HostyMark } from "../../../../../shared/web/hosty-mark";
 import { Button } from "@/components/ui/button";
+import { ActionButton } from "@/components/action-feedback";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
@@ -33,13 +34,14 @@ export function WorkspaceDeletionFailures({ deletion, className }: { deletion: W
   </div>);
 }
 
-export function DevelopmentNavigation({ userId, sessions, listStatus = "ready", activeId, workspaces, removals = [], onPick, onNew, onDelete, activeWorkspaceId, onWorkspace, createAppAction, onClose, onRefresh, workspaceDeletion, deletingSessionIds }: {
+export function DevelopmentNavigation({ userId, sessions, listStatus = "ready", activeId, workspaces, removals = [], onPick, onNew, onDelete, activeWorkspaceId, onWorkspace, createAppAction, onClose, onRefresh, workspaceDeletion, deletingSessionIds, creatingSession = false }: {
   userId?: string | null;
   listStatus?: SessionListStatus;
   onClose?: () => void; onRefresh?: () => void; removals?: WorkspaceRemoval[];
   workspaceDeletion?: WorkspaceDeletion; deletingSessionIds?: ReadonlySet<string>;
   activeWorkspaceId?: string; onWorkspace?: (workspace: DevelopmentWorkspace, session?: AssistantSession) => void; createAppAction?: ReactNode;
   sessions: AssistantSession[]; activeId?: string; workspaces: DevelopmentWorkspace[];
+  creatingSession?: boolean;
   onPick: (session: AssistantSession) => void; onNew: () => void; onDelete: (sessionId: string) => Promise<void>;
 }) {
   const [deleting, setDeleting] = useState<AssistantSession | null>(null);
@@ -151,9 +153,11 @@ export function DevelopmentNavigation({ userId, sessions, listStatus = "ready", 
           <TooltipProvider delayDuration={250}>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button ref={newButton} variant="ghost" size="icon-sm" aria-label="New session" onClick={onNew}><MessageSquarePlus aria-hidden="true" /></Button>
+                <ActionButton ref={newButton} variant="ghost" size="icon-sm" aria-label="New session" busy={creatingSession} onClick={onNew}>
+                  {!creatingSession && <MessageSquarePlus aria-hidden />}
+                </ActionButton>
               </TooltipTrigger>
-              <TooltipContent side="right">New session</TooltipContent>
+              <TooltipContent side="right">{creatingSession ? "Creating session…" : "New session"}</TooltipContent>
             </Tooltip>
           </TooltipProvider>
         </div>
