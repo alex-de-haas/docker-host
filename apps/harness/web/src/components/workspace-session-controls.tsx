@@ -1,7 +1,8 @@
 "use client";
 import { useId, useRef, useState } from "react";
-import { Link, Loader2, Plus } from "lucide-react";
+import { Link, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ActionButton } from "@/components/action-feedback";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogBody, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -29,6 +30,7 @@ export function WorkspaceSessionControls({ workspace, actions, directory, sessio
   const [selectedSession, setSelectedSession] = useState("");
   const selectId = useId();
   const { busy, retry, pending, run, command, error: actionError } = actions;
+  const creatingSession = busy && pending?.kind === "new";
   const attachTrigger = useRef<HTMLButtonElement>(null);
   const active = workflowIsActive(workspace.workflow);
   const workspaces = joining ? directory?.workspaces.filter(w => w.workflow.state !== "deleted") ?? [] : [];
@@ -62,10 +64,11 @@ export function WorkspaceSessionControls({ workspace, actions, directory, sessio
   };
   return <Dialog open={joining} onOpenChange={changeJoining}>
     <div role="group" aria-label="Session creation" className="flex shrink-0 items-center gap-1">
-      <Button size="icon-sm" variant="ghost" className="size-6 text-muted-foreground" aria-label="New session in workspace" title="New session in workspace"
+      <ActionButton size="icon-sm" variant="ghost" className="size-6 text-muted-foreground" aria-label="New session in workspace"
+        title={creatingSession ? "Creating session…" : "New session in workspace"} busy={creatingSession}
         disabled={disabled || busy || retry || !active} onClick={() => void command("new")}>
-        {busy ? <Loader2 aria-hidden className="motion-safe:animate-spin" /> : <Plus aria-hidden />}
-      </Button>
+        {!creatingSession && <Plus aria-hidden />}
+      </ActionButton>
       <Button ref={attachTrigger} size="icon-sm" variant="ghost" className="size-6 text-muted-foreground" aria-label="Attach session" title="Attach session" disabled={disabled || busy || retry || !active} onClick={() => changeJoining(true)}><Link aria-hidden className="size-3.5" /></Button>
     </div>
     <DialogContent showCloseButton={!busy} onCloseAutoFocus={event => { event.preventDefault(); attachTrigger.current?.focus(); }}>
