@@ -7,6 +7,7 @@ import { HostyNavigationBoundary } from "@hosty-sdk/app/react";
 import { APP_SESSION_ENDED, APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
 import { currentBrowserUserId } from "@/lib/browser-agent-preferences";
 import { SessionAgentSettings, type AgentSettingsNotice } from "@/components/session-agent-settings";
+import { ActionButton } from "@/components/action-feedback";
 import { recoveryIssue, SessionExecutionRecovery, type RecoveryIssue } from "@/components/session-execution-recovery";
 import { StorageRecoveryNotice } from "@/components/storage-recovery-notice";
 import { SessionExecutionIndicator } from "@/components/session-execution-indicator";
@@ -298,6 +299,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [historyOpen, setShowSessions] = useState(false);
   const historyListPending = useRef(false);
+  const [creatingSession, setCreatingSession] = useState(false);
+  const newSessionRequest = useRef<{ intent: number; result: Promise<AssistantSession | undefined> } | null>(null);
   const showSessions = !fullPage && historyOpen;
   const navigationTitle = "Sessions";
   const [openAppCreation, setOpenAppCreation] = useState(false);
@@ -1281,6 +1284,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     }
   };
   const workspaceActions = useWorkspaceSessionActions(workspace, inventory.refresh, selectSession, () => selectionIntent.current);
+  const creatingWorkspaceSession = workspaceActions.busy && workspaceActions.pending?.kind === "new";
   useEffect(() => {
     if (!fullPage) return;
     const onPop = () => {
@@ -1315,11 +1319,13 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     return () => { cancelled = true; };
   }, [workspaceToResolve, ready, inventory.loading, inventory.error, inventory.workspaces, ui, acceptSessionList]);
 
-  const startNew = useCallback(async () => {
+  const startNew = useCallback(() => {
+    const pending = newSessionRequest.current;
+    if (pending?.intent === selectionIntent.current) return pending.result;
     const intent = ++selectionIntent.current;
     setError(null);
-    try {
-      const record = await createSession({});
+    setCreatingSession(true);
+    const request = createSession({}).then(async record => {
       setSessions((current) => [record, ...current]);
       if (selectionIntent.current !== intent) return;
       setHistoryOpen(false);
@@ -1327,9 +1333,19 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       attach(record); setReview(null); setMobileSessions(false);
       await navigateSelection(record.id);
       return record;
-    } catch (cause) {
-      if (selectionIntent.current === intent) setError(cause instanceof Error ? cause.message : String(cause));
-    }
+    }).catch(cause => {
+      if (selectionIntent.current === intent) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+        setMobileSessions(false);
+      }
+      return undefined;
+    }).finally(() => {
+      if (newSessionRequest.current?.intent !== intent) return;
+      newSessionRequest.current = null;
+      setCreatingSession(false);
+    });
+    newSessionRequest.current = { intent, result: request };
+    return request;
   }, [attach, setHistoryOpen, navigateSelection]);
 
   // The session before the data, as on the settings page: a launch code that has not been spent yet
@@ -1833,6 +1849,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
 
   return (
     <div className={`harness-conversation flex h-full min-h-0 min-w-0 flex-col overflow-hidden ${review ? "harness-review-active" : ""}`}>
+      <span role="status" className="sr-only">{creatingSession || creatingWorkspaceSession ? "Session creation in progress." : ""}</span>
       <Toast.Provider duration={8_000} label="Session deletion">
         {deletionNotice && <Toast.Root key={deletionNotice.id} open onOpenChange={open => {
           if (!open) setDeletionNotice(current => current?.id === deletionNotice.id ? null : current);
@@ -1851,7 +1868,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       {!failuresInDetails && deletionFailures}
       <div ref={columnsRef} className="flex min-h-0 min-w-0 flex-1">
       {fullPage && <div inert={workspaceModal} style={{ "--navigation-width": `${columns.widths.navigation}px` } as CSSProperties} className={`${review ? "hidden" : mobileSessions ? "block md:block" : "hidden md:block"} relative w-full shrink-0 border-r md:w-[var(--navigation-width)]`}><DevelopmentNavigation removals={inventory.removals} deletingSessionIds={deletingSessionIds} workspaceDeletion={workspaceDeletion} sessions={listedSessions} activeId={session?.id} activeWorkspaceId={workspace?.id} workspaces={inventory.workspaces}
-        listStatus={navigationListStatus} userId={viewerUserId} createAppAction={createAppAction} onRefresh={inventory.refresh} onClose={() => setMobileSessions(false)} onWorkspace={pickWorkspace} onNew={() => { setMobileSessions(false); void startNew(); }} onPick={pickSession} onDelete={remove} />
+        listStatus={navigationListStatus} userId={viewerUserId} createAppAction={createAppAction} onRefresh={inventory.refresh} onClose={() => setMobileSessions(false)} onWorkspace={pickWorkspace}
+        creatingSession={creatingSession} onNew={() => void startNew()} onPick={pickSession} onDelete={remove} />
         <ColumnResizeHandle label={`Resize ${navigationTitle.toLowerCase()} list`} side="right" className="hidden md:block"
           width={columns.widths.navigation} min={COLUMN_MIN.navigation} max={columns.maximum.navigation} defaultWidth={COLUMN_DEFAULTS.navigation}
           onResize={width => columns.resize("navigation", width)} />
@@ -1863,11 +1881,13 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         {error && <div className="shrink-0 px-3 py-2"><InlineError message={error} /></div>}
         {!workspace && <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-sm text-muted-foreground">
           <p>Choose a workspace or session, or create an app.</p>
-          <Button variant="outline" disabled={!ready} onClick={() => void startNew()}>New session</Button>
+          <ActionButton variant="outline" disabled={!ready} busy={creatingSession} busyLabel="Creating session…" onClick={() => void startNew()}>New session</ActionButton>
         </div>}
         {workspace && <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-sm text-muted-foreground">
           <p>No accessible chats in this workspace.</p>
-          <Button variant="outline" disabled={workspaceActions.busy || workspaceActions.retry || !workspace.participation || !workflowIsActive(workspace.workflow)} onClick={() => void workspaceActions.command("new")}>New session in workspace</Button>
+          <ActionButton variant="outline" busy={creatingWorkspaceSession} busyLabel="Creating session…"
+            disabled={workspaceActions.busy || workspaceActions.retry || !workspace.participation || !workflowIsActive(workspace.workflow)}
+            onClick={() => void workspaceActions.command("new")}>New session in workspace</ActionButton>
         </div>}
       </div> : <div id="workspace-chat" role="region" aria-label={sessionTitle || "Session conversation"} className="flex min-h-0 flex-1 flex-col">
       <header className="flex flex-wrap shrink-0 items-center gap-2 border-b px-3 py-2">
@@ -1876,7 +1896,9 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           <>
             {session && <Button variant="ghost" size="icon-sm" aria-label="Back to conversation" title="Back to conversation" onClick={() => setHistoryOpen(false)}><ArrowLeft /></Button>}
             <h1 className="min-w-0 flex-1 truncate text-sm font-medium">Session history</h1>
-            <Button variant="ghost" size="sm" disabled={!ready} onClick={() => void startNew()}><MessageSquarePlus data-icon="inline-start" />New session</Button>
+            <ActionButton variant="ghost" size="sm" disabled={!ready} busy={creatingSession} busyLabel="Creating session…" onClick={() => void startNew()}>
+              <MessageSquarePlus data-icon="inline-start" aria-hidden />New session
+            </ActionButton>
           </>
         ) : (
           <>
@@ -1920,7 +1942,10 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                   finally { sendingRef.current = false; setSending(false); }
                 }}>Open in Harness</Button>
                 <Button variant="ghost" size="icon-sm" title="Manage sessions" aria-label="Session history" disabled={!ready} onClick={() => void openSessionHistory()}><History /></Button>
-                <Button variant="ghost" size="icon-sm" title="New session" aria-label="New session" disabled={!ready} onClick={() => void startNew()}><MessageSquarePlus /></Button>
+                <ActionButton variant="ghost" size="icon-sm" title={creatingSession ? "Creating session…" : "New session"}
+                  aria-label="New session" disabled={!ready} busy={creatingSession} onClick={() => void startNew()}>
+                  {!creatingSession && <MessageSquarePlus aria-hidden />}
+                </ActionButton>
               </div>}
             </div>
           </>
