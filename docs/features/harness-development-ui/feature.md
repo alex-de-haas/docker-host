@@ -123,6 +123,8 @@ workspace details. The center shows the selected conversation;
 workspaces without an accessible chat leave the center empty. Conversations whose workspace is
 absent, deleted or inaccessible remain individually reachable. Workspace membership is resolved
 before search/activity filtering, so filtering a workspace does not ungroup its chats.
+The list shows a loading indicator during its initial read. The empty message appears only after
+a successful read finds no entries. Existing rows stay visible during background refreshes.
 Other users' disclosed activity contributes to independent Working, Needs
 attention and Failed counts without exposing private conversation links. Unknown/stopping metadata
 has a separate indication.
