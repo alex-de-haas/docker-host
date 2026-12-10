@@ -1,7 +1,8 @@
 import { sameProviderRef } from "../../shared/provider-reference.js";
 import { readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import type { Conversation, SourceConversationQuery, HistoryCapabilities, HistoryEntry, HistoryEntryGet, HistoryQuery, HistorySearch,
   HistoryShare, HistoryShareCreate, HistoryShareRevoke, ProviderRef, ConversationRef, HistoryCoverage } from "@hosty-sdk/app/history";
@@ -25,6 +26,8 @@ export class HistoryService {
   private readonly exportCursors: ExportCursors;
   private readonly deliveryGuards = new WeakMap<object, { acls: Record<string, number>; disclosures: Record<string, string>; entries: Array<{ conversation: string; id: string; revision: string }> }>();
   private readonly waiters = new Map<string, Set<() => void>>();
+  // Small source/commit identities only. Attachments have an independent filesystem generation.
+  private readonly projectedSources = new Map<string, { generation: string; fields: string; fingerprint: string }>();
   private readonly unsubscribe: () => void;
   readonly capabilities: HistoryCapabilities = { version: 1, entryKinds: ["message", "tool_call", "tool_result", "usage", "extension"],
     extensions: [{ name: PROMPT_SUGGESTION_EXTENSION, version: 1, schema: { type: "object", required: ["suggestionId", "text", "state"], properties: {
@@ -40,7 +43,12 @@ export class HistoryService {
     // The derived projection trails source writes and coalesces bursts of records into one pass per chat.
     this.unsubscribe = sessions.observeChanges(id => this.storage.locked(async () => { await this.sync(id); }), { delayMs: 500 });
   }
-  close(): void { this.unsubscribe(); for (const waiting of this.waiters.values()) for (const wake of waiting) wake(); this.waiters.clear(); }
+  close(): void {
+    this.unsubscribe();
+    for (const waiting of this.waiters.values()) for (const wake of waiting) wake();
+    this.waiters.clear();
+    void this.storage.locked(async () => this.storage.close());
+  }
   private check(actor: HistoryActor): void {
     if (!actor.userId || !actor.principalId || actor.hostRole !== "host.admin") fail("permission_denied", "Harness history requires a current administrator and source access.", 403);
   }
@@ -109,18 +117,26 @@ export class HistoryService {
     const sequence = String(++state.sequence); state.changes.push({ ...value, sequence, at: new Date(this.now()).toISOString() }); return sequence;
   }
   private async sync(changedId?: string): Promise<HistoryState> {
-    const state = await this.storage.read();
+    const cutoff = this.now() - 604800000;
+    const state = await this.storage.read(changedId, changedId ? cutoff : undefined);
+    const dirty = new Map<string, Set<string> | "all">();
+    let sharesChanged = false;
     const inventory = changedId ? await (async () => {
       try { const record = await this.sessions.readRecord(changedId); return { records: record ? [record] : [], unavailableIds: record?.storageRecovery ? [changedId] : [] }; }
       catch (error) { if ((error as { code?: string }).code?.startsWith("session_storage_")) return { records: [], unavailableIds: [changedId] }; throw error; }
     })() : await this.sessions.listRecordInventory();
     const unavailable = new Set([...state.unavailable ?? [], ...inventory.unavailableIds]);
-    const seen = new Set(inventory.unavailableIds), removed = new Set<string>(); let dirty = false;
+    const seen = new Set(inventory.unavailableIds), removed = new Set<string>();
     for (const record of inventory.records) {
       seen.add(record.id);
       // An unreadable committed partition cannot be rebuilt with reset revisions or ACLs.
       if (unavailable.has(record.id)) continue;
       const previous = state.conversations[record.id];
+      const generation = this.sessions.transcriptGeneration(record);
+      const fields = fingerprint([record.title, record.createdBy, record.createdAt, !!record.externalStart,
+        ["cancelled", "abandoned", "failed"].includes(record.status)]);
+      const checked = this.projectedSources.get(record.id);
+      if (checked && generation === checked.generation && fields === checked.fields && previous?.fingerprint === checked.fingerprint) continue;
       let events;
       try { events = await this.sessions.readEvents(record.id); }
       catch (error) {
@@ -128,10 +144,13 @@ export class HistoryService {
         unavailable.add(record.id); continue;
       }
       const projected = project(record, events, this.provider);
-      let attachmentUnavailable = false;
+      let hasAttachments = false, attachmentUnavailable = false;
+      let sourceById: Map<string, typeof events[number]> | undefined;
       for (const entry of projected) if ("parts" in entry.data) for (const part of entry.data.parts) if (part.type === "attachment") {
         try {
-          const source = events.find(event => `event-${event.seq}` === entry.ref.id);
+          hasAttachments = true;
+          sourceById ??= new Map(events.map(event => [`event-${event.seq}`, event]));
+          const source = sourceById.get(entry.ref.id);
           const identities = source?.attachmentDigests as Record<string, string> | undefined;
           const identity = identities?.[part.attachmentId];
           const file = await attachmentFile(this.sessions, record.id, part.attachmentId, undefined, identity, record);
@@ -142,28 +161,44 @@ export class HistoryService {
         }
       }
       if (attachmentUnavailable) { unavailable.add(record.id); continue; }
-      const stamp = fingerprint({ title: record.title, owner: record.createdBy, createdAt: record.createdAt, projected });
-      if (stamp === previous?.fingerprint) continue;
-      const ownershipChanged = previous && previous.metadata.ownerUserId !== record.createdBy;
+      const ownershipChanged = previous !== undefined && previous.metadata.ownerUserId !== record.createdBy;
       if (ownershipChanged) {
         this.change(state, { type: "access_reset", owner: previous.metadata.ownerUserId, conversation: record.id, revision: String(BigInt(previous.metadata.revision) + 1n), reason: "ownership" });
+        sharesChanged ||= state.shares.some(g => g.ref.id === record.id);
         state.shares = state.shares.filter(g => g.ref.id !== record.id); removed.add(`${record.id}\0*`);
       }
+      const oldEntries = new Map(previous?.entries.map(entry => [entry.ref.id, entry]));
+      const changed = new Set<string>();
       const entries = projected.map(entry => {
-        const old = previous?.entries.find(e => e.ref.id === entry.ref.id);
-        const { revision: _revision, sequence: _sequence, ...oldContent } = old ?? { revision: "0", sequence: "0" };
-        if (old && !ownershipChanged && fingerprint(oldContent) === fingerprint(entry)) return old;
+        const old = oldEntries.get(entry.ref.id);
+        oldEntries.delete(entry.ref.id);
+        if (old && !ownershipChanged) {
+          const { revision: _, sequence: __, ...content } = old;
+          if (isDeepStrictEqual(content, entry)) return old;
+        }
+        changed.add(entry.ref.id);
         const version = String(BigInt(old?.revision ?? "0") + 1n);
         this.change(state, { type: "upsert", owner: record.createdBy, conversation: record.id, entry: entry.ref.id, revision: version });
         return { ...entry, revision: version, sequence: old?.sequence ?? entry.ref.id.slice("event-".length) };
       });
-      for (const old of previous?.entries ?? []) if (!entries.some(e => e.ref.id === old.ref.id)) {
+      for (const old of oldEntries.values()) {
+        changed.add(old.ref.id);
         removed.add(`${record.id}\0${old.ref.id}`);
         this.change(state, { type: "delete", owner: previous!.metadata.ownerUserId, conversation: record.id, entry: old.ref.id, revision: String(BigInt(old.revision) + 1n) });
       }
-      const metadata: Conversation = { ref: { provider: this.provider, id: record.id }, revision: String(BigInt(previous?.metadata.revision ?? "0") + 1n), title: record.title,
-        ownerUserId: record.createdBy, createdAt: record.createdAt, updatedAt: new Date(this.now()).toISOString(), capabilities: features };
-      state.conversations[record.id] = { metadata, entries, fingerprint: stamp, acl: (previous?.acl ?? 0) + (ownershipChanged ? 1 : 0) }; dirty = true;
+      const reordered = previous && !changed.size && entries.some((entry, index) => entry.ref.id !== previous.entries[index]?.ref.id);
+      if (!previous || changed.size || reordered || ownershipChanged || previous.metadata.title !== record.title || previous.metadata.createdAt !== record.createdAt) {
+        const metadata: Conversation = { ref: { provider: this.provider, id: record.id }, revision: String(BigInt(previous?.metadata.revision ?? "0") + 1n), title: record.title,
+          ownerUserId: record.createdBy, createdAt: record.createdAt, updatedAt: new Date(this.now()).toISOString(), capabilities: features };
+        // This opaque commit identity also accepts the 64-hex content fingerprint from older stores.
+        state.conversations[record.id] = { metadata, entries, fingerprint: randomBytes(32).toString("hex"), acl: (previous?.acl ?? 0) + (ownershipChanged ? 1 : 0) };
+        dirty.set(record.id, previous && !reordered ? changed : "all");
+      }
+      if (!hasAttachments && generation && this.sessions.transcriptGeneration(events) === generation) {
+        this.projectedSources.delete(record.id);
+        this.projectedSources.set(record.id, { generation, fields, fingerprint: state.conversations[record.id]!.fingerprint });
+        if (this.projectedSources.size > 256) this.projectedSources.delete(this.projectedSources.keys().next().value!);
+      } else this.projectedSources.delete(record.id);
     }
     const known = new Set([...Object.keys(state.conversations), ...Object.keys(state.partitions ?? {})]);
     for (const key of known) if ((!changedId || changedId === key) && !seen.has(key)) {
@@ -175,15 +210,18 @@ export class HistoryService {
       }
       this.change(state, { type: "access_reset", owner, conversation: key, revision: String(BigInt(conversation?.metadata.revision ?? state.partitions?.[key]?.revision ?? "0") + 1n) });
       delete state.conversations[key]; delete state.partitions?.[key]; unavailable.delete(key);
-      state.shares = state.shares.filter(g => g.ref.id !== key); dirty = true;
+      sharesChanged ||= state.shares.some(g => g.ref.id === key);
+      state.shares = state.shares.filter(g => g.ref.id !== key);
+      this.projectedSources.delete(key); dirty.set(key, "all");
     }
     // Preserve authority pointers but never serve an old projection when its source is unreadable.
     state.unavailable = [...unavailable];
     for (const key of unavailable) delete state.conversations[key];
-    const cutoff = this.now() - 604800000;
-    while (state.changes.length && Date.parse(state.changes[0]!.at) < cutoff) { state.floor = Number(state.changes.shift()!.sequence); dirty = true; }
+    let expired = 0;
+    while (expired < state.changes.length && Date.parse(state.changes[expired]!.at) < cutoff) expired++;
+    if (expired) { state.floor = Number(state.changes[expired - 1]!.sequence); state.changes.splice(0, expired); }
     if (removed.size) await this.purgeSnapshots(removed);
-    if (dirty) await this.storage.write(state);
+    if (dirty.size || expired) await this.storage.write(state, { conversations: dirty, shares: sharesChanged });
     return state;
   }
   private grants(state: HistoryState, conversation: string, actor: HistoryActor): HistoryShare[] {
@@ -490,7 +528,7 @@ export class HistoryService {
       this.change(state, { type: "access_reset", owner: actor.userId, conversation: key, revision: source.metadata.revision, reason: "sharing" });
       const result = { requestId, grant, conversationRevision: source.metadata.revision };
       state.receipts.push({ user: actor.userId, principal: actor.principalId, requestId, fingerprint: stamp, result });
-      await this.storage.write(state); return result;
+      await this.storage.write(state, { conversations: new Map([[key, new Set<string>()]]), shares: true, receipts: true }); return result;
     });
   }
 }

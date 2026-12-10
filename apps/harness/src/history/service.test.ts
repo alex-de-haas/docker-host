@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { SessionStore, type SessionRecord, type StoredEvent } from "../sessions/store.js";
+import { corruptFirstEntry, withHistoryDatabase } from "./storage-test-support.js";
 import { HistoryService, type HistoryActor } from "./service.js";
 import type { HistoryShareCreate } from "@hosty-sdk/app/history";
 
@@ -168,9 +169,45 @@ it("removes deleted source payloads from the projection and all snapshots withou
     const text = await readFile(path.join(history.storage.root, name), "utf8");
     expect(text).not.toContain("public needle"); expect(text).not.toContain("unselected secret");
   }
+  withHistoryDatabase(history.storage.root, db => {
+    expect(db.prepare("SELECT body FROM history_entries WHERE conversation = ?").all(record.id)).toEqual([]);
+    const tombstones = db.prepare("SELECT body FROM history_changes").all();
+    expect(JSON.stringify(tombstones)).not.toContain("public needle"); expect(JSON.stringify(tombstones)).not.toContain("unselected secret");
+  });
   const state = await history.storage.read(); expect(state.changes.filter(c => c.type === "delete")).toHaveLength(2);
   expect(state.changes.every(c => !("payload" in c))).toBe(true);
   await expect(history.get(owner, { entry: entry(1) })).rejects.toMatchObject({ code: "not_found" });
+});
+
+it("appends one message without rewriting existing entries, feed items, shares or receipts", async () => {
+  await share();
+  const before = await history.storage.read();
+  const initialSequence = before.sequence;
+  withHistoryDatabase(history.storage.root, db => {
+    db.exec("CREATE TABLE history_write_trace (name TEXT, op TEXT)");
+    const watched = [
+      { table: "history_entries", match: (row: string) => `${row}.id IN ('event-1','event-2')` },
+      { table: "history_changes", match: (row: string) => `${row}.sequence <= ${initialSequence}` },
+      { table: "history_shares", match: () => "1" },
+      { table: "history_receipts", match: () => "1" },
+    ];
+    for (const { table, match } of watched) for (const op of ["UPDATE", "INSERT", "DELETE"]) {
+      const row = op === "INSERT" ? "NEW" : "OLD";
+      db.exec(`CREATE TRIGGER trace_${table}_${op} AFTER ${op} ON ${table} WHEN ${match(row)}
+        BEGIN INSERT INTO history_write_trace VALUES ('${table}','${op}'); END`);
+    }
+  });
+  await event(3, "user_message", { text: "one more message" });
+  await sessions.settleObservers();
+  expect(await history.get(owner, { entry: entry(3) })).toMatchObject({ ref: entry(3) });
+  withHistoryDatabase(history.storage.root, db => {
+    expect(db.prepare("SELECT name, op FROM history_write_trace").all()).toEqual([]);
+    expect(db.prepare("SELECT id FROM history_entries WHERE conversation = ? ORDER BY position").all(record.id)).toEqual([
+      { id: "event-1" }, { id: "event-2" }, { id: "event-3" },
+    ]);
+    expect(db.prepare("SELECT sequence FROM history_changes WHERE sequence > ?").all(initialSequence)).toEqual([{ sequence: initialSequence + 1 }]);
+  });
+  expect(await readdir(history.storage.root)).not.toContain("manifest.json");
 });
 
 it("keeps entry ordering identity while a streamed entry revision advances and normalizes literal source search", async () => {
@@ -317,7 +354,7 @@ it("keeps healthy conversations and global receipts available when one committed
   const second = { ...record, id: randomUUID(), title: "Healthy second" }; await sessions.createSession(second);
   await sessions.appendEvent(second.id, { seq: 1, type: "user_message", ts: new Date(now).toISOString(), text: "healthy transcript" });
   const state = await history.storage.read(), broken = state.partitions![record.id]!;
-  await writeFile(path.join(history.storage.root, "partitions", `${broken.hash}.json`), "\0".repeat(100));
+  corruptFirstEntry(history.storage.root, record.id);
   history.close(); history = new HistoryService(sessions, provider, () => now);
   const page = await history.list(owner, { provider });
   expect(page.conversations.map(value => value.ref.id)).toEqual([second.id]);
@@ -391,12 +428,15 @@ it("deletes a corrupt shard using its trusted monotonic revision and revokes acc
   await sessions.settleObservers();
   const state = await history.storage.read(), pointer = state.partitions![record.id]!;
   expect(BigInt(pointer.revision)).toBeGreaterThan(1n);
-  await writeFile(path.join(history.storage.root, "partitions", `${pointer.hash}.json`), "\0");
+  corruptFirstEntry(history.storage.root, record.id);
   await sessions.deleteSession(record.id);
   const deleted = await history.storage.read();
   expect(deleted.partitions![record.id]).toBeUndefined(); expect(deleted.shares).toEqual([]);
   expect(deleted.changes.at(-1)).toMatchObject({ type: "access_reset", conversation: record.id, revision: String(BigInt(pointer.revision) + 1n) });
-  await expect(readFile(path.join(history.storage.root, "partitions", `${pointer.hash}.json`))).rejects.toMatchObject({ code: "ENOENT" });
+  withHistoryDatabase(history.storage.root, db => {
+    expect(db.prepare("SELECT id FROM history_entries WHERE conversation = ?").all(record.id)).toEqual([]);
+    expect(db.prepare("SELECT id FROM history_conversations WHERE id = ?").all(record.id)).toEqual([]);
+  });
 });
 
 
