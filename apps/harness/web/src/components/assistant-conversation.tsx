@@ -7,6 +7,7 @@ import { HostyNavigationBoundary } from "@hosty-sdk/app/react";
 import { APP_SESSION_ENDED, APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
 import { currentBrowserUserId } from "@/lib/browser-agent-preferences";
 import { SessionAgentSettings, type AgentSettingsNotice } from "@/components/session-agent-settings";
+import { readExecutorDraft, saveExecutorDraft, useExecutorDraft } from "@/lib/executor-draft";
 import { recoveryIssue, SessionExecutionRecovery, type RecoveryIssue } from "@/components/session-execution-recovery";
 import { StorageRecoveryNotice } from "@/components/storage-recovery-notice";
 import { SessionExecutionIndicator } from "@/components/session-execution-indicator";
@@ -24,7 +25,7 @@ import { usePromptSuggestions } from "@/lib/prompt-suggestions";
 import { MessageQueue, queueFileLabel } from "@/components/message-queue";
 import { useMessageQueue } from "@/lib/use-message-queue";
 import { uploadQueueAttachment, type QueueEntry } from "@/lib/message-queue-api";
-import { clearEditDraft, composerFileId, listPreservedDrafts, outboxFiles, preserveDraft, readComposerAcceptance, readEditDraft, removeComposerFiles,
+import { clearEditDraft, composerFileId, listOutbox, listPreservedDrafts, outboxFiles, preserveDraft, readComposerAcceptance, readEditDraft, removeComposerFiles, withOutboxLock,
   removePreservedDraft, restoredFiles, saveEditDraft, type EditDraft, type OutboxEntry, type OutboxFile, type PreservedDraft } from "@/lib/message-outbox";
 import { AppMentionInput, type AppMentionInputHandle } from "@/components/app-mention-input";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuCheckboxItem } from "@/components/ui/dropdown-menu";
@@ -71,12 +72,13 @@ import { useWorkspaceDeletion } from "@/lib/workspace-deletion";
 import { composeAskDraft } from "@/lib/ask-draft";
 import { clearDraft, clearDraftFileSelection, draftStorageText, pruneDrafts, readDraft, readDraftAttachments, readDraftFileSelection,
   writeDraft, writeDraftAttachments } from "@/lib/draft-store";
-import { forgetPendingSend, readPendingSend, PENDING_SEND_PREFIX, PENDING_SEND_CHANGED, withPendingSendLock, retryPendingSend, type PendingSend } from "@/lib/pending-send";
+import { claimPendingSend, dispatchPendingSend, forgetPendingSend, isMessageAdmissionRejection, readPendingSend, PENDING_SEND_PREFIX, PENDING_SEND_CHANGED, withPendingSendLock, retryPendingSend, type PendingSend } from "@/lib/pending-send";
 import { useSessionListRefresh } from "@/lib/use-session-list-refresh";
 import { activityTime, lastSeenStatus, lastSeenText, latestUserPromptAt, orderSessions, publishAttention, waitingCount } from "@/lib/attention";
 import {
   createSession,
   getHealth,
+  getExecutorOptions,
   getConversationHistoryPage,
   conversationEventCursor,
   stopSession,
@@ -188,6 +190,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   // Retain the expected message-selected session even if fetching it fails.
   const [surfaceSessionId, setSurfaceSessionId] = useState<string | null>(null);
   const [session, setSession] = useState<AssistantSession | null>(null);
+  const executor = useExecutorDraft(session?.id);
   const [subagentSnapshotThrough, setSubagentSnapshotThrough] = useState<number | null>(null);
   const sessionSnapshot = useRef<AssistantSession | null>(null);
   const titleChanges = useRef(new Map<string, number>());
@@ -439,6 +442,15 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     suggestionInteracted();
   }, [suggestionInteracted]);
   const editLocked = editSaving || editOwnershipLost || editTransition === session?.id || !!queueOperation && ["reserve_edit", "recover_edit", "save_edit", "cancel_edit"].includes(queueOperation.input.command.type);
+  const executorBlocked = running || stopping || recoveryVisible || historyLoading || connection !== "connected" ||
+    !queueSnapshot || !!queueSnapshot.entries.length || !!queueOperation || !!composerDraft || !!messageQueue.outbox.length ||
+    !composerDraftReady || !!editing || editLocked || messageQueue.busy || !!pendingSend;
+  // The provider can finish synchronizing its reply or child agents after the idle status event.
+  const executorHistorySeq = useMemo(() => events.findLast(event =>
+    event.type === "assistant_text" && !event.incomplete && !nativeSource(event) || event.type === "result" ||
+    event.type === "provider_history_order" && typeof event.messageText === "string" ||
+    event.type === "provider_fragment" && event.messageBoundary === "complete" ||
+    event.type === "session_subagent" || event.type === "native_agent_status")?.seq, [events]);
   const contextBoundary = useMemo(() => events.reduce((seq, event) =>
     event.type === "notice" && event.contextChanged === true ? Math.max(seq, event.seq) : seq, 0), [events]);
   const visibleSuggestion = !running && !sending && !pendingSend && !contextSaving && !mentionSaving && !providerSaving
@@ -1055,6 +1067,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
             latestModelRevision = revision;
             if (refreshForEvent(event)) settingsRefresh.request();
           }
+          if (event.executor && event.message) appendHistory(event);
           return;
         }
         // A status/context update can make an in-flight snapshot too old to merge. A live
@@ -1593,6 +1606,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       }
       const remaining = readDraftAttachments(request.sessionId)?.filter(file => !sentNames.has(file.name)) ?? [];
       if (!writeDraftAttachments(request.sessionId, remaining)) throw new Error("The message was accepted, but its saved attachments could not be cleared. Retry checks the same receipt.");
+      if (request.executorChange && JSON.stringify(readExecutorDraft(request.sessionId)?.choice) === JSON.stringify(request.executorChange))
+        saveExecutorDraft(request.sessionId, null);
       forgetPendingSend(request);
       return true;
     });
@@ -1631,6 +1646,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     const text = (mentionInputRef.current?.serialize() ?? input).trim();
     if (!session || (!sendOriginalMessage && !hasMessageContent(text, pending.length, uploaded.length)) || pendingSend || sendRecoveryBlocked || composerBlockedRef.current
       || sendingRef.current || providerSavingRef.current || contextSaving || mentionSavingRef.current || !queueSnapshot || !queueScope || !composerDraftReady) return;
+    if (executor.error || executor.draft && executorBlocked) return;
     const id = session.id, snapshot = { input, pending, uploaded, generation: draftGeneration.current.get(session.id) ?? 0 };
     const composerDraftId = displayedDrafts.current.get(queueScope)?.entry.id ?? (composerDraft?.accepted ? undefined : composerDraft?.id);
     queueingDraft.current = { sessionId: id, generation: snapshot.generation };
@@ -1638,6 +1654,42 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     try {
       const fileEdit = draftFileWrites.current.get(queueScope);
       if (fileEdit && fileEdit.id === composerDraftId) await fileEdit.saved;
+      if (executor.draft) {
+        const draft = executor.draft;
+        const request = await withOutboxLock(queueScope, async () => {
+          if (JSON.stringify(readExecutorDraft(id)) !== JSON.stringify(draft) || await listOutbox(queueScope).then(rows => rows.length > 0) || readPendingSend(id))
+            throw new Error("The draft or agent selection changed in another view. Review it before sending.");
+          const options = await getExecutorOptions(id);
+          if (options.blockedReason || options.replySeq !== draft.choice.replySeq || options.selectionRevision !== draft.choice.expectedRevision)
+            throw new Error(options.blockedReason || "The reply or agent settings changed. Review the selection before sending.");
+          const attachments = [...uploaded];
+          for (const file of pending) {
+            const stored = await uploadAttachment(id, file);
+            attachments.push(stored);
+            const removed = composerFileId(file);
+            if (removed && displayedComposerFiles.current.get(queueScope)?.has(removed)) await removeComposerFiles(queueScope, [removed]);
+            pendingBySession.current.set(id, (pendingBySession.current.get(id) ?? []).filter(item => item !== file));
+            if (activeSessionId.current === id) { setPending(current => current.filter(item => item !== file)); setUploaded(current => [...current, stored]); }
+            if (!writeDraftAttachments(id, attachments)) throw new Error("Could not save uploaded attachments. Allow browser storage before sending.");
+          }
+          if (JSON.stringify(readExecutorDraft(id)) !== JSON.stringify(draft)) throw new Error("The selected agent changed. Review the draft before sending.");
+          const request: PendingSend = { version: 1, sessionId: id, clientRequestId: crypto.randomUUID(), text, draftText: input, attachments,
+            appContextRevision: session.appContextRevision ?? 0, selectionRevision: draft.choice.expectedRevision, withoutAppDetails,
+            promptSuggestions: suggestions.preference?.enabled, executorChange: draft.choice };
+          await claimPendingSend(request);
+          return request;
+        });
+        const receipt = await dispatchPendingSend(request).catch(cause => {
+          if (isMessageAdmissionRejection(cause, request.executorChange)) forgetPendingSend(request);
+          throw cause;
+        });
+        if (receipt?.state === "accepted") await acceptSend(request);
+        else if (receipt?.state === "rejected") {
+          forgetPendingSend(request);
+          throw new Error(receipt.error?.message ?? "The message was refused. Review your draft and agent selection.");
+        } else throw new Error("The send is awaiting confirmation. Check the original request before sending again.");
+        return;
+      }
       const accepted = await messageQueue.enqueue({ text, draftText: input, files: pending, attachments: uploaded, composerDraftId,
         promptSuggestions: suggestions.preference?.enabled === true, withoutAppDetails });
       if (accepted?.preserveComposerDraft) return;
@@ -1991,7 +2043,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                     </MessageScrollerItem>
                   ) : (
                     <MessageScrollerItem key={item.key} messageId={item.key}>
-                    <div ref={item.event === pendingQuestion ? questionCard : undefined} tabIndex={item.event === pendingQuestion ? -1 : undefined}>
+                    <div id={`chat-event-${session?.id}-${item.event.seq}`} ref={item.event === pendingQuestion ? questionCard : undefined} tabIndex={item.event === pendingQuestion ? -1 : undefined}>
                     {nativeSource(item.event) && <p className="mb-1 text-xs text-muted-foreground">From {nativeTranscript.agents.get(nativeAgentKey(nativeSource(item.event)!))?.label ?? "subagent"}</p>}
                     <TranscriptEvent
                       event={item.event.seq < contextBoundary && ["approval_request", "question_request"].includes(item.event.type)
@@ -2101,7 +2153,15 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
               <AlertDescription>{suggestions.insertionError}</AlertDescription>
               <AlertAction><Button type="button" size="sm" variant="outline" disabled={suggestions.acting || !!input || !!editing || pending.length > 0 || uploaded.length > 0} onClick={() => void suggestions.retryInsertion()}>Retry insertion</Button></AlertAction>
             </Alert>}
-            {addingToQueue && <p role="status" className="mx-3 mb-2 text-sm text-muted-foreground">Adding to queue…</p>}
+            {(executor.draft || executor.error) && <div className="mx-3 mb-2 flex items-center gap-2 text-sm">
+              <p role="status">{executor.error || (executor.draft?.fresh
+                ? <>{executor.draft.label} will receive {events.some(e => e.seq === executor.draft?.choice.replySeq)
+                    ? <a className="underline" href={`#chat-event-${session?.id}-${executor.draft.choice.replySeq}`}>the previous final reply</a>
+                    : "the previous final reply"} with your message.</>
+                : `Your next message will use ${executor.draft?.label} in the current context.`)}</p>
+              <Button type="button" size="sm" variant="ghost" disabled={sending || !!pendingSend} onClick={() => executor.select(null)}>Clear selection</Button>
+            </div>}
+            {addingToQueue && <p role="status" className="mx-3 mb-2 text-sm text-muted-foreground">{executor.draft ? "Sending to selected agent…" : "Adding to queue…"}</p>}
             {!addingToQueue && submissionError && <p role="alert" className="mx-3 mb-2 text-sm text-destructive-foreground">{submissionError}</p>}
             {!addingToQueue && sendOriginalMessage && <p role="status" className="mx-3 mb-2 text-sm text-muted-foreground">
               Harness may queue the original text and attachments. Your edited draft stays here for a separate send.
@@ -2228,6 +2288,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                     </DropdownMenu>
                     <div className="contents @max-[640px]/composer:[&_button]:size-6 @max-[640px]/composer:[&_button]:min-w-6 @max-[640px]/composer:[&_button]:p-0 @max-[640px]/composer:[&_button>span:not(.sr-only)]:hidden">
                     {session && <SessionAgentSettings key={`agent:${session.id}`}
+                      executorDraft={executor.draft} executorBlocked={executorBlocked} executorHistorySeq={executorHistorySeq} onExecutorSelect={executor.select}
                       catalogRefresh={contextNotice?.sessionId === session.id ? contextNotice.seq : 0}
                       session={{ ...session, status }} busy={sending || stopping || !!pendingSend || sendRecoveryBlocked || mentionSaving || contextSaving || providerSaving || storageBlocked}
                       onSavingChange={onProviderSaving} onNoticeChange={setAgentNotice} onChange={record => {
@@ -2248,7 +2309,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                   </Button>}
                   <Button type="submit" size={sendOriginalMessage ? "sm" : "icon"} className={cn("shrink-0", !sendOriginalMessage && "@max-[640px]/composer:size-8")}
                     disabled={!session || editLocked || sending || !!pendingSend || sendRecoveryBlocked || composerBlocked || providerSaving || contextSaving || mentionSaving
-                      || !queueSnapshot || (!editing && !composerDraftReady) || (!sendOriginalMessage && !hasMessageContent(input, pending.length, uploaded.length))}
+                      || !!executor.error || !!executor.draft && executorBlocked || !queueSnapshot || (!editing && !composerDraftReady) || (!sendOriginalMessage && !hasMessageContent(input, pending.length, uploaded.length))}
                     aria-label={sendLabel} title={!editing && !sendOriginalMessage && running ? "Add to queue" : sendLabel}>
                     {sending ? <Loader2 className="motion-safe:animate-spin" /> : <Send />}
                     {sendOriginalMessage && <span>{sendLabel}</span>}

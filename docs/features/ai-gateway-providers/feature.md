@@ -1,6 +1,6 @@
 ---
 created: 2026-09-17
-updated: 2026-12-08
+updated: 2026-12-10
 summary: Harness discovers independent local agent providers and pins qualified accounts while provider applications own credentials, native execution and history.
 components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime]
 ---
@@ -113,7 +113,9 @@ disables sending; failure preserves the confirmed selection. Before admission, s
 current account again can refresh a changed revision. A profile applies provider, model, effort,
 role and skills together; see [Shared Agent Profiles](../agent-profiles/feature.md).
 
-The first admitted message locks the provider/profile selection. The conversation retains its
+The first admitted message binds the provider and profile. Between completed turns the owner
+can switch executors in [Agent settings](../agent-profiles/feature.md#change-executor-after-a-completed-reply).
+The conversation retains its
 qualified account binding and public provider session/run references. Native SDK session IDs,
 processes and discovery homes remain provider-owned. Model and reasoning changes between turns
 use the selected provider's current catalog and declared capabilities. Missing providers, changed
