@@ -4,7 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AssistantConversation } from "./assistant-conversation";
 import * as api from "@/lib/assistant-api";
-import { connectionModels } from "@/lib/profiles-api";
+import { connectionModels, listProfiles, type AgentProfile } from "@/lib/profiles-api";
+import { readPendingSend } from "@/lib/pending-send";
+import { readExecutorDraft } from "@/lib/executor-draft";
 import { clearEditDraft, listPreservedDrafts, preserveDraft, readComposerAcceptance, readEditDraft, removeComposerFiles, saveEditDraft, type EditDraft, type OutboxEntry, type OutboxFile, type PreservedDraft } from "@/lib/message-outbox";
 import type { MessageQueue, QueueCommand, QueueCommandReply, QueueEntry } from "@/lib/message-queue-api";
 
@@ -18,8 +20,8 @@ vi.mock("@/lib/use-message-queue", async () => {
 vi.mock("@/lib/prompt-suggestions", () => ({ usePromptSuggestions: () => controls.suggestionHook }));
 vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(), getHealth: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(),
   listAppNames: vi.fn(), listAgentConnections: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn(), getMessageReceipt: vi.fn(), uploadAttachment: vi.fn(),
-  getSessionModels: vi.fn(), getSessionContextOptions: vi.fn(), changeSessionContext: vi.fn() }));
-vi.mock("@/lib/profiles-api", async original => ({ ...await original<object>(), connectionModels: vi.fn() }));
+  getSessionModels: vi.fn(), getExecutorOptions: vi.fn(), getSessionContextOptions: vi.fn(), changeSessionContext: vi.fn() }));
+vi.mock("@/lib/profiles-api", async original => ({ ...await original<object>(), listProfiles: vi.fn(), connectionModels: vi.fn() }));
 vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>(),
   readEditDraft: vi.fn(async () => controls.stored), saveEditDraft: vi.fn(async value => {
     const previous = controls.stored as EditDraft | undefined;
@@ -30,6 +32,7 @@ vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>()
   }),
   clearEditDraft: vi.fn(async (_scope, _entryId, reservationId) => { if ((controls.stored as EditDraft | undefined)?.reservationId === reservationId) controls.stored = undefined; }),
   listPreservedDrafts: vi.fn(async () => [...controls.saved]),
+  listOutbox: vi.fn(async () => []),
   readComposerAcceptance: vi.fn(async () => undefined),
   removeComposerFiles: vi.fn(async () => {}),
   preserveDraft: vi.fn(async (_scope, value: PreservedDraft) => { if (!controls.saved.some(draft => draft.id === value.id)) controls.saved.push(value); }),
@@ -101,6 +104,7 @@ beforeEach(() => {
   vi.mocked(api.getHealth).mockResolvedValue({ name: "fixture", available: true }); vi.mocked(api.listSessions).mockResolvedValue([session]);
   vi.mocked(api.getSession).mockImplementation(async id => id === otherSession.id ? otherSession : session); vi.mocked(api.createSession).mockResolvedValue(session); vi.mocked(api.listAppNames).mockResolvedValue({});
   vi.mocked(api.listAgentConnections).mockResolvedValue({ connections: [], defaultId: null });
+  vi.mocked(api.getExecutorOptions).mockResolvedValue({ blockedReason: "Wait for the final reply.", selectionRevision: 0 });
   vi.mocked(api.streamEvents).mockImplementation(async (_id, event, _signal, state) => { emit = event; state?.("connected"); });
   localStorage.setItem("hosty.assistant.session", session.id); window.history.replaceState({}, "", "/assistant?session=queue-chat");
   container = document.createElement("div"); document.body.append(container); root = createRoot(container);
@@ -165,6 +169,163 @@ it("keeps an old prompt suggestion in the transcript without inserting it into t
   expect(container.querySelector('[data-slot="prompt-suggestion"] button')).toBeNull();
   await act(async () => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
   expect(controls.suggestionHook.select).not.toHaveBeenCalled();
+});
+
+const analyst: AgentProfile = { id: "analyst", name: "Analyst", revision: 1, instructions: "Analyze the issue", skillIds: [], description: "",
+  model: "analysis-model", reasoningEffort: null, connectionId: "current" };
+const engineer: AgentProfile = { ...analyst, id: "engineer", name: "Engineer", instructions: "Implement the fix", model: "coding-model",
+  revision: 4, connectionId: "other" };
+async function openExecutorSettings() {
+  const idle = { ...session, status: "idle", providerLocked: true, profileLocked: true, connectionId: "current", connectionRevision: 1,
+    selectionRevision: 8, agentProfile: analyst, executionSelection: { model: analyst.model, reasoningEffort: null } };
+  vi.mocked(api.getSession).mockResolvedValue(idle); vi.mocked(api.listSessions).mockResolvedValue([idle]);
+  vi.mocked(api.getSessionModels).mockResolvedValue({ revision: "a", models: [{ id: "analysis-model", label: "Analysis model", efforts: [] }] });
+  vi.mocked(api.getExecutorOptions).mockResolvedValue({ blockedReason: null, selectionRevision: 8, replySeq: 15 });
+  vi.mocked(api.listAgentConnections).mockResolvedValue({ defaultId: "current", connections: [
+    { id: "current", name: "Personal", available: true, revision: 1, bindingRevision: "a".repeat(64),
+      provider: { appId: "first", installationId: "first-install", key: "agent", name: "First provider" } },
+    { id: "other", name: "Personal", available: true, revision: 1, bindingRevision: "b".repeat(64),
+      provider: { appId: "second", installationId: "second-install", key: "agent", name: "Second provider" } },
+  ] });
+  vi.mocked(listProfiles).mockResolvedValue({ defaultId: null, revision: 1, profiles: [analyst, engineer] });
+  vi.mocked(connectionModels).mockResolvedValue({ revision: "b", models: [{ id: "coding-model", label: "Coding model", efforts: [] }] });
+  await mount();
+  await act(async () => emit({ type: "assistant_text", text: "Two issues found.", seq: 15, ts: "" }));
+  await click("Agent settings: Analysis model · Default effort");
+}
+async function pickExecutor(field: "profile" | "provider" | "model", value: string) {
+  await act(async () => {
+    const node = document.querySelector<HTMLSelectElement>("#next-executor-" + field)!;
+    node.value = value; node.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+it.each([
+  { type: "assistant_text", text: "Complete final reply" },
+  { type: "result", status: "success" },
+  { type: "provider_history_order", target: "run:message:root:final", messageText: "Recovered final reply" },
+])("refreshes open, blocked settings on a late $type after idle", async event => {
+  vi.mocked(api.getExecutorOptions).mockResolvedValueOnce({ blockedReason: "Wait for the complete final reply.", selectionRevision: 8 });
+  await openExecutorSettings();
+  expect(document.body.textContent).toContain("Wait for the complete final reply.");
+  expect(api.getExecutorOptions).toHaveBeenCalledOnce();
+  await act(async () => emit({ type: "assistant_delta", text: "partial", seq: 16, ts: "" }));
+  expect(api.getExecutorOptions).toHaveBeenCalledOnce();
+  await act(async () => emit({ ...event, seq: 17, ts: "" }));
+  expect(api.getExecutorOptions).toHaveBeenCalledTimes(2);
+  expect(document.querySelector("#next-executor-profile")).toBeTruthy();
+});
+it.each([new TypeError("Connection lost"), new api.AssistantApiError("provider_unavailable", "Contact lost", 503),
+  new api.AssistantApiError("queue_attachment_missing", "File unavailable during recovery", 409)])("stages a specialist and recovers an uncertain send with the draft and an uploaded file (%s)", async failure => {
+  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  expect(Array.from(document.querySelectorAll("#next-executor-provider option"), item => item.textContent))
+    .toEqual(["First provider · Personal", "Second provider · Personal"]);
+  expect(container.textContent).toContain("Engineer · Second provider · Personal will receive the previous final reply");
+  expect(api.changeSessionContext).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
+  await click("Agent settings: Engineer · Second provider · Personal");
+  await write("Fix only the first issue"); await chooseFile(new File(["trace"], "trace.txt"));
+  vi.mocked(api.uploadAttachment).mockResolvedValueOnce({ name: "trace.txt", size: 5 });
+  vi.mocked(api.postMessage).mockRejectedValueOnce(failure);
+  await send();
+  const retained = readPendingSend(session.id)!;
+  expect(retained.executorChange).toEqual({ profileId: "engineer", profileRevision: 4, connectionId: "other", expectedBinding: "b".repeat(64),
+    expectedRevision: 8, model: "coding-model", reasoningEffort: null, replySeq: 15 });
+  expect(api.postMessage).toHaveBeenCalledExactlyOnceWith(session.id, "Fix only the first issue", ["trace.txt"], 0, false, 8,
+    retained.clientRequestId, false, retained.executorChange);
+  await act(async () => root.unmount()); root = createRoot(container); await mount();
+  expect(input().value).toBe("Fix only the first issue"); expect(enqueue).not.toHaveBeenCalled();
+  vi.mocked(api.getMessageReceipt).mockResolvedValueOnce({ state: "accepted", clientRequestId: retained.clientRequestId });
+  await click("Retry send");
+  expect(api.postMessage).toHaveBeenCalledOnce(); expect(api.uploadAttachment).toHaveBeenCalledOnce();
+  expect(readPendingSend(session.id)).toBeNull(); expect(readExecutorDraft(session.id)).toBeNull(); expect(input().value).toBe("");
+});
+it.each([[413, "executor_input_too_large"], [503, "executor_target_unavailable"]] as const)("keeps the draft and uploaded attachment editable after pre-admission refusal %i/%s", async (status, code) => {
+  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  await click("Agent settings: Engineer · Second provider · Personal");
+  await write("Fix the first issue"); await chooseFile(new File(["trace"], "trace.txt"));
+  const uploaded = { name: "trace.txt", size: 5 };
+  vi.mocked(api.uploadAttachment).mockResolvedValueOnce(uploaded);
+  vi.mocked(api.postMessage).mockRejectedValueOnce(new api.AssistantApiError(code, "Request refused before admission", status));
+  await send();
+  expect(input().value).toBe("Fix the first issue"); expect(input().disabled).toBe(false);
+  expect(readPendingSend(session.id)).toBeNull(); expect(button("Retry send")).toBeUndefined();
+  expect(button("Clear selection").disabled).toBe(false); expect(enqueue).not.toHaveBeenCalled();
+  await click("Clear selection"); await send();
+  expect(enqueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: "Fix the first issue", files: [], attachments: [uploaded] }));
+  expect(api.postMessage).toHaveBeenCalledOnce(); expect(api.uploadAttachment).toHaveBeenCalledOnce();
+});
+it("allows a refused attachment to be removed and the message sent to the same specialist", async () => {
+  const stored = { name: "missing.txt", size: 5 };
+  localStorage.setItem("hosty.assistant.attachments." + session.id, JSON.stringify([stored]));
+  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  await click("Agent settings: Engineer · Second provider · Personal"); await write("Fix the first issue");
+  vi.mocked(api.postMessage).mockRejectedValueOnce(new TypeError("Response lost"));
+  await send();
+  const first = readPendingSend(session.id)!;
+  expect(first.executorChange?.profileId).toBe(engineer.id);
+  vi.mocked(api.getMessageReceipt).mockRejectedValueOnce(new api.AssistantApiError("message_request_not_found", "Not admitted", 404));
+  vi.mocked(api.postMessage).mockRejectedValueOnce(new api.AssistantApiError("executor_attachments_rejected", "Reattach missing.txt", 409));
+  await click("Retry send");
+  expect(readPendingSend(session.id)).toBeNull(); expect(input().value).toBe("Fix the first issue");
+  expect(readExecutorDraft(session.id)?.choice).toEqual(first.executorChange);
+  await click("Remove missing.txt");
+  vi.mocked(api.postMessage).mockImplementationOnce(async (_id, _text, _files, _revision, _details, _selection, clientRequestId) =>
+    ({ state: "accepted", clientRequestId: clientRequestId! }));
+  await send();
+  const sent = vi.mocked(api.postMessage).mock.calls;
+  expect(sent).toHaveLength(3); expect(sent[1]).toEqual(sent[0]);
+  expect(sent[2]).toEqual([session.id, first.text, [], 0, false, 8, expect.any(String), false, first.executorChange]);
+  expect(sent[2]![6]).not.toBe(first.clientRequestId); expect(input().value).toBe("");
+});
+it("keeps another tab’s attachment edits while uploading for a new executor and asks to review before sending", async () => {
+  const key = "hosty.assistant.attachments." + session.id;
+  const removed = { name: "removed.txt", size: 6 }, replacement = { name: "replacement.txt", size: 7 }, uploaded = { name: "trace.txt", size: 5 };
+  localStorage.setItem(key, JSON.stringify([removed]));
+  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  await click("Agent settings: Engineer · Second provider · Personal"); await write("Fix the issue");
+  await chooseFile(new File(["trace"], "trace.txt"));
+  vi.mocked(api.uploadAttachment).mockImplementationOnce(async () => {
+    localStorage.setItem(key, JSON.stringify([replacement])); return uploaded;
+  });
+  await send();
+  expect(api.postMessage).not.toHaveBeenCalled(); expect(readPendingSend(session.id)).toBeNull();
+  expect(input().value).toBe("Fix the issue"); expect(container.textContent).toContain("The attachments changed in another view");
+  expect(JSON.parse(localStorage.getItem(key)!)).toEqual([replacement, uploaded]);
+  expect(container.querySelector('[aria-label="Attachments to send"]')?.textContent).not.toContain(removed.name);
+  vi.mocked(api.postMessage).mockImplementationOnce(async (_id, _text, _files, _revision, _details, _selection, clientRequestId) =>
+    ({ state: "accepted", clientRequestId: clientRequestId! }));
+  await send();
+  expect(api.uploadAttachment).toHaveBeenCalledOnce();
+  expect(vi.mocked(api.postMessage).mock.calls[0]?.[2]).toEqual([replacement.name, uploaded.name]);
+});
+it.each([true, false])("reviews a changed profile using its new connection (available=%s)", async available => {
+  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  const staged = readExecutorDraft(session.id);
+  const changed = { ...engineer, revision: 5, connectionId: available ? "current" : "missing", model: analyst.model };
+  vi.mocked(listProfiles).mockResolvedValue({ defaultId: null, revision: 2, profiles: [analyst, changed] });
+  const connections = await api.listAgentConnections();
+  if (available) vi.mocked(api.listAgentConnections).mockResolvedValue({ ...connections, connections: connections.connections.filter(c => c.id === "current") });
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  const review = [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === "Use current settings")!;
+  expect(review.disabled).toBe(!available);
+  await act(async () => review.click());
+  if (available) {
+    expect(readExecutorDraft(session.id)?.choice).toMatchObject({ profileId: changed.id, profileRevision: 5, connectionId: "current",
+      expectedBinding: "a".repeat(64), model: analyst.model });
+  } else expect(readExecutorDraft(session.id)).toEqual(staged);
+});
+it("stages a manual provider after clearing a locked profile and keeps the draft on a stale or busy handoff", async () => {
+  await openExecutorSettings(); await pickExecutor("profile", ""); await pickExecutor("provider", "other");
+  await pickExecutor("model", "coding-model"); await click("Agent settings: Second provider · Personal");
+  await write("Repair the issue");
+  expect(readExecutorDraft(session.id)?.choice).toMatchObject({ profileId: null, model: "coding-model", connectionId: "other" });
+  await act(async () => update({ ...blank(), entries: [entry()] }));
+  expect(button("Send").disabled).toBe(true); await send();
+  await act(async () => update(blank()));
+  vi.mocked(api.getExecutorOptions).mockResolvedValue({ blockedReason: null, selectionRevision: 8, replySeq: 22 });
+  await send();
+  expect(container.textContent).toContain("reply or agent settings changed");
+  expect(input().value).toBe("Repair the issue"); expect(enqueue).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
+  await click("Clear selection"); await send(); expect(enqueue).toHaveBeenCalledOnce();
 });
 
 it("locks the submitted draft until Harness confirms the queue while the previous run stays stoppable", async () => {

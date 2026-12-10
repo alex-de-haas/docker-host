@@ -98,6 +98,7 @@ it("catches each chat up in position order while a slow chat never holds back th
     // The other chats are complete while the primary chat's catch-up is still held.
     await vi.waitFor(() => { expect(destination.positions("secondary")).toEqual([1, 2]); expect(destination.positions("separate")).toEqual([1, 2]); });
     expect(destination.positions("primary")).toEqual([]);
+    expect(delivery.busyFor("primary", provider, primary.sessionId)).toBe(true);
     slow.open();
     await vi.waitFor(() => expect(destination.positions("primary")).toHaveLength(71), { timeout: 10000 });
     // The live record waited for the gap; the file order is the provider order.
@@ -120,6 +121,7 @@ it("keeps streaming text in memory and writes the message once with its assemble
   expect(destination.shown.map(({ offset, text }) => [offset, text])).toEqual([[0, "Hel"], [3, "lo"]]);
   expect(destination.positions(id)).toEqual([1, 3]);
   expect(delivery.drafts(id).map(draft => draft.text)).toEqual(["Hello"]);
+  expect(delivery.busyFor(id, provider, primary.sessionId)).toBe(true);
   // The delivered position never passes the first record of a message that is still streaming.
   expect(delivery.cursors(id, provider).map(cursor => cursor.through)).toEqual([0]);
   // An oversized completion carries no text; the record gets the assembled draft.
@@ -129,8 +131,24 @@ it("keeps streaming text in memory and writes the message once with its assemble
   // The validated public event stays text-less; the assembled draft travels beside it.
   expect(completed.item.kind === "event" && completed.item.event.data.text).toBeUndefined();
   expect(completed.assembled).toBe("Hello");
+  expect(completed.assembledIncomplete).toBeUndefined();
+  expect(delivery.busyFor(id, provider, primary.sessionId)).toBe(false);
   expect(delivery.drafts(id)).toEqual([]);
   expect(delivery.cursors(id, provider).map(cursor => cursor.through)).toEqual([5]);
+  await delivery.close();
+});
+
+it("preserves streamed fragments after a lost range without certifying a partial reply as complete", async () => {
+  const destination = host(), delivery = new ChatDelivery(destination.value);
+  delivery.attach(provider, async () => { throw new AgentApiError("history_range_unavailable", "Released.", 410); }, "archive-1");
+  const send = (n: number, type: string, data: Record<string, unknown>) =>
+    delivery.receive("primary", provider, event(primary, n, type, { messageId: "answer", ...data }));
+  await send(1, "message.started", { text: "" });
+  await send(2, "message.delta", { text: "first" });
+  await send(4, "message.delta", { text: "last" });
+  await send(5, "message.completed", {});
+  await delivery.idle("primary");
+  expect(destination.written.get("primary")?.at(-1)).toMatchObject({ assembled: "firstlast", assembledIncomplete: true });
   await delivery.close();
 });
 

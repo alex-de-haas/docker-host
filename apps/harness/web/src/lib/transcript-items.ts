@@ -223,7 +223,8 @@ export function transcriptItems(events: AssistantEvent[], claimed: ReadonlySet<s
       if (approval) activity.approvals[event.seq] = approval;
       continue;
     }
-    const visible = event.type === "attachment_added" ? !claimed.has(String(event.name ?? ""))
+    const visible = event.type === "model_selection_changed" ? !!event.executor && !!event.message
+      : event.type === "attachment_added" ? !claimed.has(String(event.name ?? ""))
       : ["provider_history_gap", "native_agent_group", "session_subagent_group", "subagent_assignment", "user_message", "assistant_text", "prompt_suggestion_created", "app_context_changed", "approval_request", "question_request", "notice", "error", "command_result", "tool_result"].includes(event.type);
     // Historical pages also contain metadata that the live stream handles outside the transcript.
     if (visible || turnBoundary(event) || ["approval_decision", "question_answered", "question_cancelled"].includes(event.type)) activity = undefined;

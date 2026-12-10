@@ -1,10 +1,10 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { AgentApiError, type AgentHistoryObservation, type AgentProviderRef } from "@hosty-sdk/app/agent";
-import { providerIdentityParts } from "../../shared/provider-reference.js";
+import { providerIdentityParts, sameProviderRef } from "../../shared/provider-reference.js";
 
 /** A provider history observation as delivered to one chat. A text-less completion carries its
  * assembled draft separately so the validated public event stays within its size limit. */
-export type HistoryReceipt = AgentHistoryObservation & { replayed?: boolean; recoveryGeneration?: string; assembled?: string };
+export type HistoryReceipt = AgentHistoryObservation & { replayed?: boolean; recoveryGeneration?: string; assembled?: string; assembledIncomplete?: true };
 /** A handled position belongs to one provider session, epoch and archive generation. */
 export type DeliveryCursor = { provider: AgentProviderRef; sessionId: string; epoch: string; generation: string; through: number };
 export type DeliveryAck = { sessionId: string; epoch: string; through: number };
@@ -14,7 +14,7 @@ export type HistoryRangeReader = (through: string, sessionId: string, epoch: str
   Promise<{ observations: AgentHistoryObservation[]; nextPosition: number | null }>;
 
 /** One streaming message or tool output that has not been finalized yet. It is never written. */
-export type DeliveryDraft = { key: string; fact: HistoryReceipt; text: string; firstPosition?: number };
+export type DeliveryDraft = { key: string; fact: HistoryReceipt; text: string; firstPosition?: number; hasMessageStart?: boolean };
 
 export interface ChatDeliveryHost {
   /** Write a finalized provider fact to the chat. Repeating a fact must not duplicate its records. */
@@ -155,6 +155,7 @@ class ChatLane {
         if (!this.feeds.current(stream)) return false;
         if (error instanceof AgentApiError && error.status === 410 && error.code === "history_range_unavailable") {
           await this.feeds.host.unavailable(this.id, provider, { sessionId: stream.sessionId, epoch: stream.epoch }, next, to);
+          for (const draft of stream.drafts.values()) draft.hasMessageStart = false;
           stream.received = Math.max(stream.received, to);
           return true;
         }
@@ -194,10 +195,12 @@ class ChatLane {
       const event = fact.item.event, draft = stream.drafts.get(key);
       if (event.type === "message.started") {
         // An oversized final message restarts its text as ordered parts under the same message ID.
-        if (event.data.text === "") stream.drafts.set(key, { key, fact, text: "", firstPosition: draft?.firstPosition ?? position });
+        if (!draft || typeof event.data.text === "string")
+          stream.drafts.set(key, { key, fact, text: String(event.data.text ?? ""), firstPosition: draft?.firstPosition ?? position, hasMessageStart: true });
       } else if (event.type === "message.completed" || event.type === "tool.completed") {
         const field = event.type === "message.completed" ? "text" : "output";
-        if (draft && event.data[field] === undefined) fact = { ...fact, assembled: draft.text };
+        if (draft && event.data[field] === undefined)
+          fact = { ...fact, assembled: draft.text, ...(field === "text" && !draft.hasMessageStart ? { assembledIncomplete: true } : {}) };
       }
     }
     await this.feeds.host.importFact(this.id, provider, fact);
@@ -287,6 +290,16 @@ export class ChatDelivery {
 
   drafts(id: string): DeliveryDraft[] {
     return [...this.lanes.get(id)?.streams.values() ?? []].filter(stream => this.current(stream)).flatMap(stream => [...stream.drafts.values()]);
+  }
+
+  /** Synchronous check for a caller already holding the conversation's mutation lane. */
+  busyFor(id: string, provider: AgentProviderRef, sessionId: string): boolean {
+    const lane = this.lanes.get(id);
+    if (!lane) return false;
+    return lane.jobs.some(job => sameProviderRef(job.provider, provider)
+      && (job.kind === "catchUp" ? job.sessionId : job.fact.sessionId) === sessionId)
+      || [...lane.streams.values()].some(stream => stream.sessionId === sessionId && sameProviderRef(stream.provider, provider)
+        && this.current(stream) && stream.drafts.size > 0);
   }
 
   /** Positions that can be persisted and acknowledged for this chat's provider sessions. */

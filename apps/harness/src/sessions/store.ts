@@ -98,6 +98,11 @@ export interface SessionRecord {
     previousProvider: AgentConnectionSelection["provider"]; previousConnection: AgentConnectionSelection["connection"];
     previousSessionId: string; previousRunId?: string;
   }>;
+  /** Binds a checkpointed selection to the owner send that requested it, before provider admission. */
+  executorChanges?: Array<{
+    requestId: string; fingerprint: string; revision: number; sourceRunId: string; eventSeq: number;
+    reply?: { seq: number; digest: string; deliveryRequestId?: string | null };
+  }>;
 
   workerRun?: { id: string; sequence: number; generation?: string };
   workerRecovery?: { runId: string; input: import("../agent-providers/compatibility.js").WorkerRecovery; state: "pending" | "completed" };
@@ -536,7 +541,9 @@ export class SessionStore {
       try {
         const committed = decodeSessionRecord(record.id, await readFile(target, "utf8"));
         const lastChange = committed.contextChanges?.at(-1);
+        const lastExecutorChange = committed.executorChanges?.at(-1);
         staleContext = Boolean(lastChange && next.contextChanges?.[committed.contextChanges!.length - 1]?.requestId !== lastChange.requestId);
+        if (lastExecutorChange && next.executorChanges?.[committed.executorChanges!.length - 1]?.requestId !== lastExecutorChange.requestId) staleContext = true;
         committedHigh = committed.lastEventSeq;
         if (committed.lastUserPromptAt)
           next.lastUserPromptAt = latestUserPromptAt(next.lastUserPromptAt, committed.lastUserPromptAt);

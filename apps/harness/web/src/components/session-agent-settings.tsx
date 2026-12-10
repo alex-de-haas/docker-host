@@ -11,10 +11,13 @@ import { SessionModelFields, useSessionModel } from "./session-model";
 import { SessionProfileField, useSessionProfile } from "./session-profile";
 import { SessionProviderField, useSessionProvider } from "./session-provider";
 import type { AssistantSession } from "@/lib/assistant-api";
+import { SessionExecutorFields } from "./session-executor-fields";
+import type { ExecutorDraft } from "@/lib/executor-draft";
 
 export type AgentSettingsNotice = { sessionId: string; text: string | null };
 
 type AgentSettingsProps = {
+  executorDraft?: ExecutorDraft | null; executorBlocked?: boolean; executorHistorySeq?: number; onExecutorSelect?(draft: ExecutorDraft | null): void;
   catalogRefresh?: number; session: AssistantSession; busy: boolean; onChange(record: AssistantSession): void;
   onSavingChange(saving: boolean): void; onNoticeChange(notice: AgentSettingsNotice): void;
 };
@@ -30,7 +33,7 @@ export function SessionAgentSettings(props: AgentSettingsProps) {
   </>;
 }
 
-function AgentSettingsPanel({ session, busy, onChange, onSavingChange, onNoticeChange, open, setOpen, trigger, onContext, catalogRefresh }: AgentSettingsProps & {
+function AgentSettingsPanel({ session, busy, onChange, onSavingChange, onNoticeChange, open, setOpen, trigger, onContext, catalogRefresh, executorDraft, executorBlocked, executorHistorySeq, onExecutorSelect }: AgentSettingsProps & {
   open: boolean; setOpen(open: boolean): void; trigger: React.RefObject<HTMLButtonElement | null>; onContext(): void;
 }) {
   const titleId = useId();
@@ -41,10 +44,15 @@ function AgentSettingsPanel({ session, busy, onChange, onSavingChange, onNoticeC
   const profile = useSessionProfile({ ...props, enabled: session.profileLocked !== undefined });
   const model = useSessionModel({ ...props, catalogRefresh });
   const saving = provider.saving || profile.saving || model.saving;
-  const summary = session.connectionId ? `${model.modelLabel} · ${model.effortLabel}` : "Choose provider";
+  const summary = executorDraft ? executorDraft.label : session.connectionId ? `${model.modelLabel} · ${model.effortLabel}` : "Choose provider";
   const notice = provider.notice || profile.error || model.error || model.catalogError || null;
   useEffect(() => { onNoticeChange({ sessionId: session.id, text: open ? null : notice }); }, [session.id, notice, open, onNoticeChange]);
 
+  const currentFields = <>
+    {session.profileLocked !== undefined && <SessionProfileField controller={profile} />}
+    {session.providerLocked !== undefined && <SessionProviderField controller={provider} />}
+  </>;
+  const currentModel = session.connectionId && <SessionModelFields controller={model} />;
   return <Popover open={open} onOpenChange={setOpen}>
     <TooltipProvider delayDuration={250}><Tooltip>
       <TooltipTrigger asChild><PopoverTrigger asChild>
@@ -61,11 +69,11 @@ function AgentSettingsPanel({ session, busy, onChange, onSavingChange, onNoticeC
       className="flex max-h-[min(36rem,var(--radix-popover-content-available-height))] w-80 max-w-[calc(100vw-1.5rem)] flex-col gap-4 overflow-y-auto">
       <PopoverHeader><PopoverTitle id={titleId}>Agent settings</PopoverTitle></PopoverHeader>
       <FieldGroup className="gap-4">
-        {session.profileLocked !== undefined && <SessionProfileField controller={profile} />}
-        {session.providerLocked !== undefined && <SessionProviderField controller={provider} />}
-        {session.connectionId && <SessionModelFields controller={model} />}
+        {session.providerLocked && !session.taskExecutionId && onExecutorSelect ? <SessionExecutorFields session={session}
+          draft={executorDraft} onSelect={onExecutorSelect} blocked={!!executorBlocked} historySeq={executorHistorySeq} disabled={busy || saving}
+          currentFields={currentFields} currentModel={currentModel} /> : <>{currentFields}{currentModel}</>}
         {session.providerLocked && session.connectionId && !session.taskExecutionId &&
-          <Button type="button" variant="outline" disabled={busy || saving} onClick={onContext}>Change session context…</Button>}
+          <Button type="button" variant="outline" disabled={busy || saving || !!executorDraft} onClick={onContext}>Change session context…</Button>}
       </FieldGroup>
     </PopoverContent>
   </Popover>;
