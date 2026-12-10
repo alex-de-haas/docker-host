@@ -13,6 +13,7 @@ import { inputSnapshot, prepare, repository } from './local-runtime.mjs';
 import { AgentClient, acknowledgeAgentHistory, readAgentHistoryRange, readAgentHistoryStates } from '@hosty-sdk/app/agent/client';
 import { ProviderStore } from '../src/store.ts';
 import { commonAssets } from './build-config.mjs';
+import { initializeGeneration, takeUnusedGeneration, useGeneration } from './generation-use.mjs';
 
 async function listen(server) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -25,7 +26,7 @@ async function write(root, relative, bytes) {
 
 async function prepareFixture(root, cache, slug) {
   for (const file of await inputSnapshot(repository, slug)) await write(root, file.path, file.bytes);
-  await prepare({ root, cache, slug, log() {}, buildBundle: async generation => {
+  return prepare({ root, cache, slug, log() {}, buildBundle: async generation => {
     const dist = path.join(generation, 'apps', slug, 'dist'); await mkdir(dist, { recursive: true });
     await build({ entryPoints: [path.join(repository, 'apps', slug, 'src/main.ts')], bundle: true, platform: 'node', format: 'esm', target: 'node24',
       outfile: path.join(dist,'main.mjs'), banner: { js: "import { createRequire as hostyCreateRequire } from 'node:module'; const require = hostyCreateRequire(import.meta.url);" } });
@@ -34,6 +35,33 @@ async function prepareFixture(root, cache, slug) {
       ...['plex-sans','jetbrains-mono'].flatMap(family => [...['latin','latin-ext','cyrillic'].map(subset => 'fonts/'+family+'-'+subset+'.woff2'),'fonts/'+family+'-LICENSE.txt'])]) await write(dist,file,'');
   } });
 }
+
+// A stopped run can already be public while its detached supervisor is finishing local writes.
+async function removeStoppedFixture(directory, generation) {
+  const lease = generation && await vi.waitFor(() => {
+    const unused = takeUnusedGeneration(generation);
+    if (!unused) throw new Error('Waiting for fixture provider processes to release their generation');
+    return unused;
+  }, { timeout: 10000 });
+  try {
+    // All launchers have exited. Windows requires the database handle closed before unlinking it.
+    if (lease && process.platform === 'win32') lease.close();
+    await rm(directory, { recursive: true, force: true });
+  } finally { if (lease?.isOpen) lease.close(); }
+}
+
+it('preserves fixture data until the detached supervisor releases its generation', async () => {
+  const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'hosty-supervisor-drain-')));
+  initializeGeneration(directory);
+  const marker = path.join(directory, 'pending-write');
+  const release = useGeneration(directory);
+  const removing = removeStoppedFixture(directory, directory);
+  try {
+    await delay(100);
+    await writeFile(marker, 'completed');
+  } finally { release(); await removing; }
+  await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+});
 
 // Feed the same atomic publication path as the supervisor. The consumer stays offline until
 // after Stop, and the real native inference is still connected throughout this write.
@@ -89,7 +117,7 @@ it('stops the original native attempt after an HTTP restart with a full delivery
   const provider = { appId, installationId, key: 'default' };
   let activeRun = runId, activeStop = stopId;
   const siblingSession = randomUUID(), siblingRun = randomUUID(), siblingStop = randomUUID();
-  let chats = 0, stopped = 0, releases = 0, admitted = 0, service;
+  let chats = 0, stopped = 0, releases = 0, admitted = 0, service, generation;
   const peers = createServer(async (request, response) => {
     if (request.url === '/api/chat') {
       chats++; response.on('close', () => { stopped++; });
@@ -144,7 +172,7 @@ it('stops the original native attempt after an HTTP restart with a full delivery
     const exited = once(service, 'exit'); service.kill('SIGKILL'); await exited;
   }
   try {
-    await prepareFixture(root, cache, slug);
+    generation = await prepareFixture(root, cache, slug);
     await write(data,'connections.json',JSON.stringify({ version:1, defaultId:account, connections:[{ id:account, name:'Local', kind:'ollama', auth:'none', revision:1, secretKey:'', baseUrl:peer }] }));
     const legacySession = randomUUID(), legacyRun = randomUUID();
     const legacyFile = path.join('agent-sessions',legacySession+'.json');
@@ -220,8 +248,10 @@ it('stops the original native attempt after an HTTP restart with a full delivery
         call('runs/'+siblingRun+'/stop', { requestId:siblingStop })]);
       await vi.waitFor(() => expect(stopped).toBe(chats), { timeout:4000 }).catch(() => {});
     }
-    await killService(); peers.closeAllConnections(); await new Promise(resolve => peers.close(resolve));
-    await rm(directory,{ recursive:true,force:true });
+    await killService();
+    peers.closeAllConnections();
+    try { await removeStoppedFixture(directory, generation); }
+    finally { peers.closeAllConnections(); await new Promise(resolve => peers.close(resolve)); }
   }
 }, 45000);
 it.runIf(process.platform === 'darwin')('publishes Codex Stop before its writer group closes and admits an ordinary follow-up', async () => {
@@ -234,7 +264,7 @@ it.runIf(process.platform === 'darwin')('publishes Codex Stop before its writer 
   const marker = randomUUID().replaceAll('-', ''), edited = path.join(workspace, 'workspace-edit-' + marker + '.txt');
   const grants = new Map(), stops = new Map(), expiresAt = () => new Date(Date.now() + 60000).toISOString();
   const released = new Set();
-  let service;
+  let service, generation;
   // Only the Core authority and model executable are fixtures. Both provider processes,
   // real Codex connection/skill adapters, native runner and public protocol are in the bundle.
   const peers = createServer(async (request, response) => {
@@ -274,7 +304,7 @@ it.runIf(process.platform === 'darwin')('publishes Codex Stop before its writer 
     await vi.waitFor(() => expect(released.has('fixture-' + id)).toBe(true), { timeout: 7000 });
   };
   try {
-    await prepareFixture(root, cache, slug);
+    generation = await prepareFixture(root, cache, slug);
     await mkdir(workspace);
     await write(data, 'connections.json', JSON.stringify({ version: 1, defaultId: account, connections: [{
       id: account, name: 'Synthetic Codex', kind: 'codex', auth: 'api-key', revision: 1, secretKey: 'agent.fixture',
@@ -340,7 +370,8 @@ it.runIf(process.platform === 'darwin')('publishes Codex Stop before its writer 
       await Promise.allSettled([stop(runId, stopId), stop(nextId, randomUUID())]);
       const exited = once(service, 'exit'); service.kill('SIGTERM'); await exited;
     }
-    peers.closeAllConnections(); await new Promise(resolve => peers.close(resolve));
-    await rm(directory, { recursive: true, force: true });
+    peers.closeAllConnections();
+    try { await removeStoppedFixture(directory, generation); }
+    finally { peers.closeAllConnections(); await new Promise(resolve => peers.close(resolve)); }
   }
 }, 45000);

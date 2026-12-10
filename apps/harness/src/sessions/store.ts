@@ -239,6 +239,11 @@ function decodeSessionRecord(id: string, raw: string): SessionRecord {
   if (!record || record.id !== id || typeof record.createdBy !== "string" || !record.createdBy
     || !statuses.has(record.status) || !Number.isSafeInteger(record.lastEventSeq) || record.lastEventSeq < 0
     || typeof record.createdAt !== "string" || typeof record.updatedAt !== "string") throw new Error("invalid session record");
+  // Older consumers could retain a contact warning alongside the same attempt's confirmed exit.
+  const execution = record.providerExecution, run = execution?.run, contact = record.providerStatusContact;
+  if (contact && contact.runId === execution?.runId && run?.ref.id === contact.runId && run.stopConfirmed
+    && run.sessionId === execution.sessionId && sameProviderRef(run.ref.provider, execution.selection.provider))
+    delete record.providerStatusContact;
   return record;
 }
 

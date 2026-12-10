@@ -141,8 +141,9 @@ the usual delete action.
 
 Create app and New session are available together in Sessions. Create app is available before selecting
 a workspace or conversation; it creates an empty conversation and opens the existing form without
-sending a provider message. New session creates an unattached chat; the plus in Sessions
-creates a chat in that workspace. One search and the All, Needs attention, Working and
+sending a provider message. New session creates an unattached chat. The plus in the workspace
+controls creates a chat in that workspace. New session actions show progress immediately and
+prevent repeated submissions while creation is pending. One search and the All, Needs attention, Working and
 Failed filters apply to the mixed rows. Workspace search also matches disclosed session titles and
 app context; a matching accessible chat title selects that chat. Both full-page paths share saved
 conversation/workspace selection, with explicit URL selection taking precedence and legacy path
