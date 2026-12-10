@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { groupWorkspaceActivity, navigationItems, workspaceActivityRows, workspaceCounts, workspaceSessionIds } from "./workspace-navigation";
+import { groupWorkspaceActivity, navigationItems, workspaceActivityRows, workspaceCounts, workspaceOriginSessionId, workspaceSessionIds } from "./workspace-navigation";
 import type { DevelopmentWorkspace, WorkspaceParticipation } from "./development-api";
 import type { AssistantSession } from "./assistant-api";
 const now = Date.parse("2026-10-25T20:00:00Z");
@@ -13,6 +13,38 @@ const workspace = (bindings: WorkspaceParticipation["sessions"]): DevelopmentWor
     id: "shared", revision: 1, role: "contributor", viewerUserId: "me", members: [], sessions: bindings, eligibleUsers: [],
   },
 });
+it("identifies the allocating chat, including a legacy Harness owner without participation", () => {
+  const creator = participant("creator", "idle", true);
+  const other = participant("attached-later", "idle", true);
+  const space = { ...workspace([other, creator]), owner: { kind: "assistant", appId: creator.appId, reference: creator.sessionId, label: "Owner" } };
+  expect(workspaceOriginSessionId(space)).toBe("creator");
+  expect(workspaceOriginSessionId({ ...space, participation: workspace([other]).participation })).toBeUndefined();
+  const legacy = { ...space, owner: { ...space.owner, appId: "hosty.harness" }, participation: null };
+  expect(workspaceOriginSessionId(legacy)).toBe("creator");
+  expect(workspaceOriginSessionId({ ...legacy, owner: { ...legacy.owner, kind: "external" } })).toBeUndefined();
+  expect(workspaceOriginSessionId({ ...legacy, owner: { ...legacy.owner, appId: "other-app" } })).toBeUndefined();
+  for (const state of ["deleting", "deleted"])
+    expect(workspaceOriginSessionId({ ...space, workflow: { ...space.workflow, state } })).toBeUndefined();
+});
+
+it("resolves only the unique accessible chat of the allocating native execution", () => {
+  const chat = { ...participant("origin", "idle", true), activityGroup: "origin-group" };
+  const native = { ...chat, appId: "provider", sessionId: "native", kind: "execution", canOpen: false };
+  const other = { ...chat, sessionId: "attached-later", activityGroup: "other-group" };
+  const otherExecution = { ...native, sessionId: "later-execution", activityGroup: other.activityGroup };
+  const origin = (sessions: WorkspaceParticipation["sessions"]) => workspaceOriginSessionId({
+    ...workspace(sessions), owner: { kind: "assistant", appId: native.appId, reference: native.sessionId, label: "Provider" },
+  });
+  expect(origin([other, otherExecution, native, chat])).toBe(chat.sessionId);
+  expect(origin([other, otherExecution])).toBeUndefined();
+  expect(origin([chat, { ...native, appId: "another-provider" }])).toBeUndefined();
+  expect(origin([chat, { ...native, activityGroup: null }])).toBeUndefined();
+  expect(origin([chat, { ...native, userId: "someone-else" }])).toBeUndefined();
+  expect(origin([native, { ...chat, attached: false }])).toBeUndefined();
+  expect(origin([native, { ...chat, canOpen: false }])).toBeUndefined();
+  expect(origin([native, chat, { ...chat, sessionId: "ambiguous" }])).toBeUndefined();
+});
+
 it("counts the originating chat and its execution once and keeps separately confirmed executions", () => {
   const chat = { ...participant("origin", "running", true), activityGroup: "origin-group" };
   const native = { ...participant("native", "running"), kind: "execution", activityGroup: "origin-group" };
