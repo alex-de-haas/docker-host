@@ -87,7 +87,7 @@ export function WorkspaceSessions({ workspace, attachmentDirectory, chats = [], 
             <DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="icon-sm" className="size-6 shrink-0 text-muted-foreground" disabled={busy || retry || deletionLocked} aria-label={`Session actions for ${s.title}`}><MoreHorizontal className="size-3.5" aria-hidden /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end" onCloseAutoFocus={event => { if (deleting) event.preventDefault(); }}>
               <DropdownMenuItem disabled={busy || retry || deletionLocked || !inactive} onSelect={() => void command("detach", {}, s.sessionId)}>Detach session</DropdownMenuItem>
-              {participation?.viewerUserId && <DropdownMenuItem onSelect={() => togglePin(pinKey)}>
+              {participation?.viewerUserId && <DropdownMenuItem onSelect={() => togglePin(pinKey, `workspace:${workspace.id}`)}>
                 {pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />}{pinned ? "Unpin session" : "Pin session"}
               </DropdownMenuItem>}
               {onDelete && <DropdownMenuItem variant="destructive" disabled={busy || retry || deletionLocked} onSelect={() => setDeleting({ sessionId: s.sessionId, title: s.title || "Untitled session" })}>Delete session…</DropdownMenuItem>}

@@ -56,7 +56,7 @@ export function DevelopmentNavigation({ userId, sessions, activeId, workspaces, 
   const newButton = useRef<HTMLButtonElement | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const pinFocus = useRef<string | null>(null);
-  const { pins, togglePin } = useNavigationPins(userId);
+  const { pins, togglePin } = useNavigationPins(userId, workspaces);
   useEffect(() => {
     if (!pinFocus.current) return;
     const buttons = listRef.current?.querySelectorAll<HTMLButtonElement>("[data-pin-key]");

@@ -8,12 +8,14 @@ import { isWaiting, observedSessionStatus } from "@/lib/attention";
 import { cn } from "@/lib/utils";
 import { useNavigationPins } from "@/lib/navigation-pins";
 import type { AssistantSession } from "@/lib/assistant-api";
+import type { DevelopmentWorkspace } from "@/lib/development-api";
 
 // The session picker. Its own file since rows became editable: a row is now a composite — open,
 // rename, and the waiting marker — rather than one button, and the page was carrying it.
 
 export function SessionList({
   sessions,
+  workspaces,
   userId,
   activeId,
   onPick,
@@ -22,6 +24,7 @@ export function SessionList({
   deletingSessionIds,
 }: {
   sessions: AssistantSession[];
+  workspaces?: readonly DevelopmentWorkspace[];
   userId?: string | null;
   activeId: string | null;
   onPick: (session: AssistantSession) => void;
@@ -29,7 +32,7 @@ export function SessionList({
   onDelete: (sessionId: string) => Promise<void>;
   deletingSessionIds?: ReadonlySet<string>;
 }) {
-  const { pins, togglePin } = useNavigationPins(userId);
+  const { pins, togglePin } = useNavigationPins(userId, workspaces);
   // Which row is being renamed, not what it says: the input owns its own text, so a reordering of
   // the list mid-edit cannot move someone's half-typed name onto another session.
   const [editingId, setEditingId] = useState<string | null>(null);

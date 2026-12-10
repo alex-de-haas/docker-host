@@ -1932,6 +1932,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
 
       {showSessions ? (
         <SessionList
+          workspaces={inventory.workspaces}
           userId={viewerUserId}
           sessions={orderSessions(listedSessions)}
           deletingSessionIds={deletingSessionIds}
