@@ -214,7 +214,8 @@ it.each([
   expect(api.getExecutorOptions).toHaveBeenCalledTimes(2);
   expect(document.querySelector("#next-executor-profile")).toBeTruthy();
 });
-it.each([new TypeError("Connection lost"), new api.AssistantApiError("provider_unavailable", "Contact lost", 503)])("stages a specialist and recovers an uncertain send with the draft and an uploaded file (%s)", async failure => {
+it.each([new TypeError("Connection lost"), new api.AssistantApiError("provider_unavailable", "Contact lost", 503),
+  new api.AssistantApiError("queue_attachment_missing", "File unavailable during recovery", 409)])("stages a specialist and recovers an uncertain send with the draft and an uploaded file (%s)", async failure => {
   await openExecutorSettings(); await pickExecutor("profile", engineer.id);
   expect(Array.from(document.querySelectorAll("#next-executor-provider option"), item => item.textContent))
     .toEqual(["First provider · Personal", "Second provider · Personal"]);
@@ -251,6 +252,66 @@ it.each([[413, "executor_input_too_large"], [503, "executor_target_unavailable"]
   await click("Clear selection"); await send();
   expect(enqueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: "Fix the first issue", files: [], attachments: [uploaded] }));
   expect(api.postMessage).toHaveBeenCalledOnce(); expect(api.uploadAttachment).toHaveBeenCalledOnce();
+});
+it("allows a refused attachment to be removed and the message sent to the same specialist", async () => {
+  const stored = { name: "missing.txt", size: 5 };
+  localStorage.setItem("hosty.assistant.attachments." + session.id, JSON.stringify([stored]));
+  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  await click("Agent settings: Engineer · Second provider · Personal"); await write("Fix the first issue");
+  vi.mocked(api.postMessage).mockRejectedValueOnce(new TypeError("Response lost"));
+  await send();
+  const first = readPendingSend(session.id)!;
+  expect(first.executorChange?.profileId).toBe(engineer.id);
+  vi.mocked(api.getMessageReceipt).mockRejectedValueOnce(new api.AssistantApiError("message_request_not_found", "Not admitted", 404));
+  vi.mocked(api.postMessage).mockRejectedValueOnce(new api.AssistantApiError("executor_attachments_rejected", "Reattach missing.txt", 409));
+  await click("Retry send");
+  expect(readPendingSend(session.id)).toBeNull(); expect(input().value).toBe("Fix the first issue");
+  expect(readExecutorDraft(session.id)?.choice).toEqual(first.executorChange);
+  await click("Remove missing.txt");
+  vi.mocked(api.postMessage).mockImplementationOnce(async (_id, _text, _files, _revision, _details, _selection, clientRequestId) =>
+    ({ state: "accepted", clientRequestId: clientRequestId! }));
+  await send();
+  const sent = vi.mocked(api.postMessage).mock.calls;
+  expect(sent).toHaveLength(3); expect(sent[1]).toEqual(sent[0]);
+  expect(sent[2]).toEqual([session.id, first.text, [], 0, false, 8, expect.any(String), false, first.executorChange]);
+  expect(sent[2]![6]).not.toBe(first.clientRequestId); expect(input().value).toBe("");
+});
+it("keeps another tab’s attachment edits while uploading for a new executor and asks to review before sending", async () => {
+  const key = "hosty.assistant.attachments." + session.id;
+  const removed = { name: "removed.txt", size: 6 }, replacement = { name: "replacement.txt", size: 7 }, uploaded = { name: "trace.txt", size: 5 };
+  localStorage.setItem(key, JSON.stringify([removed]));
+  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  await click("Agent settings: Engineer · Second provider · Personal"); await write("Fix the issue");
+  await chooseFile(new File(["trace"], "trace.txt"));
+  vi.mocked(api.uploadAttachment).mockImplementationOnce(async () => {
+    localStorage.setItem(key, JSON.stringify([replacement])); return uploaded;
+  });
+  await send();
+  expect(api.postMessage).not.toHaveBeenCalled(); expect(readPendingSend(session.id)).toBeNull();
+  expect(input().value).toBe("Fix the issue"); expect(container.textContent).toContain("The attachments changed in another view");
+  expect(JSON.parse(localStorage.getItem(key)!)).toEqual([replacement, uploaded]);
+  expect(container.querySelector('[aria-label="Attachments to send"]')?.textContent).not.toContain(removed.name);
+  vi.mocked(api.postMessage).mockImplementationOnce(async (_id, _text, _files, _revision, _details, _selection, clientRequestId) =>
+    ({ state: "accepted", clientRequestId: clientRequestId! }));
+  await send();
+  expect(api.uploadAttachment).toHaveBeenCalledOnce();
+  expect(vi.mocked(api.postMessage).mock.calls[0]?.[2]).toEqual([replacement.name, uploaded.name]);
+});
+it.each([true, false])("reviews a changed profile using its new connection (available=%s)", async available => {
+  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  const staged = readExecutorDraft(session.id);
+  const changed = { ...engineer, revision: 5, connectionId: available ? "current" : "missing", model: analyst.model };
+  vi.mocked(listProfiles).mockResolvedValue({ defaultId: null, revision: 2, profiles: [analyst, changed] });
+  const connections = await api.listAgentConnections();
+  if (available) vi.mocked(api.listAgentConnections).mockResolvedValue({ ...connections, connections: connections.connections.filter(c => c.id === "current") });
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  const review = [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === "Use current settings")!;
+  expect(review.disabled).toBe(!available);
+  await act(async () => review.click());
+  if (available) {
+    expect(readExecutorDraft(session.id)?.choice).toMatchObject({ profileId: changed.id, profileRevision: 5, connectionId: "current",
+      expectedBinding: "a".repeat(64), model: analyst.model });
+  } else expect(readExecutorDraft(session.id)).toEqual(staged);
 });
 it("stages a manual provider after clearing a locked profile and keeps the draft on a stale or busy handoff", async () => {
   await openExecutorSettings(); await pickExecutor("profile", ""); await pickExecutor("provider", "other");

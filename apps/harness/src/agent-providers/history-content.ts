@@ -52,7 +52,7 @@ export function applyProviderHistoryContent<T extends TranscriptEvent>(events: T
       return { ...event, text: recovered.get(event.providerEventId), providerMessageComplete: true };
     const original = typeof event.providerEventId === "string" ? originals.get(event.providerEventId) : undefined;
     if (event.type === "assistant_text" && typeof original?.messageText === "string")
-      return { ...event, text: original.messageText, providerMessageComplete: original.providerMessageComplete !== false };
+      return { ...event, text: original.messageText, providerMessageComplete: original.providerMessageComplete === true };
     if (event.type === "tool_result" && typeof original?.toolOutput === "string")
       return { ...event, output: original.toolOutput, truncated: original.toolOutputTruncated === true || undefined };
     return event;

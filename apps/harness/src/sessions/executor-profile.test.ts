@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { unlink, writeFile } from "node:fs/promises";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ExecutorChoice } from "../../shared/executor-choice.js";
 import { publicProviderFixture, type PublicProviderFixture } from "../agent-providers/test-fixture.js";
 import { ProfileStore } from "../profiles/store.js";
 import type { AgentProfile, AgentProfileConfig } from "../profiles/types.js";
 import { SettingsStore } from "../settings/store.js";
+import type { SessionRecord } from "./store.js";
 
 const fixtures: PublicProviderFixture[] = [];
 afterEach(async () => { for (const fixture of fixtures.splice(0)) await fixture.close(); vi.restoreAllMocks(); });
@@ -94,6 +96,9 @@ it("keeps manually selected skills when an unprofiled operator changes only the 
 it("replays the exact send after a fresh selection was saved before message admission", async () => {
   const f = await setup(), choice = await f.choiceFor(f.developer, "Repair the index."), requestId = randomUUID();
   const context = { executorChange: choice, clientRequestId: requestId, actorUserId: f.owner, workspaceCredential: f.credential, selectionRevision: choice.expectedRevision };
+  await f.store.ensureWorkspace(f.chat.id);
+  const file = f.store.attachmentPath(f.chat.id, "notes.txt")!;
+  await writeFile(file, "Reviewed notes");
   const save = f.store.saveRecord.bind(f.store);
   let interrupted = false;
   vi.spyOn(f.store, "saveRecord").mockImplementation(async record => {
@@ -103,18 +108,55 @@ it("replays the exact send after a fresh selection was saved before message admi
     }
     return save(record);
   });
-  await expect(f.manager.postMessage(f.chat.id, "Implement it.", f.credential, [], context)).rejects.toThrow("Interrupted after executor selection");
+  await expect(f.manager.postMessage(f.chat.id, "Implement it.", f.credential, ["notes.txt"], context)).rejects.toThrow("Interrupted after executor selection");
   expect(f.starts).toHaveLength(1);
   const providerSession = (await f.store.readProviderExecution(f.chat.id))!.sessionId;
   expect(providerSession).not.toBe(f.starts[0]!.sessionId);
   await f.manager.shutdown();
   const { manager, store } = f.makeManager({ profiles: f.profiles });
-  await expect(manager.postMessage(f.chat.id, "Changed instruction.", f.credential, [], context)).rejects.toMatchObject({ code: "message_request_conflict" });
-  await manager.postMessage(f.chat.id, "Implement it.", f.credential, [], context);
+  await unlink(file);
+  await expect(manager.postMessage(f.chat.id, "Implement it.", f.credential, ["notes.txt"], context)).rejects.toMatchObject({ code: "queue_attachment_missing" });
+  await writeFile(file, "Reviewed notes");
+  await expect(manager.postMessage(f.chat.id, "Changed instruction.", f.credential, ["notes.txt"], context)).rejects.toMatchObject({ code: "message_request_conflict" });
+  await manager.postMessage(f.chat.id, "Implement it.", f.credential, ["notes.txt"], context);
   expect(f.starts).toHaveLength(2);
   expect(f.starts[1]!.sessionId).toBe(providerSession);
   expect(f.starts[1]!.body).toContain("Repair the index.");
   expect((await store.readEvents(f.chat.id)).filter(event => event.contextChanged)).toHaveLength(1);
+});
+
+it("carries the reviewed reply once when a pre-admission crash restores the operator draft", async () => {
+  const f = await setup(), choice = await f.choiceFor(f.developer, "Repair the index."), requestId = randomUUID();
+  const save = f.store.saveMessageReceipt.bind(f.store);
+  let checkpoint: SessionRecord | null = null;
+  vi.spyOn(f.store, "saveMessageReceipt").mockImplementation(async (id, receipt) => {
+    await save(id, receipt);
+    if (receipt.clientRequestId === requestId && receipt.state === "unknown") {
+      checkpoint = await f.store.readRecord(id);
+      throw new Error("Lost process after saving admission");
+    }
+  });
+  await expect(f.manager.postMessage(f.chat.id, "Implement it.", f.credential, [], {
+    executorChange: choice, clientRequestId: requestId, actorUserId: f.owner, workspaceCredential: f.credential, selectionRevision: choice.expectedRevision,
+  })).rejects.toThrow("Lost process after saving admission");
+  expect(f.starts).toHaveLength(1);
+  expect(checkpoint).toMatchObject({ sourceAdmission: { clientRequestId: requestId, state: "preparing" } });
+  await f.manager.shutdown();
+  // Restore exactly the record that was durable when the process lost the receipt write response.
+  await f.store.saveRecord(checkpoint!);
+  const { manager, store } = f.makeManager({ profiles: f.profiles });
+  await manager.recoverProviderRuns();
+  expect(await manager.messageReceipt(f.chat.id, requestId, f.owner)).toMatchObject({ state: "rejected" });
+  const recovered = (await store.readRecord(f.chat.id))!;
+  expect(recovered.handoffDraft?.text).toBe("Implement it.");
+  const retry = { actorUserId: f.owner, workspaceCredential: f.credential, clientRequestId: randomUUID(), selectionRevision: recovered.selectionRevision };
+  await manager.postMessage(f.chat.id, "Repair only the index.", f.credential, [], retry);
+  expect(f.starts[1]!.input.input).toMatchObject({ text: expect.stringContaining("> Repair the index.") });
+  expect(f.starts[1]!.input.input).toMatchObject({ text: expect.stringContaining("Repair only the index.") });
+  f.complete(f.starts[1]!.runId, "Done.");
+  await vi.waitFor(async () => expect((await store.readRecord(f.chat.id))?.status).toBe("idle"));
+  await manager.postMessage(f.chat.id, "Continue here.", f.credential, [], { ...retry, clientRequestId: randomUUID() });
+  expect(f.starts[2]!.input.input).toMatchObject({ text: "Continue here." });
 });
 
 it("refuses a stale profile revision or a conflicting account before changing the conversation", async () => {

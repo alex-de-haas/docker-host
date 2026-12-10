@@ -3592,10 +3592,7 @@ export class SessionManager {
         || events.some(event => event.seq > receipt.eventSeq && isUserPrompt(event)))
         throw new AppContextError(409, "selection_conflict", "A later turn or selection has superseded this send.");
       if (!receipt.reply) return;
-      const reply = events.find(event => event.seq === receipt.reply!.seq);
-      if (typeof reply?.text !== "string" || createHash("sha256").update(reply.text).digest("hex") !== receipt.reply.digest)
-        throw new AppContextError(409, "executor_reply_changed", "The original final reply is unavailable. Review the conversation before sending.");
-      prepareFreshReply(reply.text);
+      prepareFreshReply(this.reviewedReply(events, receipt.reply));
       return;
     }
     if (record.contextChanges?.some(change => change.requestId === requestId))
@@ -3647,6 +3644,13 @@ export class SessionManager {
     }
     live.record = await this.saveContextCheckpoint(next, "executorChanges", requestId);
     await this.flushAppContextEvent(live);
+  }
+
+  private reviewedReply(events: StoredEvent[], reference: { seq: number; digest: string }): string {
+    const reply = events.find(event => event.seq === reference.seq);
+    if (typeof reply?.text !== "string" || createHash("sha256").update(reply.text).digest("hex") !== reference.digest)
+      throw new AppContextError(409, "executor_reply_changed", "The original final reply is unavailable. Review the conversation before sending.");
+    return reply.text;
   }
 
   private async changeContextLocked(live: LiveSession, input: ReturnType<typeof contextChangeInput>, credential: string, automaticResume = false) {
@@ -4796,21 +4800,20 @@ export class SessionManager {
         const snapshot = await captureContext(this.providers, session.record.appIds ?? [], revision, context.withoutDetails === true);
         // Resolved before anything is written, so a name that is not a stored name fails the whole
         // message rather than leaving a user_message event that names a file the harness never got.
-        await this.messageQueues.retainAcceptedAttachments(session.record, attachments);
         const attached: Array<{ name: string; path: string; size: number }> = [];
-        for (const name of attachments) {
-          const file = this.store.attachmentPath(id, name);
-          if (file === null) {
-            throw new Error("attachments need a workspace, and this gateway has none");
+        try {
+          await this.messageQueues.retainAcceptedAttachments(session.record, attachments);
+          for (const name of attachments) {
+            const file = this.store.attachmentPath(id, name);
+            if (file === null) throw new Error("attachments need a workspace, and this gateway has none");
+            const info = await stat(file).catch(() => null);
+            if (!info?.isFile()) throw new Error(`attachment not found: ${name}`);
+            attached.push({ name, path: file, size: info.size });
           }
-          // A well-formed name is not a stored file. Without this, `missing.txt` — or any name after
-          // the cache was lost or restored without it — would be written into the transcript and handed
-          // to the harness as a path to read, and the model would report on a file that is not there.
-          const info = await stat(file).catch(() => null);
-          if (info === null || !info.isFile()) {
-            throw new Error(`attachment not found: ${name}`);
-          }
-          attached.push({ name, path: file, size: info.size });
+        } catch (error) {
+          if (executorChange && !session.record.executorChanges?.some(change => change.requestId === clientRequestId))
+            throw new AppContextError(409, "executor_attachments_rejected", "The attachments could not be prepared. Review them before sending.");
+          throw error;
         }
         if (context.workspaceCredential !== undefined) {
           session.workspaceCredential = context.workspaceCredential;
@@ -4858,13 +4861,27 @@ export class SessionManager {
           return snapshot.apps.length || snapshot.revision > 0 ? withAppContext(message, snapshot) : message;
         };
         let transferredPrompt: string | undefined;
-        if (executorChange) {
-          await this.applyExecutorChangeLocked(session, executorChange, clientRequestId!, actorUserId!, context.workspaceCredential!, fingerprint!, reply => {
-            transferredPrompt = providerMessage(executorMessage(reply, text));
-            // The public runs.start input allows up to 1,048,576 Unicode characters.
-            if (transferredPrompt.length > 1_048_576 && [...transferredPrompt].length > 1_048_576)
-              throw new AppContextError(413, "executor_input_too_large", "The complete previous reply and new message exceed the provider input limit.");
-          });
+        const prepareFreshReply = (reply: string) => {
+          transferredPrompt = providerMessage(executorMessage(reply, text));
+          // The public runs.start input allows up to 1,048,576 Unicode characters.
+          if (transferredPrompt.length > 1_048_576 && [...transferredPrompt].length > 1_048_576)
+            throw new AppContextError(413, "executor_input_too_large", "The complete previous reply and new message exceed the provider input limit.");
+        };
+        if (executorChange)
+          await this.applyExecutorChangeLocked(session, executorChange, clientRequestId!, actorUserId!, context.workspaceCredential!, fingerprint!, prepareFreshReply);
+        const transfer = session.record.executorChanges?.find(change => change.requestId === session.record.providerExecution?.contextId);
+        if (transferredPrompt === undefined && transfer?.reply && transfer.reply.deliveryRequestId !== null) {
+          // A definitive pre-start rejection restores the operator's editable draft. Its replacement
+          // uses another UUID, but the reviewed quote still belongs to this native context's first send.
+          const previous = await this.store.readMessageReceipt(id, transfer.reply.deliveryRequestId ?? transfer.requestId);
+          if (previous?.state === "accepted") transfer.reply.deliveryRequestId = null;
+          else {
+            if (previous?.state === "unknown") throw new AppContextError(409, "message_outcome_unknown", "Resolve the previous executor send before retrying.");
+            if (!clientRequestId || actorUserId !== session.record.createdBy || context.subagentInput || context.feedback || context.externalStart
+              || context.taskDispatch || context.taskContinuation || context.decisionContinuation || context.dispatchId)
+              throw new AppContextError(409, "executor_owner_required", "Send the first message in this context from the owner chat.");
+            prepareFreshReply(this.reviewedReply(await this.store.readEvents(id, transfer.reply.seq - 1), transfer.reply));
+          }
         }
         if (context.dispatchId && session.record.handoffDispatch) {
           // Persist before any externally observable dispatch. A crash in this window is unknown,
@@ -4894,6 +4911,7 @@ export class SessionManager {
           };
         });
         session.sourceAdmissionInFlight = { id: admissionRunId, settled };
+        if (transferredPrompt !== undefined && transfer?.reply) transfer.reply.deliveryRequestId = clientRequestId;
         session.record.sourceAdmission = { ...(clientRequestId ? { clientRequestId } : {}), runId: admissionRunId, state: "preparing",
           ...(this.connections?.remote && clientRequestId && !context.subagentInput && !context.taskDispatch &&
             !context.feedback && !context.decisionContinuation && !context.taskContinuation

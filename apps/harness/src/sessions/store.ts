@@ -101,7 +101,7 @@ export interface SessionRecord {
   /** Binds a checkpointed selection to the owner send that requested it, before provider admission. */
   executorChanges?: Array<{
     requestId: string; fingerprint: string; revision: number; sourceRunId: string; eventSeq: number;
-    reply?: { seq: number; digest: string };
+    reply?: { seq: number; digest: string; deliveryRequestId?: string | null };
   }>;
 
   workerRun?: { id: string; sequence: number; generation?: string };

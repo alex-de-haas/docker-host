@@ -57,7 +57,7 @@ it("preserves the current executor when the message or reviewed target fails pre
   const { f, chat, submit, choice, first } = await settledChat();
   vi.spyOn(f.connections, "reserve").mockRejectedValueOnce(new ConnectionError(503, "provider_unavailable", "Account offline."));
   await expect(f.manager.postMessage(chat.id, "Please fix", f.credential, [], submit)).rejects.toMatchObject({ code: "executor_target_unavailable" });
-  await expect(f.manager.postMessage(chat.id, "Please fix", f.credential, ["missing.txt"], submit)).rejects.toThrow("attachment");
+  await expect(f.manager.postMessage(chat.id, "Please fix", f.credential, ["missing.txt"], submit)).rejects.toMatchObject({ status: 409, code: "executor_attachments_rejected" });
   await expect(f.manager.postMessage(chat.id, "Please fix", f.credential, [], {
     ...submit, executorChange: { ...choice, expectedBinding: "a".repeat(64) },
   })).rejects.toMatchObject({ code: "provider_connection_changed" });

@@ -1,8 +1,8 @@
 "use client";
-import { draftStorageText } from "./draft-store";
+import { draftStorageText, readDraftAttachments } from "./draft-store";
 import { AssistantApiError, getMessageReceipt, postMessage, type MessageReceipt, type StoredAttachment } from "./assistant-api";
 import type { ExecutorChoice } from "../../../shared/executor-choice";
-import { validExecutorChoice } from "./executor-draft";
+import { readExecutorDraft, validExecutorChoice } from "./executor-draft";
 
 export const PENDING_SEND_PREFIX = "hosty.assistant.pending-send.";
 export const PENDING_SEND_CHANGED = "hosty:pending-send-changed";
@@ -52,6 +52,14 @@ export async function claimPendingSend(request: PendingSend): Promise<void> {
   const claim = () => {
     const draft = window.localStorage.getItem("hosty.assistant.draft." + request.sessionId);
     if (draft !== null && draft !== draftStorageText(request.draftText)) throw new Error("This draft changed in another view. Review it before sending.");
+    if (request.executorChange) {
+      if (JSON.stringify(readExecutorDraft(request.sessionId)?.choice) !== JSON.stringify(request.executorChange))
+        throw new Error("The selected agent changed. Review the draft before sending.");
+      const saved = readDraftAttachments(request.sessionId) ?? [];
+      if (saved.length !== request.attachments.length || saved.some((file, index) =>
+        file.name !== request.attachments[index]?.name || file.size !== request.attachments[index]?.size))
+        throw new Error("The attachments changed in another view. Review them before sending.");
+    }
     rememberPendingSend(request);
   };
   await withPendingSendLock(request.sessionId, claim);
@@ -68,6 +76,7 @@ export function isMessageAdmissionRejection(error: unknown, executorChange?: Exe
   // editable after that explicit refusal; an uncertain receipt GET still cannot settle a POST.
   return error instanceof AssistantApiError && (["app_context_unavailable", "app_context_conflict", "selection_conflict", "provider_required", "workspace_closed", "session_busy", "cleanup_pending", "handoff_pending", "handoff_queued", "worker_recovery_required"].includes(error.code ?? "")
     || error.status === 409 && error.code === "workspace_in_use"
+    || !!executorChange && error.status === 409 && error.code === "executor_attachments_rejected"
     || !!executorChange && error.status === 503 && error.code === "executor_target_unavailable"
     || !!executorChange && error.status === 413 && error.code === "executor_input_too_large"
     || !!executorChange && [400, 404, 409].includes(error.status ?? 0) && [

@@ -58,9 +58,12 @@ export function SessionExecutorFields({ session, disabled, blocked, historySeq, 
   const profile = catalog.profiles.find(p => p.id === selectedProfileId);
   const conn = catalog.connections.find(c => c.id === selectedAccount);
   const eligible = (c: AgentConnection) => c.available && !!c.bindingRevision;
+  const availableAccount = (id: string | null | undefined) =>
+    catalog.connections.find(c => (c.id === id || c.bindingRevision === id) && eligible(c));
+  const updatedAccount = availableAccount(profile?.connectionId ?? selectedAccount);
   function choose(nextProfile: AgentProfile | undefined, targetId: string | null | undefined) {
     if (!catalog || !replySeq) return;
-    const account = catalog.connections.find(c => (c.id === targetId || c.bindingRevision === targetId) && eligible(c));
+    const account = availableAccount(nextProfile?.connectionId ?? targetId);
     if (!account?.bindingRevision) { setChoiceError("Choose an available provider connection for this agent."); return; }
     const sameConnection = session.connectionIdentity ? session.connectionIdentity === account.bindingRevision
       : account.id === session.connectionId && account.revision === session.connectionRevision;
@@ -78,18 +81,17 @@ export function SessionExecutorFields({ session, disabled, blocked, historySeq, 
   }
   const stale = draft && (draft.choice.replySeq !== replySeq || draft.choice.expectedRevision !== catalog.options.selectionRevision ||
     draft.choice.expectedBinding !== conn?.bindingRevision || (draft.choice.profileRevision ?? null) !== (profile?.revision ?? null));
-  const fallbackAccount = (id?: string | null) => catalog.connections.find(c => c.id === id && eligible(c)) ??
-    catalog.connections.find(c => c.id === catalog.defaultId && eligible(c)) ?? catalog.connections.find(eligible);
+  const fallbackAccount = (id?: string | null) => availableAccount(id) ?? availableAccount(catalog.defaultId) ?? catalog.connections.find(eligible);
   return <>
     <Field><FieldTitle><label htmlFor="next-executor-profile">Agent profile</label></FieldTitle>
       <select className={style} id="next-executor-profile" value={selectedProfileId ?? ""} disabled={disabled}
         onChange={event => {
           const next = catalog.profiles.find(p => p.id === event.target.value);
-          choose(next, next?.connectionId ?? fallbackAccount(selectedAccount)?.id);
+          choose(next, fallbackAccount(selectedAccount)?.id);
         }}>
         <option value="">No profile</option>
         {selectedProfileId && !profile && <option value={selectedProfileId} disabled>{session.agentProfile?.name ?? "Unavailable profile"}</option>}
-        {catalog.profiles.map(p => <option key={p.id} value={p.id} disabled={!!p.connectionId && !catalog.connections.some(c => (c.id === p.connectionId || c.bindingRevision === p.connectionId) && eligible(c))}>{p.name}</option>)}
+        {catalog.profiles.map(p => <option key={p.id} value={p.id} disabled={!!p.connectionId && !availableAccount(p.connectionId)}>{p.name}</option>)}
       </select>
     </Field>
     <Field><FieldTitle><label htmlFor="next-executor-provider">Provider</label></FieldTitle>
@@ -100,8 +102,8 @@ export function SessionExecutorFields({ session, disabled, blocked, historySeq, 
       </select>
     </Field>
     {stale && <div role="status" className="text-sm">The agent selection changed.
-      <Button type="button" variant="outline" size="sm" disabled={disabled || !conn || !eligible(conn) || !!selectedProfileId && !profile}
-        onClick={() => choose(profile, selectedAccount)}>Use current settings</Button></div>}
+      <Button type="button" variant="outline" size="sm" disabled={disabled || !updatedAccount || !!selectedProfileId && !profile}
+        onClick={() => choose(profile, updatedAccount?.id)}>Use current settings</Button></div>}
     {choiceError && <p role="alert" className="text-sm">{choiceError}</p>}
     {draft ? <ExecutorModel key={draft.choice.expectedBinding} draft={draft} disabled={disabled || !!stale} onSelect={onSelect} /> : currentModel}
   </>;

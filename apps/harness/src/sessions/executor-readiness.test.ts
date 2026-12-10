@@ -86,7 +86,9 @@ describe("executor readiness", () => {
     run.coverage = { messages: "truncated", tools: "complete" };
     expect(executorReadiness(record, events).ready).toBe(false);
     const original = { type: "provider_history_order", seq: 6, ts: now, target: "run:message:root:final", messageText: "Final in full" };
-    const recovered = applyProviderHistoryContent<StoredEvent>([...events, original]);
+    // Older positioned rows did not record whether their assembled stream included its start.
+    expect(executorReadiness(record, applyProviderHistoryContent([...events, original])).ready).toBe(false);
+    const recovered = applyProviderHistoryContent<StoredEvent>([...events, { ...original, providerMessageComplete: true }]);
     expect(executorReadiness(record, recovered)).toMatchObject({ ready: true, reply: { text: "Final in full", seq: 3 } });
     expect(executorReadiness(record, applyProviderHistoryContent([...events, { ...original, providerMessageComplete: false }])).ready).toBe(false);
     recovered[2]!.incomplete = true;

@@ -1702,14 +1702,16 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           const attachments = [...uploaded];
           for (const file of pending) {
             const stored = await uploadAttachment(id, file);
+            // Another tab can edit uploaded references while this transfer is in flight.
+            // Retain the successful upload there; claimPendingSend checks the reviewed list.
+            const latest = [...(readDraftAttachments(id) ?? []), stored];
+            if (!writeDraftAttachments(id, latest)) throw new Error("Could not save uploaded attachments. Allow browser storage before sending.");
             attachments.push(stored);
+            pendingBySession.current.set(id, (pendingBySession.current.get(id) ?? []).filter(item => item !== file));
+            if (activeSessionId.current === id) { setPending(current => current.filter(item => item !== file)); setUploaded(latest); }
             const removed = composerFileId(file);
             if (removed && displayedComposerFiles.current.get(queueScope)?.has(removed)) await removeComposerFiles(queueScope, [removed]);
-            pendingBySession.current.set(id, (pendingBySession.current.get(id) ?? []).filter(item => item !== file));
-            if (activeSessionId.current === id) { setPending(current => current.filter(item => item !== file)); setUploaded(current => [...current, stored]); }
-            if (!writeDraftAttachments(id, attachments)) throw new Error("Could not save uploaded attachments. Allow browser storage before sending.");
           }
-          if (JSON.stringify(readExecutorDraft(id)) !== JSON.stringify(draft)) throw new Error("The selected agent changed. Review the draft before sending.");
           const request: PendingSend = { version: 1, sessionId: id, clientRequestId: crypto.randomUUID(), text, draftText: input, attachments,
             appContextRevision: session.appContextRevision ?? 0, selectionRevision: draft.choice.expectedRevision, withoutAppDetails,
             promptSuggestions: suggestions.preference?.enabled, executorChange: draft.choice };
