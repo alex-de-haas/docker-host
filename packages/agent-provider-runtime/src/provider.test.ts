@@ -386,7 +386,7 @@ describe("provider-owned assets and transport", () => {
       const stream = client.events(id, { signal: abort.signal }); const event = await stream.next();
       expect(event.value?.event).toMatchObject({ type: "run.updated", data: { snapshot: { ref: { id } } } });
       expect(snapshot.lastSequence).toBe("1"); abort.abort(); await stream.return(undefined);
-      await f.store.exclusive(async () => { const { session, record } = await f.store.run(id); record.events = []; record.firstSequence = "2"; await f.store.save(session); });
+      await f.store.exclusive(async () => { const { session, record } = await f.store.run(id); f.store.clearReplay(record); await f.store.save(session); });
       const expired = client.events(id, { cursor: f.store.cursor(snapshot.generation, "0") });
       await expect(expired.next()).rejects.toMatchObject({ status: 410, code: "replay_expired" });
     } finally { abort.abort(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }

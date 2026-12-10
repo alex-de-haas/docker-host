@@ -1,3 +1,6 @@
+import { readdirSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
+import { acquireAttemptScope } from "./attempt-supervisor.js";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { TrackedNativeProcesses } from "./tracked-process.js";
@@ -53,5 +56,42 @@ export async function verifyLegacyQuiescence(data: string) {
     const generation = generations.get(record.id);
     if (receipt.exitConfirmed !== true && (!generation || !(await TrackedNativeProcesses.readEvidence(data, record.id, generation)).stopped))
       throw new Error("The previous provider has an unconfirmed native execution.");
+  }
+}
+
+/** Called inside the schema upgrade transaction after Core replaces the old HTTP service.
+ * Detached supervisors can outlive that service and still use the old replay layout.
+ */
+export function withDrainedAttemptScopes<T>(db: DatabaseSync, sessionDirectory: string, migrate: () => T): T {
+  const directory = path.join(path.dirname(sessionDirectory), "attempt-scopes-v2");
+  let files;
+  try { files = readdirSync(directory, { withFileTypes: true }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return migrate();
+    throw error;
+  }
+  // Hold runnable IDs, including attempts which have yet to create their scope file.
+  const due = new Set<string>();
+  for (const row of db.prepare("SELECT id FROM execution_runs WHERE due=1").iterate()) {
+    if (typeof row.id === "string" && id.test(row.id)) due.add(row.id);
+  }
+  const lockRun = (run: string) => {
+    const lock = acquireAttemptScope(directory, run);
+    if (!lock) throw new Error("An earlier provider supervisor is still running. Let its attempt finish before upgrading event storage.");
+    return lock;
+  };
+  const locks: DatabaseSync[] = [];
+  try {
+    for (const entry of files) {
+      if (!entry.name.endsWith(".scope") || !id.test(entry.name.slice(0, -6))) continue;
+      if (!entry.isFile()) throw new Error("Invalid provider attempt scope.");
+      const run = entry.name.slice(0, -6);
+      // A completed attempt cannot become runnable while the migration holds the database writer.
+      if (!due.has(run)) lockRun(run).close();
+    }
+    for (const run of due) locks.push(lockRun(run));
+    return migrate();
+  } finally {
+    for (const lock of locks) lock.close();
   }
 }
