@@ -98,13 +98,18 @@ describe("native provider children in the Harness transcript", () => {
     Object.assign(f.runs.get(runId)!, { state: "unknown", phase: "interrupted", freshness: "last_known" });
     f.reconnect(runId);
     await vi.waitFor(async () => expect(statuses(await f.store.readEvents(record.id))).toHaveLength(2));
+    await vi.waitFor(async () => expect((await f.store.readRecord(record.id))?.providerStatusContact).toMatchObject({ runId }));
     await vi.waitFor(() => expect(f.requests.filter(request => request.path.includes(`/runs/${runId}/events`))).toHaveLength(2));
     Object.assign(f.runs.get(runId)!, { state: "running", phase: "executing", freshness: "current" });
     f.reconnect(runId);
     await vi.waitFor(async () => expect(statuses(await f.store.readEvents(record.id))).toHaveLength(3));
     expect(statuses(await f.store.readEvents(record.id)).map(event => event.state)).toEqual(["running", "unknown", "running"]);
     expect(f.snapshot(runId)).toMatchObject({ cursor: initial.cursor, lastSequence: initial.lastSequence, revision: initial.revision });
-    expect((await f.store.readRecord(record.id))?.status).toBe("running");
+    await vi.waitFor(async () => {
+      const current = await f.manager.getSession(record.id);
+      expect(current?.status).toBe("running");
+      expect(current?.providerStatusContact).toBeUndefined();
+    });
     expect(f.starts).toHaveLength(1); expect(f.controls).toEqual([]);
     await vi.waitFor(() => expect(f.requests.filter(request => request.path.includes(`/runs/${runId}/events`))).toHaveLength(3));
     f.reconnect(runId);

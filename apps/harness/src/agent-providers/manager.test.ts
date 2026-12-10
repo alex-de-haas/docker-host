@@ -167,6 +167,67 @@ describe("SessionManager public provider integration", () => {
     } finally { unsubscribe(); }
   });
 
+  it("clears lost run contact when installation history confirms native exit after a consumer restart", async () => {
+    const f = await publicProviderFixture(true); fixtures.push(f);
+    const record = await chat(f), runId = f.starts[0]!.runId;
+    await vi.waitFor(() => expect(f.activeHistoryStreams()).toBe(1));
+    const stale = f.update(runId, { state: "unknown", phase: "interrupted", freshness: "last_known" });
+    await vi.waitFor(async () => expect((await f.store.readProviderExecution(record.id))?.cursor).toBe(stale.cursor));
+    await f.manager.shutdown();
+
+    // The per-run status read stays down, while the independent installation stream recovers.
+    f.behavior.snapshotIssue = "timeout";
+    const restored = f.makeManager();
+    await restored.manager.recoverProviderRuns();
+    await vi.waitFor(async () => {
+      expect(f.activeHistoryStreams()).toBe(1);
+      expect((await restored.manager.getSession(record.id))?.providerStatusContact).toMatchObject({ runId });
+    }, { timeout: 5000 });
+    const partial = f.emit(runId, "message.completed", { messageId: "note", text: "Last progress" });
+    await vi.waitFor(async () => expect((await restored.store.readProviderExecution(record.id))?.run?.lastSequence).toBe(partial.sequence));
+    expect((await restored.manager.getSession(record.id))?.providerStatusContact).toMatchObject({ runId });
+
+    const signals: unknown[] = [];
+    const { unsubscribe } = await restored.manager.subscribe(record.id, 0, event => {
+      if (event.type === "session_status" && "providerStatusContact" in event) signals.push(event.providerStatusContact);
+    });
+    try {
+      f.update(runId, { state: "cancelled", phase: "terminal", freshness: "current", stopConfirmed: true });
+      await vi.waitFor(async () => {
+        const summary = (await restored.manager.listSessions()).find(session => session.id === record.id);
+        expect(summary?.status).toBe("cancelled");
+        expect(summary?.providerStatusContact).toBeUndefined();
+        expect(signals).toContain(null);
+      }, { timeout: 5000 });
+      expect(f.starts).toHaveLength(1);
+      expect(f.controls).toHaveLength(0);
+    } finally { unsubscribe(); }
+  });
+
+  it("recovers a pre-upgrade contact warning from retained stop proof while the provider is unavailable", async () => {
+    const f = await fixture(), record = await chat(f), runId = f.starts[0]!.runId;
+    await waitForStream(f, runId);
+    f.update(runId, { state: "failed", phase: "terminal", stopConfirmed: true });
+    await vi.waitFor(async () => expect((await f.store.readRecord(record.id))?.status).toBe("failed"));
+    await f.manager.shutdown();
+    const saved = (await f.store.readRecord(record.id))!;
+    saved.providerStatusContact = { runId, observedAt: saved.updatedAt, reason: "unavailable" };
+    await f.store.saveRecord(saved);
+    f.behavior.snapshotIssue = "timeout";
+    f.setHistoryDenied(true);
+
+    const restored = f.makeManager();
+    await restored.manager.recoverProviderRuns();
+    await vi.waitFor(async () => {
+      const summary = (await restored.manager.listSessions()).find(session => session.id === record.id);
+      expect(summary?.status).toBe("failed");
+      expect(summary?.providerStatusContact).toBeUndefined();
+      expect((await restored.manager.getSession(record.id))?.providerStatusContact).toBeUndefined();
+    }, { timeout: 5000 });
+    expect(f.starts).toHaveLength(1);
+    expect(f.controls).toHaveLength(0);
+  });
+
   it("refreshes a retained uncertain admission using only observed facts", async () => {
     const f = await fixture(), record = await chat(f), start = f.starts[0]!;
     await waitForStream(f, start.runId);
@@ -738,7 +799,9 @@ describe("SessionManager public provider integration", () => {
       expect(events.filter(event => event.seq > failed.seq && event.type === "session_status" && event.status === "running")).toEqual([]);
     }
     expect(f.controls).toHaveLength(1); expect(f.starts).toHaveLength(1);
-    expect((await store.readRecord(record.id))!.status).toBe("cancelled");
+    const stopped = await manager.getSession(record.id);
+    expect(stopped?.status).toBe("cancelled");
+    expect(stopped?.providerStatusContact).toBeUndefined();
   });
 
   it("pins task barriers to the public run/session and preserves its exact control UUID on retry", async () => {
