@@ -1,6 +1,6 @@
 ---
 created: 2026-10-19
-updated: 2026-11-04
+updated: 2026-12-10
 summary: Core observes workspace changes through filesystem and mutation events, while Harness consumes authorized SSE updates.
 components: [apps/core, apps/harness]
 ---
@@ -22,7 +22,10 @@ Objects, reflogs and transient lock-file writes do not themselves invalidate sou
 disables optional index writes, preventing an observation from triggering its own next scan.
 
 Each successful source observation retains per-file and aggregate additions/deletions alongside the
-changed-file list. Counts compare HEAD to the working tree, including staged changes once. The
+changed-file list. Counts compare HEAD to the working tree, including staged changes once.
+Working-tree line counts and text previews treat LF and CRLF as the same line ending. A file
+changed only by line-ending conversion stays in the inventory with zero additions and deletions.
+Session and target comparisons apply the same rule to their respective bases. The
 shared bounded source-statistics reader uses one Git numstat result for tracked files and bounded
 reads for untracked text; binary files contribute no text lines. Unsupported or oversized files keep
 their line counts unknown and omit the aggregate rather than hiding the file list or reporting zero.

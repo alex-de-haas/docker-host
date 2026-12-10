@@ -52,6 +52,46 @@ public sealed partial class CoreLifecycleServiceTests
     }
 
     [Fact]
+    public async Task WorkspaceReview_SessionCountsMatchContentEditsAcrossLineEndingConversion()
+    {
+        var (fixture, origin) = await SourceFixtureAsync();
+        // Keep both forms in Git objects regardless of the machine's core.autocrlf setting.
+        await File.WriteAllTextAsync(Path.Combine(origin, ".gitattributes"), "*.txt -text\n");
+        await File.WriteAllTextAsync(Path.Combine(origin, "edited.txt"), "stable\r\nold version\r\nvalue\r\nend\r\n");
+        await File.WriteAllTextAsync(Path.Combine(origin, "converted.txt"), "first\r\nsecond\r\n");
+        await RunGitAsync(origin, ["add", ".gitattributes", "edited.txt", "converted.txt"]);
+        await RunGitAsync(origin, ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "CRLF baseline"]);
+
+        var workspaces = new DevelopmentWorkspaceService(fixture.Paths, fixture.Apps, fixture.Clock);
+        var tree = await workspaces.PrepareAsync(WorkspaceTestOwner(fixture), WorkspaceRequest(), default);
+        await File.WriteAllTextAsync(Path.Combine(tree.Path, "edited.txt"), "stable\nnew version\n value\nend\n");
+        await File.WriteAllTextAsync(Path.Combine(tree.Path, "converted.txt"), "first\nsecond\n");
+        await RunGitAsync(tree.Path, ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-am", "Convert to LF and edit two lines"]);
+
+        var inspection = new WorkspaceInspectionService(workspaces, fixture.Apps, fixture.Clock);
+        var detail = await inspection.ReadAsync(tree.WorkspaceId, tree.Id, "admin", default);
+        var review = await inspection.ReviewAsync(tree.WorkspaceId, tree.Id, "admin", "session", null, default);
+        foreach (var inventory in new[] { detail.SessionChanges, review.Files })
+        {
+            Assert.Equal(new AppSourceLineStats(2, 2), inventory.Single(file => file.Path == "edited.txt").LineStats);
+            Assert.Equal(new AppSourceLineStats(0, 0), inventory.Single(file => file.Path == "converted.txt").LineStats);
+        }
+
+        var edited = await inspection.ReviewDiffAsync(tree.WorkspaceId, tree.Id, "admin", "session", null,
+            "edited.txt", review.Source.Revision, default);
+        Assert.False(edited.Diff.Truncated);
+        Assert.Contains("+new version\n", edited.Diff.Combined);
+        Assert.Contains("+ value\n", edited.Diff.Combined);
+        Assert.DoesNotContain("-stable", edited.Diff.Combined);
+        Assert.DoesNotContain("-end", edited.Diff.Combined);
+        Assert.Empty(edited.Diff.Staged);
+        var converted = await inspection.ReviewDiffAsync(tree.WorkspaceId, tree.Id, "admin", "session", null,
+            "converted.txt", review.Source.Revision, default);
+        Assert.False(converted.Diff.Truncated);
+        Assert.Empty(converted.Diff.Combined);
+    }
+
+    [Fact]
     public async Task WorkspaceReview_RejectsStaleRevisionAndUnsafePathButRetainsLocalSource()
     {
         var (fixture, users, access, workspaces, tree, _, _) = await PrivateWorkspaceDocumentFixtureAsync();

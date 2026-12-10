@@ -25,9 +25,8 @@ internal sealed partial class AppSourceService
             {
                 // One compact result for the whole app scope, not one process/full patch per file.
                 // HEAD -> worktree includes staging exactly once, including edits reverted on disk.
-                var result = await WorktreeGitAsync(status.ScopePath!,
-                    ["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", "--relative", status.Head!, "--", "."],
-                    cancellationToken, limit: MaxStatusOutput);
+                string[] numstat = [.. WorktreeDiffArgs, "--numstat", "-z", status.Head!, "--", "."];
+                var result = await WorktreeGitAsync(status.ScopePath!, numstat, cancellationToken, limit: MaxStatusOutput);
                 (tracked, trackedComplete) = ParseLineStatistics(result.StandardOutput);
 
                 // rm --cached leaves HEAD content on disk but ordinary diff treats it as deleted.
@@ -46,8 +45,7 @@ internal sealed partial class AppSourceService
                         var indexPath = Path.Combine(temporary.FullName, "index");
                         await WorktreeGitAsync(status.ScopePath!, ["read-tree", status.Head!], cancellationToken,
                             indexPath: indexPath);
-                        var retainedResult = await WorktreeGitAsync(status.ScopePath!,
-                            ["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", "--relative", status.Head!, "--", "."],
+                        var retainedResult = await WorktreeGitAsync(status.ScopePath!, numstat,
                             cancellationToken, limit: MaxStatusOutput, indexPath: indexPath);
                         var (retained, retainedComplete) = ParseLineStatistics(retainedResult.StandardOutput);
                         foreach (var path in retainedPaths)
