@@ -1,6 +1,6 @@
 ---
 created: 2026-10-31
-updated: 2026-12-09
+updated: 2026-12-10
 summary: Provider-owned conversation history with Core API/MCP read, sharing, lexical search, attachment access and explicit consumer-bound exports.
 components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -86,9 +86,8 @@ sending content, and removes deleted payloads from retained projections and snap
 credentials, execution handles and provider-private state are excluded. Provider notifications describe
 invalidation; they do not substitute for a fresh authorized source read.
 
-Harness stores its projections in separate conversation partitions and publishes authority through
-a durable payload-free manifest. Its fresh format, commit boundaries and corruption isolation are
-described in [Harness history durability](../harness-history-durability/feature.md). Incomplete source
+Harness stores projected entries and changes in individual SQLite rows and commits the affected
+conversation metadata, grants and receipts transactionally. Migration and recovery are described in [Harness history durability](../harness-history-durability/feature.md). Incomplete source
 inventory never implies deletion, and unavailable authority never restores an older share.
 
 ## Testing Expectations

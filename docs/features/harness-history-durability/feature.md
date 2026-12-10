@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-12-09
+updated: 2026-12-10
 summary: Per-conversation append-only storage keeps finalized provider records in order, streams drafts from memory and isolates damaged history without replaying execution.
 components: [apps/harness]
 ---
@@ -174,27 +174,30 @@ newer request supersedes them.
 
 ## Per-Conversation Projection
 
-The fresh `conversation-history-v2` store uses immutable, hash-addressed files for
-individual conversation projections. `manifest.json` contains checksummed
-partition references, trusted owner/revision/ACL metadata, global share receipts
-and the monotonic change stream. It contains no transcript payloads. Changed
-partitions are flushed before one atomic manifest publication; healthy unchanged
-partitions are reused. The single writer keeps the state it last read or published and reuses it
-while the manifest and every partition keep their size, modification time and identity; any change
-or failed publication rereads them.
+Harness derives the shared history view from the session journal. In
+`conversation-history-v2/history.sqlite` each projected entry and each change
+has its own row. Appending a message writes its projection, a change for
+consumers and the affected conversation and stream metadata in one transaction.
+Earlier messages and retained change records can stay on disk as written.
+Consumers can resume from the change high-water mark after a restart. A source
+notification checks the affected conversation. For chats without attachments, a
+matching transcript generation and the same projection inputs also let Harness
+skip rereading the transcript. A changed transcript passes through the chat
+projector so that a later event can correct an earlier message.
 
-Sharing receipts retain global `(principal, user, requestId)` identity across
-conversations. Share mutation, ACL metadata and its replay result publish in the
-same manifest. The change high-water mark and entry/conversation revisions remain
-monotonic within this store. A failed publication retains evidence and seals
-further mutations until reopening determines the committed view.
+Share grants and their replay receipts commit with the ACL revision. Receipts
+retain global `(principal, user, requestId)` identity across conversations.
+Opening an existing v2 store imports its checksummed manifest and available
+partitions once. The conversion retains revisions, change sequences, receipts,
+cursor keys and evidence for unavailable conversations. A durable marker ties
+the store to its database across restarts. After the conversion commits, Harness
+removes the old manifest and obsolete partition files. Recovery of a damaged
+legacy partition requires its original content hash and authority metadata.
 
-The owner selected a fresh format after deleting the previous sessions. Harness
-does not import the old `conversation-history` directory. Cursor keys belong to
-the new store, so legacy continuations require rescan. Export grants whose old
-checkpoint exceeds the fresh store must be revoked, purged and replaced with a
-new owner-approved grant; a rescan cannot reset Core's retained checkpoint. There is no automatic
-authority migration or old-binary downgrade path.
+The older `conversation-history` directory predates v2 and is outside this
+migration. Its continuations require a rescan. An export grant whose checkpoint
+exceeds the v2 store must be revoked, purged and replaced with a new
+owner-approved grant. A rescan alone cannot reset Core's retained checkpoint.
 
 ## Corruption And Restart
 
@@ -230,7 +233,7 @@ instead of being interpreted as either a confirmed deletion or a new conversatio
 
 An unavailable record is not deletion. Inventory and projection reconciliation
 retain its authority and do not create false tombstones or remove shares. A
-damaged partition is omitted from common enumeration with explicit partial
+damaged conversation projection is omitted from common enumeration with explicit partial
 coverage; authorized direct access reports recovery required. Corrupt global
 authority blocks common sharing/export, while private source sessions remain
 independent. Missing current authority never silently selects an older ACL,
@@ -269,9 +272,26 @@ An unconfirmed Stop retains its handle and is not automatically retried.
 
 Corrupt or expired paging snapshots invalidate their own continuation rather than
 unrelated queries. Cursor keys are created exclusively from flushed bytes. Deleted
-payloads are removed from active projections/snapshots and obsolete partition
-generations; rejected or uncertain writes retain bounded recovery evidence rather
-than becoming a second live source.
+payloads are removed from active projections and snapshots. Rejected or uncertain
+writes retain bounded recovery evidence.
+
+## History Write Measurements On 2026-12-10
+
+On macOS with Node 24, both versions opened copies of the same store with 256
+messages and 21,500 change-feed records. The test appended one 20-byte message at
+a time through the session store and ran its projection observer. The figures
+are medians over seven appends after four warm-ups. Disk bytes come from the
+process I/O counters. Elapsed time excludes the observer scheduling delay and
+the one-time migration.
+
+| Per message | v2 manifest and partitions | SQLite projection |
+| --- | ---: | ---: |
+| Projected history, disk bytes written | 8,626,176 | 143,360 |
+| Source journal and projected history, disk bytes written | 8,630,272 | 159,744 |
+| Source append and projection, elapsed | 101 ms | 14 ms |
+
+Reopening each store returned all 267 message bodies and the eleven new changes
+after the pre-existing export cursor.
 
 ## Delivery Measurements On 2026-12-07
 
@@ -365,8 +385,8 @@ ILCompiler advisory/analyzer warnings and complete without errors.
   committed journal high water, queue pause, attachment bytes and unknown effects.
 - Cover incomplete/NUL terminal appends, missing newline, interior corruption,
   duplicate sequences, missing records and per-session/run failure isolation.
-- Verify lost manifest replies, revoked shares, global receipt UUID conflicts,
-  monotonic deletion of a damaged partition and bounded partial coverage.
+- Verify interrupted migration, revoked shares, global receipt UUID conflicts,
+  monotonic deletion of a damaged projection and bounded partial coverage.
 - Verify accepted attachment identity after cache loss or same-name replacement,
   and repeated direct references without exhausting pending-upload capacity.
   Cover A-to-B-to-A admissions and duplicate names, comparing actual native input,
