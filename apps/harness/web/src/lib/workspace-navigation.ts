@@ -18,6 +18,24 @@ export function workspaceSessionIds(workspace: DevelopmentWorkspace): string[] {
   return workspace.participation ? attachedWorkspaceSessionIds(workspace.participation)
     : workspace.owner.kind === "assistant" && workspace.owner.appId === "hosty.harness" ? [workspace.owner.reference] : [];
 }
+export function workspaceOriginSessionId(workspace: DevelopmentWorkspace): string | undefined {
+  const { owner, participation } = workspace;
+  if (owner.kind !== "assistant" || !owner.appId || ["deleting", "deleted"].includes(workspace.workflow.state)) return;
+  if (!participation) return workspaceSessionIds(workspace)[0];
+
+  const ownerUserId = participation.members.find(member => member.role === "owner")?.userId;
+  const allocators = participation.sessions.filter(session => session.appId === owner.appId &&
+    session.sessionId === owner.reference && (!ownerUserId || session.userId === ownerUserId));
+  if (allocators.length !== 1 || !allocators[0].attached) return;
+  const allocator = allocators[0];
+  if (allocator.kind !== "execution") return allocator.canOpen ? allocator.sessionId : undefined;
+
+  // Core gives the allocating native execution and its originating chat the same activity group.
+  if (!allocator.activityGroup) return;
+  const origins = participation.sessions.filter(session => session.attached && session.kind !== "execution" &&
+    session.userId === allocator.userId && session.activityGroup === allocator.activityGroup);
+  if (origins.length === 1 && origins[0].canOpen) return origins[0].sessionId;
+}
 export function workspaceChats(workspace: DevelopmentWorkspace, sessions: readonly AssistantSession[]) {
   const ids = new Set(workspaceSessionIds(workspace));
   return orderSessions(sessions.filter(s => ids.has(s.id)));

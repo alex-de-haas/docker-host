@@ -74,11 +74,33 @@ try {
   };
   const standalone = await api('/sessions', { title: titles.standalone });
   const first = await api('/sessions', { title: titles.first });
+  const nav = page.locator('nav[aria-label="Sessions"]');
+  // Keep the background selection inspectable while Radix hides it from accessibility.
+  const row = (title, list = nav) => list.locator('button').filter({ has: page.getByTitle(title, { exact: true }) });
+  const region = title => page.getByRole('region', { name: title, exact: true });
+  const details = page.getByRole('complementary', { name: 'Workspace details', exact: true });
+  await page.goto(config.harness + '/chats/?session=' + encodeURIComponent(first.id));
+  await nav.getByRole('button', { name: 'Pin ' + titles.first, exact: true }).click();
+  const pinned = nav.getByRole('region', { name: 'Pinned', exact: true });
+  await pinned.getByRole('button', { name: 'Unpin ' + titles.first, exact: true }).waitFor();
   const tree = await api('/sessions/' + first.id + '/workspaces', {
     action: 'prepare', requestId: randomUUID(), appId: config.sourceAppId || appId,
     targetBranch: 'main', name: titles.workspace,
   });
   assert.ok(tree.workspaceId && tree.id && tree.path && tree.branch, 'Core prepares a real disposable workspace');
+  const unpinWorkspace = pinned.getByRole('button', { name: 'Unpin ' + titles.workspace, exact: true });
+  await unpinWorkspace.waitFor();
+  assert.equal(await row(titles.first).count(), 0, 'The originating chat has no duplicate navigation row');
+  await row(titles.standalone).click();
+  await region(titles.standalone).waitFor();
+  await details.waitFor({ state: 'hidden' });
+  await row(titles.workspace, pinned).click();
+  await page.waitForFunction(id => new URL(location.href).searchParams.get('session') === id, first.id);
+  await region(titles.first).waitFor();
+  await details.waitFor();
+  await page.reload();
+  await unpinWorkspace.click();
+  await pinned.waitFor({ state: 'hidden' });
   // Preparation initially discloses the workspace name for the owner's idle binding.
   // Explicit metadata updates publish the synthetic chat titles without starting a worker.
   await api('/sessions/' + first.id, { title: titles.first }, 'PATCH');
@@ -94,13 +116,7 @@ try {
     matchesFirstTitle: binding.title === titles.first, matchesSecondTitle: binding.title === titles.second,
   })) };
 
-  // Keep the background selection inspectable while Radix hides it from accessibility.
-  const nav = page.locator('nav[aria-label="Sessions"]');
-  const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const titleSpan = title => page.locator('span[title]').filter({ hasText: new RegExp('^' + escape(title) + '$') });
-  const row = title => nav.locator('button').filter({ has: titleSpan(title) });
   const trash = () => nav.getByRole('button', { name: 'Delete workspace ' + titles.workspace, exact: true });
-  const region = title => page.getByRole('region', { name: title, exact: true });
   const showNav = async () => {
     if (!await nav.isVisible()) await page.getByRole('button', { name: 'Show sessions', exact: true }).click();
     await nav.waitFor();
@@ -130,7 +146,8 @@ try {
     assert.equal(page.url(), url, 'Opening row Delete preserves the current URL');
     assert.equal(await row(titles.standalone).getAttribute('aria-current'), 'page', 'Delete does not select its workspace');
     assert.equal(deleteRequests.length, priorDeletes, 'Opening the dialog sends no deletion command');
-    assert.equal(await dialog.getByRole('checkbox').count(), 0, 'Row Delete offers no unrelated conversation deletion');
+    assert.equal(await dialog.getByRole('checkbox', { name: 'Also delete all my attached sessions', exact: true }).isChecked(), false,
+      'Attached sessions are retained by default');
     return dialog;
   };
 
@@ -144,7 +161,6 @@ try {
   await row(titles.standalone).waitFor({ state: 'detached' });
   await nav.getByRole('textbox', { name: 'Search sessions', exact: true }).fill('');
   await row(titles.workspace).click();
-  const details = page.getByRole('complementary', { name: 'Workspace details', exact: true });
   const sessions = details.getByRole('region', { name: 'Workspace sessions', exact: true });
   await sessions.getByRole('button', { name: 'Open session ' + titles.first, exact: true }).waitFor();
   await sessions.getByRole('button', { name: 'Open session ' + titles.second, exact: true }).waitFor();
@@ -256,13 +272,11 @@ try {
   dialog = await openDelete();
   const currentUrl = page.url();
   await dialog.getByRole('button', { name: 'Delete', exact: true }).click();
-  await page.getByRole('dialog', { name: 'Workspace deleted', exact: true }).waitFor({ timeout: 180_000 });
+  await dialog.waitFor({ state: 'hidden' });
+  await row(titles.workspace).waitFor({ state: 'detached', timeout: 180_000 });
   assert.deepEqual(deleteRequests, ['/api/development-workspaces/' + tree.workspaceId + '/delete'], 'Only the explicitly confirmed disposable workspace is deleted');
   assert.deepEqual(sessionDeletes, [], 'Workspace row deletion deletes no chat');
   assert.equal(page.url(), currentUrl, 'Deleting another workspace preserves the current chat URL');
-  await page.getByRole('dialog', { name: 'Workspace deleted', exact: true }).locator('[data-slot="dialog-footer"]')
-    .getByRole('button', { name: 'Close', exact: true }).click();
-  await row(titles.workspace).waitFor({ state: 'detached' });
   await row(titles.first).waitFor(); await row(titles.second).waitFor(); await row(titles.standalone).waitFor();
   assert.equal(await row(titles.standalone).getAttribute('aria-current'), 'page');
   await page.waitForFunction(element => document.activeElement === element, await nav.getByRole('button', { name: 'New session', exact: true }).elementHandle());
@@ -271,7 +285,7 @@ try {
   await screenshot('work-retained-chats');
   assert.equal(messages, 0, 'The acceptance sends no provider prompts');
   assert.deepEqual(errors, [], 'Sessions has no browser runtime errors');
-  console.log('PASS: child Core password login and PKCE, unified Sessions grouping/search, workspace sessions, desktop/narrow layout, hover Delete details/cancel/focus, explicit workspace deletion and retained chats; no inference.');
+  console.log('PASS: child Core password login and PKCE, session pin transfer and workspace navigation, unified Sessions grouping/search, workspace sessions, desktop/narrow layout, hover Delete details/cancel/focus, explicit workspace deletion and retained chats.');
 } catch (error) {
   const failureUrl = new URL(diagnosticPage.url());
   if (config.outputDirectory && [config.harness, config.shell].includes(failureUrl.origin)
