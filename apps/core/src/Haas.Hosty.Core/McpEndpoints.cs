@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -415,7 +416,8 @@ internal sealed class HostyCoreTools
         "Searches the host's audit log: who did what to this host and whether it worked. Distinct from tail_app_logs, " +
         "which is an app's own output — this records actions taken *on* apps and on the host's own credentials, " +
         "users and backups. Lifecycle actions from HTTP clients, local control and MCP are recorded, including " +
-        "refusals and settled background update outcomes. Read the returned window before drawing conclusions.")]
+        "refusals and settled background update outcomes. Check window.truncated and any warning before treating " +
+        "missing entries as evidence.")]
     public static async Task<CallToolResult> SearchAuditAsync(
         AuditStore audit,
         IClock clock,
@@ -425,7 +427,7 @@ internal sealed class HostyCoreTools
         [Description("Only actions starting with this, e.g. 'app.lifecycle' or 'auth'. Omit for all.")] string? actionPrefix = null,
         [Description("Only this outcome: succeeded, failed, refused, accepted, cancelled, reported. Omit for all.")] string? outcome = null,
         [Description("How far back to look, in seconds (60 to 30 days, default 86400).")] long rangeSeconds = 86_400,
-        [Description("How many entries to return (1-200, default 50).")] long limit = 50)
+        [Description("Maximum entries to return (1-200, default 50).")] long limit = 50)
     {
         try
         {
@@ -433,10 +435,19 @@ internal sealed class HostyCoreTools
                 new AuditQuery(resourceId, actionPrefix, outcome, int.CreateSaturating(rangeSeconds), int.CreateSaturating(limit)),
                 clock.UtcNow,
                 cancellationToken: cancellationToken);
+            McpAuditDiagnostic? warning = null;
+            if (result.Window.SkippedInvalidRecords > 0)
+            {
+                warning = new("audit_record_invalid", "Some stored audit records could not be decoded and were skipped.",
+                    Guid.NewGuid().ToString("N"));
+                logger.LogWarning("Audit search {DiagnosticId} skipped {Count} records ({Code})",
+                    warning.DiagnosticId, result.Window.SkippedInvalidRecords, warning.Code);
+            }
+
             var search = new McpAuditSearch(
                 result.Entries.Select(entry => new McpAuditEntry(entry.CreatedAt, entry.Action,
                     entry.ResourceType, entry.ResourceId, entry.Outcome, entry.ActorUserId, entry.Details)).ToArray(),
-                result.Window);
+                result.Window, warning);
             return new CallToolResult { Content = [new TextContentBlock { Text = CoreJson.Text(search) }] };
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
@@ -444,9 +455,8 @@ internal sealed class HostyCoreTools
             var diagnosticId = Guid.NewGuid().ToString("N");
             var failure = ex switch
             {
-                System.Text.Json.JsonException => new McpAuditFailure("audit_record_invalid", "A stored audit record could not be decoded.", diagnosticId),
-                IOException or UnauthorizedAccessException => new McpAuditFailure("audit_read_failed", "Core could not read the audit log.", diagnosticId),
-                _ => new McpAuditFailure("audit_search_failed", "Core could not complete the audit search.", diagnosticId),
+                IOException or UnauthorizedAccessException => new McpAuditDiagnostic("audit_read_failed", "Core could not read the audit log.", diagnosticId),
+                _ => new McpAuditDiagnostic("audit_search_failed", "Core could not complete the audit search.", diagnosticId),
             };
             logger.LogWarning("Audit search {DiagnosticId} failed with {Code} ({ExceptionType})",
                 diagnosticId, failure.Code, ex.GetType().Name);
@@ -825,8 +835,11 @@ internal sealed record McpLogTail(string AppId, int Lines, string? Text, string?
 /// "nothing in the newest fifty", which is a false statement about the host rather than a report
 /// about the query.
 /// </remarks>
-internal sealed record McpAuditSearch(IReadOnlyList<McpAuditEntry> Entries, AuditWindow Window);
-internal sealed record McpAuditFailure(string Code, string Message, string DiagnosticId);
+internal sealed record McpAuditSearch(
+    IReadOnlyList<McpAuditEntry> Entries,
+    AuditWindow Window,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] McpAuditDiagnostic? Warning);
+internal sealed record McpAuditDiagnostic(string Code, string Message, string DiagnosticId);
 
 internal sealed record McpAuditEntry(
     DateTimeOffset At,
