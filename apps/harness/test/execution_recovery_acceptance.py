@@ -1,5 +1,6 @@
 """Exercise the v2 provider through a real Core Local installation and its signed-in Harness consumer."""
 import collections
+from contextlib import closing
 from datetime import datetime
 import json
 from pathlib import Path
@@ -9,28 +10,29 @@ import urllib.error
 import urllib.request
 import uuid
 
-from agent_provider_acceptance import execution_stopped
+from agent_provider_acceptance import execution_stopped, provider_run_events
 
 
 def native_proof(data, target):
     """Read only the committed identities, effect counts and independently issued physical receipts."""
     run_id, generation, session_id = target['ref']['id'], target['generation'], target['sessionId']
     database = (data / 'agent-sessions' / 'execution-v2.sqlite').resolve()
-    with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
         public = json.loads(db.execute('SELECT body FROM execution_runs WHERE session=? AND id=?', (session_id, run_id)).fetchone()[0])
         session = json.loads(db.execute('SELECT body FROM execution_sessions WHERE id=?', (session_id,)).fetchone()[0])
         native = json.loads(db.execute('SELECT payload FROM native_attempts WHERE id=?', (run_id,)).fetchone()[0])
+        events = provider_run_events(db, public)
     assert public['snapshot']['ref'] == target['ref'] and public['snapshot']['generation'] == generation
     assert session['id'] == session_id and native['receipt']['runId'] == run_id
-    stop_time = next((event['occurredAt'] for event in public['events']
+    stop_time = next((event['occurredAt'] for event in events
         if event['type'] == 'run.updated' and event['data']['snapshot']['phase'] == 'terminal'
         and event['data']['snapshot']['stopConfirmed']), None)
     return {'runId': run_id, 'generation': generation, 'sessionId': session_id,
         'nativeId': session.get('nativeId'), 'activeRun': (session['session'].get('activeRun') or {}).get('id'),
         'nativeGeneration': native['receipt']['generation'], 'nativeState': native['receipt']['state'],
         'effectIds': sorted((native['receipt'].get('effects') or {}).keys()),
-        'eventCounts': dict(collections.Counter(frame['event']['type'] for frame in native['events'])),
+        'eventCounts': dict(collections.Counter(event['type'] for event in events)),
         'stopConfirmedAt': stop_time, **native_process_receipts(data, target)}
 
 
@@ -54,7 +56,7 @@ def native_process_receipts(data, target):
 def assert_same_attempt(original, later):
     for key in ('runId', 'generation', 'sessionId', 'nativeId', 'nativeGeneration', 'producerNonce', 'spawns'):
         assert later[key] == original[key], 'A service restart changed ' + key
-    for event in ('harness_session', 'execution_model', 'tool_use'):
+    for event in ('session.bound', 'selection.updated', 'tool.started'):
         assert later['eventCounts'].get(event, 0) == original['eventCounts'].get(event, 0), 'The attempt replayed ' + event
 
 

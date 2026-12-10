@@ -11,10 +11,12 @@ import { nativeEventIdentity, type HarnessEvent, type HarnessStartOptions } from
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); vi.restoreAllMocks(); });
 const child = { agentId: "child", parentAgentId: "root", parentToolCallId: "spawn" };
-async function fixture(suggestions = false) {
+async function fixture(suggestions = false, sqlite = false) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "worker-completion-terminals-"));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
-  const journal = new WorkerJournal(directory); await journal.initialize();
+  const journal = new WorkerJournal(directory, undefined, undefined, "local", sqlite ? path.join(directory, "worker.sqlite") : undefined);
+  cleanups.push(async () => journal.close());
+  await journal.initialize();
   let options: HarnessStartOptions | undefined;
   const release = vi.fn(), stop = vi.fn(async () => {}), interrupt = vi.fn(async () => {});
   const engine = new WorkerEngine(journal, { reserve: async () => release, validateSelection: async () => {}, cwd: async () => directory,
@@ -35,8 +37,13 @@ async function fixture(suggestions = false) {
   return { engine, journal, runId, emit, release, stop, interrupt };
 }
 
-it.each([false, true])("persists matched cleanup terminals before the terminal receipt (predictions: %s)", async suggestions => {
-  const f = await fixture(suggestions);
+it.each([
+  { suggestions: false, compact: false },
+  { suggestions: true, compact: false },
+  { suggestions: false, compact: true },
+])("persists matched cleanup terminals before completion (suggestions=$suggestions, projected=$compact)", async ({ suggestions, compact }) => {
+  const f = await fixture(suggestions, compact);
+  if (compact) await f.journal.compactProjected(f.runId, (await f.journal.metadata(f.runId)).receipt.revision);
   let terminalCommitted!: (state: string) => void, suggestionsReady!: () => void;
   const terminal = new Promise<string>(resolve => { terminalCommitted = resolve; });
   const suggesting = new Promise<void>(resolve => { suggestionsReady = resolve; });
@@ -80,7 +87,8 @@ it.each([false, true])("persists matched cleanup terminals before the terminal r
   await f.journal.exclusive(async () => {});
   const retained = await f.journal.load(f.runId), events = retained.events.map(frame => frame.event);
   expect(atCompletion).toEqual([{ effects: {}, outputs: 2 }]);
-  expect(retained.receipt).toMatchObject({ state: "completed", exitConfirmed: true, effects: {}, pending: [], snapshot: { result: { type: "result", status: "success" } } });
+  expect(retained.receipt).toMatchObject({ state: "completed", exitConfirmed: true, effects: {}, pending: [] });
+  if (!compact) expect(retained.receipt.snapshot?.result).toMatchObject({ type: "result", status: "success" });
   expect(events.filter(event => event.type === "tool_result")).toEqual([
     { type: "tool_result", toolUseId: "same", status: "completed", output: "Root result" },
     { type: "tool_result", toolUseId: "same", status: "completed", output: "Child result", source: child },
@@ -169,3 +177,25 @@ it.each([["root", undefined], ["child", child]] as const)(
     expect(f.release).toHaveBeenCalledOnce();
   },
 );
+
+it("parks using the exact tool acknowledgement after its transcript payload was projected", async () => {
+  const f = await fixture(false, true);
+  for (const source of [undefined, child]) {
+    f.emit({ type: "native_effect", id: "same", state: "settled", source });
+    f.emit({ type: "tool_result", toolUseId: "same", status: "completed", output: "unrelated output", source });
+  }
+  f.emit({ type: "harness_session", harnessSessionId: "native-session" });
+  f.emit({ type: "tool_use", toolUseId: "wait", toolName: "mcp__tasks__task_wait", input: { note: "private input" } });
+  f.emit({ type: "tool_result", toolUseId: "wait", status: "completed", output: "private output hosty_task_barrier:parent:12" });
+  await f.journal.exclusive(async () => {});
+  const { receipt } = await f.journal.metadata(f.runId);
+  const acknowledgedSequence = receipt.revision;
+  await f.journal.compactProjected(f.runId, acknowledgedSequence);
+  const compact = (await f.journal.load(f.runId)).events.find(frame => frame.sequence === acknowledgedSequence);
+  expect(compact?.event).toMatchObject({ type: "tool_result", output: "hosty_task_barrier:parent:12" });
+  const input = { kind: "child_wait" as const, expectedRevision: receipt.revision, barrierId: "parent", acknowledgedSequence };
+  await expect(f.engine.barrier(f.runId, { ...input, controlId: "wrong-generation", generation: 1 }))
+    .rejects.toMatchObject({ code: "barrier_pending" });
+  await expect(f.engine.barrier(f.runId, { ...input, controlId: "right-generation", generation: 12 }))
+    .resolves.toMatchObject({ state: "parked", exitConfirmed: true });
+});

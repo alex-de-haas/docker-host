@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-11-30
+updated: 2026-12-10
 summary: Independent Local agent apps expose installation-qualified HTTP/SSE execution with provider-owned native state and Core-scoped authority.
 components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -245,8 +245,8 @@ provider's `history/` endpoint. They share the installation credential and owner
 
 The TypeScript methods are `watchLiveAgentHistory`, `readAgentHistoryStates` and
 `readAgentHistoryRange`. The .NET methods are `LiveHistoryAsync`, `HistoryStatesAsync` and
-`HistoryRangeAsync`. Durable positions start at one and span runs within a session. Streaming
-fragments have no durable position. A prior SQLite journal receives positions in its original
+`HistoryRangeAsync`. Durable positions start at one and span runs within a session. Public message deltas also receive positions. Harness keeps their draft in memory
+and holds its acknowledgement until it can persist the finalized message. A prior SQLite journal receives positions in its original
 commit order. Source history reconstructed from partial evidence carries `sourceHistoryIncomplete`.
 Rolling message and tool limits constrain the run summary independently of this journal.
 
@@ -419,7 +419,21 @@ A supervisor that dies releases the lock. The process that acquires it recovers 
 from its durable records and owned containment evidence.
 
 The execution database commits each run transition and its installation-history facts in one
-transaction. A storage failure leaves both at the last committed revision. Stop received before admission records
+transaction. Run replay indexes the same public event rows. Acknowledging delivery and expiring
+run replay have independent retention rules. If delivery removes a fact still needed for a run
+reconnect, its payload moves to the replay row in the same transaction. The current run snapshot
+and control receipts stay available for reads and recovery.
+
+The supervisor stages incoming native frames individually. After a public projection commits,
+ordinary native text and output are released. Tool identities, effect status, barrier
+acknowledgements and child correlation evidence can still be needed to stop or resume safely.
+The public event, native cursor and release of the staged frames commit together. During upgrade,
+older inline replay arrays are converted in SQLite. An older detached supervisor must finish
+before the provider changes its storage format. Archives created by previous installations keep their
+original contents. Reinstalling after the upgrade archives execution state and releases the old
+run replay index. Harness retains the conversation it acknowledged.
+
+A storage failure leaves the transition and history at the last committed revision. Stop received before admission records
 a fence. The exact late submission resolves to a terminal `run_not_admitted` result for its
 original UUID and digest. Another submission cannot reuse the UUID with different input bytes.
 

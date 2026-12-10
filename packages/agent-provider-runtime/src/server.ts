@@ -97,8 +97,20 @@ async function eventStream(controller: ProviderController, request: IncomingMess
   check();
   let closed = false, tail = Promise.resolve();
   const send = (payload: string) => { if (closed || response.destroyed) return Promise.resolve(); if (response.write(payload)) return Promise.resolve(); return Promise.race([once(response, "drain").then(() => {}), new Promise<void>((_, reject) => { const timer = setTimeout(() => reject(new Error("Slow event consumer.")), 5000); timer.unref(); })]); };
-  const flush = () => { tail = tail.then(async () => { if (closed) return; current = (await store.run(id, actor)).record; check();
-    for (const event of current.events) if (BigInt(event.sequence) > BigInt(position.sequence)) { await send(encodeAgentSseEvent(event, store.cursor(event.generation, event.sequence))); position = { generation: event.generation, sequence: event.sequence }; }
+  const flush = () => { tail = tail.then(async () => {
+    if (closed) return;
+    current = (await store.run(id, actor)).record;
+    check();
+    while (!closed && BigInt(position.sequence) < BigInt(current.snapshot.lastSequence)) {
+      const events = store.replayAfter(current, position.sequence, 64);
+      if (!events.length) throw new Error("Run replay window changed during delivery.");
+      for (const event of events) {
+        if (closed) return;
+        if (BigInt(event.sequence) !== BigInt(position.sequence) + 1n) throw new Error("Run replay window changed during delivery.");
+        await send(encodeAgentSseEvent(event, store.cursor(event.generation, event.sequence)));
+        position = { generation: event.generation, sequence: event.sequence };
+      }
+    }
   }).catch(() => { response.end(); }); };
   // Subscribe before the first catch-up read so no committed event can fall between replay and live.
   const unsubscribe = store.history.subscribe(actor, flush);

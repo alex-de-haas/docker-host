@@ -21,6 +21,18 @@ def execution_stopped(session):
     return not execution.get('runId') or (execution.get('run') or {}).get('stopConfirmed') is True
 
 
+def provider_run_events(db, record):
+    """Read the run replay from the same SQLite snapshot as its metadata."""
+    if 'events' in record:
+        return record['events']
+    snapshot = record['snapshot']
+    return [json.loads(body) for (body,) in db.execute("""
+        SELECT COALESCE(r.body, json_extract(f.body, '$.item.event'))
+        FROM public_replay r LEFT JOIN history_facts f ON f.scope=r.scope AND f.position=r.position
+        WHERE r.run=? AND r.generation=? ORDER BY length(r.sequence),r.sequence
+        """, (snapshot['ref']['id'], snapshot['generation']))]
+
+
 class ProviderAcceptance:
     def __init__(self, context):
         self.context = context

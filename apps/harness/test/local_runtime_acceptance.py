@@ -105,6 +105,7 @@ def check_provider_reinstallation(context, app, app_origin, link, recovery):
     import sqlite3
     import sys
     from contextlib import closing
+    from agent_provider_acceptance import provider_run_events
     from workspace_sessions_acceptance import session_browser
     browser = session_browser(context, app, app_origin, link)
     owner = browser('activation-fixture@example.test', 'Fixture operator')
@@ -237,7 +238,11 @@ def check_provider_reinstallation(context, app, app_origin, link, recovery):
     first_file, = first_input['input']['attachments']
     check_file(first_file, old_name, old_data, first)
     first_run_id = first['ref']['id']
-    delivery = first_store['runs'][first_run_id]['events']
+    with closing(sqlite3.connect(native_records.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        (body,) = db.execute('SELECT body FROM execution_runs WHERE id=? AND session=?',
+            (first_run_id, first['sessionId'])).fetchone()
+        delivery = provider_run_events(db, json.loads(body))
     results = [event for event in delivery if event['type'] == 'tool.completed'
         and event['data']['name'] in tool_names and event['data']['state'] == 'completed']
     assert len(results) == len(tool_names) and {event['data']['name'] for event in results} == tool_names
