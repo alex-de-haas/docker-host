@@ -1353,6 +1353,52 @@ it("keeps compact selection separate and exposes all creation actions before a w
   expect(api.postMessage).not.toHaveBeenCalled();
 });
 
+it("shows new session creation immediately, blocks duplicate clicks, and clears feedback when creation settles", async () => {
+  window.history.replaceState({}, "", "/chats");
+  let reject!: (error: Error) => void;
+  let finish!: (value: api.AssistantSession) => void;
+  vi.mocked(api.createSession)
+    .mockImplementationOnce(() => new Promise((_resolve, rejectCreation) => { reject = rejectCreation; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => root.render(<ChatsPage />));
+
+  const sidebar = button("New session")!;
+  const navigationPane = sidebar.closest("nav")!.parentElement!;
+  const center = container.querySelector<HTMLButtonElement>('[aria-label="Workspace center"] button')!;
+  await act(async () => {
+    sidebar.click();
+    center.click();
+  });
+  expect(api.createSession).toHaveBeenCalledOnce();
+  expect(sidebar.disabled).toBe(true);
+  expect(sidebar.getAttribute("aria-busy")).toBe("true");
+  expect(sidebar.querySelector('[class*="animate-spin"]')).not.toBeNull();
+  expect(center.disabled).toBe(true);
+  expect(center.getAttribute("aria-busy")).toBe("true");
+  expect(center.textContent).toBe("Creating session…");
+  expect(navigationPane.classList.contains("hidden")).toBe(false);
+  expect(container.querySelector("#workspace-chat")).toBeNull();
+
+  await act(async () => reject(new Error("Could not create session")));
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Could not create session");
+  expect(sidebar.disabled).toBe(false);
+  expect(sidebar.getAttribute("aria-busy")).not.toBe("true");
+  expect(center.disabled).toBe(false);
+  expect(center.getAttribute("aria-busy")).not.toBe("true");
+  expect(center.textContent).toBe("New session");
+
+  await act(async () => center.click());
+  expect(api.createSession).toHaveBeenCalledTimes(2);
+  expect(center.getAttribute("aria-busy")).toBe("true");
+  await act(async () => finish({ ...record, id: "created-session", title: "Created session" }));
+  expect(container.querySelector("#workspace-chat")?.getAttribute("aria-label")).toBe("Created session");
+  expect(window.location.search).toBe("?session=created-session");
+  expect(sidebar.disabled).toBe(false);
+  expect(sidebar.getAttribute("aria-busy")).not.toBe("true");
+  expect(navigationPane.classList.contains("hidden")).toBe(true);
+  expect(api.postMessage).not.toHaveBeenCalled();
+});
+
 it.each([
   { path: "/chats", key: "hosty.harness.chats.session", Page: ChatsPage },
   { path: "/development", key: "hosty.harness.workspaces.session", Page: DevelopmentPage },
