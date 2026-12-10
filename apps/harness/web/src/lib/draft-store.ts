@@ -56,6 +56,7 @@ export function clearDraft(sessionId: string): void {
     window.localStorage.removeItem("hosty.assistant.attachments." + sessionId);
     window.localStorage.removeItem(DRAFT_FILE_SELECTION_PREFIX + sessionId);
     window.localStorage.removeItem("hosty.assistant.pending-send." + sessionId);
+    window.localStorage.removeItem("hosty.assistant.executor-draft." + sessionId);
   } catch {
     // Ignored for the same reason.
   }
@@ -72,7 +73,7 @@ export function pruneDrafts(liveSessionIds: readonly string[]): void {
     const live = new Set(liveSessionIds);
     for (let index = window.localStorage.length - 1; index >= 0; index -= 1) {
       const key = window.localStorage.key(index);
-      const prefix = [PREFIX, MENTION_DRAFT_PREFIX, "hosty.assistant.attachments.", "hosty.assistant.pending-send.", DRAFT_FILE_SELECTION_PREFIX]
+      const prefix = [PREFIX, MENTION_DRAFT_PREFIX, "hosty.assistant.attachments.", "hosty.assistant.pending-send.", "hosty.assistant.executor-draft.", DRAFT_FILE_SELECTION_PREFIX]
         .find(candidate => key?.startsWith(candidate));
       if (key && prefix && !live.has(key.slice(prefix.length))) {
         window.localStorage.removeItem(key);

@@ -146,7 +146,7 @@ export function SessionProviderField({ controller }: { controller: ReturnType<ty
         </DropdownMenuContent>
       </DropdownMenu>
       </>}
-      {locked && <FieldDescription>{session.taskExecutionId ? "Fixed for this task." : session.providerLocked ? "Fixed after the first message." : "Selected by the agent profile."}</FieldDescription>}
+      {locked && <FieldDescription>{session.taskExecutionId ? "Fixed for this task." : session.providerLocked ? "Selected for the current context." : "Selected by the agent profile."}</FieldDescription>}
       {saving && <span role="status" className="sr-only">Saving provider…</span>}
       {locked && current && current.revision !== session.connectionRevision &&
         <p className="text-muted-foreground">{credentialNotice}</p>}

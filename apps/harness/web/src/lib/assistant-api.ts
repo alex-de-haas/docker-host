@@ -6,6 +6,7 @@ import { openEventStream } from "./event-stream";
 import { loadBrowserAgentDefaults, type BrowserAgentDefaults } from "./browser-agent-preferences";
 import type { QuestionAnswers } from "../../../src/agent-providers/decision-identity";
 import type { SessionSubagent } from "../../../src/subagents/types";
+import type { ExecutorChoice } from "../../../shared/executor-choice";
 
 // App-local requests carry this document's app grant or same-origin cookie.
 // MCP delegation requires separate authority on the server.
@@ -41,6 +42,7 @@ export type AssistantSession = {
   sourceAdmission?: { needsAuthority?: true; clientRequestId?: string; runId?: string; state: "preparing" | "dispatching" };
   sourceAdmissionInFlight?: true;
   agentProfile?: import("../../../src/profiles/types").AgentProfile | null;
+  skillIds?: string[];
   profileLocked?: boolean;
   taskExecutionId?: string;
   workspaceAssociation?: { id: string; revision: number } | null;
@@ -54,6 +56,7 @@ export type AssistantSession = {
   id: string;
   connectionId?: string;
   connectionRevision?: string | number;
+  connectionIdentity?: string;
   harnessKind?: "agent" | "claude" | "codex" | "ollama";
   providerLocked?: boolean;
   title: string | null;
@@ -187,10 +190,10 @@ function readMessageReceipt(value: unknown, requestId: string): MessageReceipt {
 export async function getMessageReceipt(sessionId: string, requestId: string): Promise<MessageReceipt> {
   return readMessageReceipt(await (await call(`/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(requestId)}`, { cache: "no-store" })).json(), requestId);
 }
-export async function postMessage(sessionId: string, text: string, attachments: string[] = [], appContextRevision = 0, withoutAppDetails = false, selectionRevision = 0, clientRequestId?: string, promptSuggestions?: boolean): Promise<MessageReceipt | void> {
+export async function postMessage(sessionId: string, text: string, attachments: string[] = [], appContextRevision = 0, withoutAppDetails = false, selectionRevision = 0, clientRequestId?: string, promptSuggestions?: boolean, executorChange?: ExecutorChoice): Promise<MessageReceipt | void> {
   const response = await call(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
     method: "POST",
-    body: JSON.stringify({ text, attachments, appContextRevision, withoutAppDetails, selectionRevision, ...(promptSuggestions === true ? { promptSuggestions: true } : {}), ...(clientRequestId ? { clientRequestId } : {}) }),
+    body: JSON.stringify({ text, attachments, appContextRevision, withoutAppDetails, selectionRevision, ...(promptSuggestions === true ? { promptSuggestions: true } : {}), ...(clientRequestId ? { clientRequestId } : {}), ...(executorChange ? { executorChange } : {}) }),
   });
   if (clientRequestId) return readMessageReceipt(await response.json(), clientRequestId);
 }
@@ -489,6 +492,10 @@ export type SessionContextRequest = {
   requestId: string; expectedRevision: number; connectionId: string; expectedBinding: string;
   model: string | null; reasoningEffort: string | null; mode: "fresh" | "resume";
 };
+export type ExecutorOptions = { blockedReason: string | null; selectionRevision: number; replySeq?: number };
+export async function getExecutorOptions(id: string): Promise<ExecutorOptions> {
+  return (await call(`/sessions/${encodeURIComponent(id)}/executor-options`, { cache: "no-store" })).json();
+}
 export async function getSessionContextOptions(id: string): Promise<SessionContextOptions> {
   return (await call(`/sessions/${encodeURIComponent(id)}/context-options`, { cache: "no-store" })).json();
 }

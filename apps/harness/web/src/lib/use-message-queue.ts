@@ -2,6 +2,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
 import { AssistantApiError, type AssistantEvent, type AssistantSession, type StoredAttachment } from "./assistant-api";
+import { readExecutorDraft } from "./executor-draft";
+import { readPendingSend } from "./pending-send";
 import { commandMessageQueue, getMessageQueue, uploadQueueAttachment, type MessageQueue, type QueueCommand, type QueueCommandInput } from "./message-queue-api";
 import { confirmComposerDraft, listOutbox, outboxFiles, outboxScope, OUTBOX_CHANGED, readComposerStorage, recordOutboxAttempt, recoverOutbox, removeOutbox, retireComposerDraft, saveEditedComposerFiles, saveOutbox, stageOutbox, wasComposerAccepted, withOutboxLock, type OutboxEntry, type OutboxFile } from "./message-outbox";
 
@@ -215,6 +217,8 @@ export function useMessageQueue(session: AssistantSession | null, ready: boolean
     const { signal, finish } = submissionDeadline();
     try {
       return await withOutboxLock(scope, async () => {
+        if (readExecutorDraft(session.id) || readPendingSend(session.id))
+          throw new Error("Review the pending send and agent selection before queueing this message.");
         const rows = await listOutbox(scope);
         if (rows.some(row => !row.composer && !confirmedLegacyEntry(row, queue)))
           throw new Error("Resolve the earlier unsent message before sending this draft.");

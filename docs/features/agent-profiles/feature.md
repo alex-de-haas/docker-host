@@ -1,7 +1,7 @@
 ---
 created: 2026-10-26
-updated: 2026-12-05
-summary: Shared Harness agent configurations with connection, model, reasoning, role instructions and explicit skills, selectable before a conversation starts.
+updated: 2026-12-10
+summary: Shared Harness profiles configure a new conversation and let its owner hand a completed reply to another executor in the same chat.
 components: [apps/harness]
 ---
 
@@ -122,8 +122,8 @@ on ordinary conversation activity. Once admission locks the profile/provider, ol
 unlock them.
 
 The session stores a copy of the selected profile. At the first admitted message it captures common
-workflow instructions, common operator instructions and role instructions. The profile then remains
-fixed, including after restart. Editing or deleting the source profile does not rewrite the stored
+workflow instructions, common operator instructions and role instructions. The selected profile
+survives restart. Editing or deleting the source profile does not rewrite the stored
 role, instructions or skill selection. Harness sends this configuration through the provider's
 public session API. The provider owns native discovery directories, configuration snapshots and
 native-session identity; Harness does not install a CLI, copy credentials or open a native home.
@@ -141,7 +141,22 @@ Restarting Harness reattaches to the same public run without replaying accepted 
 native state blocks resuming that context. The owner can explicitly choose a fresh context
 when pending execution and resource checks permit it. The stored role and instructions carry
 over to the new context. Legacy pre-extraction conversations are rejected by the clean-cutover guard and are not imported or rebound through a
-profile. Planner-to-developer work uses separate conversations and existing workspace association.
+profile.
+
+### Change executor after a completed reply
+
+The owner can choose a profile or **No profile** in Agent settings and select an available
+connection, model and reasoning effort. Send applies the reviewed settings to that message.
+Changing only the model or effort continues the current native session. A change of connection,
+role instructions or selected skills starts a fresh native session. Its first user input includes
+the previous root agent’s complete final reply as a quotation followed by the operator’s new
+message. The chat preserves the original message rows and records the change of executor.
+
+Harness checks the settings revision, connection identity and final reply again when Send is
+admitted. The previous turn must have succeeded with a confirmed stop and synchronized history.
+The message queue must be empty and outstanding child work must be settled. When the provider
+cannot establish that its native children have stopped, Agent settings shows the reason for
+waiting. Task attempts and delegated assignments retain their assigned executor.
 
 ## Administrator API
 
@@ -159,12 +174,25 @@ protocol or new cross-application identity is introduced.
 | `GET /api/connections/{id}/models` | Existing connection model/effort catalog |
 | `POST /api/sessions` | Optional `profileId` and `profileRevision`; null explicitly selects no profile |
 | `PUT /api/sessions/{id}/profile` | `{ profileId, profileRevision?, expectedRevision }`; applies before first dispatch |
+| `GET /api/sessions/{id}/executor-options` | Owner eligibility, settings revision and final reply sequence |
+| `POST /api/sessions/{id}/messages` | An optional `executorChange` binds the reviewed executor and reply to this owner send and its request ID |
 
 Profile configuration rejects extra resource/authority fields. Profile responses use `no-store`.
 Selecting a profile together with manual connection/skill overrides is rejected. Explicit legacy
 manual connection/skill inputs without a profile bypass the profile default.
 
 ## Verification Evidence
+
+The executor handoff tests run two provider connections through the Harness session manager.
+They check the destination's native session ID, the quoted final reply, the next operator
+message and a follow-up that resumes the new session. Repeating an accepted send after a
+Harness restart preserves its receipt. Component tests cover staged choices, queued work,
+late transcript delivery and a rejected send with attachments.
+
+On 2026-12-10, Edge exercised the handoff in a managed Windows child Core with scripted Codex
+and a loopback Ollama model. The same chat showed both replies and one executor change. The
+providers reported distinct native session IDs. The captured Ollama request contained the
+exact quoted Codex reply and the new instruction. The original user prompt was absent.
 
 On 2026-11-21 the macOS managed acceptance suite exercised the ordinary chat workflow through
 a scripted native Codex provider, the production Harness image, a fixture Git repository and
