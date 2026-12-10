@@ -132,14 +132,15 @@ describe("bounded public native projection", () => {
     const warning = f.record.events.findIndex(event => event.type === "warning" && event.data.code === "snapshot_truncated");
     expect(warning).toBeGreaterThanOrEqual(0); expect(f.record.events[warning + 1]?.type).toBe("message.completed");
   });
-  it("emits monotonic durable usage without changing the control revision", async () => {
+  it("ignores legacy active-time samples while projecting a running receipt", async () => {
     const f = await fixture(), snapshot = f.record.snapshot;
-    const receipt: WorkerReceipt = { runId: snapshot.ref.id, conversationId: f.session.id, generation: "native", state: "accepted", revision: 0, selection: { model: null, reasoningEffort: null }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), usage: { sequence: 1, activeMs: 123, unknown: false } };
-    projectReceipt(f.store, f.session, f.record, receipt); const revision = snapshot.revision;
-    projectReceipt(f.store, f.session, f.record, { ...receipt, usage: { sequence: 2, activeMs: 245, unknown: true } });
+    const receipt = { runId: snapshot.ref.id, conversationId: f.session.id, generation: "native", state: "running" as const, revision: 1,
+      selection: { model: null, reasoningEffort: null }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      usage: { sequence: 2, activeMs: 245, unknown: true } };
     projectReceipt(f.store, f.session, f.record, receipt);
-    expect(snapshot.executionUsage).toEqual({ sequence: "2", activeMs: 245, unknown: true }); expect(snapshot.revision).toBe(revision);
-    expect(f.record.events.filter(event => event.type === "usage.updated")).toHaveLength(2);
+    expect(snapshot.state).toBe("running");
+    expect(snapshot).not.toHaveProperty("executionUsage");
+    expect(f.record.events.some(event => event.type === "usage.updated")).toBe(false);
   });
   it("retains answered decision cards and reserved continuation discovery across reload", async () => {
     const f = await fixture(), decisionId = randomUUID(), requestId = randomUUID(), nextRunId = randomUUID();

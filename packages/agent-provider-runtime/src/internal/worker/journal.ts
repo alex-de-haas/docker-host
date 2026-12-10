@@ -13,31 +13,11 @@ import { durableMkdir, durableWriteFile, isUncertainWrite, retrySharingViolation
 type StoredRun = { version: 1; hash: string; receipt: WorkerReceipt; events: WorkerEvent[]; bytes: number; replayExpired?: boolean; controls: Record<string, { hash: string; applied: boolean }> };
 export const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-type UsageClock = { at: number; active: boolean; carry: number };
-
 /** Atomic per-run records retain acceptance tombstones independently from bounded replay data. */
 export class WorkerJournal {
   readonly generation = randomUUID();
   private tail: Promise<unknown> = Promise.resolve();
-  private readonly usageClocks = new Map<string, UsageClock>();
-  private readonly chargedClocks = new WeakMap<StoredRun, UsageClock>();
   private readonly uncertain = new Set<string>();
-  private activeState(state: WorkerReceipt["state"]) { return ["accepted", "running", "parking", "cancelling"].includes(state); }
-  private charge(record: StoredRun, next = record.receipt.state): void {
-    const now = performance.now(), anchor = this.usageClocks.get(record.receipt.runId);
-    const usage = record.receipt.usage ??= { sequence: 0, activeMs: 0, unknown: true };
-    const elapsed = anchor?.active ? Math.max(0, now - anchor.at) + anchor.carry : anchor?.carry ?? 0;
-    const whole = Math.floor(elapsed);
-    usage.activeMs += whole; usage.sequence++;
-    // Commit the clock only with its durable charge. A failed write must not lose elapsed usage.
-    this.chargedClocks.set(record, { at: now, active: this.activeState(next), carry: elapsed - whole });
-  }
-  async sample(id: string): Promise<void> {
-    await retrySharingViolation(async () => {
-      const record = await this.load(id); if (terminal(record.receipt.state)) return;
-      this.charge(record); await this.save(record);
-    });
-  }
   private listeners = new Map<string, Set<() => void>>();
   constructor(private readonly directory: string, private readonly replayMs = REPLAY_MS, private readonly maxBytes = MAX_EVENT_BYTES, private readonly boundary: "container" | "local" = "local", private readonly databasePath?: string) {}
   private database?: DatabaseSync;
@@ -106,6 +86,7 @@ export class WorkerJournal {
         return normalized ? [normalized] : [];
       });
       record.receipt = sanitizeWorkerCommandReceipt(record.receipt);
+      if ("usage" in record.receipt) delete record.receipt.usage; // Retired active-time sample in older journals.
       record.bytes = record.events.reduce((bytes, frame) => bytes + Buffer.byteLength(JSON.stringify(frame)), 0);
       if (normalizeReplay && terminal(record.receipt.state) && record.receipt.state !== "parked" && Date.now() - Date.parse(record.receipt.updatedAt) > this.replayMs) {
         record.events = []; record.bytes = 0; record.replayExpired = true;
@@ -124,8 +105,6 @@ export class WorkerJournal {
     try {
       if (this.db) this.db.prepare("INSERT INTO native_attempts (id, payload) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload").run(id, JSON.stringify(record));
       else await durableWriteFile(this.file(id), JSON.stringify(record));
-      const clock = this.chargedClocks.get(record);
-      if (clock) { this.usageClocks.set(id, clock); this.chargedClocks.delete(record); }
       for (const listener of this.listeners.get(id) ?? []) {
         try { listener(); } catch { console.warn("[worker] A retained event observer failed after commit."); }
       }
@@ -151,9 +130,6 @@ export class WorkerJournal {
         continue;
       }
       if (!terminal(record.receipt.state)) {
-        const usage = record.receipt.usage ??= { sequence: 0, activeMs: 0, unknown: true };
-        if (this.activeState(record.receipt.state)) usage.unknown = true;
-        usage.sequence++;
         record.receipt.exitConfirmed = this.boundary === "container" && record.receipt.boundary === "container";
         const calls = new Set<string>(); let unknownCall = false;
         for (const { event } of record.events) {
@@ -206,14 +182,13 @@ export class WorkerJournal {
     }
     const time = new Date().toISOString();
     const receipt: WorkerReceipt = { runId: id, conversationId: request.conversationId, generation: this.generation,
-      boundary: this.boundary, usage: { sequence: 1, activeMs: 0, unknown: false }, state: "accepted", revision: 0, selection: request.selection, createdAt: time, updatedAt: time };
+      boundary: this.boundary, state: "accepted", revision: 0, selection: request.selection, createdAt: time, updatedAt: time };
     // Provider credentials and MCP callback configuration are never retained in the journal.
     await this.save({ version: 1, hash, receipt, events: [], bytes: 0, controls: {} });
-    this.usageClocks.set(id, { at: performance.now(), active: true, carry: 0 });
     return { receipt, fresh: true };
   }
   async update(id: string, state: WorkerReceipt["state"], error?: string): Promise<WorkerReceipt> {
-    const record = await this.load(id); this.charge(record, state); record.receipt.state = state;
+    const record = await this.load(id); record.receipt.state = state;
     if (terminal(state)) { if (state !== "parked") record.receipt.pending = []; record.receipt.exitConfirmed = state !== "interrupted"; }
     record.receipt.revision++; record.receipt.updatedAt = new Date().toISOString();
     if (error) record.receipt.error = error;
@@ -295,7 +270,6 @@ export class WorkerJournal {
       && event.input && typeof event.input === "object" && !Array.isArray(event.input))
       event = { ...event, input: { ...event.input, password: "[redacted]" } };
     const record = await this.load(id);
-    this.charge(record);
     const frame: WorkerEvent = { runId: id, generation: record.receipt.generation, sequence: record.receipt.revision + 1, event };
     const bytes = Buffer.byteLength(JSON.stringify(frame));
     if (bytes > 1024 * 1024 || record.bytes + bytes > this.maxBytes) throw new WorkerApiError(413, "event_limit", "Run event retention limit exceeded.");

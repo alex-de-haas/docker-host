@@ -8,23 +8,10 @@ import type { TaskOrchestrator } from "./orchestrator.js";
 type Control = { id: string; taskId: string; executionId: string; sessionId: string; owner: string;
   state: "boundary" | "parked" | "resuming" | "resumed"; reason: string; error?: string };
 
-/** Owner pause and measured budgets use the same native checkpoint, never a replacement attempt. */
+/** Owner pause and resume use the same native checkpoint. */
 export class TaskControls {
   constructor(private readonly store: TaskStore, private readonly manager: SessionManager,
     private readonly policies: TaskPolicies, private readonly orchestration: TaskOrchestrator) {}
-  async projections(owner: string) {
-    const rows = [];
-    for (const [, control] of await this.store.journalEntries<Control>("runtime-control:")) {
-      if (control.owner !== owner || control.state === "resumed" || !["time_budget", "usage_unknown"].includes(control.reason)) continue;
-      const task = await this.store.get(control.taskId, { userId: owner, appId: null });
-      if (task.coordination?.executionId !== control.executionId || ["Done", "Cancelled"].includes(task.status)) continue;
-      rows.push({ id: "task-limit:" + control.id, kind: "recovery" as const, sessionId: control.sessionId, title: task.title,
-        createdAt: task.updatedAt, available: true, error: control.error ?? (control.reason === "time_budget"
-          ? "The root's active-time budget is exhausted. Review its execution limits in Tasks before resuming."
-          : "Native usage is uncertain. Inspect the original run before recovering this root's budget.") });
-    }
-    return rows;
-  }
   async validateResume(rootId: string, owner: string): Promise<void> {
     await this.policies.get(rootId, owner);
     for (const task of (await this.store.all()).filter(t => t.rootTaskRef.id === rootId && t.owner.userId === owner)) {
@@ -58,12 +45,18 @@ export class TaskControls {
       if (!session || session.taskExecutionId !== attempt.executionId || !session.taskContext) return;
       const root = await this.policies.get(task.rootTaskRef.id, session.createdBy);
       if (root.stopRequested) return;
-      const reason = this.policies.budgetReason(root) ?? (root.paused ? "owner_pause" : null);
       const key = "runtime-control:" + attempt.executionId;
       let control = await this.store.readJournal<Control>(key);
-      if (reason && (!control || control.state === "resumed")) {
+      // A time limit from an earlier version may have requested a checkpoint before
+      // actually arming it. Leave unrelated barriers and running work alone.
+      if (control && control.state !== "resumed" && (control.reason === "time_budget" || control.reason === "usage_unknown")
+        && session.taskBarrier?.id !== control.id) {
+        control.state = "resumed";
+        await this.store.writeJournal(key, control);
+      }
+      if (root.paused && (!control || control.state === "resumed")) {
         if (!(session.providerExecution?.runId && !session.taskRun?.exitConfirmed || session.workerRun) || session.taskBarrier && session.taskBarrier.state !== "resuming") return;
-        control = { id: randomUUID(), taskId: task.ref.id, executionId: attempt.executionId, sessionId, owner: session.createdBy, state: "boundary", reason };
+        control = { id: randomUUID(), taskId: task.ref.id, executionId: attempt.executionId, sessionId, owner: session.createdBy, state: "boundary", reason: "owner_pause" };
         await this.store.writeJournal(key, control);
       }
       if (!control || control.state === "resumed") return;
@@ -77,7 +70,7 @@ export class TaskControls {
           if (parked?.taskBarrier?.id !== control.id || parked.taskBarrier.state !== "parked") return;
           control.state = "parked";
         }
-        if (!reason && ["parked", "resuming"].includes(control.state)) {
+        if (!root.paused && ["parked", "resuming"].includes(control.state)) {
           if (this.orchestration.beforeResume && !await this.orchestration.beforeResume(sessionId)) return;
           if (!await this.orchestration.reserveContinuation(sessionId)) return;
           control.state = "resuming"; await this.store.writeJournal(key, control);

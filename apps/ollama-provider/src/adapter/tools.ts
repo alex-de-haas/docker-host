@@ -4,7 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { OllamaTool } from "./client.js";
 import { Agent, fetch as mcpFetch } from "undici";
-import { OLLAMA_ACTIVE_EXECUTION_BUDGET_MS } from "./limits.js";
+import { OLLAMA_MCP_REQUEST_TIMEOUT_MS } from "./limits.js";
 
 // Catalog capacity is independent of the eight MCP schemas exposed per model step.
 // Bound discovery memory while allowing an ordinary host with many authorized tools.
@@ -126,7 +126,7 @@ export class OllamaMcp {
     // Node fetch has its own five-minute response-header timeout. This owned
     // dispatcher shares the finite approval-aware request budget and never
     // changes unrelated fetch callers or the actual upstream proxy deadline.
-    const dispatcher = new Agent({ headersTimeout: OLLAMA_ACTIVE_EXECUTION_BUDGET_MS, bodyTimeout: OLLAMA_ACTIVE_EXECUTION_BUDGET_MS });
+    const dispatcher = new Agent({ headersTimeout: OLLAMA_MCP_REQUEST_TIMEOUT_MS, bodyTimeout: OLLAMA_MCP_REQUEST_TIMEOUT_MS });
     this.dispatcher = dispatcher;
     let catalogBytes = 0;
     for (const [server, value] of Object.entries(servers)) {

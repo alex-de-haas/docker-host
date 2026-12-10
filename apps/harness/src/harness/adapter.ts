@@ -133,7 +133,6 @@ export interface HarnessStartOptions {
   /** Worker-owned isolated discovery home; never supplied by an API caller. */
   nativeHome?: string;
   workerRunId?: string;
-  onWorkerUsage?: (runId: string, usage: NonNullable<import("../agent-providers/compatibility.js").WorkerReceipt["usage"]>) => void | Promise<void>;
   onWorkerEvent?: (frame: import("../agent-providers/compatibility.js").WorkerEvent) => Promise<void>;
   onWorkerPending?: (events: import("../agent-providers/compatibility.js").WorkerEvent[]) => Promise<void>;
   model?: string | null;

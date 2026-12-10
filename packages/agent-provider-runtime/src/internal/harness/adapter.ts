@@ -151,7 +151,6 @@ export interface HarnessStartOptions {
   nativeSkillRoot?: string;
   nativeHistoryHome?: NativeHistoryHome;
   workerRunId?: string;
-  onWorkerUsage?: (runId: string, usage: NonNullable<import("../worker/contracts.js").WorkerReceipt["usage"]>) => void | Promise<void>;
   onWorkerEvent?: (frame: import("../worker/contracts.js").WorkerEvent) => Promise<void>;
   onWorkerPending?: (events: import("../worker/contracts.js").WorkerEvent[]) => Promise<void>;
   model?: string | null;

@@ -9,7 +9,7 @@ import type { SessionManager } from "../sessions/manager.js";
 import { TaskStore } from "./store.js";
 import { TaskSources } from "./sources.js";
 import { TaskControls } from "./controls.js";
-import { TaskPolicies, defaultTaskLimits } from "./policy.js";
+import { TaskPolicies } from "./policy.js";
 import type { TaskOrchestrator } from "./orchestrator.js";
 
 let dir: string, store: TaskStore, policies: TaskPolicies, sources: TaskSources, controls: TaskControls, root: TaskRecord;
@@ -97,22 +97,28 @@ it("adopts the existing root chat workspace without inventing another source all
   expect((await sources.context(root.ref.id))!.workspaceId).toBe("already-selected");
 });
 
-it("parks on measured budget exhaustion, retains overshoot, and resumes the same attempt after an owner increase", async () => {
-  const id = sessionId(root), run = root.attempts[0]!.executionId;
-  const initial = await policies.get(root.ref.id, "owner");
-  await policies.updateRoot(root.ref.id, "owner", { requestId: randomUUID(), expectedRevision: initial.limitsRevision, values: { ...defaultTaskLimits, maxActiveSeconds: 1 } });
-  await policies.reserve(root.ref.id, run); await policies.usage(root.ref.id, run, 1, 1250);
-  unsettled.add(id); await controls.reconcile();
-  expect((await policies.get(root.ref.id, "owner")).reservations[run]!.held).toBe(true);
-  expect(resumed).not.toHaveBeenCalled();
-  unsettled.clear(); await controls.reconcile();
-  expect(sessions.get(id)!.taskBarrier!.state).toBe("parked");
-  const current = await policies.get(root.ref.id, "owner");
-  await policies.updateRoot(root.ref.id, "owner", { requestId: randomUUID(), expectedRevision: current.limitsRevision, values: { ...defaultTaskLimits, maxActiveSeconds: 2 } });
-  await controls.reconcile(); await controls.reconcile();
+it.each(["time_budget", "usage_unknown"])("resumes a checkpoint left by the removed %s limit", async reason => {
+  const id = sessionId(root), executionId = root.attempts[0]!.executionId, barrierId = randomUUID();
+  await manager.armTaskBarrier(id, "owner", barrierId, "limits", 1, "coordinator");
+  await manager.advanceTaskBarrier(id);
+  await store.writeJournal("runtime-control:" + executionId, {
+    id: barrierId, taskId: root.ref.id, executionId, sessionId: id, owner: "owner", state: "parked", reason,
+  });
+  await controls.reconcile();
+  await controls.reconcile();
   expect(resumed).toHaveBeenCalledExactlyOnceWith(id);
-  expect((await policies.get(root.ref.id, "owner")).reservations[run]!.activeMs).toBe(1250);
   expect((await store.get(root.ref.id, owner)).attempts).toHaveLength(1);
+});
+
+it("discards a legacy time boundary that never reached the running session", async () => {
+  const id = sessionId(root), executionId = root.attempts[0]!.executionId;
+  const key = "runtime-control:" + executionId;
+  await store.writeJournal(key, { id: randomUUID(), taskId: root.ref.id, executionId, sessionId: id,
+    owner: "owner", state: "boundary", reason: "time_budget" });
+  await controls.reconcile();
+  expect(await store.readJournal(key)).toMatchObject({ state: "resumed" });
+  expect(sessions.get(id)!.taskBarrier).toBeUndefined();
+  expect(resumed).not.toHaveBeenCalled();
 });
 
 it("queues an unstarted task while shared native capacity is occupied", async () => {

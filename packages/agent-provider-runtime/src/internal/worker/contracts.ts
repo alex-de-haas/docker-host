@@ -31,7 +31,6 @@ export type WorkerReceipt = {
   pending?: WorkerEvent[];
   barrier?: WorkerBarrier;
   effects?: Record<string, "started" | "unknown">;
-  usage?: { sequence: number; activeMs: number; unknown: boolean };
   selection: ExecutionSelection; snapshot?: { text?: string; nativeSessionId?: string; result?: HarnessEvent; contextUsage?: WorkerEvent }; createdAt: string; updatedAt: string; error?: string;
 };
 export type WorkerBarrier = { controlId: string; expectedRevision: number; kind: "task_adoption" | "child_wait" | "source_rebind" | "limits" | "human_input"; barrierId: string; generation: number; acknowledgedSequence: number; origin?: "coordinator" };

@@ -196,10 +196,6 @@ export function projectReceipt(store: ProviderStore, session: SessionRecord, rec
   const hadUnresolvedAtExit = snapshot.stopConfirmed && snapshot.effects.unresolvedCallIds.length > 0;
   const before = valueHash([snapshot.state, snapshot.phase, snapshot.stopConfirmed, snapshot.writerScopeClosed, snapshot.pending, snapshot.effects, snapshot.selection, snapshot.agents]);
   record.nativeRevision = receipt.revision; record.nativeGeneration = receipt.generation;
-  if (receipt.usage && Number.isSafeInteger(receipt.usage.sequence) && receipt.usage.sequence >= 0 && (!snapshot.executionUsage || BigInt(receipt.usage.sequence) > BigInt(snapshot.executionUsage.sequence))) {
-    snapshot.executionUsage = { sequence: String(receipt.usage.sequence), activeMs: receipt.usage.activeMs, unknown: receipt.usage.unknown };
-    store.emit(record, "usage.updated", { execution: structuredClone(snapshot.executionUsage) });
-  }
   snapshot.stopConfirmed = receipt.exitConfirmed === true;
   if (receipt.writerScopeClosed !== undefined && snapshot.writerScopeClosed !== true)
     snapshot.writerScopeClosed = receipt.writerScopeClosed;
