@@ -182,8 +182,7 @@ internal sealed partial class WorkspaceInspectionService
             if (File.Exists(Path.Combine(tree.Path, file.Path)))
                 await DevelopmentWorkspaceService.Git(tree.Path, ["add", "--intent-to-add", "--force", "--", file.Path], ct, index: index);
             var status = tree.Observation!.Local! with { Head = basis, Files = [file with { Status = " M" }] };
-            var diff = await AppSourceService.ReadScopeDiffAsync(status, new(file.Path), ct, index);
-            return diff with { Staged = "" };
+            return await AppSourceService.ReadScopeDiffAsync(status, new(file.Path), ct, index);
         }
         finally { Directory.Delete(directory, recursive: true); }
     }
