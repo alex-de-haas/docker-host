@@ -26,6 +26,10 @@ it("writes earlier records before a live completion while the state page is dela
     const child = { agentId: "child", parentAgentId: "root", parentToolCallId: "spawn" };
     const assignment = f.emit(runId, "agent.updated", { agent: { ...child, state: "succeeded", stopConfirmed: true, displayName: "Reviewer", prompt: "Recovered assignment" } }, child);
     const reply = f.emit(runId, "result.available", { result: { status: "succeeded", text: "Recovered child reply" } }, child);
+    // The independent status poll may legitimately see completion before positioned history.
+    // Keep its view running so this test isolates completion from the live history stream.
+    const runningStatus = f.snapshot(runId);
+    f.behavior.readRunStatus = snapshot => snapshot.ref.id === runId ? runningStatus : snapshot;
     const terminal = f.complete(runId, "Finished during catch-up");
     const epoch = "fixture-history";
     const frame = (position: number, item: AgentWatchItem): AgentHistoryObservation => ({
@@ -60,6 +64,9 @@ it("writes earlier records before a live completion while the state page is dela
       expect(record?.providerExecution?.run).toMatchObject({ state: "succeeded", stopConfirmed: true, revision: terminal.revision });
       expect(transcript.filter(e => e.type === "assistant_text" && e.text === "Finished during catch-up")).toHaveLength(1);
       expect(transcript.filter(e => e.type === "result" && e.status === "success")).toHaveLength(1);
+      const toolIndex = transcript.findIndex(e => e.type === "tool_result" && e.output === fullOutput);
+      expect(toolIndex).toBeGreaterThanOrEqual(0);
+      expect(toolIndex).toBeLessThan(transcript.findIndex(e => e.type === "assistant_text" && e.text === "Finished during catch-up"));
     };
     // The live terminal waits for the earlier interval, which its own position reveals; the state page is not needed.
     await vi.waitFor(outcome, { timeout: 8000 });

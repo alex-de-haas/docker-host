@@ -55,6 +55,7 @@ export async function publicProviderFixture(installationHistory = false, impleme
     loseNextResponse?: boolean; revokeReplay?: boolean;
     sessionLookupGate?: Promise<void>; failSessionLookup?: boolean; failHistoryTokenOnce?: boolean; rejectHistoryStream?: boolean; legacyWorkflowCore?: boolean;
     legacyHistoryRoute?: boolean; capabilitiesTimeoutAfterStart?: boolean; snapshotIssue?: "denied" | "timeout";
+    readRunStatus?: (snapshot: AgentRunSnapshot) => AgentRunSnapshot;
     rejectOpeningAuthorization?: { code: string; status: number }; loseStartAuthorizationResponse?: boolean; withholdStartAuthorization?: boolean; loseNextStartResponse?: boolean; refuseNextStart?: boolean; keepReservationAfterCancel?: boolean; retiredPendingDiscard?: string; deferPredictions?: boolean; beforeCancel?: (runId: string) => void;
     beforeAuthorize?: (operation: string, credential: string | null) => Promise<boolean>;
     connectionRevision: string; extraAccount?: boolean; otherProvider?: typeof provider } = { cancel: "confirmed", reconcile: "confirmed", connectionRevision: "1" };
@@ -311,7 +312,7 @@ export async function publicProviderFixture(installationHistory = false, impleme
         state: snapshot.state, phase: snapshot.phase, pendingContinuations: snapshot.pendingContinuations });
       if (parts.length === 2 && behavior.snapshotIssue === "denied") return error("permission_denied", "Owner credential expired.", 403);
       if (parts.length === 2 && behavior.snapshotIssue === "timeout") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
-      if (parts.length === 2) return json(snapshot);
+      if (parts.length === 2) return json(behavior.readRunStatus?.(snapshot) ?? snapshot);
       if (parts[2] === "events") {
         const after = BigInt((url.searchParams.get("after") ?? "cursor-0").replace("cursor-", ""));
         let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
