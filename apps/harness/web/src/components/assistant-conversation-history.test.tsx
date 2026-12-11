@@ -95,6 +95,31 @@ it("offers explicit continuation on a recoverable answered card without resubmit
   expect(container.textContent).not.toContain("Continue with saved answer");
 });
 
+it("updates the saved-answer recovery button in an open chat when automatic continuation fails", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  await mount();
+  await act(async () => {
+    stream().event({ type: "question_request", questionId: "saved", questions: [{ id: "choice", question: "Which?", options: [] }], seq: 1, ts: "" });
+    stream().event({ type: "question_answered", questionId: "saved", answers: { choice: "main" }, seq: 2, ts: "" });
+  });
+  await connect(); await settle();
+  const action = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Continue with saved answer");
+  expect(action()).toBeUndefined();
+  const status = { type: "session_status", status: "idle", transient: true, seq: 3, ts: "2026-12-11T08:20:00Z" };
+  await act(async () => stream().event({ ...status, recoverableQuestionIds: ["saved"] }));
+  expect(action()).toBeDefined();
+  await act(async () => stream().event(status));
+  expect(action()).toBeDefined();
+  await act(async () => stream().event({ ...status, recoverableQuestionIds: [] }));
+  expect(action()).toBeUndefined();
+
+  const summary = { ...sessions[0]!, lastEventSeq: status.seq, updatedAt: status.ts, recoverableQuestionIds: ["saved"] };
+  vi.mocked(api.listSessions).mockResolvedValue([summary, sessions[1]!]);
+  await act(async () => window.dispatchEvent(new Event("focus"))); await settle();
+  expect(action()).toBeDefined();
+  expect(api.resumeSavedQuestion).not.toHaveBeenCalled();
+});
+
 it("restores pinned chats after a transient identity lookup and clears them for the next account", async () => {
   const identity = vi.spyOn(browserPreferences, "currentBrowserUserId")
     .mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockResolvedValueOnce("viewer")

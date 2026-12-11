@@ -280,6 +280,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
       lastEventSeq: Math.max(record.lastEventSeq ?? 0, current.lastEventSeq ?? 0) || undefined,
       updatedAt: activityTime(record) >= activityTime(current) ? record.updatedAt : current.updatedAt,
       lastUserPromptAt: latestUserPromptAt(current.lastUserPromptAt, record.lastUserPromptAt),
+      ...(record.recoverableQuestionIds === undefined && current.recoverableQuestionIds !== undefined
+        ? { recoverableQuestionIds: current.recoverableQuestionIds } : {}),
       // Admission is permanent even if a pre-admission mutation reply arrives before its status event.
       ...(current.profileLocked === true ? { profileLocked: true } : {}),
       ...(current.providerLocked === true ? { providerLocked: true } : {}),
@@ -338,6 +340,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     const next = { ...selected, lastUserPromptAt, ...(fresh ? {
       status: summary.status, providerStatusContact: summary.providerStatusContact, stopUnconfirmed: summary.stopUnconfirmed,
       sourceAdmission: summary.sourceAdmission, sourceAdmissionInFlight: summary.sourceAdmissionInFlight,
+      ...(summary.recoverableQuestionIds !== undefined ? { recoverableQuestionIds: summary.recoverableQuestionIds } : {}),
       updatedAt: summary.updatedAt, lastEventSeq: summary.lastEventSeq,
     } : {}) };
     sessionSnapshot.current = next;
@@ -1132,7 +1135,9 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           const value = String(event.status ?? "idle");
           const previousStatus = sessionSnapshot.current?.status;
           setStatus(value);
+          const recoverable = event.recoverableQuestionIds;
           const applyStatus = (item: AssistantSession) => item.id === record.id ? { ...item, status: value,
+            ...(Array.isArray(recoverable) && recoverable.every(id => typeof id === "string") ? { recoverableQuestionIds: recoverable } : {}),
             ...("providerStatusContact" in event ? { providerStatusContact: event.providerStatusContact as AssistantSession["providerStatusContact"] ?? undefined } : {}),
             ...("providerHistoryContact" in event ? { providerHistoryContact: event.providerHistoryContact as AssistantSession["providerHistoryContact"] ?? undefined } : {}),
             lastEventSeq: Math.max(item.lastEventSeq ?? 0, event.seq),

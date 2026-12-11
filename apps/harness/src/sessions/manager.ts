@@ -620,6 +620,11 @@ export class SessionManager {
         skills: [...new Set([...(session.record.skillIds ?? []), ...(session.record.providerPlatformContext ? [session.record.providerPlatformContext.skillId] : [])])].map(skillId => ({ skillId })),
         ...legacyPolicy, predictions: { enabled: options.promptSuggestions === true } },
       refreshResources: previous => this.providerWorktreeResources(session, previous ?? []),
+      questionRecoveryChanged: () => {
+        this.fanOut(session, { type: "session_status", status: session.record.status, transient: true,
+          seq: session.record.lastEventSeq, ts: session.record.updatedAt,
+          recoverableQuestionIds: this.recoverableQuestionCards(session.record).map(card => card.id) });
+      },
       supersededAnswer: (sourceRunId, decisionId) => {
         const runId = transcriptRunId(sourceRunId, state.contextId);
         return this.appendProviderResolution(options.sessionId, { type: "question_cancelled", questionId: providerDecisionCardId(runId, decisionId),
@@ -4203,17 +4208,19 @@ export class SessionManager {
       && this.live.get(record.id)?.sourceAdmissionInFlight?.id === record.sourceAdmission.runId;
   }
 
-  /** Locally submitted answers whose reserved turn lost its live consumer before admission. */
+  /** Locally submitted answers whose admission failed or lost its consumer. */
   recoverableQuestionCards(record: SessionRecord): Array<{ id: string; requestId: string }> {
     const execution = this.providerStates.get(record.id) ?? record.providerExecution;
     if (!execution?.runId || record.providerStopRequestedRunId || record.providerRetirement || record.storageRecovery
-      || record.sourceAdmission || this.live.get(record.id)?.run) return [];
+      || record.sourceAdmission) return [];
+    const handle = this.live.get(record.id)?.run;
     const run = execution.run, mutations = Object.values(execution.mutations ?? {});
     const start = mutations.length === 1 && mutations[0]!.operation === "runs.start" ? mutations[0]! : undefined;
     const reference = start && (JSON.parse(start.body) as AgentRunInput).input;
     const cards = [];
     for (const item of Object.values(execution.continuations ?? {})) {
       if (item.state !== "awaiting_authorization" || !item.decisionId || item.response?.kind !== "question"
+        || handle && !(handle instanceof ProviderHarnessRun && handle.canRetryQuestion(item))
         || execution.cancellations?.[item.sourceRunId] || execution.cancellations?.[item.run.id]) continue;
       const awaitingStart = !mutations.length && run?.ref.id === item.sourceRunId && execution.runId === item.sourceRunId
         && run.stopConfirmed && run.state !== "cancelled" && run.sessionId === execution.sessionId && run.pendingContinuations?.some(
@@ -4604,7 +4611,10 @@ export class SessionManager {
         if (session.record.taskExecutionId) session.record.taskRun = { started: true, exitConfirmed: true };
         if (session.record.agentRunId) await this.observations.confirmStopped(session.record.agentRunId);
       }
-      if (!preserveWorkerRun) { session.run = null; session.runEpoch = undefined; }
+      // The source exited, but the actor still owns the submitted answer until its reserved start settles.
+      const continuingAnswer = outcome === "idle" && snapshot && session.run instanceof ProviderHarnessRun
+        && session.run.ownsPendingAnswerAtStop(snapshot);
+      if (!preserveWorkerRun && !continuingAnswer) { session.run = null; session.runEpoch = undefined; }
       this.clearRefresh(session);
       await this.store.saveRecord(session.record);
       return snapshot;
@@ -5835,7 +5845,7 @@ export class SessionManager {
     const status: StoredEvent = {
       seq: session.record.lastEventSeq, ts: session.record.updatedAt,
       type: "session_status", status: session.record.status, providerHistoryContact: session.record.providerHistoryContact ?? null, providerStatusContact: session.record.providerStatusContact ?? null,
-      replayAfter: lastReplayed,
+      recoverableQuestionIds: this.recoverableQuestionCards(session.record).map(card => card.id), replayAfter: lastReplayed,
     };
     // Historical statuses still close old approval cards, but only the final snapshot describes
     // current controls and signals replay readiness. Keep the flag out of the durable journal.

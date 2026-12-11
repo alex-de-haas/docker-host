@@ -21,6 +21,7 @@ export type ProviderRunContext = {
   installationHistory?(): Promise<boolean>;
   observationContact?(runId: string, error: unknown | null): Promise<void>;
   supersededAnswer?(sourceRunId: string, decisionId: string): Promise<void>;
+  questionRecoveryChanged?(): void;
   input(text: string): Promise<Omit<AgentRunInput, "expectedSessionRevision" | "configurationRevision" | "continuation">>;
   refreshResources?(previous: AgentRunInput["resources"]): Promise<AgentRunInput["resources"]>;
   unavailable(error: unknown): Promise<void>;
@@ -44,6 +45,7 @@ export class ProviderHarnessRun implements HarnessRun {
   private disablingSuggestions?: Promise<void>;
   private readonly waitingForSourceStop = new Map<string, ProviderContinuation>();
   private readonly continuing = new Map<string, Promise<void>>();
+  private readonly failedQuestions = new Set<string>();
   constructor(private readonly load: (admitting?: boolean) => Promise<ProviderRunContext>, private readonly options: HarnessStartOptions) {}
 
   send(text: string): void {
@@ -299,11 +301,27 @@ export class ProviderHarnessRun implements HarnessRun {
       if (!original.stopConfirmed) return;
     }
     const previous = this.continuing.get(key); if (previous) return previous;
-    const operation = this.admitContinuation(continuation, original).finally(() => {
+    const retrying = this.failedQuestions.delete(key);
+    const operation = this.admitContinuation(continuation, original).catch(error => {
+      if (continuation.response?.kind === "question") this.failedQuestions.add(key);
+      throw error;
+    }).finally(() => {
       this.waitingForSourceStop.delete(key);
       this.continuing.delete(key);
+      if (!this.detached && (retrying || this.failedQuestions.size)) context.questionRecoveryChanged?.();
     });
     this.continuing.set(key, operation); return operation;
+  }
+
+  canRetryQuestion(item: ProviderContinuation): boolean {
+    return !this.detached && !this.stopRequested && !this.continuing.size
+      && this.failedQuestions.has(JSON.stringify([item.sourceRunId, item.requestId]));
+  }
+
+  ownsPendingAnswerAtStop(snapshot: AgentRunSnapshot): boolean {
+    return !this.detached && !this.stopRequested && snapshot.stopConfirmed
+      && !!snapshot.pendingContinuations?.some(item => item.state === "awaiting_authorization"
+        && this.waitingForSourceStop.has(JSON.stringify([snapshot.ref.id, item.requestId])));
   }
 
   /** A recovered stop can wake the actor already handling this answer. Replay alone has no such intent. */

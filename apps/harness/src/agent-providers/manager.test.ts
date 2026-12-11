@@ -886,6 +886,57 @@ describe("SessionManager public provider integration", () => {
     expect(f.controls).toHaveLength(1);
   }, 15000);
 
+  it.each([
+    ["parked", "authorization denied"], ["parked", "acknowledgement lost"], ["completed", "authorization denied"],
+  ])("retries a failed automatic continuation on the same live chat (%s, %s)", async (source, failure) => {
+    const f = await fixture(), record = await chat(f), { runId } = f.starts[0]!;
+    const card = providerDecisionCardId(runId, "question");
+    await waitForStream(f, runId);
+    f.update(runId, { pending: [{ kind: "question", id: "question", revision: "1", delivery: "next_turn",
+      questions: [{ id: "branch", text: "Which branch?", allowText: true }] }] });
+    await expect(f.manager.resolveQuestion(record.id, card, { branch: "main" })).resolves.toBe(true);
+    const { requestId, run: reserved } = f.snapshot(runId).pendingContinuations![0]!;
+    await vi.waitFor(async () => expect((await f.store.readProviderExecution(record.id))?.cursor).toBe(f.snapshot(runId).cursor));
+    const attempts = () => f.authorizations.filter(request => request.operation === "runs.start" && request.runId === reserved.id);
+    const liveRecovery: unknown[] = [];
+    const { unsubscribe } = await f.manager.subscribe(record.id, 0, event => {
+      if (event.type === "session_status" && event.transient === true && "recoverableQuestionIds" in event)
+        liveRecovery.push(event.recoverableQuestionIds);
+    });
+
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.behavior.beforeAuthorize = async operation => {
+      if (operation !== "runs.start") return true;
+      await gate;
+      return failure !== "authorization denied";
+    };
+    f.behavior.loseNextStartResponse = failure === "acknowledgement lost";
+    if (source === "parked") f.update(runId, { state: "waiting_for_input", phase: "parked", stopConfirmed: true });
+    else f.complete(runId);
+    try {
+      await vi.waitFor(() => expect(attempts()).toHaveLength(1));
+      expect(f.manager.recoverableQuestionCards((await f.manager.getSession(record.id))!)).toEqual([]);
+      await expect(f.manager.resumeSavedQuestion(record.id, card, f.owner, f.credential)).resolves.toBe(false);
+    } finally { release(); }
+    await vi.waitFor(async () => expect(f.manager.recoverableQuestionCards((await f.manager.getSession(record.id))!))
+      .toEqual([{ id: card, requestId }]));
+    await vi.waitFor(() => expect(liveRecovery.at(-1)).toEqual([card]));
+    expect(f.starts).toHaveLength(failure === "authorization denied" ? 1 : 2);
+    const [prepared] = Object.values((await f.store.readProviderExecution(record.id))!.mutations!);
+    expect(prepared).toMatchObject({ operation: "runs.start", runId: reserved.id });
+    delete f.behavior.beforeAuthorize;
+    await expect(f.manager.resumeSavedQuestion(record.id, card, f.owner, f.credential)).resolves.toBe(true);
+    await vi.waitFor(() => expect(liveRecovery.at(-1)).toEqual([]));
+    unsubscribe();
+    expect(attempts().map(attempt => attempt.bodyHash)).toEqual([prepared!.bodyHash, prepared!.bodyHash]);
+    expect(f.starts.map(start => start.runId)).toEqual([runId, reserved.id]);
+    expect(f.starts[1]!.body).toBe(prepared!.body);
+    expect(f.controls).toHaveLength(1);
+    f.complete(reserved.id, "Resumed");
+    await vi.waitFor(async () => expect((await f.store.readRecord(record.id))?.status).toBe("idle"));
+  });
+
   it.each(["ready", "superseded", "stopped", "authorization denied", "acknowledgement lost"])("recovers a locally saved answer after restart only when the owner explicitly resumes its stopped source (%s)", async mode => {
     const f = await publicProviderFixture(true); fixtures.push(f);
     const record = await chat(f), { runId } = f.starts[0]!, card = providerDecisionCardId(runId, "question");
