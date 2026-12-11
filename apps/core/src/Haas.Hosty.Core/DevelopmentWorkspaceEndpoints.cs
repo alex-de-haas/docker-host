@@ -59,8 +59,7 @@ internal static class DevelopmentWorkspaceEndpoints
             {
                 var owner = await auth.RequireAsync(request, appId, sessionId, ct);
                 var result = await workspaces.PrepareApplicationAsync(owner, input, ct);
-                if (WorkspacePreparationResponse.Representative(result) is { } tree)
-                    await Audit(audit, clock, owner.UserId, tree, input.RequestId, "prepare", ct);
+                await WorkspacePreparationAudit.RecordAsync(audit, clock, owner.UserId, input, result, includeAssistant: true);
                 return await WorkspacePreparationResponse.ProjectAsync(workspaces, result, owner, ct);
             }));
         routes.MapGet(internalRoot + "/{id}", async (string appId, string sessionId, string id, HttpRequest request,

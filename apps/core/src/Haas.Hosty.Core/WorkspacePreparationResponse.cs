@@ -6,13 +6,13 @@ namespace Haas.Hosty.Core;
 internal static class WorkspacePreparationResponse
 {
     internal static DevelopmentWorkspace? Representative(WorkspacePreparationResult result)
-        => result.Primary ?? result.Worktrees.FirstOrDefault();
+        => result.Primary ?? result.Worktrees.FirstOrDefault()?.Tree;
 
     internal static async Task<JsonObject> ProjectAsync(DevelopmentWorkspaceService service, WorkspacePreparationResult result,
         WorkspaceOwner actor, CancellationToken ct)
     {
         var worktrees = new List<DevelopmentWorkspace>(result.Worktrees.Length);
-        foreach (var tree in result.Worktrees)
+        foreach (var (tree, _) in result.Worktrees)
             worktrees.Add(await service.SessionProjectionAsync(tree, actor, ct));
 
         var representative = worktrees.FirstOrDefault(t => t.Id == Representative(result)?.Id);

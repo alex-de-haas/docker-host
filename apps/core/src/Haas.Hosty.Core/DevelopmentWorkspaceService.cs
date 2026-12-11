@@ -473,10 +473,12 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
             if (!targetIncluded || !beforeIncluded)
             {
                 if (operation.State == "conflict") tree = Put(tree, operation with { State = "unknown",
-                    Error = "The pending Git merge ended without proof that both retained heads were integrated. No mutation was replayed." });
+                    Error = "The pending Git merge ended without proof that both retained heads were integrated. No mutation was replayed.",
+                    MergeConflict = operation.MergeConflict ?? new(null) });
                 continue;
             }
-            tree = Put(tree, operation with { State = "succeeded", Error = null });
+            tree = Put(tree, operation with { State = "succeeded", Error = null,
+                MergeConflict = operation.MergeConflict ?? (operation.State == "conflict" ? new(null) : null) });
             if (operation.Kind == "merge") tree = tree with { IntegrationBase = operation.ResultHead! };
         }
         return tree;
@@ -656,7 +658,7 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                         {
                             var mergeHead = await Git(w.Path, ["rev-parse", "--verify", "MERGE_HEAD"], ct, true);
                             if (mergeHead.ExitCode != 0) throw Error("git_failed", "Target integration failed before establishing a merge.");
-                            op = op with { State = "conflict", Error = "Resolve the conflict in the worktree or request abort-merge." };
+                            op = await ReadMergeConflictAsync(w, op, ct);
                         }
                         else if (kind == "merge") w = w with { IntegrationBase = target };
                         break;
@@ -667,7 +669,8 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                         await Git(w.Path, ["merge", "--abort"], ct);
                         w = w with { Operations = w.Operations.Select(previous => previous.Kind is "merge" or "merge-upstream" &&
                             previous.State is "conflict" or "pending" or "unknown" && previous.ResultHead == abortedTarget && previous.BeforeHead == op.BeforeHead
-                            ? previous with { State = "failed", Error = "Explicitly aborted by workspace request " + input.RequestId + "." } : previous).ToArray() };
+                            ? previous with { State = "failed", Error = "Explicitly aborted by workspace request " + input.RequestId + ".",
+                                MergeConflict = previous.MergeConflict ?? (previous.State == "conflict" ? new(null) : null) } : previous).ToArray() };
                         break;
                     case "cleanup":
                         RequireHead(input);
@@ -765,6 +768,26 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
     private static DevelopmentWorkspace Put(DevelopmentWorkspace w, WorkspaceOperation op)
         => w with { Operations = w.Operations.Select(o => o.Id == op.Id ? op : o).ToArray() };
 
+    private static async Task<WorkspaceOperation> ReadMergeConflictAsync(DevelopmentWorkspace tree, WorkspaceOperation operation, CancellationToken ct)
+    {
+        const int maxPaths = 100;
+        WorkspaceMergeConflict conflict = new(null);
+        try
+        {
+            var result = await Git(tree.Path, ["diff", "--name-only", "--diff-filter=U", "--no-renames", "-z", "--"], ct, true);
+            if (result.ExitCode == 0)
+            {
+                var paths = result.StandardOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+                conflict = new(paths.Take(maxPaths).ToArray(), paths.Length > maxPaths);
+            }
+        }
+        catch (AppLifecycleException)
+        {
+            // Path inspection is optional evidence. An established merge still needs resolution.
+        }
+        return operation with { State = "conflict", Error = "Resolve the conflict in the worktree or request abort-merge.", MergeConflict = conflict };
+    }
+
     private async Task<DevelopmentWorkspace> Recover(DevelopmentWorkspace w, WorkspaceOperation op, CancellationToken ct)
     {
         if (w.State == "releasing" && op.Kind == "cleanup") return await FinishCleanup(w, op, ct);
@@ -772,11 +795,24 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
         var head = (await Git(w.Path, ["rev-parse", "HEAD"], ct)).StandardOutput.Trim();
         if (op.Kind == "commit" && op.ResultHead == head)
             op = op with { State = "succeeded", Error = "Recovered commit; inspect the index before the next commit." };
-        else if (op.Kind is "merge" or "merge-upstream" && op.ResultHead is not null && (await Git(w.Path, ["merge-base", "--is-ancestor", op.ResultHead, head], ct, true)).ExitCode == 0)
-        { if (op.Kind == "merge") w = w with { IntegrationBase = op.ResultHead }; op = op with { State = "succeeded" }; }
-        else op = op with { State = "unknown", Error = "Interrupted operation. Inspect Git state before submitting a new request; no mutation was replayed." };
+        else if (op.Kind is "merge" or "merge-upstream" && op.ResultHead is not null)
+        {
+            var mergeHead = await Git(w.Path, ["rev-parse", "--verify", "MERGE_HEAD"], ct, true);
+            if (op.BeforeHead == head && mergeHead.ExitCode == 0 && mergeHead.StandardOutput.Trim() == op.ResultHead)
+                op = await ReadMergeConflictAsync(w, op, ct);
+            else if ((await Git(w.Path, ["merge-base", "--is-ancestor", op.ResultHead, head], ct, true)).ExitCode == 0)
+            {
+                if (op.Kind == "merge") w = w with { IntegrationBase = op.ResultHead };
+                op = op with { State = "succeeded" };
+            }
+            else op = InterruptedOperation(op);
+        }
+        else op = InterruptedOperation(op);
         w = Put(w, op); await Save(w); return await Observe(w, ct);
     }
+    private static WorkspaceOperation InterruptedOperation(WorkspaceOperation op)
+        => op with { State = "unknown", Error = "Interrupted operation. Inspect Git state before submitting a new request; no mutation was replayed." };
+
     private async Task CheckCleanup(DevelopmentWorkspace w, CancellationToken ct)
     {
         if (w.Leases.Length > 0 || w.SandboxConsumers.Length > 0) throw Error("in_use", "An activity lease or a persistent sandbox consumer still references this worktree.");

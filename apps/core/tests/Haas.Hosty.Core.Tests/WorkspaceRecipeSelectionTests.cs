@@ -94,7 +94,7 @@ public sealed partial class CoreLifecycleServiceTests
             app.Id, "/assistant", "main"), default);
         Assert.Empty(prepared.Failures);
         Assert.Equal(current.Id, prepared.Primary?.Id);
-        Assert.Contains(prepared.Worktrees, tree => tree.Id == former.Id);
+        Assert.Contains(prepared.Worktrees, worktree => worktree.Tree.Id == former.Id);
         var configured = await fixture.Service.ConfigureWorkspaceRecipeAsync(current.WorkspaceId, Recipe(current), owner.UserId, null, default);
         Assert.Equal(current.Id, configured.WorktreeId);
         var after = await inspection.ListAsync(owner.UserId, default);
