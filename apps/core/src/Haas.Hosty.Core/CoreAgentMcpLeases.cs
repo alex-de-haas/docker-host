@@ -18,7 +18,7 @@ internal sealed partial class CoreAgentExecution
                 recordLeaseIntent: (requestId, leaseId) => RecordMcpLease(origin, userId, actor, requestId, leaseId, null, ct));
             foreach (var lease in result.Leases)
             {
-                var tree = result.Worktrees.Single(w => w.Id == lease.WorktreeId);
+                var tree = result.Worktrees.Single(w => w.Tree.Id == lease.WorktreeId).Tree;
                 await RecordMcpLease(origin, userId, actor, lease.RequestId, lease.LeaseId, tree, ct);
             }
             return result;

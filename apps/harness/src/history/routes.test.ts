@@ -69,6 +69,20 @@ it("does not deliver content if original authority is revoked during a source re
   expect(response.status).toBe(403); expect(await response.text()).not.toContain("private content");
 });
 
+it("correlates a source failure with Core without logging transcript content", async () => {
+  vi.spyOn(ProviderClient.prototype, "validateMediated").mockResolvedValue(actor);
+  vi.spyOn(history, "get").mockRejectedValue(new ProviderError("history_recovery_required", "Source requires repair.", 503));
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const diagnosticId = "7f4bf25cba6c46fcb679e31bf06b5b69";
+  const response = await get({ authorization: `Bearer ${token}`, "x-hosty-history-diagnostic": diagnosticId });
+  expect(response.status).toBe(503);
+  expect(await response.json()).toMatchObject({ error: { code: "history_recovery_required" } });
+  expect(warning).toHaveBeenCalledWith("[history] Core read diagnostic", {
+    diagnosticId, operation: "entries.get", stage: "source_read", elapsedMs: expect.any(Number),
+    timings: { admission: expect.any(Number), source_read: expect.any(Number) }, status: 503,
+  });
+});
+
 it("preserves provider admission and owner ACL after successful Core introspection", async () => {
   const validate = vi.spyOn(ProviderClient.prototype, "validateMediated").mockResolvedValue({ ...actor, hostRole: "host.user" });
   expect((await get({ authorization: `Bearer ${token}` })).status).toBe(403);

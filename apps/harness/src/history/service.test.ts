@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -22,7 +22,11 @@ beforeEach(async () => {
   await sessions.createSession(record); await event(1, "user_message", { text: "public needle", attachments: ["private.txt"] });
   await event(2, "user_message", { text: "unselected secret" });
 });
-afterEach(async () => { history.close(); await rm(root, { recursive: true, force: true }); });
+afterEach(async () => {
+  history.close();
+  await history.storage.locked(async () => {});
+  await rm(root, { recursive: true, force: true });
+});
 const share = async (extra: Partial<HistoryShareCreate> = {}) => history.share(owner, { ref: ref(), requestId: randomUUID(), expectedRevision: (await history.conversation(owner, ref())).revision,
   selection: { entryIds: [entry(1).id] }, recipientUserIds: [recipient.userId], includeAttachments: false, ...extra });
 
@@ -51,6 +55,29 @@ it("binds history reads to the exact implementation while preserving existing st
     .rejects.toMatchObject({ status: 404 });
   expect(await history.conversation(owner, { ...ref(), provider: { ...provider, implementationId: null } }))
     .toEqual(await history.conversation(owner, ref()));
+});
+
+it("reads and rechecks one conversation without scanning unrelated transcripts", async () => {
+  const other = { ...record, id: randomUUID(), title: "Unrelated conversation" };
+  await sessions.createSession(other);
+  const inventory = vi.spyOn(sessions, "listRecordInventory");
+  const events = vi.spyOn(sessions, "readEvents");
+  try {
+    const first = await history.read(owner, { conversation: ref(), limit: 1 });
+    const second = await history.read(owner, { conversation: ref(), limit: 1, cursor: first.nextCursor! });
+    const single = await history.get(owner, { entry: entry(2) });
+    const delivered: string[] = [];
+    await history.deliver(owner, first, () => { delivered.push(first.entries[0]!.ref.id); });
+    await history.deliver(owner, second, () => { delivered.push(second.entries[0]!.ref.id); });
+    await history.deliver(owner, single, () => { delivered.push(single.ref.id); });
+    expect(delivered).toEqual(["event-1", "event-2", "event-2"]);
+    expect(second.nextCursor).toBeNull();
+    expect(inventory).not.toHaveBeenCalled();
+    expect(events.mock.calls.map(([id]) => id)).not.toContain(other.id);
+  } finally {
+    inventory.mockRestore();
+    events.mockRestore();
+  }
 });
 
 it("keeps other administrators out and excludes native state, tool inputs and account diagnostics", async () => {
