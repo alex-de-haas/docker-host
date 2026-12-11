@@ -7,6 +7,7 @@ import { HostyNavigationBoundary } from "@hosty-sdk/app/react";
 import { APP_SESSION_ENDED, APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
 import { currentBrowserUserId } from "@/lib/browser-agent-preferences";
 import { SessionAgentSettings, type AgentSettingsNotice } from "@/components/session-agent-settings";
+import { useExecutorTarget } from "@/components/session-executor-fields";
 import { readExecutorDraft, saveExecutorDraft, useExecutorDraft } from "@/lib/executor-draft";
 import { ActionButton } from "@/components/action-feedback";
 import { recoveryIssue, SessionExecutionRecovery, type RecoveryIssue } from "@/components/session-execution-recovery";
@@ -200,6 +201,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const [surfaceSessionId, setSurfaceSessionId] = useState<string | null>(null);
   const [session, setSession] = useState<AssistantSession | null>(null);
   const executor = useExecutorDraft(session?.id);
+  const executorTarget = useExecutorTarget(session?.id ?? "", executor.draft, executor.select);
   const [subagentSnapshotThrough, setSubagentSnapshotThrough] = useState<number | null>(null);
   const sessionSnapshot = useRef<AssistantSession | null>(null);
   const titleChanges = useRef(new Map<string, number>());
@@ -481,6 +483,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const executorBlocked = running || stopping || recoveryVisible || historyLoading || connection !== "connected" ||
     !queueSnapshot || !!queueSnapshot.entries.length || !!queueOperation || !!composerDraft || !!messageQueue.outbox.length ||
     !composerDraftReady || !!editing || editLocked || messageQueue.busy || !!pendingSend;
+  const executorSendBlocked = !!executor.draft && (executorBlocked || executorTarget.state !== "valid");
   // The provider can finish synchronizing its reply or child agents after the idle status event.
   const executorHistorySeq = useMemo(() => events.findLast(event =>
     event.type === "assistant_text" && !event.incomplete && !nativeSource(event) || event.type === "result" ||
@@ -1075,10 +1078,16 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           }
         }
         if (event.type === "session_profile_changed" || event.type === "session_provider_changed") {
+          const selectionRevision = typeof event.selectionRevision === "number" ? event.selectionRevision : undefined;
+          const executionSelection = event.executionSelection as AssistantSession["executionSelection"] | null;
           const settings: Partial<AssistantSession> = typeof event.connectionId === "string" && (typeof event.connectionRevision === "number" || typeof event.connectionRevision === "string")
               && ["agent", "codex", "claude", "ollama"].includes(String(event.harnessKind)) && typeof event.providerLocked === "boolean"
-              ? { connectionId: event.connectionId, connectionRevision: event.connectionRevision, harnessKind: event.harnessKind as AssistantSession["harnessKind"], providerLocked: event.providerLocked } : {};
-          const applySettings = (current: AssistantSession) => current.id === record.id && event.seq >= (current.lastEventSeq ?? 0) && activityTime({ updatedAt: event.ts }) >= activityTime(current)
+              ? { connectionId: event.connectionId, connectionRevision: event.connectionRevision, harnessKind: event.harnessKind as AssistantSession["harnessKind"], providerLocked: event.providerLocked,
+                ...(typeof event.connectionIdentity === "string" ? { connectionIdentity: event.connectionIdentity } : {}),
+                ...(selectionRevision !== undefined ? { selectionRevision, executionSelection: executionSelection ?? undefined } : {}) } : {};
+          const applySettings = (current: AssistantSession) => current.id === record.id && event.seq >= (current.lastEventSeq ?? 0)
+            && (selectionRevision === undefined || selectionRevision >= (current.selectionRevision ?? 0))
+            && activityTime({ updatedAt: event.ts }) >= activityTime(current)
             ? { ...current, ...settings, updatedAt: event.ts, lastEventSeq: event.seq } : current;
           // Profile notifications carry only a revision. Apply the fetched configuration atomically;
           // their later event timestamp must not make the saved record appear stale.
@@ -1729,7 +1738,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     const text = (mentionInputRef.current?.serialize() ?? input).trim();
     if (!session || (!sendOriginalMessage && !hasMessageContent(text, pending.length, uploaded.length)) || pendingSend || sendRecoveryBlocked || composerBlockedRef.current
       || sendingRef.current || providerSavingRef.current || contextSaving || mentionSavingRef.current || !queueSnapshot || !queueScope || !composerDraftReady) return;
-    if (executor.error || executor.draft && executorBlocked) return;
+    if (executor.error || executorSendBlocked) return;
     const id = session.id, snapshot = { input, pending, uploaded, generation: draftGeneration.current.get(session.id) ?? 0 };
     const composerDraftId = displayedDrafts.current.get(queueScope)?.entry.id ?? (composerDraft?.accepted ? undefined : composerDraft?.id);
     queueingDraft.current = { sessionId: id, generation: snapshot.generation };
@@ -2404,6 +2413,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                     <div className="contents @max-[640px]/composer:[&_button]:size-6 @max-[640px]/composer:[&_button]:min-w-6 @max-[640px]/composer:[&_button]:p-0 @max-[640px]/composer:[&_button>span:not(.sr-only)]:hidden">
                     {session && <SessionAgentSettings key={`agent:${session.id}`}
                       executorDraft={executor.draft} executorBlocked={executorBlocked} executorHistorySeq={executorHistorySeq} onExecutorSelect={executor.select}
+                      executorTarget={executorTarget}
                       catalogRefresh={contextNotice?.sessionId === session.id ? contextNotice.seq : 0}
                       session={{ ...session, status }} busy={sending || stopping || !!pendingSend || sendRecoveryBlocked || mentionSaving || contextSaving || providerSaving || storageBlocked}
                       onSavingChange={onProviderSaving} onNoticeChange={setAgentNotice} onChange={record => {
@@ -2424,13 +2434,15 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                   </Button>}
                   <Button type="submit" size={sendOriginalMessage ? "sm" : "icon"} className={cn("shrink-0", !sendOriginalMessage && "@max-[640px]/composer:size-8")}
                     disabled={!session || editLocked || sending || !!pendingSend || sendRecoveryBlocked || composerBlocked || providerSaving || contextSaving || mentionSaving
-                      || !!executor.error || !!executor.draft && executorBlocked || !queueSnapshot || (!editing && !composerDraftReady) || (!sendOriginalMessage && !hasMessageContent(input, pending.length, uploaded.length))}
+                      || !!executor.error || executorSendBlocked || !queueSnapshot || (!editing && !composerDraftReady) || (!sendOriginalMessage && !hasMessageContent(input, pending.length, uploaded.length))}
                     aria-label={sendLabel} title={!editing && !sendOriginalMessage && running ? "Add to queue" : sendLabel}>
                     {sending ? <Loader2 className="motion-safe:animate-spin" /> : <Send />}
                     {sendOriginalMessage && <span>{sendLabel}</span>}
                   </Button>
                 </div>
-                {agentNotice?.sessionId === session?.id && agentNotice?.text && <InlineError message={agentNotice.text} />}
+                {agentNotice?.sessionId === session?.id && agentNotice?.text && (agentNotice.kind === "status"
+                  ? <p role="status" className="text-sm text-muted-foreground">{agentNotice.text}</p>
+                  : <InlineError message={agentNotice.text} />)}
               </InputGroupAddon>
             </InputGroup>
           </form>

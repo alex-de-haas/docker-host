@@ -36,6 +36,15 @@ it("shows supported effort choices and atomically resets incompatible effort wit
   expect(changed).toHaveBeenCalledWith(expect.objectContaining({selectionRevision: 8}));
   expect(saving.mock.calls).toEqual([[true], [false]]);
 });
+it("retains a matching effort ID when the model changes", async () => {
+  vi.mocked(api.getSessionModels).mockResolvedValue({ revision: "catalog", models: [
+    { id: "first", label: "First", efforts: [{ id: "high", label: "High" }] },
+    { id: "second", label: "Second", efforts: [{ id: "high", label: "High" }, { id: "low", label: "Low" }] },
+  ] });
+  vi.mocked(api.setSessionModel).mockResolvedValue({ ...record, selectionRevision: 8, executionSelection: { model: "second", reasoningEffort: "high" } });
+  await render(); await choose("Model", "Second");
+  expect(api.setSessionModel).toHaveBeenCalledExactlyOnceWith("chat", { model: "second", reasoningEffort: "high" }, 7);
+});
 it("disables both selectors during execution without fetching repeatedly", async () => {
   await render(); await render(true);
   expect([...container.querySelectorAll("button")].every(button=>button.disabled)).toBe(true);
@@ -44,11 +53,11 @@ it("disables both selectors during execution without fetching repeatedly", async
 });
 it("preserves the current selection and reports a stale-update error", async () => {
   vi.mocked(api.setSessionModel).mockRejectedValue(new Error("Model selection changed. Refresh this chat before retrying."));
-  await render(); await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Use default effort"]')!.click());
+  await render(); await choose("Reasoning effort", "Default effort");
   expect(api.setSessionModel).toHaveBeenCalledWith("chat", {model: "first", reasoningEffort: null}, 7);
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("Model selection changed");
   expect(changed).not.toHaveBeenCalled();
-  expect(container.querySelector('[aria-label="Selected reasoning effort"]')?.textContent).toBe("High");
+  expect(container.querySelector('[aria-label="Reasoning effort"]')?.textContent).toBe("High");
 });
 
 it("recovers an unavailable model catalog explicitly without changing the selected model or effort", async () => {
@@ -60,7 +69,7 @@ it("recovers an unavailable model catalog explicitly without changing the select
   expect(api.getSessionModels).toHaveBeenCalledTimes(2);
   expect(container.querySelector('[role="alert"]')).toBeNull();
   expect(container.querySelector('[aria-label="Model"]')?.textContent).toBe("First");
-  expect(container.querySelector('[aria-label="Selected reasoning effort"]')?.textContent).toBe("High");
+  expect(container.querySelector('[aria-label="Reasoning effort"]')?.textContent).toBe("High");
   expect(api.setSessionModel).not.toHaveBeenCalled();
   expect(changed).not.toHaveBeenCalled();
 });
@@ -84,7 +93,7 @@ it("scopes catalog labels and errors to the current session and connection, incl
   vi.mocked(api.getSessionModels).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRead = reject; }));
   const next = { ...record, id: "other-chat", connectionId: "other-account", connectionRevision: 2 };
   await act(async () => root.render(<SessionModel session={next} busy={false} onChange={changed} onSavingChange={saving} />));
-  expect(container.querySelector('[aria-label="Model"]')?.textContent).toBe("first (unavailable)");
+  expect(container.querySelector('[aria-label="Model"]')?.textContent).toBe("first");
   expect(container.querySelector('[role="alert"]')).toBeNull();
   await act(async () => rejectRead(new Error("Other account catalog unavailable")));
   expect(container.querySelector('[role="alert"]')?.textContent).toBe("Other account catalog unavailable");
@@ -110,7 +119,7 @@ it("remembers only confirmed manual choices, including an explicit override on a
   await choose("Model", "Second");
   expect(readBrowserAgentDefaults("operator")?.models?.account).toEqual({ model: "second", reasoningEffort: null });
   vi.mocked(api.setSessionModel).mockRejectedValue(new Error("Save failed"));
-  await choose("Model", "First");
+  await choose("Model", "Agent default");
   expect(readBrowserAgentDefaults("operator")?.models?.account).toEqual({ model: "second", reasoningEffort: null });
 });
 

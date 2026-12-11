@@ -38,14 +38,14 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); });
 it("applies dropdown changes immediately without a Select button", async () => {
   await render(); await select("second");
-  expect(api.setSessionProvider).toHaveBeenCalledWith("chat", "second", false);
+  expect(api.setSessionProvider).toHaveBeenCalledWith("chat", "second", false, 0);
   expect(change).toHaveBeenCalledWith(expect.objectContaining({ connectionId: "second" }));
   expect(memory.rememberManualProvider).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ connectionId: "second" }));
   expect([...container.querySelectorAll("button")].some(button => button.textContent === "Select")).toBe(false);
 });
 it("adopts the default for an unbound empty chat", async () => {
   await render(chat({ connectionId: undefined }));
-  expect(api.setSessionProvider).toHaveBeenCalledExactlyOnceWith("chat", "first", false);
+  expect(api.setSessionProvider).toHaveBeenCalledExactlyOnceWith("chat", "first", false, 0);
   expect(memory.rememberManualProvider).not.toHaveBeenCalled();
 });
 it("does not substitute another account when the default is unavailable", async () => {
@@ -91,7 +91,7 @@ it("rebinds the selected provider when credentials advance before the first mess
   api.listAgentConnections.mockResolvedValue({ connections: [{ ...providers[0], revision: 2 }], defaultId: "first" });
   api.setSessionProvider.mockResolvedValueOnce(chat({ connectionRevision: 2 }));
   await render(); await select("first");
-  expect(api.setSessionProvider).toHaveBeenCalledExactlyOnceWith("chat", "first", false);
+  expect(api.setSessionProvider).toHaveBeenCalledExactlyOnceWith("chat", "first", false, 0);
   expect(change).toHaveBeenCalledWith(expect.objectContaining({ connectionId: "first", connectionRevision: 2 }));
 });
 it("does not save when reselecting an unchanged provider binding", async () => {
