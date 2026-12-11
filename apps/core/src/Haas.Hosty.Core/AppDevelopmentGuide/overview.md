@@ -4,7 +4,7 @@ This guide is packaged with the running Core. Each response identifies its Core 
 revision, manifest schema, selected topic and complete topic index. Read one topic at a time;
 there is no all-topics expansion or arbitrary file reader. Refresh after a Core upgrade.
 
-Read `source` before editing, `docker` for runtime structure, `identity` and `sdk` before adapting
+Read `source` before editing, `docker` for Docker runtime structure, `identity` and `sdk` before adapting
 a stack, `preview` to run it, and `checks` and `finish` before reporting completion. The default
 Node/React bootstrap is a starting point, not a required stack. Plans are optional; follow the
 operator's editable workflow instructions without treating them as permission to publish or delete.
