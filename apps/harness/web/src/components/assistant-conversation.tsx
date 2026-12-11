@@ -92,6 +92,7 @@ import {
   renameSession,
   resolveApproval,
   resolveQuestion,
+  resumeSavedQuestion,
   streamEvents,
   type AssistantEvent,
   type AssistantSession,
@@ -352,6 +353,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const [workspaceToResolve, setWorkspaceToResolve] = useState<string | null>(null);
   const [workspaceVisible, setWorkspaceVisible] = useState(true);
   const questionCard = useRef<HTMLDivElement | null>(null);
+  const [resumingQuestion, setResumingQuestion] = useState<string | null>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [mobileDetails, setMobileDetails] = useState(false);
   const narrowViewport = useNarrowWorkspace();
@@ -1097,7 +1099,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         const liveStatus = event.type === "session_status" && event.historical !== true;
         const unnamedMessage = event.type === "user_message" && !sessionSnapshot.current?.title
           && event.seq > (record.lastEventSeq ?? 0);
-        if (liveStatus && (sessionSnapshot.current?.sourceAdmission || sessionSnapshot.current?.stopUnconfirmed)
+        if (liveStatus && (sessionSnapshot.current?.sourceAdmission || sessionSnapshot.current?.stopUnconfirmed
+          || (event.status === "idle" || event.status === "failed") && history.events.some(item => item.type === "question_answered"))
           || refreshForEvent(event) && (
             settingsRefresh.pending && (event.type === "user_message" || event.type === "app_context_changed" || liveStatus)
             || unnamedMessage || event.historical !== true && isProviderRecoveryNotice(event)
@@ -1836,6 +1839,17 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     [session],
   );
 
+  const resumeAnswer = async (questionId: string) => {
+    if (!session || resumingQuestion) return;
+    setResumingQuestion(questionId); setError(null);
+    try { await resumeSavedQuestion(session.id, questionId); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally {
+      await refreshExecutionStatus(session.id).catch(() => {});
+      setResumingQuestion(null);
+    }
+  };
+
   const decidedApprovals = useMemo(() => approvalDecisions(events), [events]);
   const cancelledQuestionIds = useMemo(() => cancelledQuestions(events), [events]);
 
@@ -2112,6 +2126,11 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                         actionable: !!queueSnapshot && connection === "connected" && !composerBlocked && item.event.seq >= contextBoundary && item.event.providerHistoryEarlier !== true, busy: suggestions.acting,
                         tabHint: !!visibleSuggestion, onSelect: id => void suggestions.select(id), onDismiss: id => void suggestions.dismiss(id) }}
                     />
+                    {item.event.type === "question_request" && !cancelledQuestionIds.has(transcriptDecisionId(item.event))
+                      && session?.recoverableQuestionIds?.includes(transcriptDecisionId(item.event))
+                      && <ActionButton size="sm" variant="outline" className="mt-1" busy={resumingQuestion === transcriptDecisionId(item.event)}
+                        busyLabel="Continuing…" disabled={!!resumingQuestion || connection !== "connected"}
+                        onClick={() => void resumeAnswer(transcriptDecisionId(item.event))}>Continue with saved answer</ActionButton>}
                     </div>
                     </MessageScrollerItem>
                   ))}

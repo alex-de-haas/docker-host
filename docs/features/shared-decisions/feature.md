@@ -1,6 +1,6 @@
 ---
 created: 2026-11-03
-updated: 2026-12-10
+updated: 2026-12-11
 summary: Core-owned private questions with immutable answers, source delivery receipts and a shared Harness Decisions view.
 components: [apps/core, apps/harness, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -144,7 +144,12 @@ cancellation from the fact that an answer was stored.
 Nonblocking questions preserve independent work. Codex asynchronous question messages become
 provider-owned next-turn decisions. Harness accepts the answer in chat while the source turn
 is running. Once the provider confirms that turn has stopped, Harness resumes the reserved turn
-with the saved answer. For a choice needed in the current turn, Codex uses its blocking question
+with the saved answer. If Harness restarts before it can resume, the chat offers **Continue with
+saved answer** for the operator's outstanding reservation. Opening the chat reads its status.
+Choosing to continue retries the same reserved run, including when its acknowledgement was lost.
+If the provider cancels a competing
+reservation, the card retains the submitted answer and shows **Continuation cancelled**.
+For a choice needed in the current turn, Codex uses its blocking question
 callback. Claude's native question callback is blocking. Capability/coverage metadata
 and explicit unsupported-input notices describe the actual adapter rather than promising identical
 native behavior for every engine.

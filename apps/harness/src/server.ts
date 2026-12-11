@@ -156,6 +156,7 @@ class PayloadTooLargeError extends Error {}
 async function sessionDetails(manager: SessionManager, providers: ProviderDirectory | null, connections: ConnectionService | null, record: SessionRecord) {
   // Copy before discovery yields, since an event can update the live record.
   const current = { ...record, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(record) || undefined,
+    recoverableQuestionIds: manager.recoverableQuestionCards(record).map(card => card.id),
     stopUnconfirmed: manager.isProviderStopUnconfirmed(record) || undefined };
   const [appContext, providerLocked] = await Promise.all([
     captureContext(providers, current.appIds ?? [], current.appContextRevision ?? 0, true),
@@ -1106,6 +1107,13 @@ async function route(
   const questionMatch = rest.match(/^\/questions\/([a-zA-Z0-9-]+)$/);
   if (questionMatch && method === "POST") {
     const body = await readJson(request);
+    if (body.resumeSaved === true) {
+      const credential = actor.via === "app-session" ? readAppCredential(request) : await delegationCredential(request, false);
+      if (!credential) throw new AppContextError(401, "reauth_required", "Sign in to continue with the saved answer.");
+      if (!await manager.resumeSavedQuestion(sessionId, questionMatch[1]!, actor.userId, credential))
+        throw new AppContextError(409, "continuation_unavailable", "This answer no longer has a reserved turn waiting to continue.");
+      sendJson(response, 200, { resolved: true }); return;
+    }
     if (!isQuestionAnswers(body.answers) || Object.keys(body.answers).length === 0) {
       sendJson(response, 400, {
         code: "answers_required",

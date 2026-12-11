@@ -31,6 +31,7 @@ export type AssistantQuestion = {
 };
 
 export type AssistantSession = {
+  recoverableQuestionIds?: string[];
   parentSessionId?: string;
   subagents?: SessionSubagent[];
   providerStatusContact?: { runId: string; observedAt: string; reason: "unavailable" | "denied" | "invalid" };
@@ -255,6 +256,12 @@ export async function resolveQuestion(
   await call(`/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(questionId)}`, {
     method: "POST",
     body: JSON.stringify({ answers }),
+  });
+}
+
+export async function resumeSavedQuestion(sessionId: string, questionId: string): Promise<void> {
+  await call(`/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(questionId)}`, {
+    method: "POST", body: JSON.stringify({ resumeSaved: true }),
   });
 }
 

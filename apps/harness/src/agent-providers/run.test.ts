@@ -1,4 +1,4 @@
-import { PROVIDER_SYSTEM_PROMPT } from "../sessions/host-prompt.js";
+import { CODEX_QUESTION_GUIDANCE, PROVIDER_SYSTEM_PROMPT } from "../sessions/host-prompt.js";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentControlReceipt, AgentPreparedRequest, AgentRunInput, AgentRunSnapshot, AgentSession, AgentWatchItem } from "@hosty-sdk/app/agent";
 import type { AgentClient } from "@hosty-sdk/app/agent/client";
@@ -229,6 +229,34 @@ describe("consumer provider run handle", () => {
     expect(f.client.execute.mock.calls[1]![0]).toEqual(original);
     expect(f.client.execute.mock.calls.map(([r]) => r.operation)).toEqual(["sessions.configure", "sessions.configure", "sessions.configure", "runs.start"]);
     expect(JSON.parse(f.client.execute.mock.calls[3]![0].body)).toMatchObject({ continuation: "resume", configurationRevision: "7" });
+    await resumed.detach();
+  });
+
+  it("replays an uncertain configuration across the question guidance update without accepting other changes", async () => {
+    const f = fixture();
+    const runtime = PROVIDER_SYSTEM_PROMPT + "\n\nTask workflow";
+    const instructions = (text: string) => [{ id: "runtime", text }, { id: "operator", text: "Use the worktree" }];
+    f.context.configuration.instructions = instructions(runtime.replace(CODEX_QUESTION_GUIDANCE + "\n\n", ""));
+    f.client.execute.mockRejectedValueOnce(new Error("Lost response"));
+    const first = new ProviderHarnessRun(async () => f.context, options());
+    first.send("Prepare configuration");
+    await expect(first.waitForAdmission()).rejects.toThrow("Lost response");
+    await first.detach();
+    const original = f.client.execute.mock.calls[0]![0];
+
+    f.context.configuration.instructions = instructions(runtime + " changed");
+    const changed = new ProviderHarnessRun(async () => f.context, options());
+    changed.send("Changed workflow");
+    await expect(changed.waitForAdmission()).rejects.toMatchObject({ code: "configuration_unknown" });
+    await changed.detach();
+    f.context.configuration.instructions = instructions(runtime);
+    f.client.execute.mockImplementation(async request => request.operation === "sessions.configure"
+      ? { ...session, configuration: JSON.parse(request.body).configuration } : f.snapshot(request.runId));
+    const resumed = new ProviderHarnessRun(async () => f.context, options());
+    resumed.send("Resume");
+    await resumed.waitForAdmission();
+    expect(f.client.execute.mock.calls[1]![0]).toEqual(original);
+    expect(f.client.execute.mock.calls.map(([r]) => r.operation)).toEqual(["sessions.configure", "sessions.configure", "sessions.configure", "runs.start"]);
     await resumed.detach();
   });
 

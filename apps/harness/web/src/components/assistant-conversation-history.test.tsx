@@ -12,7 +12,7 @@ const controls = vi.hoisted(() => ({ workspaces: [] as DevelopmentWorkspace[], u
 vi.mock("@hosty-sdk/app/ui/react", () => ({ useHostyUi: () => controls.ui }));
 vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(),
   getHealth: vi.fn(), getConversationHistoryPage: vi.fn(), refreshProviderHistory: vi.fn(), stopSession: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(), listAppNames: vi.fn(),
-  listAgentConnections: vi.fn(), getSuggestionPreference: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn(), resolveApproval: vi.fn(), resolveQuestion: vi.fn(),
+  listAgentConnections: vi.fn(), getSuggestionPreference: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn(), resolveApproval: vi.fn(), resolveQuestion: vi.fn(), resumeSavedQuestion: vi.fn(),
 }));
 vi.mock("@/lib/development-api", async original => ({ ...await original<object>(), useDevelopmentInventory: () => ({ workspaces: controls.workspaces, loading: false, error: "", refresh: vi.fn() }) }));
 vi.mock("./speech-input", () => ({ SpeechInput: () => null }));
@@ -73,6 +73,26 @@ afterEach(async () => {
   await act(async () => root.unmount()); container.remove();
   delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
   vi.restoreAllMocks(); vi.unstubAllGlobals();
+});
+
+it("offers explicit continuation on a recoverable answered card without resubmitting its response", async () => {
+  const record = { ...sessions[0]!, recoverableQuestionIds: ["saved"] };
+  vi.mocked(api.getSession).mockResolvedValue(record);
+  await mount();
+  await act(async () => {
+    for (const [index, questionId] of ["old", "saved"].entries()) {
+      stream().event({ type: "question_request", questionId, questions: [{ id: "choice", question: "Which?", options: [] }], seq: index * 2 + 1, ts: "" });
+      stream().event({ type: "question_answered", questionId, answers: { choice: "main" }, seq: index * 2 + 2, ts: "" });
+    }
+  });
+  await connect(); await settle();
+  const buttons = [...container.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === "Continue with saved answer");
+  expect(buttons).toHaveLength(1); expect(api.resumeSavedQuestion).not.toHaveBeenCalled();
+  vi.mocked(api.getSession).mockResolvedValue({ ...record, recoverableQuestionIds: [], status: "running" });
+  await act(async () => buttons[0]!.click());
+  expect(api.resumeSavedQuestion).toHaveBeenCalledWith(record.id, "saved");
+  expect(api.resolveQuestion).not.toHaveBeenCalled();
+  expect(container.textContent).not.toContain("Continue with saved answer");
 });
 
 it("restores pinned chats after a transient identity lookup and clears them for the next account", async () => {

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { PROVIDER_SYSTEM_PROMPT } from "../sessions/host-prompt.js";
+import { sameProviderRef } from "../../shared/provider-reference.js";
+import { CODEX_QUESTION_GUIDANCE, PROVIDER_SYSTEM_PROMPT } from "../sessions/host-prompt.js";
 import { workflowCapabilities } from "./subagent-workflow.js";
 import { AGENT_CAPABILITIES, AgentApiError, type AgentConfiguration, type AgentMcpSelection, type AgentPendingDecision,
   type AgentRunInput, type AgentRunSnapshot, type AgentResponseInput, type AgentControlReceipt, type AgentSessionWorkflowBinding } from "@hosty-sdk/app/agent";
@@ -19,6 +20,7 @@ export type ProviderRunContext = {
   dispatchRunId?: string;
   installationHistory?(): Promise<boolean>;
   observationContact?(runId: string, error: unknown | null): Promise<void>;
+  supersededAnswer?(sourceRunId: string, decisionId: string): Promise<void>;
   input(text: string): Promise<Omit<AgentRunInput, "expectedSessionRevision" | "configurationRevision" | "continuation">>;
   refreshResources?(previous: AgentRunInput["resources"]): Promise<AgentRunInput["resources"]>;
   unavailable(error: unknown): Promise<void>;
@@ -361,6 +363,30 @@ export class ProviderHarnessRun implements HarnessRun {
     }
     await execution.markContinuation(continuation, "admitted");
     this.observeContinuation();
+    void this.refreshSupersededAnswers(continuation, original).catch(() => {
+      // A missing observation cannot undo the admitted run or prove a sibling was cancelled.
+      console.warn("[provider-continuation] Could not confirm the status of other submitted answers.");
+    });
+  }
+  private async refreshSupersededAnswers(admitted: ProviderContinuation, original: AgentRunSnapshot | undefined): Promise<void> {
+    // Per-run observation now follows the new run. Check whether admitting it
+    // superseded any other answers the operator submitted on its source.
+    const context = this.context!, execution = this.execution!;
+    const siblings = Object.values(context.state.continuations ?? {}).filter(item => item.sourceRunId === admitted.sourceRunId
+      && item.requestId !== admitted.requestId && item.state !== "admitted" && item.response?.kind === "question" && item.decisionId);
+    if (!siblings.length) return;
+    const source = await context.client.run(admitted.sourceRunId);
+    if (source.ref.id !== admitted.sourceRunId || !sameProviderRef(source.ref.provider, admitted.run.provider) || source.sessionId !== context.state.sessionId
+      || source.configurationRevision !== admitted.input.configurationRevision || original && source.generation !== original.generation)
+      throw new AgentApiError("provider_identity_changed", "The source of the submitted answers changed.", 409);
+    for (const item of siblings) {
+      if (this.detached) return;
+      if (!source.pendingContinuations?.some(entry => entry.requestId === item.requestId && entry.run.id === item.run.id
+        && sameProviderRef(entry.run.provider, item.run.provider) && entry.state === "superseded")) continue;
+      await context.supersededAnswer?.(item.sourceRunId, item.decisionId!);
+      await execution.markContinuation(item, "superseded");
+      this.waitingForSourceStop.delete(JSON.stringify([item.sourceRunId, item.requestId]));
+    }
   }
   private observeContinuation(): void {
     if (!this.detached && !this.stopRequested) this.observation = this.observe()
@@ -391,6 +417,16 @@ export class ProviderHarnessRun implements HarnessRun {
     const snapshot = await this.execution.read(false);
     const decision = snapshot.pending.find(value => value.kind === response.kind && card(snapshot.ref.id, value.id) === cardId);
     return decision ? this.respond(decision.id, response, snapshot.ref.id) : false;
+  }
+
+  async resumeSavedQuestion(requestId: string): Promise<boolean> {
+    const state = this.context?.state;
+    const item = Object.values(state?.continuations ?? {}).find(item => (item.sourceRunId === state?.runId || item.run.id === state?.runId) && item.requestId === requestId
+      && item.state === "awaiting_authorization" && item.decisionId && item.response?.kind === "question");
+    if (!item || this.stopRequested || this.detached) return false;
+    await this.continueReserved(item);
+    return this.context?.state.runId === item.run.id &&
+      this.context.state.continuations?.[JSON.stringify([item.sourceRunId, requestId])]?.state === "admitted";
   }
 
   async setMcpServers(_servers: Record<string, unknown>): Promise<boolean> {
@@ -514,13 +550,17 @@ export class ProviderHarnessRun implements HarnessRun {
 // being selectable. Recover its exact bytes before configuring the next turn.
 function matchesPreparedConfiguration(body: string, requested: AgentConfiguration): boolean {
   const prior: AgentConfiguration = JSON.parse(body).configuration;
+  const runtime = requested.instructions?.find(block => block.text.startsWith(PROVIDER_SYSTEM_PROMPT));
   if (prior.approvalMode !== undefined) {
     if (requested.approvalMode !== "normal") prior.approvalMode = requested.approvalMode;
     // The host-authored runtime instructions also changed in this upgrade. Preserve comparisons
     // of operator instructions, skill selection and all other fields in the immutable request.
     const oldRuntime = prior.instructions?.find(block => block.text.startsWith("# Hosty assistant through an independent provider\n\n"));
-    const runtime = requested.instructions?.find(block => block.text.startsWith(PROVIDER_SYSTEM_PROMPT));
     if (oldRuntime && runtime && oldRuntime.id === runtime.id) oldRuntime.text = runtime.text;
+  } else if (runtime) {
+    // Replay the pre-upgrade request only when this host paragraph is the entire difference.
+    const oldRuntime = prior.instructions?.find(block => block.id === runtime.id);
+    if (oldRuntime && oldRuntime.text === runtime.text.replace(CODEX_QUESTION_GUIDANCE + "\n\n", "")) oldRuntime.text = runtime.text;
   }
   return configurationKey(prior) === configurationKey(requested);
 }

@@ -886,6 +886,61 @@ describe("SessionManager public provider integration", () => {
     expect(f.controls).toHaveLength(1);
   }, 15000);
 
+  it.each(["ready", "superseded", "stopped", "authorization denied", "acknowledgement lost"])("recovers a locally saved answer after restart only when the owner explicitly resumes its stopped source (%s)", async mode => {
+    const f = await publicProviderFixture(true); fixtures.push(f);
+    const record = await chat(f), { runId } = f.starts[0]!, card = providerDecisionCardId(runId, "question");
+    await vi.waitFor(() => expect(f.activeHistoryStreams()).toBe(1));
+    f.update(runId, { pending: [{ kind: "question", id: "question", revision: "1", delivery: "next_turn",
+      questions: [{ id: "branch", text: "Which branch?", allowText: true }] }] });
+    await expect(f.manager.resolveQuestion(record.id, card, { branch: "main" })).resolves.toBe(true);
+    expect(f.manager.recoverableQuestionCards((await f.manager.getSession(record.id))!)).toEqual([]);
+    await f.manager.shutdown();
+    f.complete(runId);
+    const restored = f.makeManager();
+    await restored.manager.recoverProviderRuns();
+    await vi.waitFor(async () => expect((await restored.manager.getSession(record.id))?.providerExecution?.run?.stopConfirmed).toBe(true));
+    await restored.manager.refreshSessionCredentials(record.id, f.owner, f.credential);
+    const saved = (await restored.manager.getSession(record.id))!;
+    const { requestId, run: reserved } = f.snapshot(runId).pendingContinuations![0]!;
+    expect(restored.manager.recoverableQuestionCards(saved)).toEqual([{ id: card, requestId }]);
+    await expect(restored.manager.resumeSavedQuestion(record.id, card, "another-owner", "other")).resolves.toBe(false);
+    await expect(restored.manager.resumeSavedQuestion(record.id, providerDecisionCardId(runId, "other"), f.owner, f.credential)).resolves.toBe(false);
+    expect(f.starts).toHaveLength(1);
+    if (mode === "stopped") {
+      await restored.manager.cancelSession(record.id, f.credential);
+      await expect(restored.manager.resumeSavedQuestion(record.id, card, f.owner, f.credential)).resolves.toBe(false);
+      expect(f.starts).toHaveLength(1);
+      return;
+    }
+    if (mode === "superseded") {
+      f.receipts.get(requestId)!.continuation!.state = "superseded";
+      await expect(restored.manager.resumeSavedQuestion(record.id, card, f.owner, f.credential)).resolves.toBe(false);
+      expect(restored.manager.recoverableQuestionCards((await restored.manager.getSession(record.id))!)).toEqual([]);
+      expect(f.starts).toHaveLength(1);
+      return;
+    }
+    if (mode === "authorization denied" || mode === "acknowledgement lost") {
+      if (mode === "authorization denied") f.behavior.beforeAuthorize = async operation => operation !== "runs.start";
+      else f.behavior.loseNextStartResponse = true;
+      await expect(restored.manager.resumeSavedQuestion(record.id, card, f.owner, f.credential)).rejects.toThrow();
+      const state = (await restored.store.readProviderExecution(record.id))!;
+      const [start] = Object.values(state.mutations ?? {});
+      expect(start).toMatchObject({ operation: "runs.start", runId: reserved.id });
+      expect(restored.manager.recoverableQuestionCards((await restored.manager.getSession(record.id))!)).toEqual([{ id: card, requestId }]);
+      delete f.behavior.beforeAuthorize;
+    }
+    await expect(restored.manager.resumeSavedQuestion(record.id, card, f.owner, f.credential)).resolves.toBe(true);
+    expect(f.starts[1]).toMatchObject({ runId: reserved.id, input: { input: { decisionResponseRef: { runId, requestId } } } });
+    await expect(restored.manager.resumeSavedQuestion(record.id, card, f.owner, f.credential)).resolves.toBe(false);
+    expect(f.controls).toHaveLength(1);
+    expect(f.starts).toHaveLength(2);
+    const attempts = f.authorizations.filter(request => request.operation === "runs.start" && request.runId === reserved.id);
+    expect(new Set(attempts.map(request => request.bodyHash)).size).toBe(1);
+    f.complete(reserved.id, "Used the saved answer");
+    await vi.waitFor(async () => expect(await restored.store.readEvents(record.id)).toContainEqual(
+      expect.objectContaining({ type: "assistant_text", text: "Used the saved answer" })));
+  });
+
   it("refuses deletion until a stopped source's awaiting continuation is authoritatively fenced", async () => {
     const f = await fixture(), record = await chat(f), runId = f.starts[0]!.runId;
     await waitForStream(f, runId);
