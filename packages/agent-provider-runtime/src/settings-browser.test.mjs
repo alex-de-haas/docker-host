@@ -41,14 +41,14 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-async function page({ kind = 'sample', connections = [connection()], defaultId = 'account-1', interfaceChoices, handle } = {}) {
+async function page({ kind = 'sample', connections = [connection()], defaultId = 'account-1', interfaceChoices, maxConcurrentRuns, handle } = {}) {
   const definition={kind,name:'Example',authentication:kind==='other'?[{id:'credential',label:'Credential',credential:true}]:[{id:'browser',label:'Example Account sign-in',browserLogin:true},{id:'credential',label:'Credential',credential:true}],login:{name:'Example Account',description:'Open your account and enter this one-time code.'},usage:{grouping:'model',resetLabels:true}};
   if (interfaceChoices) definition.authentication.find(method => method.id === 'credential').interfaceChoices = interfaceChoices;
-  const parsed = new DOMParser().parseFromString(settingsHtml(definition),'text/html');
+  const parsed = new DOMParser().parseFromString(settingsHtml(definition, maxConcurrentRuns !== undefined),'text/html');
   document.head.replaceChildren(...[...parsed.head.children].filter(node => node.tagName !== 'SCRIPT'));
   document.body.replaceWith(document.importNode(parsed.body,true));
   for (const script of document.querySelectorAll('script:not([type="application/json"])')) script.remove();
-  let inventory = { defaultId, connections };
+  let inventory = { defaultId, connections, maxConcurrentRuns };
   const requests = [];
   sdk.appFetch.mockImplementation(async (path, options = {}) => {
     const request = { path, method:options.method ?? 'GET', ...(options.body ? { body:JSON.parse(options.body) } : {}) };
@@ -69,6 +69,42 @@ async function page({ kind = 'sample', connections = [connection()], defaultId =
   expect(element('connections').getAttribute('aria-busy')).toBe('false');
   return { requests, setInventory: value => { inventory = value; } };
 }
+
+it('edits the installation-wide parallel session limit before any accounts are configured', async () => {
+  const f = await page({ connections: [], maxConcurrentRuns: 4, handle: request => {
+    if (request.path === '/api/settings/concurrency') return response({ maxConcurrentRuns: 8 });
+  } });
+  expect(element('concurrency-limit').value).toBe('4');
+  element('concurrency-limit').value = '8';
+  element('concurrency-form').requestSubmit();
+  await settle();
+  expect(f.requests.find(request => request.method === 'PUT')).toEqual({
+    path: '/api/settings/concurrency', method: 'PUT', body: { expectedMaxConcurrentRuns: 4, maxConcurrentRuns: 8 },
+  });
+  expect(element('message').textContent).toBe('Parallel session limit saved.');
+});
+
+it('preserves a dirty limit on reload and asks before replacing a changed saved value', async () => {
+  const f = await page({ connections: [], maxConcurrentRuns: 4, handle: request => {
+    if (request.path === '/api/settings/concurrency') return response({ maxConcurrentRuns: 8 });
+  } });
+  const input = element('concurrency-limit'), form = element('concurrency-form');
+  input.value = '8';
+  f.setInventory({ connections: [], maxConcurrentRuns: 2 });
+  element('refresh').click();
+  await settle();
+  expect(input.value).toBe('8');
+  form.requestSubmit();
+  await settle();
+  expect(f.requests.some(request => request.method === 'PUT')).toBe(false);
+  expect(element('message').textContent).toContain('saved limit changed from 4 to 2');
+  expect(input.value).toBe('8');
+  form.requestSubmit();
+  await settle();
+  expect(f.requests.filter(request => request.method === 'PUT')).toEqual([{
+    path: '/api/settings/concurrency', method: 'PUT', body: { expectedMaxConcurrentRuns: 2, maxConcurrentRuns: 8 },
+  }]);
+});
 
 it('opens Add as a modal focused on the name and preserves SDK activity and continuity setup', async () => {
   await page();

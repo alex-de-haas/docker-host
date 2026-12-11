@@ -89,6 +89,15 @@ function showRemoval(card,connection,trigger){
   row.append(text,keep,remove);card.append(row);keep.focus();
 }
 function render(){
+  const form = element('concurrency-form');
+  if (form) {
+    form.hidden = !Number.isSafeInteger(inventory.maxConcurrentRuns);
+    const input = element('concurrency-limit');
+    if (input.value === input.defaultValue) {
+      input.defaultValue = String(inventory.maxConcurrentRuns ?? '');
+      input.value = input.defaultValue;
+    }
+  }
   const root=element('connections');root.replaceChildren();usageViews.clear();
   if(!inventory.connections.length){const empty=document.createElement('div');empty.className='empty';const content=document.createElement('div'),title=document.createElement('h3'),description=document.createElement('p');title.textContent='No providers connected';description.textContent='Add a connection to start using this provider.';content.append(title,description);empty.append(content);root.append(empty);}
   for(const connection of inventory.connections){
@@ -258,6 +267,25 @@ element('connection-form').onsubmit=event=>{event.preventDefault();void act(asyn
   element('secret').value='';element('editor').close();editing=null;await load('Provider saved. Existing chats keep their provider.');focusAfterBusy=element('add-provider');
   if(created&&authDefinition(auth)?.browserLogin){const saved=result?.saved;if(typeof saved?.id!=='string'||typeof saved.revision!=='string')throw new Error(`Provider saved. Refresh and choose Sign in with ${loginName} from its menu.`);focusAfterBusy=null;await showLogin(await request(`/api/settings/connections/${encodeURIComponent(saved.id)}/login`,'POST',{expectedRevision:saved.revision}));}
 });};
+element('concurrency-form')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const input = element('concurrency-limit');
+  if (!input.reportValidity()) return;
+  void act(async () => {
+    const expected = Number(input.defaultValue);
+    if (expected !== inventory.maxConcurrentRuns) {
+      input.defaultValue = String(inventory.maxConcurrentRuns);
+      message(`The saved limit changed from ${expected} to ${inventory.maxConcurrentRuns}. Choose Save limit again to replace it with ${input.value}.`);
+      return;
+    }
+    const result = await request('/api/settings/concurrency', 'PUT', {
+      maxConcurrentRuns: input.valueAsNumber, expectedMaxConcurrentRuns: expected,
+    });
+    inventory.maxConcurrentRuns = result.maxConcurrentRuns;
+    input.defaultValue = String(result.maxConcurrentRuns);
+    message('Parallel session limit saved.');
+  });
+});
 element('add-provider').onclick=()=>openEditor();element('clear').onclick=closeEditor;element('editor-close').onclick=closeEditor;
 element('editor').addEventListener('cancel',event=>{event.preventDefault();closeEditor();});
 element('editor').addEventListener('click',event=>{if(event.target!==element('editor'))return;const box=element('editor').getBoundingClientRect();if(event.clientX<box.left||event.clientX>box.right||event.clientY<box.top||event.clientY>box.bottom)closeEditor();});

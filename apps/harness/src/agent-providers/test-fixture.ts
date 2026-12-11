@@ -51,7 +51,7 @@ export async function publicProviderFixture(installationHistory = false, impleme
   const controls: Array<{ runId: string; input: Record<string, unknown>; path: string }> = [];
   const managers: SessionManager[] = [];
   const behavior: { startGate?: Promise<void>; cancel: "confirmed" | "unavailable" | "unresolved"; reconcile: "confirmed" | "unavailable";
-    retire?: "confirmed" | "unavailable"; loseNextRetireResponse?: boolean;
+    retire?: "confirmed" | "unavailable"; loseNextRetireResponse?: boolean; atCapacity?: boolean;
     loseNextResponse?: boolean; revokeReplay?: boolean;
     sessionLookupGate?: Promise<void>; failSessionLookup?: boolean; failHistoryTokenOnce?: boolean; rejectHistoryStream?: boolean; legacyWorkflowCore?: boolean;
     legacyHistoryRoute?: boolean; capabilitiesTimeoutAfterStart?: boolean; snapshotIssue?: "denied" | "timeout";
@@ -252,6 +252,10 @@ export async function publicProviderFixture(installationHistory = false, impleme
     if (parts[0] === "sessions" && parts[2] === "runs") {
       if (behavior.startGate) await behavior.startGate;
       const sessionId = parts[1]!, runId = parts[3]!, previous = starts.find(start => start.runId === runId);
+      if (behavior.atCapacity && !previous) {
+        refusedStarts.set(runId, { sessionId, body });
+        return error("provider_busy", "All execution slots are occupied.", 409);
+      }
       if (behavior.refuseNextStart) {
         delete behavior.refuseNextStart;
         refusedStarts.set(runId, { sessionId, body });

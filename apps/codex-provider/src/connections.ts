@@ -45,6 +45,22 @@ type LoginState = {
   timer: ReturnType<typeof setTimeout>;
 };
 export class CodexConnections extends AgentConnections {
+  private concurrentRunLimit(state: RegistryState): number {
+    const limit = state.maxConcurrentRuns ?? Number(process.env.AGENT_MAX_CONCURRENCY ?? 4);
+    // Older installations can pause all new admissions with an environment limit of zero.
+    return Number.isSafeInteger(limit) && limit >= 0 ? limit : 4;
+  }
+  readonly concurrencyLimit = {
+    read: async () => this.concurrentRunLimit(await this.load()),
+    update: (value: number, expected: number) => this.serialize(async () => {
+      if (!Number.isSafeInteger(value) || value < 1)
+        throw new ConnectionError(400, "invalid_concurrency", "Enter a positive whole number for the parallel session limit.");
+      const state = await this.load();
+      if (this.concurrentRunLimit(state) !== expected)
+        throw new ConnectionError(409, "concurrency_changed", "The parallel session limit changed. Refresh before saving.");
+      await this.save({ ...state, maxConcurrentRuns: value });
+    }),
+  };
   private logins = new Map<string, LoginState>();
   private syncedAuth = new Map<string, string>();
   readonly nativeStorage: CodexNativeStorage;

@@ -43,6 +43,8 @@ export type ProviderExecutionState = {
   session?: AgentSession;
   appliedConfiguration?: { revision: string; digest: string; value: AgentConfiguration };
   runId?: string;
+  /** The provider definitively rejected this exact start because its parallel slots were occupied. */
+  capacityWaitRunId?: string;
   run?: AgentRunSnapshot;
   historyClock?: import("./history-projection.js").HistoryProjectionClock;
   cursor?: string;
@@ -58,12 +60,20 @@ export type ProviderExecutionState = {
 
 export interface ProviderExecutionPersistence {
   save(state: ProviderExecutionState): Promise<void>;
+  capacityChanged?(): void;
   /** Merge run/cursor into the latest durable sidecar; never overwrite concurrently saved mutations/session. */
   observe(item: AgentWatchItem, state: ProviderExecutionState, replayed?: boolean): Promise<void>;
 }
 
-type MutationLane = { tail: Promise<unknown>; starting: boolean; configuring: boolean; cancelling: Map<string, Promise<AgentControlReceipt>> };
+type MutationLane = {
+  tail: Promise<unknown>; starting: boolean; configuring: boolean; cancelling: Map<string, Promise<AgentControlReceipt>>;
+  startDispatch?: { key: string; capacityRetry?: string; result: Promise<unknown> };
+};
 const mutationLanes = new WeakMap<ProviderExecutionState, MutationLane>();
+
+export function providerWaitingForCapacity(state: ProviderExecutionState): boolean {
+  return !!state.runId && !state.run && (state.capacityWaitRunId === state.runId || mutationLanes.get(state)?.startDispatch?.capacityRetry === state.runId);
+}
 
 /** The consumer observes and commands public executions; it owns no native process or renewal timer. */
 export class ProviderExecution {
@@ -82,11 +92,46 @@ export class ProviderExecution {
   }
   private key(prepared: AgentPreparedRequest): string { return `${prepared.method}:${prepared.path}:${prepared.bodyHash}`; }
   private async save(next: ProviderExecutionState): Promise<void> {
+    const wasWaiting = providerWaitingForCapacity(this.state);
     const committed = structuredClone(next);
+    if (committed.run || committed.capacityWaitRunId !== committed.runId) delete committed.capacityWaitRunId;
     await this.persistence.save(structuredClone(committed));
-    for (const key of ["session", "appliedConfiguration", "runId", "run", "historyClock", "cursor", "mutations", "lastRunInput", "continuations", "cancellations", "settledMutations"] as const)
+    for (const key of ["session", "appliedConfiguration", "runId", "run", "capacityWaitRunId", "historyClock", "cursor", "mutations", "lastRunInput", "continuations", "cancellations", "settledMutations"] as const)
       if (!(key in committed)) delete this.state[key];
     Object.assign(this.state, committed);
+    if (!this.mutations.startDispatch && wasWaiting !== providerWaitingForCapacity(this.state)) this.persistence.capacityChanged?.();
+  }
+  private dispatch<T>(prepared: AgentPreparedRequest<T>): Promise<T> {
+    if (prepared.operation !== "runs.start" || !prepared.runId) return this.client.execute(prepared);
+    const key = this.key(prepared), runId = prepared.runId, pending = this.mutations.startDispatch;
+    if (pending?.key === key) return pending.result as Promise<T>;
+    if (pending) throw new Error("Another provider start is in progress.");
+    const capacityRetry = this.state.capacityWaitRunId === runId;
+    const send = async () => {
+      try {
+        if (capacityRetry) await this.change(async () => {
+          // A crash after dispatch can lose the response. Persist uncertainty first, while
+          // the live client continues showing the capacity wait during this retry.
+          const next = structuredClone(this.state);
+          delete next.capacityWaitRunId;
+          await this.save(next);
+        });
+        return await this.client.execute(prepared);
+      } catch (error) {
+        if (error instanceof AgentApiError && !(error instanceof ExternalLaunchAuthorizationRejected)
+          && error.status === 409 && error.code === "provider_busy") await this.change(async () => {
+          if (this.state.runId === runId && !this.state.run && this.state.mutations?.[key])
+            await this.save({ ...structuredClone(this.state), capacityWaitRunId: runId });
+        });
+        throw error;
+      } finally {
+        delete this.mutations.startDispatch;
+        if (capacityRetry !== providerWaitingForCapacity(this.state)) this.persistence.capacityChanged?.();
+      }
+    };
+    const result = Promise.resolve().then(send);
+    this.mutations.startDispatch = { key, capacityRetry: capacityRetry ? runId : undefined, result };
+    return result;
   }
   private async execute<T>(prepared: AgentPreparedRequest<T>, stage?: (next: ProviderExecutionState) => void): Promise<T> {
     await this.change(async () => {
@@ -97,7 +142,7 @@ export class ProviderExecution {
       await this.save(next);
     });
     // Keep the admitted/uncertain request until its resource/control receipt is durably projected.
-    try { return await this.client.execute(prepared); }
+    try { return await this.dispatch(prepared); }
     catch (error) {
       // Only a definitive Core authorization refusal on a fresh operation proves these
       // bytes never reached the provider. Transport and provider failures stay journaled.
@@ -229,7 +274,7 @@ export class ProviderExecution {
     // A previous save may have failed before publication. Retry only its identical durable bytes
     // and confirm persistence before any possible external dispatch.
     await this.change(() => this.persistence.save(structuredClone(this.state)));
-    const result = await this.client.execute(prepared);
+    const result = await this.dispatch(prepared);
     if (prepared.operation === "runs.respond" && beforeSettlement) await beforeSettlement(result as AgentControlReceipt);
     if (prepared.operation === "runs.start") await this.retain(result as AgentRunSnapshot);
     await this.change(async () => {
@@ -312,6 +357,7 @@ export class ProviderExecution {
       if (this.state.runId !== runId) return;
       const cursor = item.kind === "snapshot" ? item.snapshot.cursor : item.cursor;
       const next = { ...structuredClone(this.state), ...(snapshot ? { run: snapshot } : {}), cursor };
+      delete next.capacityWaitRunId;
       // Manager projection may wait on its own control lane. Never hold the mutation lane here.
       await this.persistence.observe(item, next, replayed);
       await this.change(async () => {
@@ -322,6 +368,7 @@ export class ProviderExecution {
         const current = this.state.run;
         if (current && current.cursor === this.state.cursor && BigInt(current.lastSequence) > BigInt(sequence)) return;
         if (snapshot) this.state.run = snapshot;
+        delete this.state.capacityWaitRunId;
         this.state.cursor = cursor;
       });
     });

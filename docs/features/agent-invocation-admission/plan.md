@@ -1,7 +1,7 @@
 ---
 status: Draft
 created: 2026-11-16
-updated: 2026-11-21
+updated: 2026-12-11
 summary: Generic provider admission for responsive short interactions, explicit capacity classes and capability-checked execution limits.
 components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -36,11 +36,12 @@ former Harness worker allowed 32 native runs or one Docker run. Harness task sch
 checks provider capacity, and the provider contract rejects a run at capacity without an implicit
 queue or retry. No document records why four was chosen.
 
-A cap can protect host memory/CPU and account rate limits, but its value and configurability were
-not an owner decision. Before Ready, decide whether a provider-wide cap is needed, its default, how
-the owner changes it and what a consumer does when it is reached. Evaluate the simplest candidate
-first. Measure the existing ceiling and a configurable ceiling under the same workload. Consider
-reserving capacity if contention causes unacceptable delays for direct user messages.
+On 2026-12-11 the owner chose to retain the limit, expose it in Codex Provider settings, and
+show ordinary Harness messages as queued when the provider reaches capacity. See the
+[provider setting](../agent-provider-interface/feature.md) and
+[Harness queue behavior](../harness-message-queue/feature.md#dispatch-authority-and-restart).
+For other providers and admission classes, compare interaction latency and background throughput
+under the same workload before choosing any reservation or priority policy.
 
 ## Ownership
 

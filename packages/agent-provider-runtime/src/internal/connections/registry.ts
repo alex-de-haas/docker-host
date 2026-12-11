@@ -19,6 +19,7 @@ export interface AgentConnection {
 }
 export interface RegistryState {
   version: 1; connections: AgentConnection[]; defaultId: string | null; imported: boolean; retiredKeys?: string[];
+  maxConcurrentRuns?: number;
 }
 export type ConnectionBinding = { connectionId: string; connectionRevision: number; harnessKind: string; connectionIdentity?: string };
 export type AdapterPreparation = {
@@ -113,10 +114,10 @@ export abstract class AgentConnections {
         throw new Error(
           "Invalid provider settings. Restore the connection registry before continuing.",
         );
-      this.state = state;
+      this.state ??= state;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      this.state = empty();
+      this.state ??= empty();
     }
     return this.state;
   }
@@ -598,6 +599,7 @@ export type NativeContextRemoval = (target: NativeContextTarget, mode: "preview"
   beforeDelete?: (snapshot: NativeContextSnapshot) => Promise<void>, resume?: NativeContextSnapshot) => Promise<NativeContextSnapshot>;
 
 export type ProviderConnections = Pick<AgentConnections, "list" | "binding" | "reserve" | "adapter" | "prepareAdapter" | "models" | "usage" | "shutdown"> & {
+  concurrencyLimit?: { read(): Promise<number>; update(value: number, expected: number): Promise<void> };
   nativeContextHasReaderCustody?: true;
   eraseNativeContext?: NativeContextRemoval;
   withNativeAdmission?<T>(sessionId: string, admit: () => Promise<T>): Promise<T>;

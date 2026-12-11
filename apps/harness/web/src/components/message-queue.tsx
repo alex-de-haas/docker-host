@@ -19,22 +19,25 @@ function QueueAttachments({ names }: { names: string[] }) {
   return names.length ? <span className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground" title={names.join(", ")}
     aria-label={`${names.length} attachment${names.length === 1 ? "" : "s"}: ${names.join(", ")}`}><Paperclip className="size-3" aria-hidden />{names.length}</span> : null;
 }
-export function MessageQueue({ queue, outbox, transcriptRequestIds, busy, editingId, viewId, error, pendingOperation, recovery, legacySend, legacyBusy, onLegacyRetry,
+export function MessageQueue({ queue, outbox, transcriptRequestIds, busy, canChangeCapacityPause, editingId, viewId, error, pendingOperation, recovery, legacySend, legacyBusy, onLegacyRetry,
   onCommand, onEdit, onRetryLocal, onRecoverLocal, onRetryOperation, onRefresh }: {
   queue: QueueSnapshot | null; outbox: OutboxEntry[]; transcriptRequestIds?: ReadonlySet<string>; busy: boolean; editingId?: string; viewId: string;
-  error: string | null; pendingOperation: boolean; recovery?: { requestId?: string }; legacySend: PendingSend | null; legacyBusy: boolean;
+  canChangeCapacityPause?: boolean; error: string | null; pendingOperation: boolean;
+  recovery?: { requestId?: string; waitingForCapacity?: boolean; capacityPaused?: boolean }; legacySend: PendingSend | null; legacyBusy: boolean;
   onCommand: (command: QueueCommand) => void; onEdit: (entry: QueueEntry, recover: boolean) => void;
   onRefresh: () => void; onRetryLocal: (id: string) => void; onRecoverLocal: (id: string) => void; onRetryOperation: () => void; onLegacyRetry: () => void;
 }) {
   const visible = queue?.entries ?? [];
   const local = outbox.filter(row => !visible.some(entry => entry.id === row.id));
   const recoveryEntry = recovery?.requestId ? visible.find(entry => entry.attempt?.clientRequestId === recovery.requestId
-    && entry.error?.code !== "run_not_admitted") : undefined;
+    && entry.error?.code !== "run_not_admitted") : recovery?.waitingForCapacity ? visible.find(entry => entry.state === "sending") : undefined;
   const waiting = queue?.waiting?.code === "source_admission_recovery_required" && recovery ? undefined : queue?.waiting?.message;
   const reason = recovery && (queue?.reason === "Response stopped. Resume the queue when ready."
     || queue?.reason === "Stop was not confirmed. Check status before resuming." || queue?.reason === recoveryEntry?.error?.message)
     ? undefined : queue?.reason;
-  const queueStatus = waiting ?? (reason === "Queue paused" ? undefined : reason);
+  const capacityStatus = recovery?.capacityPaused ? "Resume the queue to retry this message when a provider slot is available."
+    : recovery?.waitingForCapacity ? "The provider has reached its concurrent session limit. Your message will start when a slot is available." : undefined;
+  const queueStatus = waiting ?? (reason === "Queue paused" ? undefined : reason) ?? capacityStatus;
   const list = useRef<HTMLOListElement>(null);
   const drag = useRef<QueueDrag | null>(null);
   const [drop, setDrop] = useState<QueueDrag | null>(null);
@@ -71,19 +74,19 @@ export function MessageQueue({ queue, outbox, transcriptRequestIds, busy, editin
     drag.current = { ...current, targetId }; setDrop(drag.current);
   };
   const activeDrop = drop?.signature === signature ? drop : null;
-  if (!visible.length && !local.length && !legacySend && !error && !pendingOperation && !queue?.paused && !queue?.waiting) return null;
+  if (!visible.length && !local.length && !legacySend && !error && !pendingOperation && !queue?.paused && !queue?.waiting && !recovery?.waitingForCapacity) return null;
   return <section aria-label="Message queue" className="@container/queue mx-3 mb-2 min-w-0 shrink-0 rounded-lg border bg-muted/20 text-sm">
     <p className="sr-only" role="status">{announcement}</p>
     <div className="flex min-w-0 items-center justify-between gap-2 border-b px-3 py-1">
       <span className="text-xs font-medium text-muted-foreground">{queue?.paused ? "Queue paused" : "Next messages"}</span>
-      {!!visible.length && <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" disabled={busy || pendingOperation}
+      {!!visible.length && <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" disabled={(busy && !canChangeCapacityPause) || pendingOperation}
         onClick={() => onCommand({ type: queue?.paused ? "resume" : "pause" })}>
         {queue?.paused ? <Play /> : <Pause />}{queue?.paused ? "Resume queue" : "Pause queue"}
       </Button>}
     </div>
-    {queueStatus && <p role="status" className="truncate px-3 py-1 text-xs text-muted-foreground" title={queueStatus}>{queueStatus}</p>}
+    {queueStatus && <p role="status" className="px-3 py-1 text-xs text-muted-foreground">{queueStatus}</p>}
     <ol ref={list} className="max-h-56 overflow-y-auto overscroll-contain divide-y" aria-label="Queued messages">
-      {legacySend && <li className="flex min-w-0 items-center gap-2 px-3 py-1" aria-label="Previous send awaiting confirmation">
+      {legacySend && !(recovery?.waitingForCapacity && recovery.requestId === legacySend.clientRequestId) && <li className="flex min-w-0 items-center gap-2 px-3 py-1" aria-label="Previous send awaiting confirmation">
         {legacyBusy && <Loader2 className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden />}
         <p className="min-w-0 flex-1 truncate">{legacySend.draftText || legacySend.text}</p>
         <span className="sr-only">Checking the previous send preserves its original request.</span>
@@ -152,7 +155,7 @@ export function MessageQueue({ queue, outbox, transcriptRequestIds, busy, editin
     {(error || pendingOperation) && <div className="border-t px-3 py-2 text-xs">
       {error && <p role="alert" className="text-destructive-foreground">{error}</p>}
       {error && !pendingOperation && <Button type="button" size="sm" variant="ghost" onClick={onRefresh}>Retry connection</Button>}
-      {pendingOperation && <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onRetryOperation}>{busy ? <Loader2 className="motion-safe:animate-spin" /> : <RotateCcw />}Retry queue change</Button>}
+      {pendingOperation && <Button type="button" size="sm" variant="ghost" disabled={busy && !canChangeCapacityPause} onClick={onRetryOperation}>{busy && !canChangeCapacityPause ? <Loader2 className="motion-safe:animate-spin" /> : <RotateCcw />}Retry queue change</Button>}
     </div>}
   </section>;
 }

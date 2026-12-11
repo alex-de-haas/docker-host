@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-12-10
+updated: 2026-12-11
 summary: Independent Local agent apps expose installation-qualified HTTP/SSE execution with provider-owned native state and Core-scoped authority.
 components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -275,7 +275,14 @@ limits produce explicit errors. `resume` with missing native state fails; it doe
 new session from the consumer's visible transcript.
 
 There is one active run per public session. Provider capacity defaults to four occupied sessions;
-unknown-stop runs and reserved continuations retain capacity. Stable command UUIDs and the SHA-256
+unknown-stop runs and reserved continuations retain capacity. Codex Provider administrators
+can change **Maximum parallel sessions** in the provider's settings. The limit covers all
+connections in that installation and takes effect on save. Raising it allows additional
+starts. Lowering it lets existing runs finish and holds off new starts until occupancy falls
+below the new limit. The setting persists across restarts. An installation without a saved
+setting uses `AGENT_MAX_CONCURRENCY` when configured, or four by default.
+
+Stable command UUIDs and the SHA-256
 of the exact UTF-8 JSON bytes provide replay. Identical retries recover the original operation before
 new revision checks; changed bytes under the same identity conflict. A caller persists prepared
 bytes before sending and retains those identities after a lost acknowledgement.

@@ -238,6 +238,29 @@ it.each([new TypeError("Connection lost"), new api.AssistantApiError("provider_u
   expect(api.postMessage).toHaveBeenCalledOnce(); expect(api.uploadAttachment).toHaveBeenCalledOnce();
   expect(readPendingSend(session.id)).toBeNull(); expect(readExecutorDraft(session.id)).toBeNull(); expect(input().value).toBe("");
 });
+it("shows a direct executor send waiting for capacity and reads its original receipt after admission", async () => {
+  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  await click("Agent settings: Engineer · Second provider · Personal"); await write("Solve the first issue");
+  vi.mocked(api.postMessage).mockImplementationOnce(async (_id, _text, _files, _revision, _details, _selection, clientRequestId) => {
+    vi.mocked(api.getSession).mockResolvedValue({ ...session, lastEventSeq: 16, selectionRevision: 9, waitingForProviderCapacity: true,
+      sourceAdmission: { clientRequestId, state: "dispatching" } });
+    throw new api.AssistantApiError("provider_busy", "Provider capacity is occupied.", 409);
+  });
+  await send();
+  const request = readPendingSend(session.id)!;
+  expect(container.textContent).toContain("concurrent session limit");
+  expect(container.textContent).not.toContain("Provider capacity is occupied.");
+  expect(button("Retry send")).toBeUndefined();
+  expect(input().value).toBe("Solve the first issue");
+
+  vi.mocked(api.getSession).mockResolvedValue({ ...session, lastEventSeq: 17, selectionRevision: 9 });
+  vi.mocked(api.getMessageReceipt).mockResolvedValueOnce({ state: "accepted", clientRequestId: request.clientRequestId });
+  await act(async () => emit({ type: "session_status", seq: 17, ts: "", status: "running", waitingForProviderCapacity: false }));
+  expect(api.getMessageReceipt).toHaveBeenCalledExactlyOnceWith(session.id, request.clientRequestId);
+  expect(readPendingSend(session.id)).toBeNull();
+  expect(api.postMessage).toHaveBeenCalledOnce();
+});
+
 it.each([[413, "executor_input_too_large"], [503, "executor_target_unavailable"]] as const)("keeps the draft and uploaded attachment editable after pre-admission refusal %i/%s", async (status, code) => {
   await openExecutorSettings(); await pickExecutor("profile", engineer.id);
   await click("Agent settings: Engineer · Second provider · Personal");
@@ -823,4 +846,49 @@ it("compacts a sending row after its correlated transcript message arrives and k
   await act(async () => update({ ...blank(), entries: [second, third] }));
   expect(container.querySelector('[aria-label="Message queue"]')?.textContent).not.toContain("Message in conversation");
   expect(container.textContent?.split(current.text)).toHaveLength(2);
+});
+
+it("shows a provider capacity wait as queued and restores confirmation feedback after an uncertain retry", async () => {
+  const attempt = { clientRequestId: "attempt-one" };
+  const contact: api.AssistantSession["providerStatusContact"] = { runId: "run", observedAt: "2026-12-11T07:56:36Z", reason: "unavailable" };
+  const unknown: api.AssistantSession = { ...session, providerStatusContact: contact, sourceAdmission: { ...attempt, state: "dispatching" } };
+  vi.mocked(api.listSessions).mockResolvedValue([unknown]);
+  vi.mocked(api.getSession).mockResolvedValue(unknown);
+  update({ ...blank(), paused: false, entries: [{ ...entry(), state: "sending", attempt }] });
+  await mount();
+  expect(container.textContent).toContain("Waiting for message confirmation");
+
+  const waiting = { ...unknown, waitingForProviderCapacity: true as const };
+  vi.mocked(api.getSession).mockResolvedValue(waiting);
+  await act(async () => emit({ type: "session_status", seq: 3, ts: "", status: "running", waitingForProviderCapacity: true }));
+  expect(container.querySelector('[aria-label="Message queue"]')?.textContent).toContain("concurrent session limit");
+  expect(container.textContent).toContain("Queued");
+  expect(container.textContent).not.toContain("Last seen running");
+  expect(container.textContent).not.toContain("Waiting for message confirmation");
+  expect(container.querySelector('[aria-label="Sending message"]')).toBeNull();
+  expect(button("Stop").disabled).toBe(false);
+  expect(button("Retry")).toBeUndefined();
+  perform.mockImplementation(async command => {
+    const current = controls.hook.queue as MessageQueue;
+    const next = { ...current, paused: command.type === "pause", revision: current.revision + 1 };
+    update(next); return reply(next);
+  });
+  expect(button("Pause queue").disabled).toBe(false);
+  await click("Pause queue");
+  expect(perform).toHaveBeenLastCalledWith({ type: "pause" });
+  expect(container.textContent).toContain("Resume the queue to retry this message");
+  expect(container.textContent).not.toContain("Your message will start");
+  expect(button("Resume queue").disabled).toBe(false);
+  expect(button("Edit queued message 1")).toBeUndefined();
+  await click("Resume queue");
+  expect(perform).toHaveBeenLastCalledWith({ type: "resume" });
+  expect(container.textContent).toContain("concurrent session limit");
+
+  vi.mocked(api.getSession).mockResolvedValue(unknown);
+  await act(async () => emit({ type: "session_status", seq: 4, ts: "", status: "running", waitingForProviderCapacity: false }));
+  expect(container.textContent).not.toContain("concurrent session limit");
+  expect(container.textContent).toContain("Waiting for message confirmation");
+  expect(container.textContent).toContain("Last seen running");
+  expect(button("Pause queue").disabled).toBe(true);
+  expect(enqueue).not.toHaveBeenCalled();
 });

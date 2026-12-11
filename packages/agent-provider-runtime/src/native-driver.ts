@@ -62,6 +62,9 @@ export class NativeExecution implements ExecutionDriver {
     };
     this.mcp.proxy.dispatch = deliver;
     this.mcp.workflow.dispatch = deliver;
+    // The production supervisor owns a single already-admitted attempt. Its private worker
+    // can finish that attempt even after the installation reduces its admission limit.
+    const workerCapacity = ownedAttempt && connections.concurrencyLimit ? 1 : controller.capacity;
     this.engine = new WorkerEngine(this.journal, {
       launch: (id, action) => store.exclusive(async () => {
         const { session, record } = await store.run(id);
@@ -89,7 +92,7 @@ export class NativeExecution implements ExecutionDriver {
           await finishHomeUse?.(true);
           throw error;
         } },
-    }, controller.capacity);
+    }, workerCapacity);
   }
   async initialize(): Promise<void> {
     await this.journal.initialize(this.store.historicalRunIds, this.ownedAttempt);

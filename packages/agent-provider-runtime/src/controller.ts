@@ -240,7 +240,8 @@ export class ProviderController {
       requireNativeExecutionPolicy(session, input, runId);
       const occupied = this.store.occupiedSlots();
       const ownReservation = Object.values(session.runs).some(run => run.reservedFor);
-      if (!ownReservation && occupied >= this.capacity) conflict("Provider capacity is occupied, including executions whose stop is unconfirmed.", "provider_busy");
+      if (!ownReservation && occupied >= (await this.connections.concurrencyLimit?.read() ?? this.capacity))
+        conflict("Provider capacity is occupied, including executions whose stop is unconfirmed.", "provider_busy");
       const reservation = old?.reservedFor;
       const run = old ?? this.store.makeRun(session, runId, actor, body, input);
       if (actor.expiresAt) run.authorityExpiresAt = actor.expiresAt;

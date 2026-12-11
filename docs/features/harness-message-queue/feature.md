@@ -1,6 +1,6 @@
 ---
 created: 2026-11-09
-updated: 2026-12-09
+updated: 2026-12-11
 summary: Harness confirms composer submissions to a durable ordered queue with immutable attachments and edit reservations.
 components: [apps/harness]
 ---
@@ -137,6 +137,13 @@ that existing evidence:
 | Absent | Submit only the exact retained claim after eligibility and authority checks. |
 | Rejected | Show the reason; explicit corrected retry creates a distinct send identity. |
 
+When the provider declines an ordinary start because its parallel session limit is reached
+(`409 provider_busy`), Harness shows that the message is queued for a free slot. It retains
+the original start request and queue position across reloads. Background recovery checks the
+original run and retries the same request when needed. Pausing the queue suspends those
+retries until the operator resumes it. Acceptance retires the queue row once.
+A transport failure with an uncertain outcome still uses the message-confirmation flow.
+
 If preparation fails before Harness records a provider start request, it settles the queued
 message as failed and keeps its files available for review and retry. The conversation returns
 to idle when no prior execution is outstanding. A recorded start with an uncertain outcome
@@ -210,6 +217,9 @@ the parent verifies Finish and child resource removal.
 - Inject interruption around frozen claims, receipt persistence, provider dispatch and acceptance.
   Unknown or unreadable evidence never authorizes another execution; settings changes do not
   replace frozen inputs, and missing native-stop evidence blocks overlap.
+- Fill the provider's execution slots, submit a message, then free a slot. Verify that Harness
+  shows the capacity wait and the original message starts once. Exercise a lost response and
+  the provider's separate writer-contention error to verify the uncertainty indicators.
 - Cover stable upload replay, immutable-byte verification, workspace-file modification, queue-only
   collection, restored draft pins, duplicate-byte identity limits and cache-path reuse.
 - Cover edit reservation recovery, stale saves, cancellation, original position and restoration of

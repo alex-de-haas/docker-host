@@ -17,6 +17,9 @@ html[data-hosty-launch="embedded"] .settings-page, html[data-hosty-launch="nativ
 #message { flex: 1 1 260px; color: var(--muted-foreground); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .access-actions { display: flex; gap: 8px; margin-left: auto; }
 .providers, .connections { display: grid; gap: 12px; }
+#concurrency-form { margin-top: 24px; }
+.concurrency-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.concurrency-actions input { max-width: 9em; }
 .section-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .section-heading > div { min-width: 0; flex: 1 1 256px; }
 .section-heading h2, .empty h3 { font-size: 17px; font-weight: 600; line-height: 24px; letter-spacing: -.01em; }
