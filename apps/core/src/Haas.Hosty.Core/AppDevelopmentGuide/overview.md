@@ -9,9 +9,10 @@ a stack, `preview` to run it, and `checks` and `finish` before reporting complet
 Node/React bootstrap is a starting point, not a required stack. Plans are optional; follow the
 operator's editable workflow instructions without treating them as permission to publish or delete.
 
-The normal flow is local Git → registered worktree → child Core → Docker preview → checks and
-operator review → authorized commit → Accept locally → optional Use locally or remote publication.
-The parent application stays stopped until ordinary use is explicitly requested. Agent and app
+Run ordinary checks in the registered worktree. For full integration, install and test in your
+own child Core using the `preview` topic. If the operator asks to inspect a preview, keep it
+available and share its tested URL. Commit, Accept locally, Use locally and remote publication
+follow the operator's instructions. Leave the parent application's state intact. Agent and app
 containers are separate. Preview data/users are disposable; canonical source is durable.
 
 Readers:

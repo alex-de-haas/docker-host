@@ -14,8 +14,8 @@ tokens, connections, application data or production dependencies. The Core itsel
 and may manage Docker. Agent and application containers are separate.
 
 Inspect the child API and install the worktree manifest with the dev Docker profile. App install,
-manifest permission review and app start remain ordinary child Core actions. The parent app
-stays stopped. Read the child apps API and the workspace preview panel for observed service state and preview URLs.
+manifest permission review and app start remain ordinary child Core actions. Leave the parent
+app in its existing state. Read the child apps API and the workspace preview panel for observed service state and preview URLs.
 Operator browser access uses normal child Core login; API authentication is not browser login.
 Keep the same environment and its test data between iterations. Finish deletes child resources,
 not canonical source. Do not Finish a preview requested for operator review.
@@ -29,8 +29,15 @@ ordinary child API requests after setup:
    and reuse it instead of reinstalling blindly.
 2. `POST /api/installations` with `{ "manifestPath": "<worktree>/manifest.json", "selectedRuntime": "dev" }`
    prepares a reviewed installation. Use the actual manifest-relative path from the workspace.
-3. `POST /api/installations/<id>/submit` with `{ "autostart": false }` returns an `approvalUrl` for review
-   under the child account that submitted the request. `GET /api/installations/<id>` reports the outcome. A permission refusal must not be retried through a different authority.
+3. `POST /api/installations/<id>/submit` with `{ "autostart": false }` returns an `approvalUrl`.
+   For your own verification, open it in your browser (for example Playwright) on the advertised
+   child Core origin. Sign in with the same child test account that submitted the request.
+   Review the app, version, runtime, mounts and permissions against the intended test. If they
+   match, confirm the installation yourself on that page. A `pending` request is ready for this
+   review. Check `GET /api/installations/<id>` for `succeeded` before starting the app.
+   If a required permission exceeds the task scope or a failure still blocks the test after
+   ordinary recovery, report the specific blocker. Honor an explicit denial and any MCP Ask or
+   Disabled setting.
 4. After approval, `POST /api/apps/<app-id>/start` with `{}` starts the Docker runtime.
    `GET /api/apps` supplies the resulting UI URL and runtime observations.
 5. `POST /api/apps/<app-id>/restart` with `{}` applies an explicit restart when required.
