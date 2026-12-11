@@ -10,28 +10,37 @@ internal sealed partial class CoreHistoryAdapter(CoreProviderMediation providers
         => providers.ListAsync(caller, "conversation-history", ct, named);
     internal async Task<HostyHistoryCapabilities> CapabilitiesAsync(CoreCapabilityCaller caller, HostyProviderRef provider, CancellationToken ct)
     {
-        var result = await Send<JsonElement?>(caller, provider, "capabilities", "GET", "/capabilities", null, [], null, ct);
-        var capabilities = result.Deserialize(CoreJson.TypeInfo<HostyHistoryCapabilities>()) ?? throw Invalid();
-        CoreHistoryValidation.Capabilities(capabilities); return capabilities;
+        HostyHistoryCapabilities? capabilities = null;
+        await Send<JsonElement?>(caller, provider, "capabilities", "GET", "/capabilities", null, [], null, ct, result =>
+        {
+            capabilities = result.Deserialize(CoreJson.TypeInfo<HostyHistoryCapabilities>()) ?? throw Invalid();
+            if (capabilities.Extensions?.Any(extension => extension is null) == true) throw Invalid();
+            CoreHistoryValidation.Capabilities(capabilities);
+        });
+        return capabilities ?? throw Invalid();
     }
     internal async Task<JsonElement> ConversationAsync(CoreCapabilityCaller caller, HostyConversationRef reference, CancellationToken ct)
     {
         CoreHistoryValidation.Conversation(reference);
-        var result = await Send(caller, reference.Provider, "conversations.get", "POST", "/conversations/get", new CoreConversationGet(reference), [reference.Id], null, ct);
-        var conversation = result.Deserialize(CoreJson.TypeInfo<HostyConversation>()) ?? throw Invalid();
-        CoreHistoryValidation.Metadata(conversation, reference.Provider, reference.Id); return result;
+        return await Send(caller, reference.Provider, "conversations.get", "POST", "/conversations/get", new CoreConversationGet(reference), [reference.Id], null, ct, result =>
+        {
+            var conversation = result.Deserialize(CoreJson.TypeInfo<HostyConversation>()) ?? throw Invalid();
+            CoreHistoryValidation.Metadata(conversation, reference.Provider, reference.Id);
+        });
     }
     internal async Task<JsonElement> ReadAsync(CoreCapabilityCaller caller, CoreHistoryQuery input, CancellationToken ct)
     {
         CoreHistoryValidation.Conversation(input.Conversation); CoreHistoryValidation.Page(input.Limit, input.Cursor);
         ValidateKinds(input.Kinds);
         var capabilities = await CapabilitiesAsync(caller, input.Conversation.Provider, ct);
-        var result = await Send(caller, input.Conversation.Provider, "entries.query", "POST", "/entries/query", input, [input.Conversation.Id], null, ct);
-        var page = result.Deserialize(CoreJson.TypeInfo<HostyHistoryPage>()) ?? throw Invalid();
-        if (page.Entries is null || page.Entries.Length > input.Limit || !result.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array) throw Invalid();
-        foreach (var raw in entries.EnumerateArray()) ValidateEntry(raw, input.Conversation.Provider, capabilities, input.Conversation.Id);
-        CoreHistoryValidation.Coverage(page.Coverage); CoreAgentSessionAdapter.Revision(page.HighWater);
-        return result;
+        return await Send(caller, input.Conversation.Provider, "entries.query", "POST", "/entries/query", input, [input.Conversation.Id], null, ct, result =>
+        {
+            var page = result.Deserialize(CoreJson.TypeInfo<HostyHistoryPage>()) ?? throw Invalid();
+            if (page.Entries is null || page.Entries.Length > input.Limit || !result.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array) throw Invalid();
+            foreach (var raw in entries.EnumerateArray()) ValidateEntry(raw, input.Conversation.Provider, capabilities, input.Conversation.Id);
+            CoreHistoryValidation.Coverage(page.Coverage);
+            CoreAgentSessionAdapter.Revision(page.HighWater);
+        });
     }
     internal async Task<JsonElement> EntryAsync(CoreCapabilityCaller caller, CoreHistoryEntryGet input, CancellationToken ct)
     {
@@ -39,11 +48,12 @@ internal sealed partial class CoreHistoryAdapter(CoreProviderMediation providers
         if (input.ExpectedRevision is not null) CoreAgentSessionAdapter.Revision(input.ExpectedRevision);
         var provider = input.Entry.Conversation.Provider;
         var capabilities = await CapabilitiesAsync(caller, provider, ct);
-        var result = await Send(caller, provider, "entries.get", "POST", "/entries/get", input, [input.Entry.Conversation.Id, input.Entry.Id], null, ct);
-        var entry = ValidateEntry(result, provider, capabilities, input.Entry.Conversation.Id, input.Entry.Id);
-        if (input.ExpectedRevision is not null && entry.Revision != input.ExpectedRevision)
-            throw new CoreProviderException("revision_conflict", "Read the current source entry before using this revision.", 409);
-        return result;
+        return await Send(caller, provider, "entries.get", "POST", "/entries/get", input, [input.Entry.Conversation.Id, input.Entry.Id], null, ct, result =>
+        {
+            var entry = ValidateEntry(result, provider, capabilities, input.Entry.Conversation.Id, input.Entry.Id);
+            if (input.ExpectedRevision is not null && entry.Revision != input.ExpectedRevision)
+                throw new CoreProviderException("revision_conflict", "Read the current source entry before using this revision.", 409);
+        });
     }
     internal async Task<HostyHistorySharePage> SharesAsync(CoreCapabilityCaller caller, HostyConversationRef reference, CancellationToken ct)
     {
@@ -119,7 +129,8 @@ internal sealed partial class CoreHistoryAdapter(CoreProviderMediation providers
         CoreHistoryValidation.Entry(entry, provider, capabilities, conversationId, entryId); return entry;
     }
     private Task<JsonElement> Send<T>(CoreCapabilityCaller caller, HostyProviderRef provider, string operation, string method,
-        string path, T input, string[] resources, string? requestId, CancellationToken ct)
-        => providers.SendAsync(caller, provider, CoreProviderPolicy.For("conversation-history", operation), method, path, input, resources, requestId, ct);
+        string path, T input, string[] resources, string? requestId, CancellationToken ct, Action<JsonElement>? validate = null)
+        => providers.SendAsync(caller, provider, CoreProviderPolicy.For("conversation-history", operation), method, path, input, resources, requestId, ct,
+            validateResponse: validate is null ? null : result => { validate(result); return result.Clone(); });
     private static CoreProviderException Invalid() => CoreHistoryValidation.Invalid("The source returned invalid history data.");
 }

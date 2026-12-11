@@ -99,8 +99,8 @@ public sealed class ExternalWorkspaceMcpHttpTests
 
         using var stale = await client.PostAsJsonAsync("/api/workspaces/v1/prepare", input);
         Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
-        var current = await PrepareNamedSourcesAsync(client,
-            input with { RequestId = Guid.NewGuid().ToString(), LeaseId = Guid.NewGuid().ToString() });
+        var replacement = input with { RequestId = Guid.NewGuid().ToString(), LeaseId = Guid.NewGuid().ToString() };
+        var current = await PrepareNamedSourcesAsync(client, replacement);
 
         Assert.True(current.Preparation.Complete);
         Assert.Equal(first.WorkspaceId, current.WorkspaceId);
@@ -114,6 +114,23 @@ public sealed class ExternalWorkspaceMcpHttpTests
         Assert.Equal("source\n", await File.ReadAllTextAsync(Path.Combine(newWeb.Path, "README.md")));
         Assert.Equal("source\n", await File.ReadAllTextAsync(Path.Combine(backendOrigin, "README.md")));
         Assert.Equal("source\n", await File.ReadAllTextAsync(Path.Combine(webOrigin, "README.md")));
+
+        var audit = await host.Services.GetRequiredService<AuditStore>().ReadRecentAsync();
+        var preparations = audit.Where(entry => entry.Action == "development.workspace.prepare").ToArray();
+        Assert.All(preparations, entry =>
+        {
+            Assert.Equal("succeeded", entry.Outcome);
+            Assert.Equal(SourceApp, entry.Details["appId"]);
+        });
+        var original = preparations.Where(entry => entry.Details["requestId"] == input.RequestId).ToArray();
+        Assert.Equal(4, original.Length);
+        Assert.All(original, entry => Assert.Equal("created", entry.Details["disposition"]));
+        Assert.Equal(2, original.Count(entry => entry.ResourceId == backend.Id));
+        Assert.Equal(2, original.Count(entry => entry.ResourceId == web.Id));
+        var changes = preparations.Where(entry => entry.Details["requestId"] == replacement.RequestId).ToArray();
+        Assert.Equal(2, changes.Length);
+        Assert.Equal("reused", Assert.Single(changes, entry => entry.ResourceId == backend.Id).Details["disposition"]);
+        Assert.Equal("created", Assert.Single(changes, entry => entry.ResourceId == newWeb.Id).Details["disposition"]);
 
         using var previousResponse = await client.GetAsync($"/api/workspaces/v1/{web.Id}");
         Assert.Equal(HttpStatusCode.OK, previousResponse.StatusCode);
@@ -456,8 +473,31 @@ public sealed class ExternalWorkspaceMcpHttpTests
         Assert.NotEqual(id, secondTask.GetProperty("id").GetString());
         var listed = await ToolAsync(client, token, "list_workspaces", new { });
         Assert.Equal(2, listed.GetProperty("workspaces").GetArrayLength());
+        Assert.All(listed.GetProperty("workspaces").EnumerateArray(), row =>
+        {
+            Assert.Equal("in-progress", row.GetProperty("workflowState").GetString());
+            Assert.False(row.TryGetProperty("completedAt", out _));
+        });
         var filtered = await ToolAsync(client, token, "list_workspaces", new { taskId = "first-task" });
         Assert.Equal(id, Assert.Single(filtered.GetProperty("workspaces").EnumerateArray()).GetProperty("id").GetString());
+        var service = host.Services.GetRequiredService<DevelopmentWorkspaceService>();
+        var tree = await service.Read(id, null, default);
+        await service.CommandAsync(id, tree.Owner, "release-lease", new(Guid.NewGuid().ToString(), LeaseId: arguments.leaseId), default);
+        var completion = await service.ChangeWorkflowAsync(tree.Owner, tree.Owner.UserId, "complete",
+            new(Guid.NewGuid().ToString(), 0), new Dictionary<string, string>(), default);
+        var completed = await ToolAsync(client, token, "list_workspaces", new { workflowState = "completed" });
+        var completedRow = Assert.Single(completed.GetProperty("workspaces").EnumerateArray());
+        Assert.Equal(id, completedRow.GetProperty("id").GetString());
+        Assert.Equal("active", completedRow.GetProperty("state").GetString());
+        Assert.Equal("completed", completedRow.GetProperty("workflowState").GetString());
+        Assert.Equal(completion.CompletedAt, completedRow.GetProperty("completedAt").GetDateTimeOffset());
+        var active = await ToolAsync(client, token, "list_workspaces", new { workflowState = "in-progress" });
+        Assert.Equal(secondTask.GetProperty("id").GetString(),
+            Assert.Single(active.GetProperty("workspaces").EnumerateArray()).GetProperty("id").GetString());
+        var excluded = await ToolAsync(client, token, "list_workspaces", new { taskId = "second-task", workflowState = "completed" });
+        Assert.Empty(excluded.GetProperty("workspaces").EnumerateArray());
+        await service.ChangeWorkflowAsync(tree.Owner, tree.Owner.UserId, "resume",
+            new(Guid.NewGuid().ToString(), completion.Revision), new Dictionary<string, string>(), default);
         var other = await IssueAsync(host, WorkspaceScopes);
         Assert.NotEmpty((await ToolAsync(client, other, "list_workspaces", new { })).GetProperty("workspaces").EnumerateArray());
         var refused = await ToolAsync(client, other, "get_workspace", new { workspaceId = id });
@@ -465,6 +505,46 @@ public sealed class ExternalWorkspaceMcpHttpTests
         await File.WriteAllTextAsync(Path.Combine(first.GetProperty("path").GetString()!, "README.md"), "continued by a new credential");
         var diffRefused = await ToolAsync(client, other, "get_workspace_diff", new { workspaceId = id, path = "README.md" });
         Assert.True(diffRefused.TryGetProperty("combined", out _));
+    }
+
+    [Fact]
+    public async Task WorkspaceListingKeepsAuthorizedRowsWhenWorkflowRecordIsMalformed()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        await SeedAdminAsync(host);
+        await SeedSourceAsync(host);
+        using var client = host.CreateClient();
+        var token = await IssueAsync(host, WorkspaceScopes);
+        var arguments = new { requestId = Guid.NewGuid().ToString(), taskId = "malformed-workflow", appId = SourceApp,
+            leaseId = Guid.NewGuid().ToString(), name = "Source with unreadable workflow", targetBranch = "main" };
+        var malformed = await ToolAsync(client, token, "prepare_workspace", arguments);
+        var healthy = await ToolAsync(client, token, "prepare_workspace", arguments with
+        {
+            requestId = Guid.NewGuid().ToString(), taskId = "healthy-workflow", leaseId = Guid.NewGuid().ToString(),
+            name = "Source with readable workflow",
+        });
+        var malformedId = malformed.GetProperty("id").GetString()!;
+        var healthyId = healthy.GetProperty("id").GetString()!;
+        var service = host.Services.GetRequiredService<DevelopmentWorkspaceService>();
+        var tree = await service.Read(malformedId, null, default);
+        var paths = host.Services.GetRequiredService<CoreDataPaths>();
+        var directory = Path.Combine(paths.CoreRoot, "development", "workflows");
+        Directory.CreateDirectory(directory);
+        await File.WriteAllTextAsync(Path.Combine(directory, DevelopmentWorkspaceService.Hash(DevelopmentWorkspaceService.OwnerIdentity(tree.Owner)) + ".json"), "{");
+
+        var listed = await ToolAsync(client, token, "list_workspaces", new { });
+        var rows = listed.GetProperty("workspaces").EnumerateArray();
+        Assert.Equal(2, rows.Count());
+        var malformedRow = Assert.Single(rows, row => row.GetProperty("id").GetString() == malformedId);
+        Assert.Equal("active", malformedRow.GetProperty("state").GetString());
+        Assert.False(malformedRow.TryGetProperty("workflowState", out _));
+        Assert.False(malformedRow.TryGetProperty("completedAt", out _));
+        Assert.Equal("in-progress", Assert.Single(rows, row => row.GetProperty("id").GetString() == healthyId)
+            .GetProperty("workflowState").GetString());
+
+        var filtered = await ToolAsync(client, token, "list_workspaces", new { workflowState = "in-progress" });
+        Assert.Equal(healthyId, Assert.Single(filtered.GetProperty("workspaces").EnumerateArray())
+            .GetProperty("id").GetString());
     }
 
     [Theory]

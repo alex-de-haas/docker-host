@@ -24,35 +24,17 @@ internal sealed class ExternalWorkspaceMcpTools
                 Name: name, SourceConnections: sourceConnections);
             var result = agent is null ? await workspaces.PrepareApplicationAsync(owner, input, cancellationToken)
                 : await agent.McpPrepare(caller.Authority!, caller.UserId, owner, input, cancellationToken);
-            if (WorkspacePreparationResponse.Representative(result) is { } tree)
-                await AuditAsync(audit, clock, caller, tree, requestId, "prepare");
+            await WorkspacePreparationAudit.RecordAsync(audit, clock, caller.UserId, input, result);
             return CoreJson.Text(await WorkspacePreparationResponse.ProjectAsync(workspaces, result, owner, cancellationToken));
         }, authorization, accessor, cancellationToken);
 
     [McpServerTool(Name = "list_workspaces", ReadOnly = true)]
-    [Description("List all registered Core workspaces accessible with the current application and initiating-user workspace authority. Requires mcp:read and mcp:workspaces. Optional taskId filters allocation context; creators, sessions and credentials do not restrict collection access. Released records are included by default for operation recovery.")]
+    [Description("List authorized Core worktrees with each logical workspace's workflowState and available completedAt. Requires mcp:read and mcp:workspaces. Optional taskId filters allocation context; workflowState filters the logical workflow (for example completed or in-progress). Released records are included by default for operation recovery.")]
     public static Task<string> ListAsync(ExternalWorkspaceMcpAuthorization authorization,
         DevelopmentWorkspaceService workspaces, IHttpContextAccessor accessor, CancellationToken cancellationToken,
-        string? taskId = null, bool includeReleased = true)
-        => ExecuteAsync(async caller =>
-        {
-            var owned = (await workspaces.ListAsync(null, includeReleased, cancellationToken)).Workspaces
-                .Where(w => taskId is null || w.Owner.SessionId == taskId).ToArray();
-            // Observation is service-owned and revalidates source grants before exposing byte-level
-            // change metadata. A revoked private source must not leak through a catalog shortcut.
-            var observed = new List<DevelopmentWorkspace>();
-            foreach (var workspace in owned)
-            {
-                try { observed.Add(await workspaces.SessionProjectionAsync(await workspaces.ObserveAsync(workspace.Id, caller.Owner(workspace.Owner.SessionId), cancellationToken), caller.Owner(workspace.Owner.SessionId), cancellationToken)); }
-                catch (Exception ex) when (ex is AppLifecycleException or IOException or UnauthorizedAccessException)
-                {
-                    // Revoked source access and unavailable records must not hide unrelated owned
-                    // workspaces. Omit this record rather than exposing its cached private metadata.
-                    // Credential authorization stays outside the loop; cancellation propagates.
-                }
-            }
-            return CoreJson.Text(new WorkspaceList(observed.ToArray(), new(true, true, caller.UserId, caller.PrincipalId)));
-        }, authorization, accessor, cancellationToken);
+        string? taskId = null, bool includeReleased = true, string? workflowState = null)
+        => ExecuteAsync(async caller => CoreJson.Text(await CoreSourceApi.ListAsync(new(taskId, includeReleased, workflowState),
+            caller, workspaces, cancellationToken)), authorization, accessor, cancellationToken);
 
     [McpServerTool(Name = "get_workspace", ReadOnly = true)]
     [Description("Observe one registered workspace with current workspace authority, including uncommitted changes, branch/base and durable operations. Requires mcp:read and mcp:workspaces. For an aggregate workspace ID use deletionDetails=true for the current runtime replacement keys or deletionRequestId for confirmed cleanup progress. After an uncertain mutation, inspect its operation using the original UUID; do not retry with a new request ID.")]

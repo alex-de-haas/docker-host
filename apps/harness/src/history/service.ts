@@ -16,6 +16,12 @@ import { COMMAND_RESULT_EXTENSION, fingerprint, fold, project, searchable, PROMP
 import { fail, missing, uuid, revision, id, HistoryStorage, type HistoryState, type Snapshot, type SourceConversation } from "./storage.js";
 
 export type HistoryActor = Pick<MediatedProviderInvocation, "userId" | "principalId" | "hostRole">;
+type DeliveryGuard = {
+  acls: Record<string, number>;
+  disclosures: Record<string, string>;
+  entries: Array<{ conversation: string; id: string; revision: string }>;
+  scope?: string;
+};
 const features = ["history.read", "history.search.text", "history.sharing", "history.attachments", "history.changes", "history.tool-events", "history.usage"];
 const coverage = (changed = false, unavailable = false): HistoryCoverage => ({ state: "partial", reasons: ["Only public Harness transcript fields are represented; native state and tool inputs are omitted.", ...(changed ? ["Source content or current access changed during enumeration."] : []), ...(unavailable ? ["Some source history requires storage recovery and is omitted."] : [])] });
 const byteSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -24,7 +30,7 @@ const byteSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 export class HistoryService {
   readonly storage: HistoryStorage;
   private readonly exportCursors: ExportCursors;
-  private readonly deliveryGuards = new WeakMap<object, { acls: Record<string, number>; disclosures: Record<string, string>; entries: Array<{ conversation: string; id: string; revision: string }> }>();
+  private readonly deliveryGuards = new WeakMap<object, DeliveryGuard>();
   private readonly waiters = new Map<string, Set<() => void>>();
   // Small source/commit identities only. Attachments have an independent filesystem generation.
   private readonly projectedSources = new Map<string, { generation: string; fields: string; fingerprint: string }>();
@@ -56,16 +62,18 @@ export class HistoryService {
     if (!ref || !ref.provider || !sameProviderRef(ref.provider, this.provider)) return missing();
     const value = id(ref.id); if (!/^[a-zA-Z0-9-]+$/.test(value)) return missing(); return value;
   }
-  private async synchronized<T>(actor: HistoryActor, read: (state: HistoryState) => Promise<T> | T): Promise<T> {
+  private async synchronized<T>(actor: HistoryActor, read: (state: HistoryState) => Promise<T> | T, scope?: string): Promise<T> {
     this.check(actor);
     return this.storage.locked(async () => {
-      const state = await this.sync(); const result = await read(state);
-      if (result && typeof result === "object" && !this.deliveryGuards.has(result)) this.deliveryGuards.set(result, this.deliveryGuard(state, result, actor));
+      const state = await this.sync(scope);
+      const result = await read(state);
+      if (result && typeof result === "object" && !this.deliveryGuards.has(result))
+        this.deliveryGuards.set(result, this.deliveryGuard(state, result, actor, scope));
       return result;
     });
   }
-  private deliveryGuard(state: HistoryState, value: object, actor: HistoryActor) {
-    const conversations = new Set<string>(), entries: Array<{ conversation: string; id: string; revision: string }> = [];
+  private deliveryGuard(state: HistoryState, value: object, actor: HistoryActor, scope?: string): DeliveryGuard {
+    const conversations = new Set<string>(scope === undefined ? [] : [scope]), entries: DeliveryGuard["entries"] = [];
     const inspect = (value: unknown): void => {
       if (!value || typeof value !== "object") return;
       if (Array.isArray(value)) { for (const item of value) inspect(item); return; }
@@ -86,7 +94,7 @@ export class HistoryService {
     };
     inspect(value);
     return { acls: Object.fromEntries([...conversations].map(id => [id, state.conversations[id]?.acl ?? -1])),
-      disclosures: Object.fromEntries([...conversations].map(id => [id, this.disclosure(state, id, actor)])), entries };
+      disclosures: Object.fromEntries([...conversations].map(id => [id, this.disclosure(state, id, actor)])), entries, scope };
   }
   /** Perform the final local ACL check and synchronous response write under the source gate. */
   async deliver(actor: HistoryActor, value: object, write: () => void): Promise<void> {
@@ -94,7 +102,7 @@ export class HistoryService {
     const guard = this.deliveryGuards.get(value);
     if (!guard) { write(); return; } // Capabilities contain no conversation content.
     await this.storage.locked(async () => {
-      const state = await this.sync();
+      const state = await this.sync(guard.scope);
       for (const [key, acl] of Object.entries(guard.acls)) {
         if (state.unavailable?.includes(key) && (state.partitions?.[key]?.owner === actor.userId || this.grants(state, key, actor).length))
           fail("history_recovery_required", "This conversation history requires storage recovery.", 503);
@@ -259,7 +267,8 @@ export class HistoryService {
       ownerUserId: source.metadata.ownerUserId, createdAt: times[0] ?? "1970-01-01T00:00:00.000Z", updatedAt: times.at(-1) ?? "1970-01-01T00:00:00.000Z", capabilities: ["history.read", "history.search.text"] };
   }
   async conversation(actor: HistoryActor, reference: ConversationRef): Promise<Conversation> {
-    const conversation = this.ref(reference); return this.synchronized(actor, state => this.metadata(state, this.visible(state, conversation, actor), actor));
+    const conversation = this.ref(reference);
+    return this.synchronized(actor, state => this.metadata(state, this.visible(state, conversation, actor), actor), conversation);
   }
   async get(actor: HistoryActor, input: HistoryEntryGet): Promise<HistoryEntry> {
     const key = this.ref(input.entry?.conversation); id(input.entry?.id);
@@ -269,7 +278,7 @@ export class HistoryService {
       if (input.expectedRevision != null && revision(input.expectedRevision) !== result.revision) fail("revision_conflict", "The source entry changed.", 409);
       if (byteSize(result) > 256 * 1024) fail("budget_exceeded", "The source entry exceeds the common history envelope.", 429);
       return result;
-    });
+    }, key);
   }
   async attachment(actor: HistoryActor, input: { entry: HistoryEntryGet["entry"]; attachmentId: string; revision: string; offset?: number; length?: number }, content = false) {
     const entry = await this.get(actor, { entry: input.entry });
@@ -299,10 +308,15 @@ export class HistoryService {
     const key = this.ref(input.conversation); this.kinds(input.kinds);
     return this.synchronized(actor, async state => {
       const source = this.visible(state, key, actor);
-      const items = source.entries.map(e => this.entry(state, source, e, actor)).filter((e): e is HistoryEntry => e !== null && (!input.kinds || input.kinds.includes(e.data.kind))).map(entry => ({ conversation: key, entry }));
+      const items = input.cursor ? [] : source.entries
+        .filter(entry => !input.kinds || input.kinds.includes(entry.data.kind))
+        .flatMap(raw => {
+          const entry = this.entry(state, source, raw, actor);
+          return entry ? [{ conversation: key, entry }] : [];
+        });
       const page = await this.page(state, actor, "entries", input, items);
       return { entries: page.items.map(i => i.entry!), ...page.rest };
-    });
+    }, key);
   }
   async search(actor: HistoryActor, input: Omit<HistorySearch, "providers"> & { provider: ProviderRef }) {
     if (!input.provider || !sameProviderRef(input.provider, this.provider)) return missing();

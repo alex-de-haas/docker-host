@@ -1,6 +1,6 @@
 ---
 created: 2026-08-26
-updated: 2026-12-10
+updated: 2026-12-11
 summary: Core's bounded audit trail records security and lifecycle events, constrains exported metadata and searches retained history with explicit limits.
 components: [apps/core]
 ---
@@ -28,6 +28,13 @@ before starting work, and later append `succeeded`, `failed` or `cancelled` with
 best-effort: they cost a record and emit a diagnostic, but do not change the mutation response.
 The store itself propagates I/O failures; each producer owns its failure handling.
 
+Application workspace preparation records an event for each returned worktree, including the
+successfully prepared trees of a partial result. The resource ID identifies the worktree and
+`requestId` correlates all trees from a single request. `appId` identifies the requested source
+application. The `created` and `reused` dispositions describe whether that request allocated the
+tree or used an existing allocation. Replays preserve that disposition and can append another
+event with the same request and resource IDs.
+
 Append order is distinct from timestamp order. Concurrent writers can capture time before waiting
 for the append gate, and wall clocks can move backwards. Readers preserve append order rather than
 sorting by timestamps, and a timestamp outside the query window does not end the search.
@@ -45,7 +52,7 @@ exported data. New metadata requires an explicit policy change and regression co
 | Installation, permissions and MCP approvals | Request id, caller, operation, path-change classification, removal options and selected permissions/assistant policy |
 | App activity with outcome `reported` | Tool name, actor labels, autonomy/mode/wait metadata and a session fingerprint |
 | Notifications and backups | App id, status/reason, recipient/pruned/deleted/skipped counts and backup plan digest |
-| Development workspaces and agent policy | Request/assistant ids and policy selections |
+| Development workspaces and agent policy | Request/assistant ids, prepare app id and allocation disposition, and policy selections |
 
 The first 32 supplied fields are considered; each accepted value is capped at 4,096 characters and
 control characters are removed. App-reported `sessionId` is replaced with `sessionFingerprint`

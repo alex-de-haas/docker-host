@@ -35,7 +35,8 @@ internal sealed partial class DevelopmentWorkspaceService
                 var tree = await PrepareApplicationWorktreeAsync(owner, input, ct, origin, nativeExecution);
                 await MarkPreviousSourcesAsync(tree.WorkspaceId, app, [], tree.AllocationGeneration, ct, legacyPrimaryTreeId: tree.Id);
                 if (tree.ServiceSources is not null) tree = await Read(tree.Id, owner, ct);
-                return new WorkspacePreparationResult(tree, [tree], [], input.LeaseId is { } lease ? [new(tree.Id, input.RequestId, lease)] : [],
+                return new WorkspacePreparationResult(tree, [new(tree, input.RequestId)], [],
+                    input.LeaseId is { } lease ? [new(tree.Id, input.RequestId, lease)] : [],
                     WorkspaceId: tree.WorkspaceId);
             }
 
@@ -88,7 +89,7 @@ internal sealed partial class DevelopmentWorkspaceService
             }
             await MarkPreviousSourcesAsync(workspaceId, app, receipt.Repositories, allocationGeneration, ct);
 
-            var trees = new List<DevelopmentWorkspace>();
+            var trees = new List<WorkspacePreparedWorktree>();
             var failures = new List<WorkspacePreparationFailure>();
             var leases = new List<WorkspacePreparationLease>();
             DevelopmentWorkspace? primary = null;
@@ -109,7 +110,7 @@ internal sealed partial class DevelopmentWorkspaceService
                         planned with { AllocationGeneration = allocationGeneration });
                     if (child.WorkspaceId != workspaceId)
                         throw Error("request_conflict", "The session's workspace changed during preparation. Reopen the original workspace.");
-                    trees.Add(child);
+                    trees.Add(new(child, planned.RequestId));
                     if (planned.LeaseId is { } leaseId) leases.Add(new(child.Id, planned.RequestId, leaseId));
                     if (planned.Binding.Primary) primary = child;
                 }
