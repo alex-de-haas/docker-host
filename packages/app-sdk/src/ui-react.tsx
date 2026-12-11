@@ -1,6 +1,6 @@
 "use client";
 import { StandaloneChrome, StandaloneHeader, useStandalonePreferences } from "./ui-standalone-react";
-import { currentLaunchMode } from "./launch-mode-browser";
+import { isStandaloneDocument } from "./launch-mode-browser";
 import { bindFeedbackClient } from "./feedback-client";
 export { HostyFeedbackLauncher, useHostyFeedback } from "./feedback-workspace";
 import { FeedbackCapture } from "./feedback-react";
@@ -106,7 +106,7 @@ export function HostyPanelWorkspace({ children, workspaceId = DEFAULT_WORKSPACE,
   const state = useSyncExternalStore(host?.subscribeSnapshot ?? noop, host?.getSnapshot ?? (() => empty), () => empty);
   const unsupported = state.error?.code.startsWith("unsupported") === true;
   const standalone = launcherLayout === "topbar";
-  const settingsHref = standalone && state.bootstrap?.settingsHref && currentLaunchMode() === "standalone" ? state.bootstrap.settingsHref : null;
+  const settingsHref = standalone && state.bootstrap?.settingsHref && isStandaloneDocument() ? state.bootstrap.settingsHref : null;
   const topbar = standalone && !unsupported && (!!settingsHref || chrome.navigation === "show" || chrome.tools.enabled && chrome.tools.launcher !== "hide");
   const preferences = useStandalonePreferences();
   const workspace = state.workspaces?.find(w => w.workspaceId === workspaceId);
