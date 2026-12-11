@@ -118,6 +118,26 @@ describe("chat action cards", () => {
     expect(cancelledQuestions([request, next, superseded, { ...answered, seq: 5 }]).size).toBe(0);
   });
 
+  it("keeps a saved choice visible when its next-turn continuation is superseded", async () => {
+    const request: AssistantEvent = { type: "question_request", seq: 1, ts: "", questionId: "branch", delivery: "message",
+      questions: [{ id: "choice", question: "Which branch?", options: [], allowText: true }] };
+    const answers = { choice: "main" };
+    const answered = { type: "question_answered", seq: 2, ts: "", questionId: "branch", answers };
+    const superseded = { type: "question_cancelled", seq: 3, ts: "", questionId: "branch", continuationState: "superseded" };
+    const render = async (cancelled: boolean) => act(async () => root.render(<TranscriptEvent event={request} decision={null} answers={answers}
+      questionCancelled={cancelled} denyReason={false} onDecide={vi.fn()} onAnswer={vi.fn()} />));
+    await render(false);
+    expect(container.textContent).toContain("Answer saved");
+    for (const events of [[request, answered, superseded], [request, superseded, answered]]) {
+      const cancelled = cancelledQuestions(events);
+      expect([...cancelled]).toEqual(["branch"]);
+      await render(cancelled.has("branch"));
+      expect(container.textContent).toContain("main");
+      expect(container.textContent).toContain("Continuation cancelled");
+      expect(button("Send answer")).toBeUndefined();
+    }
+  });
+
   it("preserves explicit decisions when the session is subsequently cancelled", () => {
     expect(approvalDecisions([
       approval,

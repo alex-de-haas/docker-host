@@ -61,7 +61,7 @@ import { callProfileChatTool } from "../profiles/chat-tools.js";
 import { callSkillChatTool } from "../skills.js";
 import { CHAT_WORKFLOW_PROVIDER, PROFILE_MANAGEMENT_PROVIDER } from "../../shared/chat-workflow.js";
 import { workflowTools } from "@hosty-sdk/app/agent/workflow-tools";
-import { AGENT_CAPABILITIES, AGENT_PROFILE_MANAGEMENT_WORKFLOW_TOOLS, AGENT_SUBAGENT_WORKFLOW_TOOLS, AGENT_SESSION_WORKFLOW_TOOLS, AgentApiError, type AgentAttachment, type AgentMcpSelection, type AgentPendingDecision, type AgentRunSnapshot, type AgentSource, type AgentRunControlInput, type AgentSessionWorkflowBinding, type AgentSessionWorkflowRequest, type AgentWatchItem } from "@hosty-sdk/app/agent";
+import { AGENT_CAPABILITIES, AGENT_PROFILE_MANAGEMENT_WORKFLOW_TOOLS, AGENT_SUBAGENT_WORKFLOW_TOOLS, AGENT_SESSION_WORKFLOW_TOOLS, AgentApiError, type AgentAttachment, type AgentMcpSelection, type AgentPendingDecision, type AgentRunInput, type AgentRunSnapshot, type AgentSource, type AgentRunControlInput, type AgentSessionWorkflowBinding, type AgentSessionWorkflowRequest, type AgentWatchItem } from "@hosty-sdk/app/agent";
 import type { MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import { SessionRemovals } from "./removals.js";
 import { CoreAgentBackend } from "../agent-providers/core.js";
@@ -142,7 +142,8 @@ function supersededDecision(runId: string, decision: import("@hosty-sdk/app/agen
   return decision.kind === "approval"
     ? { type: "approval_decision" as const, approvalId: id, toolName: decision.toolName ?? "Agent action", decision: "cancelled",
       message: "The provider closed this approval request." }
-    : { type: "question_cancelled" as const, questionId: id };
+    : { type: "question_cancelled" as const, questionId: id,
+      ...(decision.delivery === "next_turn" ? { continuationState: "superseded" as const } : {}) };
 }
 
 function positionKey(identity: string, value: HistoryPosition): string {
@@ -619,6 +620,16 @@ export class SessionManager {
         skills: [...new Set([...(session.record.skillIds ?? []), ...(session.record.providerPlatformContext ? [session.record.providerPlatformContext.skillId] : [])])].map(skillId => ({ skillId })),
         ...legacyPolicy, predictions: { enabled: options.promptSuggestions === true } },
       refreshResources: previous => this.providerWorktreeResources(session, previous ?? []),
+      questionRecoveryChanged: () => {
+        this.fanOut(session, { type: "session_status", status: session.record.status, transient: true,
+          seq: session.record.lastEventSeq, ts: session.record.updatedAt,
+          recoverableQuestionIds: this.recoverableQuestionCards(session.record).map(card => card.id) });
+      },
+      supersededAnswer: (sourceRunId, decisionId) => {
+        const runId = transcriptRunId(sourceRunId, state.contextId);
+        return this.appendProviderResolution(options.sessionId, { type: "question_cancelled", questionId: providerDecisionCardId(runId, decisionId),
+          continuationState: "superseded", providerEventId: `${runId}:superseded:${decisionId}` });
+      },
       persistence: {
         capacityChanged: () => {
           if (this.providerStates.get(options.sessionId) !== state) return;
@@ -1596,8 +1607,10 @@ export class SessionManager {
             const snapshot = projection.snapshot;
             session.record.providerStopProof = { runId: snapshot.ref.id, generation: snapshot.generation, revision: snapshot.revision, observedAt: snapshot.observedAt };
             if (session.record.agentRunId) await this.observations.confirmStopped(session.record.agentRunId);
-            await session.run?.detach?.();
-            session.run = null; session.runEpoch = undefined;
+            if (!(session.run instanceof ProviderHarnessRun && session.run.resumePendingAnswerAtStop(snapshot))) {
+              await session.run?.detach?.();
+              session.run = null; session.runEpoch = undefined;
+            }
             this.clearRefresh(session); this.setActivity(session, null);
           }
           if (projection.snapshot.phase === "parked" && session.record.taskBarrier?.runId === projection.snapshot.ref.id) {
@@ -4233,6 +4246,52 @@ export class SessionManager {
       && this.canReviewProviderAdmission(record, state, state.runId) && providerWaitingForCapacity(state);
   }
 
+  /** Locally submitted answers whose admission failed or lost its consumer. */
+  recoverableQuestionCards(record: SessionRecord): Array<{ id: string; requestId: string }> {
+    const execution = this.providerStates.get(record.id) ?? record.providerExecution;
+    if (!execution?.runId || record.providerStopRequestedRunId || record.providerRetirement || record.storageRecovery
+      || record.sourceAdmission) return [];
+    const handle = this.live.get(record.id)?.run;
+    const run = execution.run, mutations = Object.values(execution.mutations ?? {});
+    const start = mutations.length === 1 && mutations[0]!.operation === "runs.start" ? mutations[0]! : undefined;
+    const reference = start && (JSON.parse(start.body) as AgentRunInput).input;
+    const cards = [];
+    for (const item of Object.values(execution.continuations ?? {})) {
+      if (item.state !== "awaiting_authorization" || !item.decisionId || item.response?.kind !== "question"
+        || handle && !(handle instanceof ProviderHarnessRun && handle.canRetryQuestion(item))
+        || execution.cancellations?.[item.sourceRunId] || execution.cancellations?.[item.run.id]) continue;
+      const awaitingStart = !mutations.length && run?.ref.id === item.sourceRunId && execution.runId === item.sourceRunId
+        && run.stopConfirmed && run.state !== "cancelled" && run.sessionId === execution.sessionId && run.pendingContinuations?.some(
+          pending => pending.state === item.state && pending.requestId === item.requestId && pending.run.id === item.run.id);
+      // A prepared start already proved source exit; its exact body is the only permitted retry.
+      const awaitingReceipt = start?.runId === item.run.id && execution.runId === item.run.id && !run?.stopConfirmed
+        && reference && "decisionResponseRef" in reference && reference.decisionResponseRef.runId === item.sourceRunId
+        && reference.decisionResponseRef.requestId === item.requestId;
+      if (awaitingStart || awaitingReceipt)
+        cards.push({ id: providerDecisionCardId(transcriptRunId(item.sourceRunId, execution.contextId), item.decisionId), requestId: item.requestId });
+    }
+    return cards;
+  }
+
+  async resumeSavedQuestion(id: string, questionId: string, owner: string, credential: string): Promise<boolean> {
+    return this.serialize(id, async () => {
+      const session = await this.requireLive(id);
+      if (session.record.createdBy !== owner || this.removals.read(id)) return false;
+      const card = this.recoverableQuestionCards(session.record).find(item => item.id === questionId);
+      if (!card) return false;
+      session.credential = session.workspaceCredential = credential;
+      const sourceId = session.record.providerExecution?.runId;
+      const run = await this.ensureProviderRun(session, true);
+      try { return await run.resumeSavedQuestion(card.requestId); }
+      finally {
+        const current = session.record.providerExecution;
+        if (session.run === run && (!current?.run || current.runId === sourceId && current.run.stopConfirmed)) {
+          await run.detach(); session.run = null;
+        }
+      }
+    });
+  }
+
   isProviderStopUnconfirmed(record: SessionRecord): boolean {
     const execution = record.providerExecution, runId = execution?.runId;
     if (!runId) return false;
@@ -4590,7 +4649,10 @@ export class SessionManager {
         if (session.record.taskExecutionId) session.record.taskRun = { started: true, exitConfirmed: true };
         if (session.record.agentRunId) await this.observations.confirmStopped(session.record.agentRunId);
       }
-      if (!preserveWorkerRun) { session.run = null; session.runEpoch = undefined; }
+      // The source exited, but the actor still owns the submitted answer until its reserved start settles.
+      const continuingAnswer = outcome === "idle" && snapshot && session.run instanceof ProviderHarnessRun
+        && session.run.ownsPendingAnswerAtStop(snapshot);
+      if (!preserveWorkerRun && !continuingAnswer) { session.run = null; session.runEpoch = undefined; }
       this.clearRefresh(session);
       await this.store.saveRecord(session.record);
       return snapshot;
@@ -5822,7 +5884,7 @@ export class SessionManager {
       seq: session.record.lastEventSeq, ts: session.record.updatedAt,
       type: "session_status", status: session.record.status, providerHistoryContact: session.record.providerHistoryContact ?? null, providerStatusContact: session.record.providerStatusContact ?? null,
       waitingForProviderCapacity: this.isWaitingForProviderCapacity(session.record),
-      replayAfter: lastReplayed,
+      recoverableQuestionIds: this.recoverableQuestionCards(session.record).map(card => card.id), replayAfter: lastReplayed,
     };
     // Historical statuses still close old approval cards, but only the final snapshot describes
     // current controls and signals replay readiness. Keep the flag out of the durable journal.

@@ -85,6 +85,7 @@ export function approvalDecisions(events: readonly AssistantEvent[]): Map<string
 /** Pending questions expire on cancellation, including when the transcript is replayed. */
 export function cancelledQuestions(events: readonly AssistantEvent[]): Set<string> {
   const cancelled = new Set<string>();
+  const superseded = new Set<string>();
   const pending = new Set<string>();
   const answered = new Set<string>();
   for (const event of events) {
@@ -97,12 +98,14 @@ export function cancelledQuestions(events: readonly AssistantEvent[]): Set<strin
       answered.add(id);
     } else if (event.type === "question_cancelled") {
       pending.delete(id);
+      if (event.continuationState === "superseded") superseded.add(id);
       if (!answered.has(id)) cancelled.add(id);
     } else if (event.type === "session_status" && event.status === "cancelled") {
       for (const id of pending) cancelled.add(id);
       pending.clear();
     }
   }
+  for (const id of superseded) cancelled.add(id);
   return cancelled;
 }
 
@@ -229,6 +232,7 @@ export function TranscriptEvent({
           questionId={transcriptDecisionId(event)}
           questions={(event.questions ?? []) as AssistantQuestion[]}
           answers={answers}
+          nextTurn={event.delivery === "message"}
           cancelled={questionCancelled}
           onAnswer={onAnswer}
         />
@@ -643,10 +647,11 @@ function clip(content: string): string {
 }
 
 /** Questions choose an answer; they never authorize an operation. */
-function QuestionCard({ questionId, questions, answers, cancelled, onAnswer }: {
+function QuestionCard({ questionId, questions, answers, nextTurn, cancelled, onAnswer }: {
   questionId: string;
   questions: AssistantQuestion[];
   cancelled: boolean;
+  nextTurn: boolean;
   answers: QuestionAnswers | null;
   onAnswer: (questionId: string, answers: QuestionAnswers) => Promise<void>;
 }) {
@@ -681,7 +686,7 @@ function QuestionCard({ questionId, questions, answers, cancelled, onAnswer }: {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally { setSubmitting(false); }
   };
-  if (answers || cancelled) return <ClosedQuestion questions={questions} answers={answers} />;
+  if (answers || cancelled) return <ClosedQuestion questions={questions} answers={answers} nextTurn={nextTurn} cancelled={cancelled} />;
 
   return <Card className="min-w-0 gap-3 py-3" data-slot="question-card" aria-busy={submitting}>
     <CardHeader className="px-3">
@@ -740,7 +745,7 @@ function QuestionCard({ questionId, questions, answers, cancelled, onAnswer }: {
 }
 
 /** A closed question folds to one line like a tool call: the answer first, the question on expansion. */
-function ClosedQuestion({ questions, answers }: { questions: AssistantQuestion[]; answers: QuestionAnswers | null }) {
+function ClosedQuestion({ questions, answers, nextTurn, cancelled }: { questions: AssistantQuestion[]; answers: QuestionAnswers | null; nextTurn: boolean; cancelled: boolean }) {
   const [open, setOpen] = useState(false);
   const Chevron = open ? ChevronDown : ChevronRight;
   const display = (question: AssistantQuestion) => {
@@ -752,13 +757,14 @@ function ClosedQuestion({ questions, answers }: { questions: AssistantQuestion[]
     }).join(", ");
   };
   const summary = answers ? questions.map(display).filter(Boolean).join("; ") : "";
+  const status = cancelled ? (answers ? "Continuation cancelled" : "Cancelled") : (nextTurn ? "Answer saved" : "Answered");
   return <div className="min-w-0 text-xs text-muted-foreground" data-slot="question-card">
     <Button type="button" variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(current => !current)}
       className="h-auto min-h-8 w-full min-w-0 justify-start gap-1.5 px-1 py-1 text-left text-xs text-muted-foreground hover:text-foreground">
       <HelpCircle className="size-3 shrink-0" aria-hidden />
       <span className="min-w-0 flex-1 truncate"><span className="font-medium">{summary || "Not answered"}</span>
         {questions[0] && <span className="ml-1 font-normal">{questions[0].question}</span>}</span>
-      <Badge variant="outline" className={cn("ml-auto shrink-0 px-1.5 py-0 font-normal", answers ? "text-muted-foreground" : "text-destructive-foreground")}>{answers ? "Answered" : "Cancelled"}</Badge>
+      <Badge variant="outline" className={cn("ml-auto shrink-0 px-1.5 py-0 font-normal", cancelled ? "text-destructive-foreground" : "text-muted-foreground")}>{status}</Badge>
       <Chevron className="size-3 shrink-0" aria-hidden />
     </Button>
     {open && <dl className="flex min-w-0 flex-col gap-3 px-1 pt-1">{questions.map(question => <div key={question.id ?? question.question} className="min-w-0">

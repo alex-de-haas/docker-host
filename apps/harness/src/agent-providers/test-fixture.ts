@@ -265,6 +265,14 @@ export async function publicProviderFixture(installationHistory = false, impleme
       if (!previous) {
         const runInput = JSON.parse(body) as AgentRunInput, session = sessions.get(sessionId)!;
         starts.push({ runId, sessionId, input: runInput, body });
+        if ("decisionResponseRef" in runInput.input) {
+          const source = runs.get(runInput.input.decisionResponseRef.runId)!;
+          for (const reservation of source.pendingContinuations ?? []) if (reservation.state === "awaiting_authorization") {
+            reservation.state = reservation.run.id === runId ? "admitted" : "superseded";
+            const receipt = receipts.get(reservation.requestId);
+            if (receipt?.continuation) receipt.continuation.state = reservation.state;
+          }
+        }
         const snapshot: AgentRunSnapshot = { ref: { provider: ownerProvider, id: runId }, sessionId, generation: randomUUID(), revision: "1", state: "running",
           phase: "executing", stopConfirmed: false, freshness: "current", observedAt: new Date().toISOString(), configurationRevision: session.configurationRevision,
           lastSequence: "0", cursor: "cursor-0", pending: [], effects: { certainty: "known", unresolvedCallIds: [] }, messages: [], tools: [] };
@@ -345,6 +353,10 @@ export async function publicProviderFixture(installationHistory = false, impleme
       }
       const receipt: AgentControlReceipt = { requestId, state: parts[2] === "controls" && command.command === "predictions" && behavior.deferPredictions ? "accepted" : "applied",
         run: snapshot.ref, revision: snapshot.revision, generation: snapshot.generation };
+      if (parts[2] === "responses" && snapshot.pending.some(decision => decision.id === command.decisionId && decision.delivery === "next_turn")) {
+        receipt.continuation = { run: { provider, id: randomUUID() }, state: "awaiting_authorization" };
+        (snapshot.pendingContinuations ??= []).push({ requestId, ...receipt.continuation });
+      }
       receipts.set(requestId, receipt);
       if (parts[2] === "responses" && behavior.loseNextResponse) {
         delete behavior.loseNextResponse;

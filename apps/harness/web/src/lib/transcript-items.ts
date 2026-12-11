@@ -37,6 +37,32 @@ function qualifiedOutcome(call: AssistantEvent, result: AssistantEvent, kind: "c
   const runId = id.split(":", 1)[0];
   return runId.split("@").length <= 2 && runId.split("@").every(part => uuid.test(part)) && id.startsWith(runId + ":tool:") && sameObservedCall(call, result, { runId, generation, seq: call.seq }, kind);
 }
+/** Position corrections can temporarily display a receipt ahead of a call already in the journal. */
+function reorderedResultCalls(events: readonly AssistantEvent[]): Map<AssistantEvent, AssistantEvent> {
+  const following = new Map<string, AssistantEvent | null>();
+  const matches = new Map<AssistantEvent, AssistantEvent>();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (turnBoundary(event)) following.clear();
+    const id = identity(event);
+    if (!id) continue;
+    if (event.type === "tool_use") {
+      following.set(id, following.has(id) ? null : event);
+      continue;
+    }
+    if (event.type !== "command_result" && event.type !== "tool_result") continue;
+    const call = following.get(id);
+    if (!call || call.seq >= event.seq || event.type === "command_result" && !isCommandTool(call)) continue;
+    if (qualifiedOutcome(call, event, event.type === "command_result" ? "command" : "output")) matches.set(event, call);
+  }
+  return matches;
+}
+
+function uniqueResultCall(prior: AssistantEvent[] | undefined, reordered: AssistantEvent | undefined) {
+  if (!prior) return reordered;
+  return prior.length === 1 ? prior[0] : undefined;
+}
+
 /** Pair an approval with the one listed call of its recorded turn that carries the same identity. */
 function approvalCalls(events: readonly AssistantEvent[]) {
   const pairs = new Map<string, number>();
@@ -59,7 +85,7 @@ function approvalCalls(events: readonly AssistantEvent[]) {
   return pairs;
 }
 /** Join only a preceding, uniquely identified command from the same factual user turn. */
-function commandResults(events: readonly AssistantEvent[]) {
+function commandResults(events: readonly AssistantEvent[], reordered: ReadonlyMap<AssistantEvent, AssistantEvent>) {
   const results: Record<number, CommandOutcome> = {}, matched = new Set<number>();
   let calls = new Map<string, AssistantEvent[]>();
   let observation: FailedObservation | undefined;
@@ -73,9 +99,9 @@ function commandResults(events: readonly AssistantEvent[]) {
       // Repeated native IDs are ambiguous; do not relabel either call with another call's result.
       if (prior.length > 1) prior.forEach(call => { delete results[call.seq]; for (const seq of matchedByCall.get(call.seq) ?? []) matched.delete(seq); });
     } else if (event.type === "command_result") {
-      const candidates = calls.get(id); if (candidates?.length !== 1) continue;
-      const call = candidates[0], outcome = commandOutcome(event), fingerprint = JSON.stringify(outcome);
+      const call = uniqueResultCall(calls.get(id), reordered.get(event));
       if (!call) continue;
+      const outcome = commandOutcome(event), fingerprint = JSON.stringify(outcome);
       if (observation && call.seq < observation.seq && !sameObservedCall(call, event, observation, "command")) continue;
       const old = outcomes.get(call.seq);
       const settles = results[call.seq]?.status === "unknown" && !results[call.seq]?.conflict && outcome.status !== "unknown" && qualifiedOutcome(call, event, "command");
@@ -87,7 +113,7 @@ function commandResults(events: readonly AssistantEvent[]) {
   return { results, matched };
 }
 /** Output is attached only to a unique preceding call within its recorded user turn. */
-export function toolResults(events: readonly AssistantEvent[]) {
+export function toolResults(events: readonly AssistantEvent[], reordered?: ReadonlyMap<AssistantEvent, AssistantEvent>) {
   const results: Record<number, ToolOutput> = {}, matched = new Set<number>();
   let calls = new Map<string, AssistantEvent[]>();
   let observation: FailedObservation | undefined;
@@ -99,9 +125,8 @@ export function toolResults(events: readonly AssistantEvent[]) {
       const prior = calls.get(id) ?? []; prior.push(event); calls.set(id, prior);
       if (prior.length > 1) prior.forEach(call => { delete results[call.seq]; for (const seq of matchedByCall.get(call.seq) ?? []) matched.delete(seq); });
     } else if (event.type === "tool_result") {
-      const candidates = calls.get(id), output = recordedToolOutput(event);
-      if (candidates?.length !== 1 || !output) continue;
-      const call = candidates[0];
+      const call = uniqueResultCall(calls.get(id), reordered?.get(event)), output = recordedToolOutput(event);
+      if (!call || !output) continue;
       if (observation && call.seq < observation.seq && !sameObservedCall(call, event, observation, "output")) continue;
       if (!canShowToolOutput(String(call.toolName ?? "tool"))) { matched.add(event.seq); continue; }
       const fingerprint = JSON.stringify(output), old = outcomes.get(call.seq);
@@ -203,19 +228,29 @@ export function orderedHistory(events: AssistantEvent[]): AssistantEvent[] {
 export function transcriptItems(events: AssistantEvent[], claimed: ReadonlySet<string>, decided: ReadonlyMap<string, ApprovalDecision> = new Map(), ordered = false): TranscriptItem[] {
   if (!ordered) events = orderedHistory(events);
   const items: TranscriptItem[] = [];
-  const joined = commandResults(events), outputs = toolResults(events), paired = approvalCalls(events);
+  const reordered = reorderedResultCalls(events);
+  const joined = commandResults(events, reordered), outputs = toolResults(events, reordered), paired = approvalCalls(events);
   const folded = new Map<number, ApprovalDecision>(), foldedIds = new Set<string>();
   for (const [approvalId, seq] of paired) {
     const decision = decided.get(approvalId);
     if (decision) { folded.set(seq, decision); foldedIds.add(approvalId); }
   }
   let activity: Extract<TranscriptItem, { kind: "activity" }> | undefined;
+  let earliestCallSeq = 0;
   for (const event of events) {
     if (event.type === "command_result" && joined.matched.has(event.seq) || event.type === "tool_result" && outputs.matched.has(event.seq)) continue;
     if (["approval_request", "approval_decision"].includes(event.type) && foldedIds.has(transcriptDecisionId(event))) continue;
     if (event.type === "tool_use") {
       if (!isListedToolUse(String(event.toolName ?? "tool"))) continue;
-      if (!activity) { activity = { kind: "activity", key: `activity-${event.seq}`, events: [], commandResults: {}, toolResults: {}, approvals: {} }; items.push(activity); }
+      if (!activity) {
+        earliestCallSeq = event.seq;
+        activity = { kind: "activity", key: `activity-${earliestCallSeq}`, events: [], commandResults: {}, toolResults: {}, approvals: {} };
+        items.push(activity);
+      } else if (event.seq < earliestCallSeq) {
+        // Keep the disclosure mounted when the provider revises the order of its first calls.
+        earliestCallSeq = event.seq;
+        activity.key = `activity-${earliestCallSeq}`;
+      }
       activity.events.push(event);
       if (joined.results[event.seq]) activity.commandResults[event.seq] = joined.results[event.seq];
       if (outputs.results[event.seq]) activity.toolResults[event.seq] = outputs.results[event.seq];

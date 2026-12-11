@@ -12,7 +12,7 @@ const controls = vi.hoisted(() => ({ workspaces: [] as DevelopmentWorkspace[], u
 vi.mock("@hosty-sdk/app/ui/react", () => ({ useHostyUi: () => controls.ui }));
 vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(),
   getHealth: vi.fn(), getConversationHistoryPage: vi.fn(), refreshProviderHistory: vi.fn(), stopSession: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(), listAppNames: vi.fn(),
-  listAgentConnections: vi.fn(), getSuggestionPreference: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn(), resolveApproval: vi.fn(), resolveQuestion: vi.fn(),
+  listAgentConnections: vi.fn(), getSuggestionPreference: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn(), resolveApproval: vi.fn(), resolveQuestion: vi.fn(), resumeSavedQuestion: vi.fn(),
 }));
 vi.mock("@/lib/development-api", async original => ({ ...await original<object>(), useDevelopmentInventory: () => ({ workspaces: controls.workspaces, loading: false, error: "", refresh: vi.fn() }) }));
 vi.mock("./speech-input", () => ({ SpeechInput: () => null }));
@@ -73,6 +73,51 @@ afterEach(async () => {
   await act(async () => root.unmount()); container.remove();
   delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
   vi.restoreAllMocks(); vi.unstubAllGlobals();
+});
+
+it("offers explicit continuation on a recoverable answered card without resubmitting its response", async () => {
+  const record = { ...sessions[0]!, recoverableQuestionIds: ["saved"] };
+  vi.mocked(api.getSession).mockResolvedValue(record);
+  await mount();
+  await act(async () => {
+    for (const [index, questionId] of ["old", "saved"].entries()) {
+      stream().event({ type: "question_request", questionId, questions: [{ id: "choice", question: "Which?", options: [] }], seq: index * 2 + 1, ts: "" });
+      stream().event({ type: "question_answered", questionId, answers: { choice: "main" }, seq: index * 2 + 2, ts: "" });
+    }
+  });
+  await connect(); await settle();
+  const buttons = [...container.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === "Continue with saved answer");
+  expect(buttons).toHaveLength(1); expect(api.resumeSavedQuestion).not.toHaveBeenCalled();
+  vi.mocked(api.getSession).mockResolvedValue({ ...record, recoverableQuestionIds: [], status: "running" });
+  await act(async () => buttons[0]!.click());
+  expect(api.resumeSavedQuestion).toHaveBeenCalledWith(record.id, "saved");
+  expect(api.resolveQuestion).not.toHaveBeenCalled();
+  expect(container.textContent).not.toContain("Continue with saved answer");
+});
+
+it("updates the saved-answer recovery button in an open chat when automatic continuation fails", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  await mount();
+  await act(async () => {
+    stream().event({ type: "question_request", questionId: "saved", questions: [{ id: "choice", question: "Which?", options: [] }], seq: 1, ts: "" });
+    stream().event({ type: "question_answered", questionId: "saved", answers: { choice: "main" }, seq: 2, ts: "" });
+  });
+  await connect(); await settle();
+  const action = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Continue with saved answer");
+  expect(action()).toBeUndefined();
+  const status = { type: "session_status", status: "idle", transient: true, seq: 3, ts: "2026-12-11T08:20:00Z" };
+  await act(async () => stream().event({ ...status, recoverableQuestionIds: ["saved"] }));
+  expect(action()).toBeDefined();
+  await act(async () => stream().event(status));
+  expect(action()).toBeDefined();
+  await act(async () => stream().event({ ...status, recoverableQuestionIds: [] }));
+  expect(action()).toBeUndefined();
+
+  const summary = { ...sessions[0]!, lastEventSeq: status.seq, updatedAt: status.ts, recoverableQuestionIds: ["saved"] };
+  vi.mocked(api.listSessions).mockResolvedValue([summary, sessions[1]!]);
+  await act(async () => window.dispatchEvent(new Event("focus"))); await settle();
+  expect(action()).toBeDefined();
+  expect(api.resumeSavedQuestion).not.toHaveBeenCalled();
 });
 
 it("restores pinned chats after a transient identity lookup and clears them for the next account", async () => {
@@ -204,6 +249,51 @@ it("reveals a complete long turn with its tools folded and its viewport already 
   expect(viewport()?.scrollTop).toBe(1900);
   expect(container.querySelector('textarea[aria-label="Message"]')).toBe(composer);
   expect(composer.value).toBe("Draft written while history loads");
+});
+
+it("keeps live command results in the same disclosure while provider positions arrive separately", async () => {
+  const run = "9ba7e7b0-7c31-41c4-8cf5-89d743a28610";
+  const generation = "c0892982-ded2-4e8d-a5af-e69ab980e7bf";
+  const position = (value: number) => ({ sessionId: "provider-chat", epoch: "archive", position: value });
+  const send = (seq: number, type: string, fields: Record<string, unknown> = {}) =>
+    act(async () => stream().event({ seq, ts: "", type, ...fields }));
+  const id = (suffix: string) => `${run}:${suffix}`;
+  const correct = (seq: number, target: string, value: number) =>
+    send(seq, "provider_history_order", { target: id(target), providerHistoryPosition: position(value) });
+  const first = { toolUseId: "first", providerGeneration: generation };
+  await mount();
+  await send(1, "user_message", { text: "Check both commands" });
+  await connect();
+  await send(2, "tool_use", { ...first, providerEventId: id("tool:root:a"), toolName: "Command", input: { command: "first command" } });
+  await send(3, "tool_result", { ...first, providerEventId: id("output:root:a:completed"), status: "completed", output: "first output" });
+  await send(4, "command_result", { ...first, providerEventId: id("command:root:a:completed"), status: "completed", exitCode: 0 });
+  await send(5, "tool_use", { ...first, toolUseId: "second", providerEventId: id("tool:root:b"), toolName: "Command", input: { command: "second command" } });
+  const group = () => viewport()!.querySelector<HTMLButtonElement>('[data-slot="tool-activity"] button')!;
+  const original = group();
+  const expectGroup = (expanded: boolean) => {
+    expect(viewport()!.querySelectorAll('[data-slot="tool-activity"]')).toHaveLength(1);
+    expect(viewport()!.textContent).not.toContain("no unique matching call");
+    expect(group()).toBe(original);
+    expect(original.textContent).toContain("2 tool calls");
+    expect(original.getAttribute("aria-expanded")).toBe(String(expanded));
+  };
+  await correct(6, "tool:root:b", 10);
+  expectGroup(false);
+  await correct(7, "tool:root:a", 20);
+  expectGroup(false);
+  await act(async () => original.click());
+  const row = [...viewport()!.querySelectorAll<HTMLButtonElement>("button")].find(node => node.textContent?.includes("first command"))!;
+  await act(async () => row.click());
+  expect(row.textContent).toContain("Exit 0");
+  expect(viewport()!.textContent).toContain("first output");
+  row.focus();
+  for (const [seq, target] of [[8, "output:root:a:completed"], [9, "command:root:a:completed"]] as const) {
+    await correct(seq, target, 30);
+    expectGroup(true);
+    expect(document.activeElement).toBe(row);
+    expect(row.textContent).toContain("Exit 0");
+    expect(viewport()!.textContent).toContain("first output");
+  }
 });
 
 it("loads an older page once and resumes the same authorized conversation after switching away", async () => {
