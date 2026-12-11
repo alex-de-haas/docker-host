@@ -9,6 +9,13 @@ internal sealed partial class DevelopmentWorkspaceService
 {
     internal static string WorkspaceBranchSlug(string name)
     {
+        var slug = NormalizeSlug(name);
+        return slug.All(char.IsAscii) ? slug : "workspace";
+    }
+
+    // Persisted v1 descriptors can contain Unicode. Replay and cleanup validate the original slug.
+    private static string NormalizeSlug(string name)
+    {
         var result = new StringBuilder();
         var bytes = 0;
         var separator = false;
@@ -45,7 +52,7 @@ internal sealed partial class DevelopmentWorkspaceService
             && naming.SuffixLength is >= 12 and <= 64 && naming.SuffixLength % 4 == 0
             && tree.Id is { Length: 64 } && tree.Id.All(c => char.IsAsciiHexDigit(c) && !char.IsAsciiLetterUpper(c))
             && GitObjectId(tree.OriginalBase)
-            && naming.Slug == WorkspaceBranchSlug(naming.Slug)
+            && naming.Slug == NormalizeSlug(naming.Slug)
             && tree.Branch == BranchFor(tree.Id, naming);
     }
 

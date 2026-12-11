@@ -1,6 +1,6 @@
 ---
 created: 2026-09-27
-updated: 2026-11-25
+updated: 2026-12-11
 summary: Logical workspaces group repository worktrees with explicit session membership, compatible Git operations and an authorized inspection API.
 components: [apps/core, apps/harness]
 ---
@@ -43,7 +43,7 @@ authorized repositories.
 ## Workspace Names
 
 Logical workspaces have a persisted purpose-based `name`, separate from the owner label, session
-conversation title, branch and stable identity. Creating agents supply a short task name; Harness
+conversation title, branch and stable identity. Creating agents supply a short English task name; Harness
 preparation and the direct Core MCP `prepare_workspace` catalog require it. Legacy service callers
 and records remain readable. Meaningful existing external labels remain usable as a fallback;
 generic agent labels fall back to "Workspace" without presenting an opaque ID as a task description.
@@ -71,10 +71,10 @@ and metadata time across all of its repository bindings.
 New worktree allocations use `hosty/<task-slug>-<suffix>`, for example
 `hosty/shared-agent-skills-876c1c82d556`. Core derives the slug from the persisted
 logical workspace name at allocation. Unnamed compatible callers use a meaningful
-legacy task label or `workspace`. The slug uses NFC-normalized invariant lowercase
-letters, decimal digits and attached combining marks, with other runs replaced by
-hyphens. It preserves non-Latin text and fits within 32 UTF-8 bytes without splitting
-a scalar or retaining a trailing separator. Core performs no translation or model call.
+legacy task label or `workspace`. New branches use up to 32 lowercase ASCII letters, digits
+and hyphens. If the normalized slug contains non-ASCII text or is empty, Core uses
+`workspace` with the usual unique suffix. Localized display names retain their spelling.
+Agents translate the task purpose when preparing the workspace. Core performs no translation.
 Core decodes Git's standard output as UTF-8, so worktree validation reads the exact
 registered ref on Windows regardless of the host console code page.
 
@@ -284,7 +284,7 @@ does not isolate one exposed worktree from another.
 - Verify normalized, byte-bounded readable branches, non-Latin names and fallback labels;
   exercise occupied refs, namespace conflicts and concurrent owners with the same purpose.
 - Recover preparation before and after the atomic ref transaction and worktree materialization.
-  Verify that the original request completes a pending allocation with a Cyrillic branch on Windows.
+  Verify that the original request completes a pre-upgrade allocation with a Cyrillic branch on Windows.
   Refuse missing, changed or symbolic allocation evidence without adopting or removing foreign refs.
 - Preserve legacy branch names through replay, rename, restart and partial Delete/Discard recovery;
   validate both naming formats and remove new allocation receipts during authorized cleanup.
