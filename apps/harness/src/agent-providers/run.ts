@@ -40,6 +40,7 @@ export class ProviderHarnessRun implements HarnessRun {
   private confirmedStop: AgentRunSnapshot | null = null;
   private stopRequested = false;
   private disablingSuggestions?: Promise<void>;
+  private readonly waitingForSourceStop = new Map<string, ProviderContinuation>();
   private readonly continuing = new Map<string, Promise<void>>();
   constructor(private readonly load: (admitting?: boolean) => Promise<ProviderRunContext>, private readonly options: HarnessStartOptions) {}
 
@@ -280,13 +281,43 @@ export class ProviderHarnessRun implements HarnessRun {
     }
     return receipt.state !== "rejected" && receipt.state !== "superseded";
   }
-  private continueReserved(continuation: ProviderContinuation): Promise<void> {
+  private async continueReserved(continuation: ProviderContinuation): Promise<void> {
+    if (this.detached || this.stopRequested) return;
+    const context = this.context!;
     const key = JSON.stringify([continuation.sourceRunId, continuation.requestId]);
+    let original: AgentRunSnapshot | undefined;
+    if (context.state.runId === continuation.sourceRunId) {
+      this.waitingForSourceStop.set(key, continuation);
+      original = await context.client.run(continuation.sourceRunId);
+      if (original.ref.id !== continuation.sourceRunId || original.sessionId !== context.state.sessionId
+        || original.configurationRevision !== continuation.input.configurationRevision)
+        throw new AgentApiError("continuation_unconfirmed", "The source execution does not match the reserved continuation.", 409);
+      // The provider already has the answer. A later stop observation can admit its
+      // continuation even if this earlier read of the active source is still in flight.
+      if (!original.stopConfirmed) return;
+    }
     const previous = this.continuing.get(key); if (previous) return previous;
-    const operation = this.admitContinuation(continuation).finally(() => { this.continuing.delete(key); });
+    const operation = this.admitContinuation(continuation, original).finally(() => {
+      this.waitingForSourceStop.delete(key);
+      this.continuing.delete(key);
+    });
     this.continuing.set(key, operation); return operation;
   }
-  private async admitContinuation(continuation: ProviderContinuation): Promise<void> {
+
+  /** A recovered stop can wake the actor already handling this answer. Replay alone has no such intent. */
+  resumePendingAnswerAtStop(snapshot: AgentRunSnapshot): boolean {
+    if (this.detached || this.stopRequested || !snapshot.stopConfirmed || this.context?.state.runId !== snapshot.ref.id) return false;
+    const pending = [...this.waitingForSourceStop.values()].filter(item => item.sourceRunId === snapshot.ref.id);
+    if (!pending.length) return false;
+    void (async () => {
+      for (const continuation of pending) {
+        if (this.context?.state.runId !== snapshot.ref.id) break;
+        await this.continueReserved(continuation);
+      }
+    })().catch(async error => { if (!this.detached) await this.context?.unavailable(error); });
+    return true;
+  }
+  private async admitContinuation(continuation: ProviderContinuation, original: AgentRunSnapshot | undefined): Promise<void> {
     if (this.detached || this.stopRequested) return;
     const context = this.context!, execution = this.execution!;
     await this.requireWorkflowCapability(continuation.workflow);
@@ -302,11 +333,7 @@ export class ProviderHarnessRun implements HarnessRun {
       }
       if (receipt.continuation?.state !== "awaiting_authorization" || receipt.continuation.run.id !== continuation.run.id)
         throw new AgentApiError("continuation_changed", "The reserved continuation is no longer awaiting admission. Reconcile its existing run.", 409);
-      const original = await context.client.run(continuation.sourceRunId);
-      if (original.sessionId !== context.state.sessionId || !original.stopConfirmed
-        || original.configurationRevision !== continuation.input.configurationRevision)
-        throw new AgentApiError("continuation_unconfirmed", "The original execution must stop with its original configuration before continuing.", 409);
-      if (context.state.runId !== continuation.sourceRunId)
+      if (!original || context.state.runId !== continuation.sourceRunId)
         throw new AgentApiError("continuation_changed", "Another execution now owns this conversation.", 409);
       await execution.retain(original);
       const session = await execution.session();

@@ -1566,8 +1566,10 @@ export class SessionManager {
             const snapshot = projection.snapshot;
             session.record.providerStopProof = { runId: snapshot.ref.id, generation: snapshot.generation, revision: snapshot.revision, observedAt: snapshot.observedAt };
             if (session.record.agentRunId) await this.observations.confirmStopped(session.record.agentRunId);
-            await session.run?.detach?.();
-            session.run = null; session.runEpoch = undefined;
+            if (!(session.run instanceof ProviderHarnessRun && session.run.resumePendingAnswerAtStop(snapshot))) {
+              await session.run?.detach?.();
+              session.run = null; session.runEpoch = undefined;
+            }
             this.clearRefresh(session); this.setActivity(session, null);
           }
           if (projection.snapshot.phase === "parked" && session.record.taskBarrier?.runId === projection.snapshot.ref.id) {

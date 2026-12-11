@@ -402,6 +402,24 @@ describe("consumer provider run handle", () => {
     await restored.detach();
   });
 
+  it("observes a confirmed stop even while the answer's earlier source read is still in flight", async () => {
+    const f = continuationFixture(), run = new ProviderHarnessRun(async () => f.context, options());
+    run.send("Original question"); await run.waitForAdmission();
+    const active: AgentRunSnapshot = { ...f.original(), state: "running", phase: "executing", stopConfirmed: false };
+    const earlierRead = deferred<AgentRunSnapshot>(), reading = deferred<void>();
+    f.client.run.mockResolvedValueOnce(active).mockImplementationOnce(() => { reading.resolve(); return earlierRead.promise; });
+    const answer = run.resolveQuestion("question", { answer: "Yes" });
+    await reading.promise;
+    const receipt = f.response()!;
+    run.onHistoryObserved({ kind: "snapshot", snapshot: { ...f.original(),
+      pendingContinuations: [{ requestId: receipt.requestId, ...receipt.continuation! }] } });
+    await vi.waitFor(() => expect(f.state.runId).toBe(f.reservedId));
+    earlierRead.resolve(active);
+    await expect(answer).resolves.toBe(true);
+    expect(f.client.execute.mock.calls.map(([request]) => request.operation)).toEqual(["runs.start", "runs.respond", "runs.start"]);
+    await run.detach();
+  });
+
   it("rejects a reserved continuation when the original provider configuration changed", async () => {
     const f = continuationFixture(), run = new ProviderHarnessRun(async () => f.context, options());
     run.send("Original question"); await run.waitForAdmission();

@@ -337,6 +337,10 @@ export async function publicProviderFixture(installationHistory = false, impleme
       }
       const receipt: AgentControlReceipt = { requestId, state: parts[2] === "controls" && command.command === "predictions" && behavior.deferPredictions ? "accepted" : "applied",
         run: snapshot.ref, revision: snapshot.revision, generation: snapshot.generation };
+      if (parts[2] === "responses" && snapshot.pending.some(decision => decision.id === command.decisionId && decision.delivery === "next_turn")) {
+        receipt.continuation = { run: { provider, id: randomUUID() }, state: "awaiting_authorization" };
+        (snapshot.pendingContinuations ??= []).push({ requestId, ...receipt.continuation });
+      }
       receipts.set(requestId, receipt);
       if (parts[2] === "responses" && behavior.loseNextResponse) {
         delete behavior.loseNextResponse;

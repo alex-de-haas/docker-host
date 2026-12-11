@@ -5,6 +5,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { prepareAgentCancel, prepareAgentRun } from "@hosty-sdk/app/agent/client";
 import * as appSession from "../app-session.js";
+import { providerDecisionCardId } from "./decision-identity.js";
 import { publicProviderFixture, type PublicProviderFixture } from "./test-fixture.js";
 
 const fixtures: PublicProviderFixture[] = [];
@@ -829,6 +830,61 @@ describe("SessionManager public provider integration", () => {
     await f.store.commitProviderObservation(record.id, observed);
     expect(await f.store.readProviderExecution(record.id)).toMatchObject({ cursor: "cursor-2", run: { revision: "2" }, mutations: { retained: request } });
   });
+
+  it.each(["per-run stream", "installation history", "reconnected installation history"])("accepts a chat question during the active turn and starts its reserved continuation after exit via %s", async mode => {
+    const installationHistory = mode !== "per-run stream";
+    const f = await publicProviderFixture(installationHistory); fixtures.push(f);
+    const record = await chat(f), { runId, sessionId } = f.starts[0]!;
+    if (installationHistory) await vi.waitFor(() => expect(f.activeHistoryStreams()).toBe(1));
+    else await waitForStream(f, runId);
+
+    const decisionId = "choose-branch", cardId = providerDecisionCardId(runId, decisionId);
+    f.update(runId, { pending: [{ kind: "question", id: decisionId, revision: "1", delivery: "next_turn",
+      questions: [{ id: "branch", text: "Which branch?", allowText: true }] }] });
+    await vi.waitFor(async () => expect(await f.store.readEvents(record.id)).toContainEqual(
+      expect.objectContaining({ type: "question_request", questionId: cardId, blocking: false })));
+    const answers = { branch: "main" };
+    await expect(f.manager.resolveQuestion(record.id, cardId, answers)).resolves.toBe(true);
+    expect((await f.store.readEvents(record.id)).filter(event => event.type === "question_answered")).toMatchObject([{ questionId: cardId, answers }]);
+    expect(f.snapshot(runId).stopConfirmed).toBe(false);
+    expect(f.starts).toHaveLength(1);
+    expect(f.controls).toMatchObject([{ runId, input: { decisionId, response: { kind: "question", answers } } }]);
+    const { requestId, run: reserved } = f.snapshot(runId).pendingContinuations![0]!;
+
+    if (mode === "reconnected installation history") {
+      await vi.waitFor(async () => expect((await f.store.readHistoryRun(record.id, runId))?.snapshot.cursor).toBe(f.snapshot(runId).cursor));
+      f.behavior.rejectHistoryStream = true;
+      f.disconnectHistory();
+      await vi.waitFor(async () => expect((await f.store.readRecord(record.id))?.providerHistoryContact).toBeDefined(), { timeout: 5000 });
+      // Another answer arrived while disconnected. History alone cannot authorize its reserved run.
+      const offlineRequest = randomUUID(), offlineRun = { provider: f.provider, id: randomUUID() };
+      const snapshot = f.runs.get(runId)!;
+      const continuation = { run: offlineRun, state: "awaiting_authorization" as const };
+      f.receipts.set(offlineRequest, { requestId: offlineRequest, run: snapshot.ref, revision: snapshot.revision,
+        generation: snapshot.generation, state: "applied", continuation });
+      snapshot.pendingContinuations!.unshift({ requestId: offlineRequest, ...continuation });
+      f.complete(runId);
+      f.behavior.rejectHistoryStream = false;
+      const since = f.requests.length;
+      await f.manager.refreshProviderHistory(record.id, f.owner);
+      await vi.waitFor(() => expect(f.requests.slice(since).some(request => request.path.includes("/history/range"))).toBe(true));
+    } else {
+      f.complete(runId);
+    }
+    await vi.waitFor(async () => {
+      expect(f.starts).toHaveLength(2);
+      expect(Object.values((await f.store.readProviderExecution(record.id))!.continuations ?? {})).toMatchObject([
+        { requestId, sourceRunId: runId, run: reserved, state: "admitted" },
+      ]);
+    }, { timeout: 5000 });
+    expect(f.starts[1]).toMatchObject({ runId: reserved.id, sessionId, input: { continuation: "resume",
+      input: { decisionResponseRef: { runId, requestId } } } });
+    f.complete(reserved.id, "Received the branch selection");
+    await vi.waitFor(async () => expect(await f.store.readEvents(record.id)).toContainEqual(
+      expect.objectContaining({ type: "assistant_text", text: "Received the branch selection" })));
+    expect(f.authorizations.filter(request => request.operation === "runs.start")).toHaveLength(2);
+    expect(f.controls).toHaveLength(1);
+  }, 15000);
 
   it("refuses deletion until a stopped source's awaiting continuation is authoritatively fenced", async () => {
     const f = await fixture(), record = await chat(f), runId = f.starts[0]!.runId;
