@@ -3,7 +3,7 @@ import type { AgentConfigurationCreate, AgentControlReceipt, AgentPreparedReques
 import { AgentApiError } from "@hosty-sdk/app/agent";
 import type { AgentClient } from "@hosty-sdk/app/agent/client";
 import { prepareAgentCancel, prepareAgentControl } from "@hosty-sdk/app/agent/client";
-import { ProviderExecution, type ProviderExecutionPersistence, type ProviderExecutionState } from "./execution.js";
+import { ProviderExecution, providerWaitingForCapacity, type ProviderExecutionPersistence, type ProviderExecutionState } from "./execution.js";
 
 const generation = "00000000-0000-4000-8000-000000000001";
 const responseId = "00000000-0000-4000-8000-000000000002";
@@ -51,6 +51,21 @@ function fixture(initial: Partial<ProviderExecutionState> = {}) {
 const pending = (state: ProviderExecutionState) => Object.values(state.mutations ?? {});
 
 describe("public provider execution durability", () => {
+  it("drops the capacity explanation if retrying the same start gets an uncertain writer response", async () => {
+    const f = fixture();
+    f.client.execute.mockRejectedValueOnce(new AgentApiError("provider_busy", "Execution slots occupied", 409));
+    await expect(f.execution.start(runId, input())).rejects.toMatchObject({ status: 409 });
+    const original = pending(f.durable())[0]!;
+    expect(providerWaitingForCapacity(f.durable())).toBe(true);
+    f.client.execute.mockImplementationOnce(async () => {
+      expect(providerWaitingForCapacity(f.state)).toBe(true);
+      expect(providerWaitingForCapacity(f.durable())).toBe(false);
+      throw new AgentApiError("provider_busy", "Execution writer is busy", 503, true);
+    });
+    await expect(f.execution.reconcileMutation(original)).rejects.toMatchObject({ status: 503 });
+    expect(providerWaitingForCapacity(f.state)).toBe(false);
+    expect(pending(f.durable())).toEqual([original]);
+  });
   it.each(["00000000-0000-4000-8000-000000000099", undefined])("does not clear a control from a missing or different execution generation: %s", observedGeneration => {
     const prepared = prepareAgentControl(runId, { requestId: responseId, expectedGeneration: generation, expectedRevision: "3", command: "predictions", enabled: false });
     const f = fixture({ runId, run: snapshot(), mutations: { retained: prepared } });

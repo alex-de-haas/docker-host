@@ -11,20 +11,30 @@ export function isWaiting(status: string): boolean {
   return WAITING.has(status);
 }
 
-export function observedSessionStatus(session: Pick<AssistantSession, "status" | "providerStatusContact">): string {
+type SessionObservation = Pick<AssistantSession, "status" | "providerStatusContact" | "waitingForProviderCapacity"
+  | "sourceAdmission" | "stopUnconfirmed" | "storageRecovery">;
+
+export function waitingForProviderCapacity(session: SessionObservation): boolean {
+  return session.waitingForProviderCapacity === true && !session.sourceAdmission?.needsAuthority
+    && !session.storageRecovery && !session.stopUnconfirmed && session.status !== "stopping";
+}
+
+export function observedSessionStatus(session: SessionObservation): string {
+  if (waitingForProviderCapacity(session)) return "queued";
   return session.providerStatusContact ? "unknown" : session.status;
 }
 
 export type LastSeen = { status: string; observedAt?: string | null };
-export function lastSeenStatus(session: Pick<AssistantSession, "status" | "providerStatusContact">): LastSeen | undefined {
-  return session.providerStatusContact ? { status: session.status, observedAt: session.providerStatusContact.observedAt } : undefined;
+export function lastSeenStatus(session: SessionObservation): LastSeen | undefined {
+  return session.providerStatusContact && !waitingForProviderCapacity(session)
+    ? { status: session.status, observedAt: session.providerStatusContact.observedAt } : undefined;
 }
 export function lastSeenText(seen: LastSeen) {
   const date = new Date(seen.observedAt ?? "");
   return "Last seen " + seen.status.replaceAll("_", " ") + " · " + (Number.isFinite(date.getTime()) ? date.toLocaleString() : "time unavailable");
 }
 
-export type Listed = Pick<AssistantSession, "id" | "status" | "providerStatusContact" | "lastUserPromptAt">;
+export type Listed = SessionObservation & Pick<AssistantSession, "id" | "lastUserPromptAt">;
 
 export function activityTime(value: { updatedAt?: string | null; createdAt?: string | null }): number {
   const updated = Date.parse(value.updatedAt ?? "");

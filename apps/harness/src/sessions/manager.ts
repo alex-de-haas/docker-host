@@ -76,7 +76,7 @@ import { providerDecisionCard, providerDecisionCardId, transcriptRunId, type Que
 import { reconcileHistoryProjection, type HistoryProjectionClock } from "../agent-providers/history-projection.js";
 import { createAgentRunProjection, historyMessages, projectHistoryFact, reduceAgentRunProjection, type AgentRunProjection } from "../agent-providers/projection.js";
 import { nativeAgentDetails, nativeAgentStatus, nativeAgentStatusIdentity, providerAgentKey, providerTranscriptSource, transcriptToolId, type NativeAgentStatusEvent } from "../agent-providers/transcript-source.js";
-import { ProviderExecution, providerStartWasFenced, providerStartWasObserved, type ProviderExecutionState } from "../agent-providers/execution.js";
+import { ProviderExecution, providerStartWasFenced, providerStartWasObserved, providerWaitingForCapacity, type ProviderExecutionState } from "../agent-providers/execution.js";
 import { readFile } from "node:fs/promises";
 import type { McpProxy, MintedToken } from "../mcp/proxy.js";
 
@@ -631,6 +631,13 @@ export class SessionManager {
           continuationState: "superseded", providerEventId: `${runId}:superseded:${decisionId}` });
       },
       persistence: {
+        capacityChanged: () => {
+          if (this.providerStates.get(options.sessionId) !== state) return;
+          this.fanOut(session, { type: "session_status", status: session.record.status, seq: session.record.lastEventSeq, ts: session.record.updatedAt, transient: true });
+          // A first chat can encounter a full provider before an accepted start opens the status monitor.
+          if (this.isWaitingForProviderCapacity(session.record))
+            void this.indexInstallationHistory().then(() => this.historyFeeds?.start(selection.provider)).catch(() => {});
+        },
         save: async value => {
           await this.store.saveProviderExecution(options.sessionId, value);
           if (this.providerStates.get(options.sessionId) !== state) return;
@@ -660,6 +667,7 @@ export class SessionManager {
           mcp: currentMcp };
       },
       unavailable: error => {
+        if (this.isWaitingForProviderCapacity(session.record)) return Promise.resolve();
         if (state.runId && !state.run?.stopConfirmed && this.providerStates.get(options.sessionId) === state)
           return this.updateProviderContact(options.sessionId, "unavailable", state.runId, "providerStatusContact");
         return this.serialize(options.sessionId, async () => {
@@ -980,6 +988,9 @@ export class SessionManager {
               if (!(error instanceof AgentApiError) || error.code !== "control_not_found") throw error;
             }
           }
+          const queue = session.record.messageQueue;
+          if (!receipt && prepared.operation === "runs.start" && queue?.paused && this.isWaitingForProviderCapacity(session.record)
+            && queue.entries[0]?.attempt?.clientRequestId === session.record.sourceAdmission?.clientRequestId) continue;
           if (!receipt) try { receipt = await replay.reconcileMutation(prepared, projectDecision); }
           catch (error) {
             if (error instanceof AgentApiError && [401,403].includes(error.status) && session.record.sourceAdmission) {
@@ -996,7 +1007,7 @@ export class SessionManager {
         }
       }).catch(() => {});
     const runId = state.runId;
-    if (!runId || state.run?.stopConfirmed && !session.record.sourceAdmission) return;
+    if (!runId || state.run?.stopConfirmed && !session.record.sourceAdmission || this.isWaitingForProviderCapacity(session.record)) return;
     const reference = await this.store.runAdmission(id, runId);
     if (!reference) return;
     try {
@@ -1394,7 +1405,9 @@ export class SessionManager {
         return this.importHistoricalTranscript(session, projection, item, true);
       const displayRunId = transcriptRunId(projection.snapshot.ref.id, value.contextId);
       const retainedRun = session.record.providerExecution?.run;
+      const wasWaitingForCapacity = this.isWaitingForProviderCapacity(session.record);
       const next = { ...value, run: projection.snapshot, cursor: projection.cursor, historyClock };
+      delete next.capacityWaitRunId;
       session.record.providerExecution = next;
       session.record.harnessSessionId = next.sessionId;
       if (session.record.providerObservedRunId !== projection.snapshot.ref.id) {
@@ -1615,13 +1628,14 @@ export class SessionManager {
         }
         await this.store.saveRecord(session.record);
         session.record.providerExecution = await this.store.commitProviderObservation(id, next);
-        if (session.record.providerStatusContact !== previousContact)
-          this.fanOut(session, { type: "session_status", seq: session.record.lastEventSeq, ts: observed.observedAt, transient: true,
-            status: session.record.status, providerStatusContact: session.record.providerStatusContact ?? null });
         const current = this.providerStates.get(id);
         if (current && current.runId === next.runId) {
+          delete current.capacityWaitRunId;
           current.run = structuredClone(projection.snapshot); current.cursor = projection.cursor; current.historyClock = historyClock;
         }
+        if (session.record.providerStatusContact !== previousContact || wasWaitingForCapacity)
+          this.fanOut(session, { type: "session_status", seq: session.record.lastEventSeq, ts: observed.observedAt, transient: true,
+            status: session.record.status, providerStatusContact: session.record.providerStatusContact ?? null });
         this.providerProjections.set(id, projection);
         const child = projection.snapshot, prior = previous?.snapshot;
         if (session.record.parentSessionId && session.record.subagentAssignmentRunId === child.ref.id
@@ -2437,7 +2451,17 @@ export class SessionManager {
       const prepared = Object.values(context.state.mutations ?? {}).find(item => item.operation === "runs.start" && item.runId === context.state.runId);
       if (!prepared)
         throw new AppContextError(409, "message_changed", "The original operation is unavailable.");
-      const receipt = await execution.reconcileMutation(prepared) as AgentRunSnapshot;
+      let receipt: AgentRunSnapshot;
+      try { receipt = await execution.reconcileMutation(prepared) as AgentRunSnapshot; }
+      catch (error) {
+        if (!(error instanceof AgentApiError && error.status === 409 && error.code === "provider_busy"
+          && context.state.capacityWaitRunId === prepared.runId)) throw error;
+        // The freshly authorized start reached the provider. Subsequent retries use that grant.
+        delete source.needsAuthority;
+        await this.store.saveRecord(record);
+        this.fanOut(session, { type: "session_status", status: record.status, seq: record.lastEventSeq, ts: record.updatedAt, transient: true });
+        return;
+      }
       await this.projectProviderItem(session, { kind: "snapshot", snapshot: receipt }, context.state, true);
       await this.settleReviewedMessage(session, receipt);
     });
@@ -4188,7 +4212,15 @@ export class SessionManager {
   }
 
   async listSessions(): Promise<SessionRecord[]> {
-    return (await this.store.listRecords()).filter(record => !record.handoffPending && !this.removals.read(record.id)).map(record => this.runtimeProjection(record));
+    const records = (await this.store.listRecords()).filter(record => !record.handoffPending && !this.removals.read(record.id));
+    return Promise.all(records.map(async record => {
+      // On a cold read the start outbox can be newer than the conversation checkpoint.
+      if (record.selection && record.sourceAdmission && !record.storageRecovery && !this.providerStates.has(record.id)) {
+        try { record.providerExecution = await this.store.readProviderExecution(record.id) ?? record.providerExecution; }
+        catch (error) { if (!(error instanceof SessionStorageError)) throw error; }
+      }
+      return this.runtimeProjection(record);
+    }));
   }
 
   async getSession(id: string): Promise<SessionRecord | null> {
@@ -4206,6 +4238,12 @@ export class SessionManager {
   isSourceAdmissionInFlight(record: SessionRecord): boolean {
     return !!record.sourceAdmission
       && this.live.get(record.id)?.sourceAdmissionInFlight?.id === record.sourceAdmission.runId;
+  }
+
+  isWaitingForProviderCapacity(record: SessionRecord): boolean {
+    const state = this.providerStates.get(record.id) ?? record.providerExecution;
+    return !!state?.runId && !record.storageRecovery && !record.sourceAdmission?.needsAuthority && record.providerStopRequestedRunId !== state.runId
+      && this.canReviewProviderAdmission(record, state, state.runId) && providerWaitingForCapacity(state);
   }
 
   /** Locally submitted answers whose admission failed or lost its consumer. */
@@ -5845,6 +5883,7 @@ export class SessionManager {
     const status: StoredEvent = {
       seq: session.record.lastEventSeq, ts: session.record.updatedAt,
       type: "session_status", status: session.record.status, providerHistoryContact: session.record.providerHistoryContact ?? null, providerStatusContact: session.record.providerStatusContact ?? null,
+      waitingForProviderCapacity: this.isWaitingForProviderCapacity(session.record),
       recoverableQuestionIds: this.recoverableQuestionCards(session.record).map(card => card.id), replayAfter: lastReplayed,
     };
     // Historical statuses still close old approval cards, but only the final snapshot describes
@@ -6330,6 +6369,7 @@ export class SessionManager {
   }
 
   private fanOut(session: LiveSession, event: StoredEvent, promptTimeChanged = false): void {
+    if (event.type === "session_status") event = { ...event, waitingForProviderCapacity: this.isWaitingForProviderCapacity(session.record) };
     if (promptTimeChanged || ["session_status", "session_created", "session_deleted", "session_title"].includes(event.type))
       for (const listener of this.summaryListeners.get(session.record.createdBy) ?? []) listener();
     if (["session_status", "session_created", "approval_request", "approval_decision", "question_request", "question_answered", "question_cancelled"].includes(event.type))

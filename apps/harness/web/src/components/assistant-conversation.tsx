@@ -75,9 +75,11 @@ import { clearDraft, clearDraftFileSelection, draftStorageText, pruneDrafts, rea
   writeDraft, writeDraftAttachments } from "@/lib/draft-store";
 import { claimPendingSend, dispatchPendingSend, forgetPendingSend, isMessageAdmissionRejection, readPendingSend, PENDING_SEND_PREFIX, PENDING_SEND_CHANGED, withPendingSendLock, retryPendingSend, type PendingSend } from "@/lib/pending-send";
 import { useSessionListRefresh } from "@/lib/use-session-list-refresh";
-import { activityTime, lastSeenStatus, lastSeenText, latestUserPromptAt, orderSessions, publishAttention, waitingCount } from "@/lib/attention";
+import { activityTime, lastSeenStatus, lastSeenText, latestUserPromptAt, orderSessions, publishAttention, waitingCount, waitingForProviderCapacity } from "@/lib/attention";
 import {
   createSession,
+  AssistantApiError,
+  getMessageReceipt,
   getHealth,
   getExecutorOptions,
   getConversationHistoryPage,
@@ -138,7 +140,7 @@ function isProviderRecoveryNotice(event: AssistantEvent) {
 
 function isExecutionSettled(record: AssistantSession) {
   return ["idle", "cancelled", "failed", "abandoned"].includes(record.status)
-    && !record.sourceAdmission && !record.storageRecovery && !record.stopUnconfirmed && !record.workerRun
+    && !record.sourceAdmission && !record.waitingForProviderCapacity && !record.storageRecovery && !record.stopUnconfirmed && !record.workerRun
     && record.workerRecovery?.state !== "pending";
 }
 
@@ -339,6 +341,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     if (!fresh && lastUserPromptAt === selected.lastUserPromptAt) return;
     const next = { ...selected, lastUserPromptAt, ...(fresh ? {
       status: summary.status, providerStatusContact: summary.providerStatusContact, stopUnconfirmed: summary.stopUnconfirmed,
+      waitingForProviderCapacity: summary.waitingForProviderCapacity,
       sourceAdmission: summary.sourceAdmission, sourceAdmissionInFlight: summary.sourceAdmissionInFlight,
       ...(summary.recoverableQuestionIds !== undefined ? { recoverableQuestionIds: summary.recoverableQuestionIds } : {}),
       updatedAt: summary.updatedAt, lastEventSeq: summary.lastEventSeq,
@@ -406,16 +409,18 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   // A failed inventory read cannot reopen known closed source; only an observed active workflow can.
   const workspaceReadOnly = observedWorkspaceFence || (!observedWorkspaceActive && !!session && fencedWorkspaceSessions.has(session.id));
   const composerHidden = workspaceReadOnly || inventory.loading;
-  const storageBlocked = !!session?.storageRecovery || !!session?.sourceAdmission;
-  const storageBlocker = session?.storageRecovery ?? (session?.sourceAdmission && !session.sourceAdmissionInFlight
-    ? { message: session.sourceAdmission.needsAuthority ? "Sign in again to authorize this message." : "Harness is checking whether the provider accepted this message." } : undefined);
   const localStopIssue = stopFailure?.sessionId === session?.id ? stopFailure?.issue : undefined;
   const stopIssue = localStopIssue ?? (session?.stopUnconfirmed ? { message: "Waiting for the provider to confirm that the response stopped." } : undefined);
-  const recoveryVisible = !!storageBlocker || !!stopIssue || session?.workerRecovery?.state === "pending";
-  const observedActivity = !!activity?.activity && connection === "connected" && !storageBlocker
+  const capacityWait = !!session && waitingForProviderCapacity(session) && !stopIssue && !stopping;
+  const storageBlocked = !!session?.storageRecovery || !!session?.sourceAdmission || !!session?.waitingForProviderCapacity;
+  const storageBlocker = session?.storageRecovery ?? (session?.sourceAdmission && !session.sourceAdmissionInFlight && !capacityWait
+    ? { message: session.sourceAdmission.needsAuthority ? "Sign in again to authorize this message." : "Harness is checking whether the provider accepted this message." } : undefined);
+  const recoveryVisible = capacityWait || !!storageBlocker || !!stopIssue || session?.workerRecovery?.state === "pending";
+  const observedActivity = !!activity?.activity && connection === "connected" && !storageBlocker && !capacityWait
     && !session?.stopUnconfirmed && session?.workerRecovery?.state !== "pending";
   const activityUnconfirmed = recoveryVisible && !observedActivity;
-  const displayedStatus = session?.providerStatusContact ? "unknown" : status;
+  const displayedStatus = capacityWait ? "queued" : session?.providerStatusContact ? "unknown" : status;
+  const lastSeen = session && lastSeenStatus({ ...session, status });
   const composerBlocked = composerHidden || storageBlocked;
   const composerBlockedRef = useRef(composerBlocked);
   useLayoutEffect(() => { composerBlockedRef.current = composerBlocked; }, [composerBlocked]);
@@ -432,6 +437,10 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const messageQueue = useMessageQueue(session, ready);
   const { queue: queueSnapshot, scope: queueScope, perform: performQueue, operation: queueOperation,
     composerDraft, composerDraftReady, composerFiles = EMPTY_COMPOSER_FILES, editedComposerFiles, saveComposerFileEdits, completeComposerDraft } = messageQueue;
+  const capacityHead = capacityWait && !!session?.sourceAdmission?.clientRequestId
+    && queueSnapshot?.entries[0]?.attempt?.clientRequestId === session.sourceAdmission.clientRequestId;
+  const canChangeCapacityPause = capacityHead && !composerHidden && !messageQueue.busy
+    && (!queueOperation || queueOperation.input.command.type === "pause" || queueOperation.input.command.type === "resume");
   const addingToQueue = !!session && queueingDraftFor === session.id;
   const submissionError = draftSendFailure?.sessionId === session?.id ? draftSendFailure?.message : composerDraft?.error;
   const editedUnconfirmedDraft = !!composerDraft?.command && !composerDraft.accepted && !composerDraft.recoverable
@@ -738,7 +747,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     return () => { active = false; };
   }, [editing, session, editOwnershipLost, editSaving, editTransition, queueOperation, fileSnapshots, completeQueueEdit]);
   const retryQueueOperation = async () => {
-    if (composerBlockedRef.current) return;
+    if (composerBlockedRef.current && !canChangeCapacityPause) return;
     const command = queueOperation?.input.command, edit = editing, id = session?.id;
     if (edit && command && ["save_edit", "cancel_edit"].includes(command.type)) setEditSaving(true);
     try {
@@ -1100,9 +1109,11 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         // A status/context update can make an in-flight snapshot too old to merge. A live
         // status also rechecks any admission fence captured before normal dispatch settled.
         const liveStatus = event.type === "session_status" && event.historical !== true;
+        const capacityChanged = typeof event.waitingForProviderCapacity === "boolean"
+          && event.waitingForProviderCapacity !== !!sessionSnapshot.current?.waitingForProviderCapacity;
         const unnamedMessage = event.type === "user_message" && !sessionSnapshot.current?.title
           && event.seq > (record.lastEventSeq ?? 0);
-        if (liveStatus && (sessionSnapshot.current?.sourceAdmission || sessionSnapshot.current?.stopUnconfirmed
+        if (liveStatus && (sessionSnapshot.current?.sourceAdmission || sessionSnapshot.current?.stopUnconfirmed || capacityChanged
           || (event.status === "idle" || event.status === "failed") && history.events.some(item => item.type === "question_answered"))
           || refreshForEvent(event) && (
             settingsRefresh.pending && (event.type === "user_message" || event.type === "app_context_changed" || liveStatus)
@@ -1137,6 +1148,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           setStatus(value);
           const recoverable = event.recoverableQuestionIds;
           const applyStatus = (item: AssistantSession) => item.id === record.id ? { ...item, status: value,
+            ...("waitingForProviderCapacity" in event ? { waitingForProviderCapacity: event.waitingForProviderCapacity === true ? true as const : undefined } : {}),
             ...(Array.isArray(recoverable) && recoverable.every(id => typeof id === "string") ? { recoverableQuestionIds: recoverable } : {}),
             ...("providerStatusContact" in event ? { providerStatusContact: event.providerStatusContact as AssistantSession["providerStatusContact"] ?? undefined } : {}),
             ...("providerHistoryContact" in event ? { providerHistoryContact: event.providerHistoryContact as AssistantSession["providerHistoryContact"] ?? undefined } : {}),
@@ -1610,7 +1622,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
 
   // Overlay live status while retaining stream updates for previously selected sessions.
   const listedSessions = useMemo(
-    () => session ? sessions.map(record => record.id === session.id ? { ...record, status, providerStatusContact: session.providerStatusContact } : record) : sessions,
+    () => session ? sessions.map(record => record.id === session.id ? { ...record, status, providerStatusContact: session.providerStatusContact, waitingForProviderCapacity: session.waitingForProviderCapacity } : record) : sessions,
     [sessions, session, status],
   );
 
@@ -1668,6 +1680,31 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
     if (named && activeSessionId.current === request.sessionId) onSessionChange(named);
   }, [onSessionChange]);
 
+  const confirmCapacityWait = useCallback(async (cause: unknown, request: PendingSend) => {
+    if (!(cause instanceof AssistantApiError) || cause.status !== 409 || cause.code !== "provider_busy") return false;
+    const observed = await getSession(request.sessionId).catch(() => null);
+    if (!observed?.waitingForProviderCapacity || observed.sourceAdmission?.clientRequestId !== request.clientRequestId) return false;
+    if (activeSessionId.current === request.sessionId) onSessionChange(observed);
+    return true;
+  }, [onSessionChange]);
+
+  const capacitySend = useRef<string | null>(null);
+  const capacityRequestId = session?.sourceAdmission?.clientRequestId;
+  useEffect(() => {
+    if (!pendingSend || session?.id !== pendingSend.sessionId) return;
+    if (session.waitingForProviderCapacity && capacityRequestId === pendingSend.clientRequestId) {
+      capacitySend.current = pendingSend.clientRequestId;
+      return;
+    }
+    if (capacityRequestId || capacitySend.current !== pendingSend.clientRequestId) return;
+    // The server retried this send. Read its receipt before retiring the browser's original draft.
+    let active = true;
+    void getMessageReceipt(pendingSend.sessionId, pendingSend.clientRequestId).then(receipt => {
+      if (active && receipt.state === "accepted") return acceptSend(pendingSend);
+    }).catch(() => { /* Keep the journal available for an explicit receipt check. */ });
+    return () => { active = false; };
+  }, [pendingSend, session?.id, session?.waitingForProviderCapacity, capacityRequestId, acceptSend]);
+
   const recoverSend = useCallback(async () => {
     if (!pendingSend || sendingRef.current || sendRecoveryBlocked || composerBlockedRef.current) return;
     const request = pendingSend;
@@ -1681,9 +1718,10 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
         throw new Error(receipt.error?.message ?? "The message was not sent. Review the draft before sending again.");
       } else throw new Error("This message may already have been sent. Inspect the conversation; this check did not resend it.");
     } catch (error) {
-      if (activeSessionId.current === request.sessionId) setError(error instanceof Error ? error.message : String(error));
+      if (!await confirmCapacityWait(error, request) && activeSessionId.current === request.sessionId)
+        setError(error instanceof Error ? error.message : String(error));
     } finally { sendingRef.current = false; setSending(false); }
-  }, [pendingSend, sendRecoveryBlocked, acceptSend]);
+  }, [pendingSend, sendRecoveryBlocked, acceptSend, confirmCapacityWait]);
 
   const send = async () => {
     if (editLocked) return;
@@ -1726,10 +1764,13 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
           await claimPendingSend(request);
           return request;
         });
-        const receipt = await dispatchPendingSend(request).catch(cause => {
+        let receipt;
+        try { receipt = await dispatchPendingSend(request); }
+        catch (cause) {
+          if (await confirmCapacityWait(cause, request)) return;
           if (isMessageAdmissionRejection(cause, request.executorChange)) forgetPendingSend(request);
           throw cause;
-        });
+        }
         if (receipt?.state === "accepted") await acceptSend(request);
         else if (receipt?.state === "rejected") {
           forgetPendingSend(request);
@@ -1780,7 +1821,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   }, [onSessionChange, refreshQueueStatus]);
 
   const stop = useCallback(async () => {
-    if (!session || !running && !session.sourceAdmission && !session.workerRun || (sendingRef.current && !queueingDraft.current) || providerSavingRef.current || stoppingRef.current) return;
+    if (!session || !running && !session.sourceAdmission && !session.waitingForProviderCapacity && !session.workerRun || (sendingRef.current && !queueingDraft.current) || providerSavingRef.current || stoppingRef.current) return;
     const id = session.id;
     const sequence = sessionSnapshot.current?.lastEventSeq ?? 0;
     stoppingRef.current = id;
@@ -1980,9 +2021,8 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
               {fullPage ? <>{session && renamingSessionId === session.id ? <SessionTitleInput key={session.id} title={sessionTitle ?? ""} onCommit={async title => { setRenamingSessionId(null); await rename(session.id, title); }} onCancel={() => setRenamingSessionId(null)} /> : <><h1 className="min-w-0 truncate text-sm font-medium">{session ? sessionTitle || "Untitled session" : "New session"}</h1>{session && <Button variant="ghost" size="icon-sm" aria-label="Rename session" onClick={() => setRenamingSessionId(session.id)}><Pencil className="size-3.5" /></Button>}</>}</> : <HostyNavigationBoundary><Sparkles className="h-4 w-4 shrink-0" aria-hidden /><span className="text-sm font-medium">Assistant</span></HostyNavigationBoundary>}
             </div>
             <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
-              {(status !== "idle" || session?.providerStatusContact) && <StatusBadge value={displayedStatus}
-                label={session?.providerStatusContact ? lastSeenText(lastSeenStatus(session)!) : undefined} />}
-              {composerBlocked && (running || stopping || session?.sourceAdmission || session?.workerRun) && <Button type="button" variant="ghost" size="icon-sm" disabled={(sending && !queueingDraftFor) || stopping} onClick={() => void stop()} aria-label="Stop" title="Stop response">
+              {displayedStatus !== "idle" && <StatusBadge value={displayedStatus} label={capacityWait ? "Queued" : lastSeen ? lastSeenText(lastSeen) : undefined} />}
+              {composerBlocked && (running || stopping || session?.sourceAdmission || session?.waitingForProviderCapacity || session?.workerRun) && <Button type="button" variant="ghost" size="icon-sm" disabled={(sending && !queueingDraftFor) || stopping} onClick={() => void stop()} aria-label="Stop" title="Stop response">
                 {(sending && !queueingDraftFor) || stopping ? <Loader2 className="motion-safe:animate-spin" /> : <Square className="fill-current" />}
               </Button>}
               {session && <SessionExecutionIndicator harnessKind={session.harnessKind} />}
@@ -2189,12 +2229,16 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
                 {session.handoffDispatch.state === "queued" && <AlertAction><Button type="button" variant="outline" size="sm" disabled={sending}
                   onClick={() => { setSending(true); void retryHandoff(session.id).then(attach).catch(cause => setError(String(cause))).finally(() => setSending(false)); }}>Retry starting</Button></AlertAction>}
               </Alert>}
-            <MessageQueue queue={queueSnapshot} outbox={messageQueue.outbox} transcriptRequestIds={transcriptRequestIds} busy={messageQueue.busy || storageBlocked || !!stopIssue} viewId={viewId}
+            <MessageQueue queue={queueSnapshot} outbox={messageQueue.outbox} transcriptRequestIds={transcriptRequestIds} busy={messageQueue.busy || storageBlocked || !!stopIssue}
+              canChangeCapacityPause={canChangeCapacityPause} viewId={viewId}
               editingId={editing?.entryId} pendingOperation={!!queueOperation}
               error={messageQueue.error === stopIssue?.message || messageQueue.error === storageBlocker?.message ? null : messageQueue.error}
-              recovery={recoveryVisible ? { requestId: admissionRequestId } : undefined}
+              recovery={recoveryVisible ? { requestId: admissionRequestId, waitingForCapacity: capacityWait, capacityPaused: capacityHead && queueSnapshot?.paused } : undefined}
               legacySend={pendingSend} legacyBusy={sending} onLegacyRetry={() => void recoverSend()}
-              onCommand={command => { if (!composerBlockedRef.current) void performQueue(command).catch(() => {}); }}
+              onCommand={command => {
+                if (!composerBlockedRef.current || canChangeCapacityPause && (command.type === "pause" || command.type === "resume"))
+                  void performQueue(command).catch(() => {});
+              }}
               onEdit={(entry, recover) => { void beginQueueEdit(entry, recover); }}
               onRetryLocal={id => {
                 if (!composerBlockedRef.current) void messageQueue.retryLocal(id).catch(() => {});

@@ -156,6 +156,7 @@ class PayloadTooLargeError extends Error {}
 async function sessionDetails(manager: SessionManager, providers: ProviderDirectory | null, connections: ConnectionService | null, record: SessionRecord) {
   // Copy before discovery yields, since an event can update the live record.
   const current = { ...record, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(record) || undefined,
+    waitingForProviderCapacity: manager.isWaitingForProviderCapacity(record) || undefined,
     recoverableQuestionIds: manager.recoverableQuestionCards(record).map(card => card.id),
     stopUnconfirmed: manager.isProviderStopUnconfirmed(record) || undefined };
   const [appContext, providerLocked] = await Promise.all([
@@ -765,6 +766,7 @@ async function route(
   if (url.pathname === "/api/sessions" && method === "GET") {
     const records = (await manager.listSessions()).filter(record => record.createdBy === actor.userId)
       .map(record => ({ ...record, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(record) || undefined,
+        waitingForProviderCapacity: manager.isWaitingForProviderCapacity(record) || undefined,
         stopUnconfirmed: manager.isProviderStopUnconfirmed(record) || undefined }));
     const roster = records.some(record => record.appIds?.length)
       ? await readContextApps(providers).catch(() => null) : [];

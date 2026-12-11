@@ -76,6 +76,59 @@ it.each([true, false])("recovers exact preauthorized send without a browser, adm
   expect((await restarted.store.readRecord(session.id))?.sourceAdmission).toBeUndefined();
 });
 
+it.each(["resume", "stop"])("retains a queued send at provider capacity, then handles %s with its original identity", async action => {
+  const f = await publicProviderFixture(true); fixtures.push(f);
+  vi.spyOn(appSession, "resolveAppSession").mockResolvedValue({ status: "active", identity: { userId: f.owner, hostRole: "host.admin" } });
+  await f.manager.recoverProviderRuns();
+  const session = await f.manager.createSession({ createdBy: f.owner });
+  const transitions: unknown[] = [];
+  const subscription = await f.manager.subscribe(session.id, 0, event => {
+    if (event.type === "session_status") transitions.push(event.waitingForProviderCapacity);
+  });
+  f.behavior.atCapacity = true;
+  const entryId = randomUUID();
+  await f.manager.messageQueueCommand(session.id, f.owner, { requestId: randomUUID(), expectedRevision: 0,
+    command: { type: "enqueue", entryId, text: "Wait for an execution slot", attachments: [] } }, f.credential);
+  await vi.waitFor(() => expect(transitions).toContain(true), { timeout: 5000 });
+  const current = (await f.manager.getSession(session.id))!, request = current.sourceAdmission!.clientRequestId!;
+  const run = current.providerExecution!.runId!;
+  await vi.waitFor(() => expect(f.requests.some(r => r.method === "GET" && r.path.endsWith("/runs/" + run))).toBe(true), { timeout: 5000 });
+  expect(f.manager.isWaitingForProviderCapacity(current)).toBe(true);
+  expect(await f.manager.messageQueue(session.id, f.owner)).toMatchObject({ paused: false, entries: [{ id: entryId, state: "sending", attempt: { clientRequestId: request } }] });
+  expect(f.starts).toHaveLength(0);
+  subscription.unsubscribe();
+  if (action === "stop") {
+    expect(await f.manager.cancelSession(session.id, f.credential)).toBe(true);
+    expect(await f.manager.messageReceipt(session.id, request, f.owner)).toMatchObject({ state: "rejected", error: { code: "run_not_admitted" } });
+    expect(f.manager.isWaitingForProviderCapacity((await f.manager.getSession(session.id))!)).toBe(false);
+    expect(f.starts).toHaveLength(0);
+    return;
+  }
+  const queue = await f.manager.messageQueue(session.id, f.owner);
+  await f.manager.messageQueueCommand(session.id, f.owner, { requestId: randomUUID(), expectedRevision: queue.revision, command: { type: "pause" } }, f.credential);
+  await f.manager.shutdown();
+  const restored = f.makeManager();
+  const [summary] = await restored.manager.listSessions();
+  expect(restored.manager.isWaitingForProviderCapacity(summary!)).toBe(true);
+  const restoredRecord = (await restored.manager.getSession(session.id))!;
+  expect(restored.manager.isWaitingForProviderCapacity(restoredRecord)).toBe(true);
+  f.behavior.atCapacity = false;
+  const previousRequests = f.requests.length;
+  await restored.manager.recoverProviderRuns();
+  await vi.waitFor(() => expect(f.requests.slice(previousRequests).some(r => r.method === "GET" && r.path.endsWith("/runs/" + run))).toBe(true));
+  expect(f.starts).toHaveLength(0);
+  const paused = await restored.manager.messageQueue(session.id, f.owner);
+  await restored.manager.messageQueueCommand(session.id, f.owner, { requestId: randomUUID(), expectedRevision: paused.revision, command: { type: "resume" } }, f.credential);
+  await vi.waitFor(async () => expect(await restored.manager.messageReceipt(session.id, request, f.owner)).toMatchObject({ state: "accepted" }), { timeout: 20000 });
+  expect(f.starts).toMatchObject([{ runId: run }]);
+  const sends = f.requests.filter(r => r.method === "PUT" && r.path.endsWith("/runs/" + run));
+  expect(sends.length).toBeGreaterThanOrEqual(2);
+  expect(new Set(sends.map(r => r.body)).size).toBe(1);
+  expect((await restored.manager.messageQueue(session.id, f.owner)).entries).toEqual([]);
+  expect(restored.manager.isWaitingForProviderCapacity((await restored.manager.getSession(session.id))!)).toBe(false);
+  expect((await restored.store.readEvents(session.id)).filter(e => e.type === "user_message")).toHaveLength(1);
+}, 30000);
+
 it.each(["committed", "absent"] as const)("recovers a lost Core authorization response whose original grant is %s", async original => {
   const f = await publicProviderFixture(true); fixtures.push(f);
   const session = await f.manager.createSession({ createdBy: f.owner }), requestId = randomUUID();
@@ -160,6 +213,23 @@ it("marks a revoked scope on the retained send without dispatch or a replacement
   await restarted.manager.authorizePendingMessage(session.id, f.owner, requestId, f.credential);
   expect(f.starts).toHaveLength(1);
   expect(await restarted.manager.messageReceipt(session.id, requestId, f.owner)).toMatchObject({ state: "accepted" });
+});
+
+it("returns to the capacity queue when the operator renews authorization and the provider is full", async () => {
+  const f = await publicProviderFixture(true); fixtures.push(f);
+  const session = await f.manager.createSession({ createdBy: f.owner }), request = randomUUID();
+  f.behavior.withholdStartAuthorization = true;
+  await expect(f.manager.postMessage(session.id, "Original input", f.credential, [], { actorUserId: f.owner, clientRequestId: request })).rejects.toThrow();
+  await f.manager.shutdown();
+  const restored = f.makeManager();
+  await restored.manager.recoverProviderRuns();
+  await vi.waitFor(async () => expect((await restored.manager.getSession(session.id))?.sourceAdmission?.needsAuthority).toBe(true));
+  f.behavior.atCapacity = true;
+  await restored.manager.authorizePendingMessage(session.id, f.owner, request, f.credential);
+  const current = (await restored.manager.getSession(session.id))!;
+  expect(current.sourceAdmission?.needsAuthority).toBeUndefined();
+  expect(restored.manager.isWaitingForProviderCapacity(current)).toBe(true);
+  expect(f.starts).toHaveLength(0);
 });
 
 it("settles a lost decision response from the original receipt after a consumer restart", async () => {
