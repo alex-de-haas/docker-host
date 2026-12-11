@@ -206,6 +206,51 @@ it("reveals a complete long turn with its tools folded and its viewport already 
   expect(composer.value).toBe("Draft written while history loads");
 });
 
+it("keeps live command results in the same disclosure while provider positions arrive separately", async () => {
+  const run = "9ba7e7b0-7c31-41c4-8cf5-89d743a28610";
+  const generation = "c0892982-ded2-4e8d-a5af-e69ab980e7bf";
+  const position = (value: number) => ({ sessionId: "provider-chat", epoch: "archive", position: value });
+  const send = (seq: number, type: string, fields: Record<string, unknown> = {}) =>
+    act(async () => stream().event({ seq, ts: "", type, ...fields }));
+  const id = (suffix: string) => `${run}:${suffix}`;
+  const correct = (seq: number, target: string, value: number) =>
+    send(seq, "provider_history_order", { target: id(target), providerHistoryPosition: position(value) });
+  const first = { toolUseId: "first", providerGeneration: generation };
+  await mount();
+  await send(1, "user_message", { text: "Check both commands" });
+  await connect();
+  await send(2, "tool_use", { ...first, providerEventId: id("tool:root:a"), toolName: "Command", input: { command: "first command" } });
+  await send(3, "tool_result", { ...first, providerEventId: id("output:root:a:completed"), status: "completed", output: "first output" });
+  await send(4, "command_result", { ...first, providerEventId: id("command:root:a:completed"), status: "completed", exitCode: 0 });
+  await send(5, "tool_use", { ...first, toolUseId: "second", providerEventId: id("tool:root:b"), toolName: "Command", input: { command: "second command" } });
+  const group = () => viewport()!.querySelector<HTMLButtonElement>('[data-slot="tool-activity"] button')!;
+  const original = group();
+  const expectGroup = (expanded: boolean) => {
+    expect(viewport()!.querySelectorAll('[data-slot="tool-activity"]')).toHaveLength(1);
+    expect(viewport()!.textContent).not.toContain("no unique matching call");
+    expect(group()).toBe(original);
+    expect(original.textContent).toContain("2 tool calls");
+    expect(original.getAttribute("aria-expanded")).toBe(String(expanded));
+  };
+  await correct(6, "tool:root:b", 10);
+  expectGroup(false);
+  await correct(7, "tool:root:a", 20);
+  expectGroup(false);
+  await act(async () => original.click());
+  const row = [...viewport()!.querySelectorAll<HTMLButtonElement>("button")].find(node => node.textContent?.includes("first command"))!;
+  await act(async () => row.click());
+  expect(row.textContent).toContain("Exit 0");
+  expect(viewport()!.textContent).toContain("first output");
+  row.focus();
+  for (const [seq, target] of [[8, "output:root:a:completed"], [9, "command:root:a:completed"]] as const) {
+    await correct(seq, target, 30);
+    expectGroup(true);
+    expect(document.activeElement).toBe(row);
+    expect(row.textContent).toContain("Exit 0");
+    expect(viewport()!.textContent).toContain("first output");
+  }
+});
+
 it("loads an older page once and resumes the same authorized conversation after switching away", async () => {
   const child = { id: "older-child", profileId: "dev", profileName: "Developer", prompt: "Earlier assignment", status: "running" as const };
   const titles = sessions.map(session => ({ ...session, createdBy: "viewer", lastEventSeq: 1000 }));
