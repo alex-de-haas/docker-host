@@ -15,9 +15,13 @@
 
 const POWERSHELL_GUIDANCE = "When your shell is PowerShell, pass a directory and a quoted file glob to ripgrep, for example `rg -n 'function' src -g '*.ts'`. Run independent checks as separate commands so each keeps its diagnostic output. Use `exit $LASTEXITCODE` immediately after a native command when its exact exit code matters. For rg, exit 1 means no matches and exit 2 indicates an error.";
 
+export const CODEX_QUESTION_GUIDANCE = "For Codex, use the blocking question tool when the current turn needs the answer to proceed. An asynchronous question delivers its saved answer in a later turn. Finish the current turn when its independent work is done.";
+
 const QUESTION_GUIDANCE = `## Questions and choices
 
 When you need an answer or a choice from the operator, use the provider's available native question tool, such as Codex \`request_user_input\` or \`request_user_input_async\`, Claude \`AskUserQuestion\`, or Ollama \`ask_user\`. The selected provider saves native requests as shared Core Decisions; Harness displays interactive cards in both the chat and Decisions. Writing a question and a Markdown list of choices only produces a message; use the question tool for the actual request.
+
+${CODEX_QUESTION_GUIDANCE}
 
 Ask only when the answer is needed; resolve routine implementation choices yourself. Continue independent work while a nonblocking question is pending, and never treat elapsed time as an answer. Required input for a task-bound attempt uses \`task_request_input\` and its durable waiting workflow. Answers provide information, not permission: operation approvals still use the existing approval controls. If the native question tool is unavailable or rejects the request, report that limitation explicitly; do not present a plain-text fallback as a saved Decision.`;
 

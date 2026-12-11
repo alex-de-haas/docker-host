@@ -1,4 +1,4 @@
-import { PROVIDER_SYSTEM_PROMPT } from "../sessions/host-prompt.js";
+import { CODEX_QUESTION_GUIDANCE, PROVIDER_SYSTEM_PROMPT } from "../sessions/host-prompt.js";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentControlReceipt, AgentPreparedRequest, AgentRunInput, AgentRunSnapshot, AgentSession, AgentWatchItem } from "@hosty-sdk/app/agent";
 import type { AgentClient } from "@hosty-sdk/app/agent/client";
@@ -232,6 +232,34 @@ describe("consumer provider run handle", () => {
     await resumed.detach();
   });
 
+  it("replays an uncertain configuration across the question guidance update without accepting other changes", async () => {
+    const f = fixture();
+    const runtime = PROVIDER_SYSTEM_PROMPT + "\n\nTask workflow";
+    const instructions = (text: string) => [{ id: "runtime", text }, { id: "operator", text: "Use the worktree" }];
+    f.context.configuration.instructions = instructions(runtime.replace(CODEX_QUESTION_GUIDANCE + "\n\n", ""));
+    f.client.execute.mockRejectedValueOnce(new Error("Lost response"));
+    const first = new ProviderHarnessRun(async () => f.context, options());
+    first.send("Prepare configuration");
+    await expect(first.waitForAdmission()).rejects.toThrow("Lost response");
+    await first.detach();
+    const original = f.client.execute.mock.calls[0]![0];
+
+    f.context.configuration.instructions = instructions(runtime + " changed");
+    const changed = new ProviderHarnessRun(async () => f.context, options());
+    changed.send("Changed workflow");
+    await expect(changed.waitForAdmission()).rejects.toMatchObject({ code: "configuration_unknown" });
+    await changed.detach();
+    f.context.configuration.instructions = instructions(runtime);
+    f.client.execute.mockImplementation(async request => request.operation === "sessions.configure"
+      ? { ...session, configuration: JSON.parse(request.body).configuration } : f.snapshot(request.runId));
+    const resumed = new ProviderHarnessRun(async () => f.context, options());
+    resumed.send("Resume");
+    await resumed.waitForAdmission();
+    expect(f.client.execute.mock.calls[1]![0]).toEqual(original);
+    expect(f.client.execute.mock.calls.map(([r]) => r.operation)).toEqual(["sessions.configure", "sessions.configure", "sessions.configure", "runs.start"]);
+    await resumed.detach();
+  });
+
   it("can cancel after admission while the manager projection callback is blocked", async () => {
     const f = fixture(), blocked = deferred<void>(), entered = deferred<void>();
     let projectionFinished = false;
@@ -400,6 +428,24 @@ describe("consumer provider run handle", () => {
     expect(f.client.control).toHaveBeenCalledWith(f.sourceId(), response.requestId);
     expect(f.context.input).toHaveBeenCalledOnce();
     await restored.detach();
+  });
+
+  it("observes a confirmed stop even while the answer's earlier source read is still in flight", async () => {
+    const f = continuationFixture(), run = new ProviderHarnessRun(async () => f.context, options());
+    run.send("Original question"); await run.waitForAdmission();
+    const active: AgentRunSnapshot = { ...f.original(), state: "running", phase: "executing", stopConfirmed: false };
+    const earlierRead = deferred<AgentRunSnapshot>(), reading = deferred<void>();
+    f.client.run.mockResolvedValueOnce(active).mockImplementationOnce(() => { reading.resolve(); return earlierRead.promise; });
+    const answer = run.resolveQuestion("question", { answer: "Yes" });
+    await reading.promise;
+    const receipt = f.response()!;
+    run.onHistoryObserved({ kind: "snapshot", snapshot: { ...f.original(),
+      pendingContinuations: [{ requestId: receipt.requestId, ...receipt.continuation! }] } });
+    await vi.waitFor(() => expect(f.state.runId).toBe(f.reservedId));
+    earlierRead.resolve(active);
+    await expect(answer).resolves.toBe(true);
+    expect(f.client.execute.mock.calls.map(([request]) => request.operation)).toEqual(["runs.start", "runs.respond", "runs.start"]);
+    await run.detach();
   });
 
   it("rejects a reserved continuation when the original provider configuration changed", async () => {
