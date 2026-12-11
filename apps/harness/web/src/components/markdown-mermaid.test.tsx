@@ -20,6 +20,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  document.documentElement.classList.remove("dark");
   vi.unstubAllGlobals();
 });
 
@@ -35,6 +36,18 @@ function displayedCode(element: ParentNode = container) {
 function fenced(code: string, language = "mermaid") {
   return "```" + language + "\n" + code + "\n```";
 }
+
+it("keeps the frame canvas and Mermaid theme in sync when the chat switches to dark mode", async () => {
+  await render(fenced(source));
+  const frame = container.querySelector<HTMLIFrameElement>(diagramSelector)!;
+  const readTheme = () => {
+    const doc = new DOMParser().parseFromString(frame.srcdoc, "text/html");
+    return [doc.querySelector('meta[name="color-scheme"]')?.getAttribute("content"), doc.body.dataset.theme];
+  };
+  expect(readTheme()).toEqual(["light", "default"]);
+  await act(async () => { document.documentElement.classList.add("dark"); });
+  expect(readTheme()).toEqual(["dark", "dark"]);
+});
 
 it("keeps incoming Mermaid source readable and displays the diagram when the response finishes", async () => {
   const partial = "flowchart LR\n  A -->";

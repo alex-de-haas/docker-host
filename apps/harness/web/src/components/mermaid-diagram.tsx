@@ -10,6 +10,7 @@ function frameDocument(code: string, dark: boolean) {
   const text = code.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
   return `<!doctype html><html lang="en"><head>
     <meta charset="utf-8">
+    <meta name="color-scheme" content="${dark ? "dark" : "light"}">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
     <style>body{margin:0;font:14px system-ui,sans-serif}#diagram{overflow-x:auto}#diagram svg{display:block;margin:auto}</style>
     </head><body data-theme="${dark ? "dark" : "default"}">
