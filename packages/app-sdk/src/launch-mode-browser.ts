@@ -1,4 +1,5 @@
 import { detectLaunchMode, LAUNCH_MODE_ATTRIBUTE, LAUNCH_MODE_PARAM, LAUNCH_MODE_STORAGE_KEY, normalizeLaunchMode, resolveLaunchMode, type AppLaunchMode } from "./index";
+import { captureChromeHints, parseChromeHints } from "./ui-composition";
 
 export function readStoredLaunchMode(): string | null {
   try {
@@ -16,4 +17,12 @@ export function currentLaunchMode(): AppLaunchMode {
     stored: readStoredLaunchMode(),
     heuristic: detectLaunchMode(window),
   }).mode;
+}
+
+export function isStandaloneDocument(): boolean {
+  if (detectLaunchMode(window) === "embedded") return false;
+  const declared = parseChromeHints(captureChromeHints()).legacy;
+  if (declared !== undefined) return declared === "show";
+  // A native web view stays top-level across reloads. A former iframe opened directly is now standalone.
+  return currentLaunchMode() !== "native";
 }
