@@ -7,6 +7,7 @@ import remarkGfm from "remark-gfm";
 import { remarkSoftBreaks, transformChatUrl } from "@/lib/markdown";
 import { cn } from "@/lib/utils";
 import { ChatCodeBlock } from "@/components/chat-code-block";
+import { MermaidDiagram } from "@/components/mermaid-diagram";
 import { markdownCodeProps } from "@/components/reui/code-block/code-block-highlight";
 
 // User and assistant prose, rendered the way Marketplace renders an app description
@@ -32,6 +33,17 @@ const PROSE_CLASS = [
   "[&_th]:border-b [&_th]:px-2 [&_th]:py-1 [&_th]:text-left [&_th]:font-medium",
   "[&_td]:border-b [&_td]:border-muted-foreground/15 [&_td]:px-2 [&_td]:py-1",
 ].join(" ");
+
+function MarkdownBlock({ children }: { children?: ReactNode }) {
+  const props = markdownCodeProps({ children });
+  return props.language?.toLowerCase() === "mermaid"
+    ? <MermaidDiagram key={props.code} code={props.code} />
+    : <ChatCodeBlock {...props} />;
+}
+
+function StreamingBlock({ children }: { children?: ReactNode }) {
+  return <ChatCodeBlock {...markdownCodeProps({ children })} streaming />;
+}
 
 export function Markdown({ text, className, streaming = false, rehypePlugins, onReadSection }: {
   text: string;
@@ -59,7 +71,7 @@ export function Markdown({ text, className, streaming = false, rehypePlugins, on
         rehypePlugins={rehypePlugins}
         urlTransform={transformChatUrl}
         components={{
-          pre: ({ children }) => <ChatCodeBlock {...markdownCodeProps({ children })} streaming={streaming} />,
+          pre: streaming ? StreamingBlock : MarkdownBlock,
           // A document heading inside a chat bubble is a size, not a rank: the panel's own headings
           // outrank anything the assistant writes, so h1-h3 land where they read as emphasis.
           h1: ({ children }) => heading(1, "h4", children),

@@ -1,6 +1,6 @@
 ---
 created: 2026-09-22
-updated: 2026-12-10
+updated: 2026-12-11
 summary: The chat components Harness uses for messages, code blocks, attachments, the composer and collapsible activity.
 components: [apps/harness]
 ---
@@ -83,7 +83,12 @@ these cards from ordinary Markdown messages, including messages restored from ol
 
 ## Code Blocks
 
-User and assistant Markdown fences, expanded tool input, command approvals, and fallback approval
+Fences labeled `mermaid` in a finished message display an inline diagram in the chat's current
+theme. **Mermaid source** expands the original diagram text for inspection or copying. The chat
+shows the source while a reply streams and keeps it visible if the diagram cannot render.
+Harness renders each diagram in an isolated frame using its bundled Mermaid library.
+
+Other Markdown fences, expanded tool input, command approvals, and fallback approval
 JSON use a shared code block. It supports syntax highlighting, copy, optional wrapping,
 and expansion beyond the initial 12 lines. Long lines scroll inside the block. Unknown
 languages remain readable, and unfinished fences render during streaming.
@@ -261,6 +266,8 @@ installation has only a Codex connection.
 
 - User prompt rendering covers Markdown structure, literal code and preserved line breaks, allowed
   links and inert HTML/image references, plus attachment-only turns and unchanged source text.
+- Verify that a Mermaid fence renders in a finished message, that streamed and invalid diagrams
+  retain their source, and that ordinary fences still use the code block.
 - Verify that copying a message preserves its Markdown source and that the footer is accessible
   with a pointer, a keyboard and a touchscreen.
 - Compact prompt coverage checks rendered overflow, width changes, independent expansion, keyboard
