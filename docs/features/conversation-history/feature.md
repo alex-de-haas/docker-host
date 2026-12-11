@@ -1,6 +1,6 @@
 ---
 created: 2026-10-31
-updated: 2026-12-10
+updated: 2026-12-11
 summary: Provider-owned conversation history with Core API/MCP read, sharing, lexical search, attachment access and explicit consumer-bound exports.
 components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -44,6 +44,10 @@ availability; expired or invalidated snapshots require a fresh query. Revisions 
 across SDKs. Source failures, missing capabilities, denied access and unavailable data are distinct
 outcomes. Core bounds bodies, pages, searches, resources and cursors before forwarding or returning data.
 
+Harness refreshes only the requested conversation when reading its metadata, an entry or a page.
+The delivery check refreshes that same conversation under the source lock before sending any bytes.
+Continuation reads reuse the saved snapshot and check current access and entry revisions.
+
 ## Access And Sharing
 
 `/api/history/v1` and the corresponding MCP tools use the same current caller and source ACL checks.
@@ -85,6 +89,11 @@ Harness projects public transcript fields, checks current ownership/shares again
 sending content, and removes deleted payloads from retained projections and snapshots. Internal
 credentials, execution handles and provider-private state are excluded. Provider notifications describe
 invalidation; they do not substitute for a fresh authorized source read.
+
+Core attaches a diagnostic ID, stage, elapsed time and failure type to history read transport and
+response validation errors. The transport forwards that ID to the source. Harness includes it in
+slow or failed read logs along with source, reauthorization and delivery timings. These diagnostics
+contain no transcript payload or credentials.
 
 Harness stores projected entries and changes in individual SQLite rows and commits the affected
 conversation metadata, grants and receipts transactionally. Migration and recovery are described in [Harness history durability](../harness-history-durability/feature.md). Incomplete source

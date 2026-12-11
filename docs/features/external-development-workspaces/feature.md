@@ -1,6 +1,6 @@
 ---
 created: 2026-10-07
-updated: 2026-11-10
+updated: 2026-12-11
 summary: Authorized external clients use registered Core worktrees, independent test environments, canonical publication and native Git/provider reconciliation.
 components: [apps/core, apps/harness, apps/documents]
 ---
@@ -293,6 +293,10 @@ Core observes native edits and commits from Git, including the current branch, H
 ancestry. An interrupted managed merge can be reconciled when native Git has completed the exact
 recorded merge: both expected parents must be ancestors and no merge remains in progress. Dirty
 source is preserved. Uncertain or incompatible state stays explicit rather than being marked complete.
+The operation for the original request retains a `mergeConflict` entry alongside its current
+`state` after resolution or abort. Its `paths` contain up to 100 repository-relative conflict paths,
+with `truncated` marking a shorter list. A known conflict whose paths are unavailable retains null
+paths. Already resolved receipts written before conflict evidence was recorded may lack the entry.
 
 Authorized provider observation can discover an externally created PR on the exact repository and
 branch. Discovery does not fabricate a Core push/publication receipt or automatically set a reviewed
@@ -319,7 +323,7 @@ review, typed name, prior inspection, completion or pause.
 | Core tool | Purpose |
 | --- | --- |
 | `prepare_workspace(requestId, taskId, appId, leaseId, targetBranch?, label?)` | Prepare or reuse this task's installed-app source binding |
-| `list_workspaces(taskId?, includeReleased?)` | List all authorized Core workspaces, including released records by default |
+| `list_workspaces(taskId?, includeReleased?, workflowState?)` | List authorized Core worktree rows with the logical workflow state and available completion time, including released records by default |
 | `get_workspace(workspaceId)` | Observe the binding and inspect durable `operations` and leases |
 | `get_workspace_diff(workspaceId, path, view?)` | Preview a repository-relative path; `session` is the default view |
 | `refresh_workspace(workspaceId, requestId)` | Fetch the target without changing the workspace branch |

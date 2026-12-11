@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HostySdk.App;
 
 namespace Haas.Hosty.Core;
@@ -117,16 +119,20 @@ internal sealed record CoreProviderInvocation(int Version, string UserId, string
     string? CallerAppId, string? CallerInstallation, string Kind, string Key, string Operation, string[] ResourceIds, CoreHistoryExportScope? Export = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskExecutorDelegation? TaskDelegation = null, CoreTaskWorkflowBinding? TaskWorkflow = null, CoreAgentWorkflowInvocation? AgentExecution = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? ImplementationId = null);
 internal sealed record CoreProviderBinding(string Token, ProviderDescriptor Descriptor);
-internal sealed record CoreProviderError(string Code, string Message, bool Retryable, string? OperationRef = null);
+internal sealed record CoreProviderDiagnostic(string Id, string Stage, long ElapsedMs, string Failure);
+internal sealed record CoreProviderError(string Code, string Message, bool Retryable, string? OperationRef = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoreProviderDiagnostic? Diagnostic = null);
 internal sealed record CoreProviderFailure(CoreProviderError Error);
-internal sealed class CoreProviderException(string code, string message, int status, bool retryable = false, string? operationRef = null) : Exception(message)
+internal sealed class CoreProviderException(string code, string message, int status, bool retryable = false, string? operationRef = null,
+    CoreProviderDiagnostic? diagnostic = null) : Exception(message)
 {
     internal int Status { get; } = status;
-    internal CoreProviderError Error { get; } = new(code, message, retryable, operationRef);
+    internal CoreProviderError Error { get; } = new(code, message, retryable, operationRef, diagnostic);
 }
 
 internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppIdentityService identity, CoreCapabilityAuthorization authorization,
-    DelegatedTokenSigningKey signing, IClock clock, IHttpClientFactory clients, CoreProviderOperationStore operations, CoreHistoryExportStore historyExports, IServiceProvider services, CoreDataPaths storagePaths)
+    DelegatedTokenSigningKey signing, IClock clock, IHttpClientFactory clients, CoreProviderOperationStore operations, CoreHistoryExportStore historyExports, IServiceProvider services, CoreDataPaths storagePaths,
+    ILogger<CoreProviderMediation> logger)
 {
     internal const string Prefix = "hosty_provider.2.";
     internal const string ClientName = "core-provider";
@@ -272,7 +278,28 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         var launchIncarnation = bindLaunch ? (await ResolveAsync(caller, provider, policy.Kind, ct)).Incarnation : null;
         async Task<JsonElement> Dispatch()
         {
-            var binding = await IssueAsync(caller, provider, policy, method, path, body, resources, ct, taskDispatch, taskDelegation);
+            var diagnosticId = policy.Kind == "conversation-history" && policy.Operation is
+                "entries.query" or "entries.get" or "conversations.get" or "conversations.query" or "capabilities"
+                ? Guid.NewGuid().ToString("N") : null;
+            var started = Stopwatch.GetTimestamp();
+            var stage = "provider_admission";
+            CoreProviderDiagnostic? Diagnose(string failure)
+            {
+                if (diagnosticId is null) return null;
+                var elapsed = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                logger.LogWarning("History {Operation} diagnostic {DiagnosticId} failed at {Stage} after {ElapsedMs} ms ({Failure})",
+                    policy.Operation, diagnosticId, stage, elapsed, failure);
+                return new(diagnosticId, stage, elapsed, failure);
+            }
+            CoreProviderBinding binding;
+            try
+            {
+                binding = await IssueAsync(caller, provider, policy, method, path, body, resources, ct, taskDispatch, taskDelegation);
+            }
+            catch (CoreProviderException ex) when (diagnosticId is not null && ex.Status >= 500)
+            {
+                throw new CoreProviderException(ex.Error.Code, ex.Message, ex.Status, ex.Error.Retryable, ex.Error.OperationRef, Diagnose("provider_unavailable"));
+            }
             if (requiredCapability is not null && !binding.Descriptor.Capabilities.Contains(requiredCapability))
                 throw new CoreProviderException("provider_capability_required", "The selected provider does not support this launch option.", 409);
             if (bindLaunch && binding.Descriptor.Incarnation != launchIncarnation)
@@ -280,14 +307,19 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
             using var request = new HttpRequestMessage(new HttpMethod(method), binding.Descriptor.Url!.TrimEnd('/') + path);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", binding.Token);
             request.Headers.Accept.Add(new("application/json"));
+            if (diagnosticId is not null) request.Headers.Add("X-Hosty-History-Diagnostic", diagnosticId);
             if (body.Length > 0) { request.Content = new ByteArrayContent(body); request.Content.Headers.ContentType = new("application/json"); }
             try
             {
+                stage = "response_headers";
                 using var response = await clients.CreateClient(ClientName).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                stage = "response_body";
                 var bytes = await ReadBoundedAsync(response.Content, ct);
+                stage = "response_json";
                 using var document = JsonDocument.Parse(bytes);
                 if (!response.IsSuccessStatusCode)
                 {
+                    stage = "provider_status";
                     var root = document.RootElement;
                     var error = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var nested)
                         && nested.ValueKind == JsonValueKind.Object ? nested : root;
@@ -296,16 +328,33 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
                         (int)response.StatusCode, (int)response.StatusCode >= 500, requestId);
                 }
                 // Recheck originating grants before delivering data after a slow provider call.
+                stage = "reauthorization";
                 var fresh = await authorization.RevalidateAsync(caller.Authority!, caller.User.Id, caller.PrincipalId, policy.Kind, provider, policy.ToolName, ct);
                 policy.Require(fresh);
                 await ExportScopeAsync(fresh, provider, policy, ct);
                 if (policy.Kind == PlatformCapabilities.StorageMaintenance)
                     RequireStorageScope(await apps.GetAppAsync(provider.AppId, ct), provider, resources,
                         policy.Operation, fresh.Authority, method, path, Hash(body));
+                stage = "response_validation";
                 return validateResponse?.Invoke(document.RootElement) ?? document.RootElement.Clone();
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
-            { throw new CoreProviderException("provider_unavailable", policy.Mutation ? "The provider outcome is uncertain. Recover using the same request ID and unchanged input." : "The provider did not return a valid bounded response.", 503, true, requestId); }
+            catch (CoreProviderException ex) when (diagnosticId is not null && (ex.Status >= 500 || ex.Error.Code == "budget_exceeded"))
+            {
+                var diagnostic = Diagnose(stage == "provider_status" ? "provider_error" : "response_rejected");
+                throw new CoreProviderException(ex.Error.Code, ex.Message, ex.Status, ex.Error.Retryable, ex.Error.OperationRef, diagnostic);
+            }
+            catch (OperationCanceledException) when (diagnosticId is not null && ct.IsCancellationRequested)
+            { throw; }
+            catch (JsonException) when (diagnosticId is not null && stage == "response_validation")
+            { throw new CoreProviderException("provider_response_invalid", "The provider returned an invalid response.", 502, diagnostic: Diagnose("invalid_response")); }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException
+                || diagnosticId is not null && stage == "response_body" && ex is IOException)
+            {
+                var failure = ex is TaskCanceledException ? "timeout" : ex is JsonException ? "invalid_json" : "transport";
+                throw new CoreProviderException("provider_unavailable",
+                    policy.Mutation ? "The provider outcome is uncertain. Recover using the same request ID and unchanged input." : "The provider did not return a valid bounded response.",
+                    503, true, requestId, Diagnose(failure));
+            }
         }
         // Scheduled storage has its own bounded pending receipt and passes the same stable
         // request to the owner. Hourly runs do not allocate unbounded generic operation receipts.
