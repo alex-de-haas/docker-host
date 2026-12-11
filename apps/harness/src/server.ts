@@ -943,7 +943,7 @@ async function route(
 
   if (rest === "/provider" && method === "PUT") {
     const body = await readJson(request);
-    sendJson(response, 200, await manager.setConnection(sessionId, body.connectionId, body.confirmLegacy === true)); return;
+    sendJson(response, 200, await manager.setConnection(sessionId, body.connectionId, body.confirmLegacy === true, body.expectedRevision)); return;
   }
 
   if (ownedSession.handoffPending) {

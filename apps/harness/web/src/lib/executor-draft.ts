@@ -2,7 +2,7 @@
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import type { ExecutorChoice } from "../../../shared/executor-choice";
 
-export type ExecutorDraft = { choice: ExecutorChoice; label: string; fresh: boolean };
+export type ExecutorDraft = { choice: ExecutorChoice; label: string; fresh: boolean; inheritSelection?: boolean; effortNotice?: string };
 export const EXECUTOR_DRAFT_PREFIX = "hosty.assistant.executor-draft.";
 const changed = "hosty:executor-draft";
 
@@ -17,7 +17,9 @@ export function validExecutorChoice(value: unknown): value is ExecutorChoice {
 function decode(raw: string | null): ExecutorDraft | null {
   if (raw === null) return null;
   const item = JSON.parse(raw) as ExecutorDraft;
-  if (!validExecutorChoice(item?.choice) || typeof item.label !== "string" || typeof item.fresh !== "boolean") throw new Error("Review or clear the saved agent selection before sending.");
+  if (!validExecutorChoice(item?.choice) || typeof item.label !== "string" || typeof item.fresh !== "boolean"
+    || item.inheritSelection !== undefined && typeof item.inheritSelection !== "boolean"
+    || item.effortNotice !== undefined && typeof item.effortNotice !== "string") throw new Error("Review or clear the saved agent selection before sending.");
   return item;
 }
 export function readExecutorDraft(id: string): ExecutorDraft | null {

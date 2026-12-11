@@ -1,21 +1,23 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { FieldGroup } from "@/components/ui/field";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { AssistantApiError, changeSessionContext, getSessionContextOptions, type AssistantSession, type ModelCatalog,
   type SessionContextOptions, type SessionContextRequest } from "@/lib/assistant-api";
 import { rememberManualModel, rememberManualProvider } from "@/lib/browser-agent-preferences";
 import { connectionModels } from "@/lib/profiles-api";
+import { reconcileModelSelection } from "../../../shared/model-selection";
+import { AgentSettingField, effortFallbackNotice, ModelEffortFields, modelSelectionLabels } from "./agent-setting-fields";
 
 type Props = {
   session: AssistantSession; busy: boolean; onChange(session: AssistantSession): void;
   onSavingChange(saving: boolean): void; onClose(): void; focusTrigger(): void;
 };
-type Review = { input: SessionContextRequest; connectionName: string; modelName: string };
+type Review = { input: SessionContextRequest; connectionName: string; modelName: string; effortName?: string };
 type Choice = SessionContextOptions["connections"][number];
 const ready = (c: Choice) => c.available !== false && !!c.bindingRevision;
-const selectStyle = "mt-1 h-9 w-full rounded-md border bg-background px-3 text-sm disabled:opacity-50";
 
 function pendingReview(key: string): Review | null {
   try {
@@ -73,7 +75,9 @@ export function SessionContextDialog({ session, busy, onChange, onSavingChange, 
     <DialogContent showCloseButton={!saving} onCloseAutoFocus={event => { event.preventDefault(); focusTrigger(); }}>
       <DialogHeader>
         <DialogTitle>{shown ? shown.input.mode === "resume" ? "Resume the verified context?" : "Start a new context?" : "Change session context"}</DialogTitle>
-        <DialogDescription>{shown ? shown.connectionName + " · " + shown.modelName : "Choose a connection and model for this chat."}</DialogDescription>
+        <DialogDescription>{shown
+          ? [shown.connectionName, shown.modelName, shown.effortName ?? shown.input.reasoningEffort ?? "Default effort"].join(" · ")
+          : "Choose a provider connection and review the context your next message will use."}</DialogDescription>
       </DialogHeader>
       {shown ? <>
         <DialogBody>
@@ -100,6 +104,10 @@ function ContextChoices({ session, disabled, error, onReview, onClose }: Pick<Pr
   const [loadError, setLoadError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [selected, setSelected] = useState("");
+  const [draft, setDraft] = useState(() => session.executionSelection ?? { model: null, reasoningEffort: null });
+  const [clearedEffort, setClearedEffort] = useState<string | null>(null);
+  const [modelAttempt, setModelAttempt] = useState(0);
+  const [modelResult, setModelResult] = useState<{ key: string; catalog?: ModelCatalog; error?: string }>();
   useEffect(() => {
     let active = true;
     void getSessionContextOptions(session.id).then(next => {
@@ -112,79 +120,97 @@ function ContextChoices({ session, disabled, error, onReview, onClose }: Pick<Pr
     }).catch(cause => { if (active) setLoadError(cause instanceof Error ? cause.message : "Could not load connections."); });
     return () => { active = false; };
   }, [session.id, attempt]);
-  const refresh = () => { setOptions(null); setLoadError(""); setAttempt(n => n + 1); };
+
   const candidate = options?.connections.find(c => c.id === selected && ready(c));
-  const connectionFields = <>
+  const candidateId = candidate?.id;
+  const modelKey = JSON.stringify([candidateId, candidate?.bindingRevision, attempt, modelAttempt]);
+  const catalog = candidate && modelResult?.key === modelKey ? modelResult.catalog ?? null : null;
+  const modelError = candidate && modelResult?.key === modelKey ? modelResult.error : undefined;
+  useEffect(() => {
+    if (!candidateId) return;
+    let active = true;
+    void connectionModels(candidateId).then(catalog => {
+      if (active) setModelResult({ key: modelKey, catalog });
+    }).catch(cause => {
+      if (active) setModelResult({ key: modelKey, error: cause instanceof Error ? cause.message : "Could not load models." });
+    });
+    return () => { active = false; };
+  }, [candidateId, modelKey]);
+
+  const modelId = draft.model ?? catalog?.defaultModel ?? null;
+  const model = catalog?.models.find(m => m.id === modelId && !m.unavailableReason);
+  const selection = { model: modelId, reasoningEffort: draft.reasoningEffort };
+  const reviewedSelection = model && catalog ? reconcileModelSelection(selection, catalog) : selection;
+  const effort = reviewedSelection.reasoningEffort;
+  const effortNotice = model && effortFallbackNotice(clearedEffort ?? draft.reasoningEffort, effort);
+  const reviewDisabled = disabled || !!options?.blockedReason || !model;
+
+  function chooseConnection(id: string) {
+    if (id === selected) return;
+    setSelected(id);
+    setClearedEffort(null);
+    setModelAttempt(n => n + 1);
+  }
+
+  function chooseModel(id: string | null) {
+    if (!catalog) return;
+    // The effort shown for the current model may be a temporary fallback.
+    const previousEffort = draft.reasoningEffort;
+    const next = reconcileModelSelection({ model: id, reasoningEffort: previousEffort }, catalog);
+    const previousLabel = model?.efforts.find(level => level.id === previousEffort)?.label ?? previousEffort;
+    setClearedEffort(previousEffort !== next.reasoningEffort ? previousLabel : null);
+    setDraft(next);
+  }
+
+  function chooseEffort(reasoningEffort: string | null) {
+    setClearedEffort(null);
+    setDraft({ ...draft, reasoningEffort });
+  }
+
+  function review(mode: SessionContextRequest["mode"]) {
+    if (reviewDisabled || !model || !candidate?.bindingRevision || !options) return;
+    const { effortLabel } = modelSelectionLabels(catalog, reviewedSelection);
+    onReview({
+      input: { mode, requestId: crypto.randomUUID(), expectedRevision: options.selectionRevision, connectionId: candidate.id,
+        expectedBinding: candidate.bindingRevision, model: model.id, reasoningEffort: effort },
+      connectionName: candidate.name, modelName: model.label, effortName: effortLabel,
+    });
+  }
+
+  return <>
+    <DialogBody>
       {error && <p role="alert" className="text-sm text-destructive-foreground">{error}</p>}
-      {options && <label className="text-sm font-medium">Connection
-        <select className={selectStyle} value={selected} onChange={e => setSelected(e.target.value)}>
-          <option value="" disabled>Choose a connection</option>
-          {options.connections.map(c => <option key={c.id} value={c.id} disabled={!ready(c)}>{c.name}{c.reason ? " — " + c.reason : ""}</option>)}
-        </select>
-      </label>}
+      <FieldGroup className="gap-4">
+        {(session.profileLocked !== undefined || session.agentProfile) && <AgentSettingField label="Agent profile"
+          value={session.agentProfile?.id ?? ""} displayValue={session.agentProfile?.name ?? "No profile"}
+          description="Retained for this chat." />}
+        <AgentSettingField label="Provider" value={selected} displayValue={candidate?.name ?? "Choose a connection"}
+          options={options?.connections.map(connection => ({
+            value: connection.id, label: connection.reason ? connection.name + " — " + connection.reason : connection.name,
+            disabled: !ready(connection),
+          }))} onChange={chooseConnection} disabled={!options || !options.connections.some(ready)} loading={!options && !loadError} />
+        <ModelEffortFields catalog={catalog} selection={reviewedSelection} disabled={!catalog} loading={!!candidate && !catalog && !modelError}
+          requireModel onModelChange={chooseModel} onEffortChange={chooseEffort} />
+      </FieldGroup>
+      {effortNotice && <p role="status" className="text-sm">{effortNotice}</p>}
       {candidate?.reason && <p role="status" className="text-sm">{candidate.reason}</p>}
       {options?.blockedReason && <p role="status" className="text-sm">{options.blockedReason}</p>}
       {loadError ? <p role="alert" className="text-sm text-destructive-foreground">{loadError}</p> :
         !options ? <p role="status" className="text-sm">Loading connections…</p> :
         !options.connections.some(ready) && <p className="text-sm">Configure an account for this provider in Shell Settings, then refresh connections.</p>}
-      {(loadError || options) && <Button type="button" size="sm" variant="outline" className="self-start" onClick={refresh}>Refresh connections</Button>}
-  </>;
-  return candidate && options
-      ? <ContextModels key={JSON.stringify([candidate.id, candidate.bindingRevision])} candidate={candidate} revision={options.selectionRevision}
-          initial={session.executionSelection} disabled={disabled || !!options.blockedReason} onReview={onReview} onClose={onClose}>{connectionFields}</ContextModels>
-      : <><DialogBody>{connectionFields}</DialogBody><DialogFooter><Button type="button" variant="outline" onClick={onClose}>Cancel</Button></DialogFooter></>;
-}
-
-function ContextModels({ candidate, revision, initial, disabled, onReview, onClose, children }: {
-  children: ReactNode; candidate: Choice; revision: number; initial: AssistantSession["executionSelection"]; disabled: boolean; onReview(value: Review): void; onClose(): void;
-}) {
-  const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
-  const [modelId, setModelId] = useState("");
-  const [effort, setEffort] = useState("");
-  const [error, setError] = useState("");
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let active = true;
-    void connectionModels(candidate.id).then(next => {
-      if (!active) return;
-      const model = next.models.find(m => !m.unavailableReason && m.id === (initial?.model ?? next.defaultModel));
-      setCatalog(next); setModelId(model?.id ?? "");
-      setEffort(model?.efforts.find(e => e.id === initial?.reasoningEffort)?.id ?? "");
-    }).catch(cause => { if (active) setError(cause instanceof Error ? cause.message : "Could not load models."); });
-    return () => { active = false; };
-  }, [candidate.id, initial?.model, initial?.reasoningEffort, attempt]);
-  const model = catalog?.models.find(m => m.id === modelId && !m.unavailableReason);
-  const review = (mode: SessionContextRequest["mode"]) => {
-    if (!model || disabled || !candidate.bindingRevision) return;
-    onReview({ input: { mode, requestId: crypto.randomUUID(), expectedRevision: revision, connectionId: candidate.id,
-      expectedBinding: candidate.bindingRevision, model: model.id, reasoningEffort: effort || null }, connectionName: candidate.name, modelName: model.label });
-  };
-  return <>
-    <DialogBody>
-      {children}
-      {error ? <><p role="alert" className="text-sm text-destructive-foreground">{error}</p>
-        <Button type="button" variant="outline" size="sm" className="self-start" onClick={() => { setError(""); setAttempt(n => n + 1); }}>Retry models</Button></> :
-        !catalog ? <p role="status" className="text-sm">Loading models…</p> : <>
-          <label className="text-sm font-medium">Model
-            <select className={selectStyle} value={modelId} onChange={e => { setModelId(e.target.value); setEffort(""); }}>
-              <option value="" disabled>Choose a model</option>
-              {initial?.model && !catalog.models.some(m => m.id === initial.model) && <option disabled value={initial.model}>{initial.model} (unavailable)</option>}
-              {catalog.models.map(m => <option key={m.id} value={m.id} disabled={!!m.unavailableReason}>{m.label}{m.unavailableReason ? " — " + m.unavailableReason : ""}</option>)}
-            </select>
-          </label>
-          {model && model.efforts.length > 0 && <label className="text-sm font-medium">Reasoning effort
-            <select className={selectStyle} value={effort} onChange={e => setEffort(e.target.value)}>
-              <option value="">Default effort</option>
-              {model.efforts.map(e => <option key={e.id} value={e.id}>{e.label}</option>)}
-            </select>
-          </label>}
-          {!catalog.models.some(m => !m.unavailableReason) && <p className="text-sm">This connection has no available models.</p>}
-        </>}
+      {(loadError || options) && <Button type="button" size="sm" variant="outline" className="self-start" onClick={() => {
+        setOptions(null); setLoadError(""); setAttempt(n => n + 1);
+      }}>Refresh connections</Button>}
+      {modelError ? <>
+        <p role="alert" className="text-sm text-destructive-foreground">{modelError}</p>
+        <Button type="button" variant="outline" size="sm" className="self-start" onClick={() => setModelAttempt(n => n + 1)}>Retry models</Button>
+      </> : candidate && !catalog && <p role="status" className="text-sm">Loading models…</p>}
+      {catalog && !catalog.models.some(m => !m.unavailableReason) && <p className="text-sm">This connection has no available models.</p>}
     </DialogBody>
     <DialogFooter>
       <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-      <Button type="button" variant={candidate.canResume ? "outline" : "default"} disabled={disabled || !model} onClick={() => review("fresh")}>Review fresh start</Button>
-      {candidate.canResume && <Button type="button" disabled={disabled || !model} onClick={() => review("resume")}>Review verified resume</Button>}
+      {candidate && <Button type="button" variant={candidate.canResume ? "outline" : "default"} disabled={reviewDisabled} onClick={() => review("fresh")}>Review fresh start</Button>}
+      {candidate?.canResume && <Button type="button" disabled={reviewDisabled} onClick={() => review("resume")}>Review verified resume</Button>}
     </DialogFooter>
   </>;
 }

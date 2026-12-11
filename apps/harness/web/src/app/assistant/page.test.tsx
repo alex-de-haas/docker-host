@@ -111,7 +111,7 @@ const openSettings = async () => {
 };
 const currentProfile = () => document.querySelector('[aria-label="Current agent profile"]') ?? button("Agent profile");
 const currentProvider = () => document.querySelector('[aria-label="Current provider"]') ?? document.querySelector('[aria-label^="Provider:"]');
-const effortLabel = () => document.querySelector('[aria-label="Selected reasoning effort"]');
+const effortLabel = () => button("Reasoning effort");
 const input = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
 const type = (text: string) => act(async () => {
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input(), text);
@@ -1047,7 +1047,7 @@ it("keeps one set of execution controls when creating consecutive profile-enable
     expect(container.querySelectorAll('button[aria-label="Model"], button[aria-label="Agent profile"]')).toHaveLength(0);
     await openSettings();
     expect(document.querySelectorAll('button[aria-label="Model"]')).toHaveLength(1);
-    expect(document.querySelectorAll('[aria-label="Chat provider"]')).toHaveLength(1);
+    expect(document.querySelectorAll('button[aria-label^="Provider:"], [aria-label="Current provider"]')).toHaveLength(1);
   }
 });
 

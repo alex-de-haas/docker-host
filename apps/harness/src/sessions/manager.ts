@@ -36,6 +36,7 @@ import { ConnectionError } from "../connections/errors.js";
 import { contextChangeInput, contextChangeBlocked, executorChangeEvent, sameProviderInterface } from "./context-change.js";
 import type { ExecutorChoice } from "../../shared/executor-choice.js";
 import { sameExecutorRole } from "../../shared/executor-role.js";
+import { reconcileModelSelection } from "../../shared/model-selection.js";
 import { childExecutorPending, executorCandidate, executorFamilyPending, executorReadiness } from "./executor-readiness.js";
 import type { ConnectionBinding } from "../connections/types.js";
 import { AppContextError, parseAppIds, validateSelection, captureContext, withAppContext } from "./app-context.js";
@@ -3883,25 +3884,42 @@ export class SessionManager {
     });
   }
 
-  async setConnection(id: string, connectionId: unknown, confirmLegacy: boolean): Promise<SessionRecord> {
+  async setConnection(id: string, connectionId: unknown, confirmLegacy: boolean, expectedRevision?: unknown): Promise<SessionRecord> {
     return this.serialize(id, async () => {
       if (!this.connections) throw new ConnectionError(409, "providers_unavailable", "Provider selection is unavailable.");
       const session = await this.requireLive(id);
-      await this.requireOpeningSettled(session.record);
-      if (session.record.taskExecutionId) throw new AppContextError(409, "task_managed_session", "An accepted task keeps its provider. Start a new task attempt to change it.");
-      const locked = await this.sessionProviderLocked(session.record);
-      if (this.connections.remote && locked && !session.record.selection)
+      const record = session.record;
+      await this.requireOpeningSettled(record);
+      if (record.taskExecutionId) throw new AppContextError(409, "task_managed_session", "An accepted task keeps its provider. Start a new task attempt to change it.");
+      const locked = await this.sessionProviderLocked(record);
+      if (this.connections.remote && locked && !record.selection)
         throw new ConnectionError(409, "provider_cutover_required", "Legacy conversations cannot be rebound or resumed. Complete the documented clean cutover and start a new conversation.");
-      if (session.record.agentProfile?.connectionId && connectionId !== session.record.connectionId)
+      if (record.agentProfile?.connectionId && connectionId !== record.connectionId)
         throw new ConnectionError(409, "profile_provider", "Choose another profile or no profile before starting to change the provider.");
-      if (session.run || (locked && session.record.connectionId)) throw new ConnectionError(409, "provider_locked", "A started chat keeps its provider. Start a new chat to switch.");
+      if (session.run || (locked && record.connectionId)) throw new ConnectionError(409, "provider_locked", "A started chat keeps its provider. Start a new chat to switch.");
       if (locked && !confirmLegacy) throw new ConnectionError(409, "provider_legacy_confirmation", "Confirm which provider and account originally ran this older chat.");
+
+      const revision = record.selectionRevision ?? 0;
+      if (expectedRevision !== undefined && expectedRevision !== revision)
+        throw new AppContextError(409, "selection_conflict", "Chat settings changed. Refresh before selecting a provider again.");
       const binding = await this.connections.binding(connectionId);
       if (!binding) throw new ConnectionError(400, "provider_required", "Choose a provider connection.");
-      if (locked && session.record.harnessSessionId) await this.connections.adoptLegacySession(binding, session.record.harnessSessionId);
-      Object.assign(session.record, binding, { providerLocked: locked, updatedAt: new Date().toISOString() });
-      await this.append(id, { type: "session_provider_changed", ts: session.record.updatedAt, ...binding, providerLocked: locked });
-      return session.record;
+      if (binding.connectionId === record.connectionId && binding.connectionRevision === record.connectionRevision
+        && binding.connectionIdentity === record.connectionIdentity) return record;
+
+      let executionSelection = record.executionSelection;
+      if (!locked && (executionSelection?.model || executionSelection?.reasoningEffort)) {
+        const catalog = await this.connections.models(binding.connectionId, binding.connectionIdentity);
+        if (catalog.unavailableReason) throw new ConnectionError(503, "catalog_unavailable", catalog.unavailableReason);
+        executionSelection = reconcileModelSelection(executionSelection, catalog);
+      }
+      if (locked && record.harnessSessionId) await this.connections.adoptLegacySession(binding, record.harnessSessionId);
+      const next = { ...record, ...binding, providerLocked: locked, executionSelection, selectionRevision: revision + 1, updatedAt: new Date().toISOString() };
+      await this.store.saveRecord(next);
+      session.record = next;
+      await this.append(id, { type: "session_provider_changed", ts: next.updatedAt, ...binding, providerLocked: locked,
+        executionSelection: executionSelection ?? null, selectionRevision: next.selectionRevision });
+      return next;
     });
   }
 

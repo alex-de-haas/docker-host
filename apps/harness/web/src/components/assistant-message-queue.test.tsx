@@ -137,16 +137,15 @@ it("keeps context settings reachable when the original model disappeared and the
       connections: [{ id: "current", name: "Original account", bindingRevision: "current-binding", canResume: true }] });
   vi.mocked(connectionModels).mockResolvedValueOnce({ revision: "current", models: [{ id: "new-model", label: "New model", efforts: [] }] });
   await mount(); await write("My draft");
-  await click("Agent settings: retired-model (unavailable) · Default effort");
+  await act(async () => settingsTrigger().click());
   const dialogButton = (label: string) => [...document.querySelectorAll("button")].find(b => b.textContent === label)!;
   await act(async () => dialogButton("Change session context…").click());
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Provider offline");
   expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("Configure an account");
   await act(async () => dialogButton("Refresh connections").click());
-  const model = [...document.querySelectorAll("label")].find(node => node.firstChild?.textContent === "Model")!.querySelector("select")!;
-  expect([...model.options].find(o => o.value === "retired-model")?.disabled).toBe(true);
+  expect(setting("Model").textContent).toContain("retired-model (unavailable)");
   expect(dialogButton("Review verified resume").disabled).toBe(true);
-  await act(async () => { model.value = "new-model"; model.dispatchEvent(new Event("change", { bubbles: true })); });
+  await pickExecutor("Model", "New model");
   expect(dialogButton("Review verified resume").disabled).toBe(false);
   await act(async () => dialogButton("Cancel").click());
   expect(input().value).toBe("My draft"); expect(enqueue).not.toHaveBeenCalled(); expect(api.changeSessionContext).not.toHaveBeenCalled();
@@ -175,11 +174,21 @@ const analyst: AgentProfile = { id: "analyst", name: "Analyst", revision: 1, ins
   model: "analysis-model", reasoningEffort: null, connectionId: "current" };
 const engineer: AgentProfile = { ...analyst, id: "engineer", name: "Engineer", instructions: "Implement the fix", model: "coding-model",
   revision: 4, connectionId: "other" };
-async function openExecutorSettings() {
+const highEffort = { id: "high", label: "High" };
+const analysisCatalog = { revision: "a", defaultModel: "analysis-model", models: [
+  { id: "analysis-model", label: "Analysis model", efforts: [highEffort] },
+  { id: "review-model", label: "Review model", efforts: [highEffort] },
+  { id: "brief-model", label: "Brief model", efforts: [] },
+] };
+const codingCatalog = { revision: "b", defaultModel: "coding-model", models: [{ id: "coding-model", label: "Coding model", efforts: [] }] };
+const setting = (label: string) => document.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!;
+const settingsAction = (label: string) => [...document.querySelectorAll("button")].find(node => node.textContent === label)!;
+const settingsTrigger = () => container.querySelector<HTMLButtonElement>('button[aria-label^="Agent settings:"]')!;
+async function openExecutorSettings(reasoningEffort: string | null = null, model: string | null = analyst.model) {
   const idle = { ...session, status: "idle", providerLocked: true, profileLocked: true, connectionId: "current", connectionRevision: 1,
-    selectionRevision: 8, agentProfile: analyst, executionSelection: { model: analyst.model, reasoningEffort: null } };
+    selectionRevision: 8, agentProfile: analyst, executionSelection: { model, reasoningEffort } };
   vi.mocked(api.getSession).mockResolvedValue(idle); vi.mocked(api.listSessions).mockResolvedValue([idle]);
-  vi.mocked(api.getSessionModels).mockResolvedValue({ revision: "a", models: [{ id: "analysis-model", label: "Analysis model", efforts: [] }] });
+  vi.mocked(api.getSessionModels).mockResolvedValue(analysisCatalog);
   vi.mocked(api.getExecutorOptions).mockResolvedValue({ blockedReason: null, selectionRevision: 8, replySeq: 15 });
   vi.mocked(api.listAgentConnections).mockResolvedValue({ defaultId: "current", connections: [
     { id: "current", name: "Personal", available: true, revision: 1, bindingRevision: "a".repeat(64),
@@ -188,16 +197,16 @@ async function openExecutorSettings() {
       provider: { appId: "second", installationId: "second-install", key: "agent", name: "Second provider" } },
   ] });
   vi.mocked(listProfiles).mockResolvedValue({ defaultId: null, revision: 1, profiles: [analyst, engineer] });
-  vi.mocked(connectionModels).mockResolvedValue({ revision: "b", models: [{ id: "coding-model", label: "Coding model", efforts: [] }] });
+  vi.mocked(connectionModels).mockImplementation(async id => id === "current" ? analysisCatalog : codingCatalog);
   await mount();
   await act(async () => emit({ type: "assistant_text", text: "Two issues found.", seq: 15, ts: "" }));
-  await click("Agent settings: Analysis model · Default effort");
+  await act(async () => settingsTrigger().click());
 }
-async function pickExecutor(field: "profile" | "provider" | "model", value: string) {
-  await act(async () => {
-    const node = document.querySelector<HTMLSelectElement>("#next-executor-" + field)!;
-    node.value = value; node.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+async function pickExecutor(field: string, value: string) {
+  await act(async () => setting(field).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })));
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(option => option.textContent === value);
+  expect(item).toBeDefined();
+  await act(async () => item!.click());
 }
 it.each([
   { type: "assistant_text", text: "Complete final reply" },
@@ -212,16 +221,16 @@ it.each([
   expect(api.getExecutorOptions).toHaveBeenCalledOnce();
   await act(async () => emit({ ...event, seq: 17, ts: "" }));
   expect(api.getExecutorOptions).toHaveBeenCalledTimes(2);
-  expect(document.querySelector("#next-executor-profile")).toBeTruthy();
+  expect(setting("Agent profile").disabled).toBe(false);
 });
 it.each([new TypeError("Connection lost"), new api.AssistantApiError("provider_unavailable", "Contact lost", 503),
   new api.AssistantApiError("queue_attachment_missing", "File unavailable during recovery", 409)])("stages a specialist and recovers an uncertain send with the draft and an uploaded file (%s)", async failure => {
-  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
-  expect(Array.from(document.querySelectorAll("#next-executor-provider option"), item => item.textContent))
-    .toEqual(["First provider · Personal", "Second provider · Personal"]);
+  await openExecutorSettings(); await pickExecutor("Agent profile", "Engineer");
+  expect(setting("Provider").textContent).toContain("Second provider · Personal");
+  expect(setting("Provider").disabled).toBe(true);
   expect(container.textContent).toContain("Engineer · Second provider · Personal will receive the previous final reply");
   expect(api.changeSessionContext).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
-  await click("Agent settings: Engineer · Second provider · Personal");
+  await click("Agent settings: Coding model · Default effort");
   await write("Fix only the first issue"); await chooseFile(new File(["trace"], "trace.txt"));
   vi.mocked(api.uploadAttachment).mockResolvedValueOnce({ name: "trace.txt", size: 5 });
   vi.mocked(api.postMessage).mockRejectedValueOnce(failure);
@@ -239,8 +248,8 @@ it.each([new TypeError("Connection lost"), new api.AssistantApiError("provider_u
   expect(readPendingSend(session.id)).toBeNull(); expect(readExecutorDraft(session.id)).toBeNull(); expect(input().value).toBe("");
 });
 it("shows a direct executor send waiting for capacity and reads its original receipt after admission", async () => {
-  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
-  await click("Agent settings: Engineer · Second provider · Personal"); await write("Solve the first issue");
+  await openExecutorSettings(); await pickExecutor("Agent profile", "Engineer");
+  await click("Agent settings: Coding model · Default effort"); await write("Solve the first issue");
   vi.mocked(api.postMessage).mockImplementationOnce(async (_id, _text, _files, _revision, _details, _selection, clientRequestId) => {
     vi.mocked(api.getSession).mockResolvedValue({ ...session, lastEventSeq: 16, selectionRevision: 9, waitingForProviderCapacity: true,
       sourceAdmission: { clientRequestId, state: "dispatching" } });
@@ -262,8 +271,8 @@ it("shows a direct executor send waiting for capacity and reads its original rec
 });
 
 it.each([[413, "executor_input_too_large"], [503, "executor_target_unavailable"]] as const)("keeps the draft and uploaded attachment editable after pre-admission refusal %i/%s", async (status, code) => {
-  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
-  await click("Agent settings: Engineer · Second provider · Personal");
+  await openExecutorSettings(); await pickExecutor("Agent profile", "Engineer");
+  await click("Agent settings: Coding model · Default effort");
   await write("Fix the first issue"); await chooseFile(new File(["trace"], "trace.txt"));
   const uploaded = { name: "trace.txt", size: 5 };
   vi.mocked(api.uploadAttachment).mockResolvedValueOnce(uploaded);
@@ -279,8 +288,8 @@ it.each([[413, "executor_input_too_large"], [503, "executor_target_unavailable"]
 it("allows a refused attachment to be removed and the message sent to the same specialist", async () => {
   const stored = { name: "missing.txt", size: 5 };
   localStorage.setItem("hosty.assistant.attachments." + session.id, JSON.stringify([stored]));
-  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
-  await click("Agent settings: Engineer · Second provider · Personal"); await write("Fix the first issue");
+  await openExecutorSettings(); await pickExecutor("Agent profile", "Engineer");
+  await click("Agent settings: Coding model · Default effort"); await write("Fix the first issue");
   vi.mocked(api.postMessage).mockRejectedValueOnce(new TypeError("Response lost"));
   await send();
   const first = readPendingSend(session.id)!;
@@ -303,8 +312,8 @@ it("keeps another tab’s attachment edits while uploading for a new executor an
   const key = "hosty.assistant.attachments." + session.id;
   const removed = { name: "removed.txt", size: 6 }, replacement = { name: "replacement.txt", size: 7 }, uploaded = { name: "trace.txt", size: 5 };
   localStorage.setItem(key, JSON.stringify([removed]));
-  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
-  await click("Agent settings: Engineer · Second provider · Personal"); await write("Fix the issue");
+  await openExecutorSettings(); await pickExecutor("Agent profile", "Engineer");
+  await click("Agent settings: Coding model · Default effort"); await write("Fix the issue");
   await chooseFile(new File(["trace"], "trace.txt"));
   vi.mocked(api.uploadAttachment).mockImplementationOnce(async () => {
     localStorage.setItem(key, JSON.stringify([replacement])); return uploaded;
@@ -321,7 +330,7 @@ it("keeps another tab’s attachment edits while uploading for a new executor an
   expect(vi.mocked(api.postMessage).mock.calls[0]?.[2]).toEqual([replacement.name, uploaded.name]);
 });
 it.each([true, false])("reviews a changed profile using its new connection (available=%s)", async available => {
-  await openExecutorSettings(); await pickExecutor("profile", engineer.id);
+  await openExecutorSettings(); await pickExecutor("Agent profile", "Engineer");
   const staged = readExecutorDraft(session.id);
   const changed = { ...engineer, revision: 5, connectionId: available ? "current" : "missing", model: analyst.model };
   vi.mocked(listProfiles).mockResolvedValue({ defaultId: null, revision: 2, profiles: [analyst, changed] });
@@ -336,9 +345,131 @@ it.each([true, false])("reviews a changed profile using its new connection (avai
       expectedBinding: "a".repeat(64), model: analyst.model });
   } else expect(readExecutorDraft(session.id)).toEqual(staged);
 });
+it("retains supported effort across staged models and explains the fallback on a model with no levels", async () => {
+  await openExecutorSettings("high");
+  await pickExecutor("Agent profile", "No profile");
+  await pickExecutor("Model", "Review model");
+  expect(readExecutorDraft(session.id)?.choice).toMatchObject({ model: "review-model", reasoningEffort: "high" });
+  expect(settingsTrigger().getAttribute("aria-label")).toBe("Agent settings: Review model · High");
+  await pickExecutor("Model", "Brief model");
+  expect(readExecutorDraft(session.id)?.choice).toMatchObject({ model: "brief-model", reasoningEffort: null });
+  expect(settingsTrigger().getAttribute("aria-label")).toBe("Agent settings: Brief model · Default effort");
+  expect(document.body.textContent).toContain("Reasoning effort high is unavailable for this model. Using the default effort.");
+});
+
+it.each([true, false])("validates a manual provider with the popover closed and keeps supported effort (%s)", async compatible => {
+  await openExecutorSettings("high");
+  await pickExecutor("Agent profile", "No profile");
+  const catalog = compatible ? { ...codingCatalog, models: [{ ...codingCatalog.models[0], efforts: [highEffort] }] } : codingCatalog;
+  vi.mocked(connectionModels).mockImplementation(async id => id === "current" ? analysisCatalog : catalog);
+  let loadCatalog!: (catalog: api.ModelCatalog) => void;
+  vi.mocked(connectionModels).mockImplementationOnce(() => new Promise<api.ModelCatalog>(resolve => { loadCatalog = resolve; }));
+  await pickExecutor("Provider", "Second provider · Personal");
+  expect(setting("Model").disabled).toBe(true);
+  expect(setting("Reasoning effort").textContent).toContain("high");
+  expect(document.body.textContent).toContain("Checking model and effort…");
+  await act(async () => settingsTrigger().click());
+  await write("Continue the investigation");
+  expect(button("Send").disabled).toBe(true);
+  await send();
+  expect(api.postMessage).not.toHaveBeenCalled(); expect(enqueue).not.toHaveBeenCalled();
+
+  await act(async () => loadCatalog(catalog));
+  expect(readExecutorDraft(session.id)?.choice).toMatchObject({ connectionId: "other", model: null, reasoningEffort: compatible ? "high" : null });
+  expect(settingsTrigger().getAttribute("aria-label")).toBe(
+    compatible ? "Agent settings: Coding model (default) · High" : "Agent settings: Coding model (default) · Default effort");
+  expect(button("Send").disabled).toBe(false);
+  await act(async () => settingsTrigger().click());
+  expect(setting("Provider").textContent).toContain("Second provider · Personal");
+  expect(document.body.textContent?.includes("Reasoning effort high is unavailable")).toBe(!compatible);
+  await act(async () => update({ ...blank(), entries: [entry()] }));
+  expect(setting("Agent profile").disabled).toBe(true);
+  expect(setting("Provider").textContent).toContain("Second provider · Personal");
+  expect(setting("Model").textContent).toContain("Coding model");
+  expect(button("Send").disabled).toBe(true);
+  await act(async () => update(blank()));
+  await act(async () => settingsTrigger().click());
+  vi.mocked(api.postMessage).mockImplementationOnce(async (_id, _text, _files, _revision, _details, _selection, clientRequestId) =>
+    ({ state: "accepted", clientRequestId: clientRequestId! }));
+  await send();
+  expect(vi.mocked(api.postMessage).mock.calls[0]?.[8]).toMatchObject({ connectionId: "other", reasoningEffort: compatible ? "high" : null });
+});
+
+it("sends a default-only handoff while optional model choices are unavailable", async () => {
+  await openExecutorSettings(null, null);
+  await pickExecutor("Agent profile", "No profile");
+  let rejectCatalog!: (error: Error) => void;
+  vi.mocked(connectionModels).mockImplementationOnce(() => new Promise<api.ModelCatalog>((_resolve, reject) => { rejectCatalog = reject; }));
+  await pickExecutor("Provider", "Second provider · Personal");
+  expect(readExecutorDraft(session.id)).toMatchObject({ choice: { model: null, reasoningEffort: null, connectionId: "other" } });
+  expect(readExecutorDraft(session.id)?.inheritSelection).toBeUndefined();
+  expect(setting("Model").disabled).toBe(true);
+  await write("Continue with agent defaults");
+  expect(button("Send").disabled).toBe(false);
+  await act(async () => rejectCatalog(new Error("Model catalog is unavailable")));
+  expect(button("Send").disabled).toBe(false);
+  expect(settingsAction("Retry models").disabled).toBe(false);
+  expect(document.body.textContent).toContain("Model catalog is unavailable");
+
+  vi.mocked(api.postMessage).mockImplementationOnce(async (_id, _text, _files, _revision, _details, _selection, clientRequestId) =>
+    ({ state: "accepted", clientRequestId: clientRequestId! }));
+  await send();
+  expect(vi.mocked(api.postMessage).mock.calls[0]?.[8]).toMatchObject({ connectionId: "other", model: null, reasoningEffort: null });
+});
+
+it.each(["button", "reopen", "focus"] as const)("revalidates a staged model catalog on %s and keeps the selected effort visible", async refresh => {
+  await openExecutorSettings("high");
+  await pickExecutor("Agent profile", "No profile");
+  if (refresh === "reopen") await act(async () => settingsTrigger().click());
+  let loadCatalog!: (catalog: api.ModelCatalog) => void;
+  vi.mocked(connectionModels).mockImplementationOnce(() => new Promise<api.ModelCatalog>(resolve => { loadCatalog = resolve; }));
+  await act(async () => {
+    if (refresh === "button") settingsAction("Refresh models").click();
+    else if (refresh === "reopen") settingsTrigger().click();
+    else window.dispatchEvent(new Event("focus"));
+  });
+  expect(settingsTrigger().getAttribute("aria-label")).toBe("Agent settings: Analysis model · High");
+  expect(setting("Model").disabled).toBe(true);
+  await write("Keep the selection");
+  expect(button("Send").disabled).toBe(true);
+  await act(async () => loadCatalog({ ...analysisCatalog, models: [{ ...analysisCatalog.models[0], efforts: [] }] }));
+
+  expect(readExecutorDraft(session.id)?.choice.reasoningEffort).toBe("high");
+  expect(settingsTrigger().getAttribute("aria-label")).toBe("Agent settings: Analysis model · high (unavailable)");
+  expect(document.body.textContent).toContain("This model does not support the selected reasoning effort.");
+  await send();
+  expect(api.postMessage).not.toHaveBeenCalled(); expect(enqueue).not.toHaveBeenCalled();
+  await pickExecutor("Reasoning effort", "Default effort");
+  expect(button("Send").disabled).toBe(false);
+});
+
+it("checks a freshly staged choice against the new catalog after clearing the same binding", async () => {
+  await openExecutorSettings("high");
+  vi.mocked(connectionModels).mockResolvedValueOnce({ ...analysisCatalog, models: [{ ...analysisCatalog.models[0], efforts: [] }] });
+  await pickExecutor("Agent profile", "No profile");
+  expect(readExecutorDraft(session.id)?.choice.reasoningEffort).toBeNull();
+  await click("Clear selection");
+  expect(readExecutorDraft(session.id)).toBeNull();
+
+  let loadCatalog!: (catalog: api.ModelCatalog) => void;
+  vi.mocked(connectionModels).mockImplementationOnce(() => new Promise<api.ModelCatalog>(resolve => { loadCatalog = resolve; }));
+  await pickExecutor("Agent profile", "No profile");
+  expect(readExecutorDraft(session.id)?.choice.reasoningEffort).toBe("high");
+  await act(async () => loadCatalog(analysisCatalog));
+  expect(readExecutorDraft(session.id)?.choice.reasoningEffort).toBe("high");
+  expect(settingsTrigger().getAttribute("aria-label")).toBe("Agent settings: Analysis model · High");
+});
+
+it("uses the saved profile preset when a different effort is selected on the current provider", async () => {
+  await openExecutorSettings("high");
+  await pickExecutor("Agent profile", "Engineer");
+  expect(readExecutorDraft(session.id)?.choice).toMatchObject({ profileId: "engineer", model: "coding-model", reasoningEffort: null });
+  expect(settingsTrigger().getAttribute("aria-label")).toBe("Agent settings: Coding model · Default effort");
+});
+
 it("stages a manual provider after clearing a locked profile and keeps the draft on a stale or busy handoff", async () => {
-  await openExecutorSettings(); await pickExecutor("profile", ""); await pickExecutor("provider", "other");
-  await pickExecutor("model", "coding-model"); await click("Agent settings: Second provider · Personal");
+  await openExecutorSettings(); await pickExecutor("Agent profile", "No profile"); await pickExecutor("Provider", "Second provider · Personal");
+  await pickExecutor("Model", "Coding model"); await click("Agent settings: Coding model · Default effort");
   await write("Repair the issue");
   expect(readExecutorDraft(session.id)?.choice).toMatchObject({ profileId: null, model: "coding-model", connectionId: "other" });
   await act(async () => update({ ...blank(), entries: [entry()] }));

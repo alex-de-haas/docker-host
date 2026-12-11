@@ -1,9 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { LockKeyhole, ChevronDown } from "lucide-react";
-import { Field, FieldTitle, FieldDescription } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { AgentSettingField } from "./agent-setting-fields";
 import { listProfiles, selectSessionProfile, type AgentProfile } from "@/lib/profiles-api";
 import type { AssistantSession } from "@/lib/assistant-api";
 type ProfileProps = {
@@ -22,7 +20,7 @@ export function useSessionProfile({ session, busy, onChange, onSavingChange, ena
     return () => { active = false; };
   }, [session.id, locked, refresh, enabled]);
   async function choose(id: string) {
-    if (locked || busy || pending.current) return;
+    if (locked || busy || pending.current || id === (session.agentProfile?.id ?? "__none__")) return;
     pending.current = true; setSaving(true); onSavingChange(true); setError("");
     const selected = profiles.find(p => p.id === id);
     try { onChange(await selectSessionProfile(session.id, id === "__none__" ? null : id, selected?.revision, session.selectionRevision ?? 0)); }
@@ -36,25 +34,16 @@ export function SessionProfile(props: ProfileProps) {
 }
 export function SessionProfileField({ controller }: { controller: ReturnType<typeof useSessionProfile> }) {
   const { session, busy, profiles, error, saving, locked, choose, refresh } = controller;
-  return <Field className="min-w-0 gap-2">
-    <FieldTitle>Agent profile</FieldTitle>
-    {locked ? <>
-      <div className="flex items-center gap-2 text-sm" aria-label="Current agent profile"><LockKeyhole className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" /><span className="wrap-anywhere">{session.agentProfile?.name ?? "No profile"}</span></div>
-      <FieldDescription>{session.taskExecutionId ? "Fixed for this task." : "Selected for the current context."}</FieldDescription>
-    </> : <>
-
-    <DropdownMenu onOpenChange={open => { if (open) refresh(); }}><DropdownMenuTrigger asChild>
-      <Button type="button" variant="outline" className="h-9 w-full min-w-0 justify-between px-3" disabled={locked || busy || saving} aria-label="Agent profile" title={locked ? "Profile is fixed for this conversation" : "Choose an agent profile"}>
-        <span className="truncate">{session.agentProfile?.name ?? "No profile"}</span><ChevronDown data-icon="inline-end" />
-      </Button>
-    </DropdownMenuTrigger><DropdownMenuContent side="top" align="start" className="max-h-72 max-w-[calc(100vw-2rem)] overflow-y-auto">
-      <DropdownMenuRadioGroup value={session.agentProfile?.id ?? "__none__"} onValueChange={id => void choose(id)}>
-        <DropdownMenuRadioItem value="__none__">No profile</DropdownMenuRadioItem>
-        {profiles.map(p => <DropdownMenuRadioItem key={p.id} value={p.id}><span>{p.name}{p.description && <span className="block max-w-64 text-xs text-muted-foreground">{p.description}</span>}</span></DropdownMenuRadioItem>)}
-      </DropdownMenuRadioGroup>
-    </DropdownMenuContent></DropdownMenu>
-    </>}
+  return <>
+    <AgentSettingField label="Agent profile" readOnlyLabel="Current agent profile" value={session.agentProfile?.id ?? "__none__"}
+      displayValue={session.agentProfile?.name ?? "No profile"} disabled={busy || saving}
+      description={locked ? (session.taskExecutionId ? "Fixed for this task." : "Selected for the current context.") : undefined}
+      onOpen={refresh} onChange={locked ? undefined : id => void choose(id)}
+      options={[{ value: "__none__", label: "No profile" }, ...profiles.map(profile => ({
+        value: profile.id,
+        label: <span>{profile.name}{profile.description && <span className="block max-w-64 text-xs text-muted-foreground">{profile.description}</span>}</span>,
+      }))]} />
     {saving && <span role="status" className="sr-only">Saving profile…</span>}
-    {error && <div className="max-w-72"><p role="alert" className="text-destructive-foreground">{error}</p><Button type="button" variant="outline" size="sm" disabled={saving} onClick={refresh}>Refresh profiles</Button></div>}
-  </Field>;
+    {error && <div className="max-w-72"><p role="alert" className="text-destructive-foreground">{error}</p><Button type="button" size="sm" variant="outline" disabled={saving} onClick={refresh}>Refresh profiles</Button></div>}
+  </>;
 }

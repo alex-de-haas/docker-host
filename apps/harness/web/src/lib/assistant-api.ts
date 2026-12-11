@@ -442,8 +442,8 @@ export async function streamEvents(
 export async function listAgentConnections(): Promise<{ connections: AgentConnection[]; defaultId: string | null }> {
   return (await call("/connections")).json();
 }
-export async function setSessionProvider(id: string, connectionId: string, confirmLegacy = false): Promise<AssistantSession> {
-  return (await call(`/sessions/${encodeURIComponent(id)}/provider`, { method: "PUT", body: JSON.stringify({ connectionId, confirmLegacy }) })).json();
+export async function setSessionProvider(id: string, connectionId: string, confirmLegacy = false, expectedRevision?: number): Promise<AssistantSession> {
+  return (await call(`/sessions/${encodeURIComponent(id)}/provider`, { method: "PUT", body: JSON.stringify({ connectionId, confirmLegacy, expectedRevision }) })).json();
 }
 export async function authorizePendingMessage(id: string, clientRequestId: string): Promise<void> {
   await call("/sessions/" + encodeURIComponent(id) + "/authorize-pending", { method: "POST", body: JSON.stringify({ clientRequestId }) });
