@@ -99,7 +99,7 @@ export function Markdown({ text, className, streaming = false, rehypePlugins, on
           // wrapping every cell into an unreadable column.
           table: ({ children }) => (
             <div className="my-2 max-w-full overflow-x-auto">
-              <table>{children}</table>
+              <table className="wrap-normal">{children}</table>
             </div>
           ),
           // Shown as a link rather than fetched. Marketplace loads images because a catalog it
