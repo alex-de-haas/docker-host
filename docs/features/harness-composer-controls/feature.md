@@ -1,6 +1,6 @@
 ---
 created: 2026-11-03
-updated: 2026-12-08
+updated: 2026-12-10
 summary: Responsive composer controls with a durable message stack, transcript suggestions, shared agent settings and capability-aware dictation.
 components: [apps/harness]
 ---
@@ -35,7 +35,9 @@ available space inside a wide browser window.
 Before the first message, profile/provider selection follows the existing
 [profile rules](../agent-profiles/feature.md) and
 [connection rules](../ai-gateway-providers/feature.md#chats-and-capabilities). After start, profile
-and exact provider/account appear as read-only rows with a lock and explanation. A selected
+and exact provider/account are read-only while the chat has outstanding work. In a settled
+ordinary chat the owner can stage another executor in these fields. The composer identifies
+the target and whether Send will include the previous final reply. A selected
 profile also fixes its provider before start. Accepted tasks retain immutable selection controls.
 The panel remains readable while editing is unavailable. Choosing a different provider keeps the
 common panel open and replaces the model catalog for that binding.

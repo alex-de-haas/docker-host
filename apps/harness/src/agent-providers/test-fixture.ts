@@ -57,7 +57,9 @@ export async function publicProviderFixture(installationHistory = false, impleme
     legacyHistoryRoute?: boolean; capabilitiesTimeoutAfterStart?: boolean; snapshotIssue?: "denied" | "timeout";
     rejectOpeningAuthorization?: { code: string; status: number }; loseStartAuthorizationResponse?: boolean; withholdStartAuthorization?: boolean; loseNextStartResponse?: boolean; refuseNextStart?: boolean; keepReservationAfterCancel?: boolean; retiredPendingDiscard?: string; deferPredictions?: boolean; beforeCancel?: (runId: string) => void;
     beforeAuthorize?: (operation: string, credential: string | null) => Promise<boolean>;
-    connectionRevision: string; extraAccount?: boolean } = { cancel: "confirmed", reconcile: "confirmed", connectionRevision: "1" };
+    connectionRevision: string; extraAccount?: boolean; otherProvider?: typeof provider } = { cancel: "confirmed", reconcile: "confirmed", connectionRevision: "1" };
+  const endpoint = (target: typeof provider) => target.appId === behavior.otherProvider?.appId
+    ? "http://other-provider.test/api/agent/v2/coding" : "http://provider.test/api/agent/v2/coding";
   const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
   const error = (code: string, message: string, status = 409) => json({ error: { code, message, retryable: false } }, status);
   const digest = (configuration: AgentConfiguration) => createHash("sha256").update(JSON.stringify(configuration)).digest("hex");
@@ -89,7 +91,8 @@ export async function publicProviderFixture(installationHistory = false, impleme
     requests.push({ method, path: url.pathname + url.search, body, accept: new Headers(init?.headers).get("accept"), authorization: new Headers(init?.headers).get("authorization"),
       userToken: new Headers(init?.headers).get("X-Hosty-User-Token") });
     if (url.hostname === "core.test") {
-      if (url.pathname.endsWith("/providers/agent")) return json({ providers: [{ ...provider, displayName: "Independent coding provider", available: true, version: 2 }] });
+      if (url.pathname.endsWith("/providers/agent")) return json({ providers: [provider, ...(behavior.otherProvider ? [behavior.otherProvider] : [])]
+        .map(entry => ({ ...entry, displayName: entry.appId, available: true, version: 2 })) });
       if (url.pathname.endsWith("/agent/history/token")) {
         if (behavior.failHistoryTokenOnce) { delete behavior.failHistoryTokenOnce; return error("unavailable", "Core is restarting.", 503); }
         if (!installationHistory && !behavior.legacyHistoryRoute) return new Response(null, { status: 404 });
@@ -143,13 +146,14 @@ export async function publicProviderFixture(installationHistory = false, impleme
         if (request.operation === "runs.start" && behavior.loseStartAuthorizationResponse) {
           delete behavior.loseStartAuthorizationResponse; throw new TypeError("Lost Core authorization response");
         }
-        return json({ provider: target, baseUrl: "http://provider.test/api/agent/v2/coding", token: "exact-operation-fixture",
+        return json({ provider: target, baseUrl: endpoint(target), token: "exact-operation-fixture",
           expiresAt: new Date(Date.now() + 60000).toISOString(), admissionRef: grants.get(key)?.reference,
           ...(behavior.legacyWorkflowCore ? {} : { supportedWorkflowCapabilities: [AGENT_CAPABILITIES.sessionSubagents, AGENT_CAPABILITIES.profileManagement] }) });
       }
       return error("fixture_route", "Unexpected Core fixture route.", 404);
     }
-    if (url.hostname !== "provider.test") throw new Error("The public provider fixture cannot contact another origin.");
+    const ownerProvider = url.hostname === "other-provider.test" ? behavior.otherProvider : url.hostname === "provider.test" ? provider : undefined;
+    if (!ownerProvider) throw new Error("The public provider fixture cannot contact another origin.");
     const route = url.pathname.replace("/api/agent/v2/coding", ""), parts = route.split("/").filter(Boolean);
     if (method === "PUT" && parts[0] === "attachments" && parts[2] === "chunks" && parts[3] === "0") {
       const { count, data, mediaType, name } = JSON.parse(body);
@@ -233,7 +237,7 @@ export async function publicProviderFixture(installationHistory = false, impleme
       if (method === "GET" && behavior.failSessionLookup) return error("provider_unavailable", "Session lookup temporarily unavailable.", 503);
       if (method === "PUT") {
         const configuration = JSON.parse(body).configuration as AgentConfiguration;
-        const session: AgentSession = { ref: { provider, id }, revision: "1", configurationRevision: "1", configurationDigest: digest(configuration),
+        const session: AgentSession = { ref: { provider: ownerProvider, id }, revision: "1", configurationRevision: "1", configurationDigest: digest(configuration),
           configuration, nativeState: "not_created", activeRun: null, resolvedSkills: [] };
         if (!sessions.has(id)) sessions.set(id, session);
       }
@@ -257,7 +261,7 @@ export async function publicProviderFixture(installationHistory = false, impleme
       if (!previous) {
         const runInput = JSON.parse(body) as AgentRunInput, session = sessions.get(sessionId)!;
         starts.push({ runId, sessionId, input: runInput, body });
-        const snapshot: AgentRunSnapshot = { ref: { provider, id: runId }, sessionId, generation: randomUUID(), revision: "1", state: "running",
+        const snapshot: AgentRunSnapshot = { ref: { provider: ownerProvider, id: runId }, sessionId, generation: randomUUID(), revision: "1", state: "running",
           phase: "executing", stopConfirmed: false, freshness: "current", observedAt: new Date().toISOString(), configurationRevision: session.configurationRevision,
           lastSequence: "0", cursor: "cursor-0", pending: [], effects: { certainty: "known", unresolvedCallIds: [] }, messages: [], tools: [] };
         runs.set(runId, snapshot); events.set(runId, []); session.activeRun = snapshot.ref; session.nativeState = "available";

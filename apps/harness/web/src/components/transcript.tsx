@@ -233,6 +233,7 @@ export function TranscriptEvent({
           onAnswer={onAnswer}
         />
       );
+    case "model_selection_changed":
     case "notice":
       // Something degraded while the session stayed usable, so it reads as information rather than
       // as the failure styling — which would say the run is over when it is not.

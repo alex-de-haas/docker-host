@@ -49,10 +49,10 @@ export function applyProviderHistoryContent<T extends TranscriptEvent>(events: T
   if (!originals.size && !recovered.size) return events;
   return events.map(event => {
     if (event.type === "assistant_text" && typeof event.providerEventId === "string" && recovered.has(event.providerEventId))
-      return { ...event, text: recovered.get(event.providerEventId) };
+      return { ...event, text: recovered.get(event.providerEventId), providerMessageComplete: true };
     const original = typeof event.providerEventId === "string" ? originals.get(event.providerEventId) : undefined;
     if (event.type === "assistant_text" && typeof original?.messageText === "string")
-      return { ...event, text: original.messageText };
+      return { ...event, text: original.messageText, providerMessageComplete: original.providerMessageComplete === true };
     if (event.type === "tool_result" && typeof original?.toolOutput === "string")
       return { ...event, output: original.toolOutput, truncated: original.toolOutputTruncated === true || undefined };
     return event;

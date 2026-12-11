@@ -921,6 +921,12 @@ async function route(
   }
 
 
+  if (rest === "/executor-options" && method === "GET") {
+    const credential = actor.via === "app-session" ? readAppCredential(request) : null;
+    if (!credential) throw new AppContextError(401, "reauth_required", "Sign in through Core to review this conversation's executor.");
+    response.setHeader("Cache-Control", "no-store");
+    sendJson(response, 200, await manager.executorOptions(sessionId, actor.userId, credential)); return;
+  }
   if ((rest === "/context-options" && method === "GET") || (rest === "/context" && method === "POST")) {
     const credential = actor.via === "app-session" ? readAppCredential(request) : null;
     if (!credential) throw new AppContextError(401, "reauth_required", "Sign in through Core to review this conversation's context.");
@@ -1033,6 +1039,8 @@ async function route(
 
   if (rest === "/messages" && method === "POST") {
     const body = await readJson(request);
+    if (body.executorChange !== undefined && (actor.via !== "app-session" || !readAppCredential(request)))
+      throw new AppContextError(401, "reauth_required", "Sign in through Core to change this conversation's executor.");
     // Stored names only — the manager resolves each to a workspace path and refuses any that is
     // not one, before the message is written anywhere.
     const attachments = Array.isArray(body.attachments)
@@ -1046,7 +1054,7 @@ async function route(
       // The presented token seeds the session's delegation chain; see SessionManager.postMessage.
       const receipt = await manager.postMessage(sessionId, body.text, await delegationCredential(request, false), attachments, { selectionRevision: body.selectionRevision, expectedRevision: body.appContextRevision, withoutDetails: body.withoutAppDetails === true,
         workspaceCredential: actor.via === "app-session" ? readAppCredential(request) : undefined,
-        clientRequestId: body.clientRequestId, actorUserId: actor.userId, promptSuggestions: body.promptSuggestions === true });
+        clientRequestId: body.clientRequestId, actorUserId: actor.userId, promptSuggestions: body.promptSuggestions === true, executorChange: body.executorChange });
       response.setHeader("Cache-Control", "no-store");
       sendJson(response, 202, { accepted: true, ...receipt });
       return;
