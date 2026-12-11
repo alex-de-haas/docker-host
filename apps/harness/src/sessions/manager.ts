@@ -1,5 +1,6 @@
 import { providerIdentityParts, sameProviderRef } from "../../shared/provider-reference.js";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { executorChoiceInput, executorMessage } from "./executor-choice-input.js";
 import { taskReferenceKey } from "@hosty-sdk/app/tasks";
 import { TASK_ORCHESTRATION_GUIDE, taskActions } from "../tasks/tools.js";
 import { matchesAdoption } from "../tasks/adoptions.js";
@@ -32,7 +33,10 @@ import { McpToolPolicy } from "../mcp/policy.js";
 import { type CoreEnvironmentAction, type CoreEnvironment } from "@hosty-sdk/app/sandbox/server";
 import { DevelopmentClient, DevelopmentMcp, developmentTools, workspaceInstructions, type DevelopmentAction, type DevelopmentWorkspace } from "./development.js";
 import { ConnectionError } from "../connections/errors.js";
-import { contextChangeInput, contextChangeBlocked, sameProviderInterface } from "./context-change.js";
+import { contextChangeInput, contextChangeBlocked, executorChangeEvent, sameProviderInterface } from "./context-change.js";
+import type { ExecutorChoice } from "../../shared/executor-choice.js";
+import { sameExecutorRole } from "../../shared/executor-role.js";
+import { childExecutorPending, executorCandidate, executorFamilyPending, executorReadiness } from "./executor-readiness.js";
 import type { ConnectionBinding } from "../connections/types.js";
 import { AppContextError, parseAppIds, validateSelection, captureContext, withAppContext } from "./app-context.js";
 import { mkdir, stat } from "node:fs/promises";
@@ -46,7 +50,7 @@ import { sanitizeToolResult, shouldRetainToolOutput } from "../harness/tool-resu
 import { workingActivity, type SessionActivity, type HarnessActivity } from "../harness/activity.js";
 import { PROVIDER_TRANSCRIPT_VERSION, SessionStorageError, latestUserPromptAt, messageRequestId, type MessageReceipt, type StoredMessageReceipt, type SessionRecord, type SessionStatus, type SessionStore, type StoredEvent } from "./store.js";
 import type { FeedbackMessageReference } from "../feedback/presentation.js";
-import type { TranscriptWindow } from "./chat-transcript.js";
+import { isUserPrompt, type TranscriptWindow } from "./chat-transcript.js";
 import type { AuditReporter } from "../audit.js";
 import type { SettingsStore } from "../settings/store.js";
 import { CORE_PROVIDER_ID, type McpProvider, type ProviderDirectory } from "../settings/providers.js";
@@ -66,7 +70,7 @@ import type { AgentHistoryObservation, AgentHistorySessionState, AgentProviderRe
 import { agentSelectionId } from "../agent-providers/directory.js";
 import { AgentLaunchAccess, type DirectLaunch } from "../agent-providers/launch-access.js";
 import type { AgentConnectionSelection } from "../agent-providers/types.js";
-import { withAgentAuthority } from "../agent-providers/context.js";
+import { currentAgentAuthority, withAgentAuthority } from "../agent-providers/context.js";
 import { ProviderHarnessRun, type ProviderRunContext } from "../agent-providers/run.js";
 import { providerDecisionCard, providerDecisionCardId, transcriptRunId, type QuestionAnswers } from "../agent-providers/decision-identity.js";
 import { reconcileHistoryProjection, type HistoryProjectionClock } from "../agent-providers/history-projection.js";
@@ -126,7 +130,7 @@ export interface SessionListener {
 /** Provider content records that change only the transcript, never the chat record. */
 const TRANSCRIPT_ONLY_EVENTS = new Set(["assistant_text", "tool_use", "tool_result", "command_result", "provider_history_order", "native_agent_details", "native_agent_status", "notice"]);
 type HistoryPosition = { sessionId: string; epoch: string; archiveGeneration?: string; position: number };
-type CompletedDraft = { kind: "message" | "tool"; agentId: string; id: string; text: string };
+type CompletedDraft = { kind: "message" | "tool"; agentId: string; id: string; text: string; incomplete?: true };
 function historyTranscriptRunId(record: SessionRecord, provider: AgentProviderRef, sessionId: string, runId: string): string {
   const changes = record.contextChanges ?? [];
   const index = changes.findIndex(change => change.previousSessionId === sessionId && sameProviderRef(change.previousProvider, provider));
@@ -1065,14 +1069,26 @@ export class SessionManager {
       return draft.text;
   }
 
+  private assistantMessageEvent(chatId: string, runId: string, message: AgentRunProjection["messages"][number], item: AgentWatchItem) {
+    const original = item.kind === "event" && item.event.type === "message.completed" && item.event.data.messageId === message.id
+      && item.event.source.agentId === (message.source?.agentId ?? "root") ? item.event.data.text : undefined;
+    const assembled = this.assembled(chatId, runId, "message", message);
+    const text = typeof original === "string" ? original : assembled;
+    return { type: "assistant_text" as const, text: text ?? message.text,
+      ...(text !== undefined ? { providerMessageComplete: typeof original === "string" || !this.importingPosition.getStore()?.draft?.incomplete } : {}),
+      ...(message.state === "interrupted" ? { incomplete: true } : {}) };
+  }
+
   /** Import is serialized with operator actions on the original chat; it never creates a chat. */
   private async importInstallationObservation(id: string, provider: AgentProviderRef, fact: HistoryReceipt): Promise<void> {
     if (fact.sessionPosition === undefined || !fact.epoch) return this.importProviderFact(id, provider, fact);
     const position = { sessionId: fact.sessionId, epoch: fact.epoch, position: fact.sessionPosition, archiveGeneration: fact.recoveryGeneration };
     const event = fact.item.kind === "event" ? fact.item.event : undefined;
     const kind = event?.type === "message.completed" ? "message" : event?.type === "tool.completed" ? "tool" : undefined;
-    const draft: CompletedDraft | undefined = event && kind && fact.assembled !== undefined
-      ? { kind, agentId: event.source.agentId, id: String(kind === "message" ? event.data.messageId : event.data.toolCallId), text: fact.assembled } : undefined;
+    const completeText = fact.assembled ?? (kind === "message" && typeof event?.data.text === "string" ? event.data.text : undefined);
+    const draft: CompletedDraft | undefined = event && kind && completeText !== undefined
+      ? { kind, agentId: event.source.agentId, id: String(kind === "message" ? event.data.messageId : event.data.toolCallId), text: completeText,
+        ...(fact.assembledIncomplete ? { incomplete: true as const } : {}) } : undefined;
     const importing = { chatId: id, runId: fact.runId, position, replayed: fact.replayed === true, draft };
     try { await this.importingPosition.run(importing, () => this.importProviderFact(id, provider, fact, position)); }
     finally { importing.draft = undefined; }
@@ -1261,7 +1277,8 @@ export class SessionManager {
           const key = positionKey(identity, position);
           // Recover display content clipped by the summary. Status-only completions carry no replacement.
           const assembled = this.importingPosition.getStore()?.draft;
-          const content = event.type === "assistant_text" && (typeof specific.data.text === "string" || assembled?.kind === "message") ? { messageText: event.text }
+          const content = event.type === "assistant_text" && (typeof specific.data.text === "string" || assembled?.kind === "message")
+            ? { messageText: event.text, providerMessageComplete: typeof specific.data.text === "string" || !assembled?.incomplete }
             : event.type === "tool_result" && (typeof specific.data.output === "string" || assembled?.kind === "tool")
               ? { toolOutput: event.output, toolOutputTruncated: event.truncated === true } : {};
           await this.append(id, { type: "provider_history_order", target: identity, providerEventId: key, providerHistoryPosition: position, ...content });
@@ -1286,7 +1303,7 @@ export class SessionManager {
     }
     for (const msg of historyMessages(projection)) if (msg.role === "assistant" && (msg.state === "complete" || msg.state === "interrupted"))
       await append(`message:${msg.source?.agentId ?? "root"}:${msg.id}${msg.state === "interrupted" ? ":interrupted" : ""}`,
-        { type: "assistant_text", text: this.assembled(id, snapshot.ref.id, "message", msg) ?? msg.text, ...(msg.state === "interrupted" ? { incomplete: true } : {}) }, msg.source);
+        this.assistantMessageEvent(id, snapshot.ref.id, msg, item), msg.source);
     for (const tool of projection.tools) {
       const key = (tool.source?.agentId ?? "root") + ":" + tool.id, toolUseId = transcriptToolId(runId, tool.source, tool.id);
       if (!specific || specific.type === "tool.started") await append("tool:" + key, { type: "tool_use", toolUseId, toolName: tool.name, input: tool.input }, tool.source);
@@ -1455,7 +1472,7 @@ export class SessionManager {
         }
         for (const message of (history ? historyMessages(projection) : projection.messages)) if (message.role === "assistant" && ["complete", "interrupted"].includes(message.state))
           await append(`message:${message.source?.agentId ?? "root"}:${message.id}${message.state === "interrupted" ? ":interrupted" : ""}`,
-            { type: "assistant_text", text: this.assembled(id, projection.snapshot.ref.id, "message", message) ?? message.text, ...(message.state === "interrupted" ? { incomplete: true } : {}) }, undefined, message.source);
+            this.assistantMessageEvent(id, projection.snapshot.ref.id, message, item), undefined, message.source);
         for (const tool of projection.tools) {
           const barrier = session.record.taskBarrier;
           if (barrier?.state === "armed" && barrier.runId === projection.snapshot.ref.id && tool.state === "completed"
@@ -3531,6 +3548,111 @@ export class SessionManager {
     });
   }
 
+  private async executorStatus(live: LiveSession, credential?: string) {
+    const record = live.record, state = record.providerExecution;
+    const historyBusy = () => state && this.historyFeeds?.delivery.busyFor(record.id, state.selection.provider, state.sessionId);
+    const candidate = executorCandidate(record, historyBusy());
+    if (!candidate.ready) return candidate;
+    const capabilitiesFor = async (provider: AgentProviderRef) =>
+      this.agentBackend?.capabilities(provider, credential ? async () => credential : currentAgentAuthority).catch(() => undefined);
+    const capabilities = candidate.run.writerScopeClosed ? undefined : await capabilitiesFor(candidate.run.ref.provider);
+    const events = await this.store.readEvents(record.id);
+    const status = executorReadiness(record, events, candidate, capabilities);
+    if (status.ready && await executorFamilyPending(this.store, record.id, async launch =>
+      childExecutorPending(launch, await this.getSession(launch.child.id), this.store, capabilitiesFor)))
+      return { ready: false as const, reason: "Wait for the conversation’s child agents and their pending work to finish." };
+    if (status.ready && historyBusy()) return { ready: false as const, reason: "Wait for Harness to finish receiving this turn’s history." };
+    return status;
+  }
+
+  async executorOptions(id: string, owner: string, credential?: string) {
+    return this.serialize(id, async () => {
+      const live = await this.requireLive(id);
+      if (live.record.createdBy !== owner) throw new SessionNotFoundError(id);
+      const status = await this.executorStatus(live, credential);
+      return { selectionRevision: live.record.selectionRevision ?? 0, blockedReason: status.ready ? null : status.reason,
+        ...(status.ready ? { replySeq: status.reply.seq } : {}) };
+    });
+  }
+
+  /** Called in the serialized send, after validating its normal attachment, authority and workspace prerequisites. */
+  private async applyExecutorChangeLocked(live: LiveSession, choice: ExecutorChoice, requestId: string, owner: string,
+    credential: string, sendFingerprint: string, prepareFreshReply: (replyText: string) => void): Promise<void> {
+    if (owner !== live.record.createdBy) throw new SessionNotFoundError(live.record.id);
+    if (!credential) throw new AppContextError(401, "reauth_required", "Sign in through Core to change the executor.");
+    await this.flushAppContextEvent(live);
+    const record = live.record, previous = record.selection, state = record.providerExecution;
+    if (!this.connections?.remote || !previous || !state) throw new AppContextError(409, "provider_required", "Start a provider-backed chat before switching executors.");
+    const fingerprint = createHash("sha256").update(JSON.stringify([choice, sendFingerprint])).digest("hex");
+    const receipt = record.executorChanges?.find(change => change.requestId === requestId);
+    if (receipt) {
+      if (receipt.fingerprint !== fingerprint) throw new AppContextError(409, "message_request_conflict", "This send already selected a different executor or message.");
+      const events = await this.store.readEvents(record.id, receipt.reply ? receipt.reply.seq - 1 : receipt.eventSeq);
+      if (receipt.revision !== record.selectionRevision || (receipt.reply ? state.contextId !== requestId || state.runId !== undefined : state.runId !== receipt.sourceRunId)
+        || events.some(event => event.seq > receipt.eventSeq && isUserPrompt(event)))
+        throw new AppContextError(409, "selection_conflict", "A later turn or selection has superseded this send.");
+      if (!receipt.reply) return;
+      prepareFreshReply(this.reviewedReply(events, receipt.reply));
+      return;
+    }
+    if (record.contextChanges?.some(change => change.requestId === requestId))
+      throw new AppContextError(409, "context_request_conflict", "This send ID was used for another context change.");
+    if (choice.expectedRevision !== (record.selectionRevision ?? 0))
+      throw new AppContextError(409, "selection_conflict", "Review the current executor settings before sending.");
+
+    const previousProfile = record.agentProfile ?? null;
+    const sameProfile = previousProfile?.id === choice.profileId && previousProfile.revision === choice.profileRevision;
+    if (choice.profileId && !sameProfile && !this.profiles)
+      throw new AppContextError(409, "profiles_unavailable", "Profiles are unavailable.");
+    const profile = choice.profileId === null ? null : sameProfile ? previousProfile : await this.profiles!.select(choice.profileId, choice.profileRevision);
+    const binding = await this.connections.binding(choice.connectionId);
+    if (!binding?.selection || agentSelectionId(binding.selection) !== choice.expectedBinding)
+      throw new AppContextError(409, "provider_connection_changed", "The selected provider or account changed. Review its current connection.");
+    if (profile?.connectionId && ![binding.connectionId, choice.expectedBinding].includes(profile.connectionId))
+      throw new AppContextError(409, "profile_provider", "The selected profile uses a different connection.");
+    const model = { model: choice.model, reasoningEffort: choice.reasoningEffort };
+    if (model.model || model.reasoningEffort) {
+      const { validateSelection: validateModel } = await import("../agent-providers/models.js");
+      validateModel(model, await this.connections.models(binding.connectionId, choice.expectedBinding));
+    }
+    const status = await this.executorStatus(live, credential);
+    if (!status.ready) throw new AppContextError(409, "executor_change_blocked", status.reason);
+    if (status.reply.seq !== choice.replySeq)
+      throw new AppContextError(409, "executor_reply_changed", "A different reply is now current. Review it before sending.");
+    const skills = profile?.skillIds ?? (previousProfile ? [] : record.skillIds);
+    const fresh = choice.expectedBinding !== agentSelectionId(previous)
+      || !sameExecutorRole(previousProfile?.instructions, record.skillIds, profile?.instructions, skills);
+    if (!fresh && (profile?.id ?? null) === (previousProfile?.id ?? null) && profile?.revision === previousProfile?.revision
+      && model.model === (record.executionSelection?.model ?? null) && model.reasoningEffort === (record.executionSelection?.reasoningEffort ?? null))
+      return;
+
+    const next = structuredClone(live.record), revision = choice.expectedRevision + 1, ts = new Date().toISOString();
+    Object.assign(next, binding, { agentProfile: profile, profileLocked: true, skillIds: skills, executionSelection: model, selectionRevision: revision, updatedAt: ts });
+    if ((previousProfile?.instructions?.trim() ?? "") !== (profile?.instructions?.trim() ?? "")) delete next.instructionSnapshot;
+    if (fresh) {
+      prepareFreshReply(status.reply.text);
+      delete next.skillExportId;
+    }
+    next.lastEventSeq++;
+    next.executorChanges = [...next.executorChanges ?? [], { requestId, fingerprint, revision, sourceRunId: status.reply.runId, eventSeq: next.lastEventSeq,
+      ...(fresh ? { reply: { seq: status.reply.seq, digest: createHash("sha256").update(status.reply.text).digest("hex") } } : {}) }];
+    next.appContextEvent = executorChangeEvent(record, next, requestId, fresh ? status.reply.seq : undefined);
+    if (fresh) {
+      const newState: ProviderExecutionState = { version: 1, contextId: requestId, selection: binding.selection, sessionId: randomUUID() };
+      await this.publishNativeContext(live, next, newState, requestId, fingerprint, credential);
+      return;
+    }
+    live.record = await this.saveContextCheckpoint(next, "executorChanges", requestId);
+    await this.flushAppContextEvent(live);
+  }
+
+  private reviewedReply(events: StoredEvent[], reference: { seq: number; digest: string }): string {
+    const reply = events.find(event => event.seq === reference.seq);
+    if (typeof reply?.text !== "string" || createHash("sha256").update(reply.text).digest("hex") !== reference.digest)
+      throw new AppContextError(409, "executor_reply_changed", "The original final reply is unavailable. Review the conversation before sending.");
+    return reply.text;
+  }
+
   private async changeContextLocked(live: LiveSession, input: ReturnType<typeof contextChangeInput>, credential: string, automaticResume = false) {
     await this.flushAppContextEvent(live);
     const record = live.record, previous = record.selection, id = record.id;
@@ -3560,14 +3682,8 @@ export class SessionManager {
     const state: ProviderExecutionState = { version: 1, contextId: input.requestId, selection: selected, sessionId: resumed?.ref.id ?? randomUUID(),
       ...(resumed ? { session: resumed, reconnect: { requestId: input.requestId, expectedSessionRevision: resumed.revision } } : {}) };
     const next = structuredClone(record), ts = new Date().toISOString();
-    next.contextChanges = [...record.contextChanges ?? [], { requestId: input.requestId, fingerprint,
-      previousProvider: previous.provider, previousConnection: previous.connection, previousSessionId: record.providerExecution.sessionId, previousRunId: record.providerExecution.runId }];
-    Object.assign(next, binding, { providerLocked: true, executionSelection: model, selectionRevision: automaticResume ? input.expectedRevision : input.expectedRevision + 1,
-      updatedAt: ts, status: "idle", providerExecution: state, harnessSessionId: state.sessionId });
-    delete next.agentRunId; delete next.providerObservedRunId; delete next.providerStopProof;
-    delete next.providerHistoryContact; delete next.providerStatusContact; delete next.parkedQuestionRun; delete next.decisionRunIds;
-    delete next.mcpPendingApprovals; delete next.providerUploads;
-    next.decisionGeneration = (record.decisionGeneration ?? 0) + 1;
+    Object.assign(next, binding, { executionSelection: model, selectionRevision: automaticResume ? input.expectedRevision : input.expectedRevision + 1,
+      updatedAt: ts, providerExecution: state, harnessSessionId: state.sessionId });
     const head = next.messageQueue?.entries[0];
     if (automaticResume && head?.state === "sending" && head.attempt?.clientRequestId === input.requestId) {
       // The already-validated owner send retains its payload and verified native thread across the reinstall.
@@ -3581,28 +3697,44 @@ export class SessionManager {
     next.appContextEvent = { seq: next.lastEventSeq, ts, type: "notice", contextChanged: true, contextMode: input.mode,
       contextRequestId: input.requestId, message: resumed ? "The provider verified the previous native context. The next message will resume it."
         : "New native context. Previous messages and attachments stay in this chat and are not sent to the model." };
+    return this.publishNativeContext(live, next, state, input.requestId, fingerprint, credential);
+  }
+
+  private async publishNativeContext(live: LiveSession, next: SessionRecord, state: ProviderExecutionState, requestId: string, fingerprint: string, credential: string) {
+    const record = live.record, id = record.id, previous = record.selection!, execution = record.providerExecution!;
+    next.contextChanges = [...record.contextChanges ?? [], { requestId, fingerprint, previousProvider: previous.provider, previousConnection: previous.connection,
+      previousSessionId: execution.sessionId, previousRunId: execution.runId }];
+    Object.assign(next, { providerLocked: true, status: "idle", providerExecution: state, harnessSessionId: state.sessionId });
+    delete next.agentRunId; delete next.providerObservedRunId; delete next.providerStopProof;
+    delete next.providerHistoryContact; delete next.providerStatusContact; delete next.parkedQuestionRun; delete next.decisionRunIds;
+    delete next.mcpPendingApprovals; delete next.providerUploads;
+    next.decisionGeneration = (record.decisionGeneration ?? 0) + 1;
     // Stage the outbox first. The record and its pending transcript boundary publish one atomic decision.
-    if (!(await this.store.readProviderExecution(id))) await this.store.saveProviderExecution(id, record.providerExecution);
+    if (!(await this.store.readProviderExecution(id))) await this.store.saveProviderExecution(id, execution);
     await this.store.saveProviderExecution(id, state);
-    try { await this.store.saveRecord(next); }
-    catch (error) {
-      const saved = await this.store.readRecord(id);
-      if (saved?.contextChanges?.at(-1)?.requestId !== input.requestId) throw error;
-      Object.assign(next, saved);
-    }
+    next = await this.saveContextCheckpoint(next, "contextChanges", requestId);
     const handle = live.run;
     live.run = null; live.runEpoch = undefined; live.record = next; this.providerStates.set(id, state);
     live.credential = live.workspaceCredential = credential;
     this.clearRefresh(live); this.clearSuggestion(live); live.pendingApprovals.clear(); live.pendingQuestions.clear();
     this.providerProjections.delete(id); this.providerAgentStatuses.delete(id); this.providerFiles.delete(id);
-    this.historyFeeds?.bind(selected.provider, state.sessionId, id, record.createdBy);
+    this.historyFeeds?.bind(state.selection.provider, state.sessionId, id, record.createdBy);
     this.disconnectNativeMcp(id, false);
     // A provider observer may be waiting for this same session lane. Epoch checks fence its callbacks immediately.
     if (handle?.detach) this.trackSubagents(handle.detach());
     await this.flushAppContextEvent(live);
-    this.fanOut(live, { type: "session_status", status: "idle", seq: live.record.lastEventSeq, ts, transient: true, providerHistoryContact: null });
+    this.fanOut(live, { type: "session_status", status: "idle", seq: live.record.lastEventSeq, ts: next.updatedAt, transient: true, providerHistoryContact: null });
     if (next.messageQueue?.entries.length) this.fanOut(live, this.queueEvent(live));
     return live.record;
+  }
+
+  private async saveContextCheckpoint(next: SessionRecord, ledger: "contextChanges" | "executorChanges", requestId: string) {
+    try { await this.store.saveRecord(next); return next; }
+    catch (error) {
+      const saved = await this.store.readRecord(next.id);
+      if (saved?.[ledger]?.at(-1)?.requestId !== requestId) throw error;
+      return saved;
+    }
   }
 
   private async validateProfileSelection(config: AgentProfileConfig | null, connectionId?: string, bindingRevision?: string): Promise<void> {
@@ -4492,11 +4624,17 @@ export class SessionManager {
     });
   }
 
-  async postMessage(id: string, text: string, credential?: string, attachments: string[] = [], context: { externalStart?: true; verifyAgentLaunch?: (record: SessionRecord) => Promise<void>; subagentInput?: "assignment" | "result"; subagentRunId?: string; queueEntryId?: string; feedback?: FeedbackMessageReference; taskContinuation?: { id: string; generation: number; owner: string; snapshot: string }; decisionContinuation?: Pick<DecisionWait, "id" | "owner" | "snapshot" | "cancellationGeneration">; promptSuggestions?: boolean; taskDispatch?: boolean; selectionRevision?: unknown; expectedRevision?: unknown; withoutDetails?: boolean; dispatchId?: string; workspaceCredential?: string | null; clientRequestId?: unknown; actorUserId?: string } = {}): Promise<MessageReceipt | void> {
+  async postMessage(id: string, text: string, credential?: string, attachments: string[] = [], context: { executorChange?: unknown; externalStart?: true; verifyAgentLaunch?: (record: SessionRecord) => Promise<void>; subagentInput?: "assignment" | "result"; subagentRunId?: string; queueEntryId?: string; feedback?: FeedbackMessageReference; taskContinuation?: { id: string; generation: number; owner: string; snapshot: string }; decisionContinuation?: Pick<DecisionWait, "id" | "owner" | "snapshot" | "cancellationGeneration">; promptSuggestions?: boolean; taskDispatch?: boolean; selectionRevision?: unknown; expectedRevision?: unknown; withoutDetails?: boolean; dispatchId?: string; workspaceCredential?: string | null; clientRequestId?: unknown; actorUserId?: string } = {}): Promise<MessageReceipt | void> {
     const submittedAt = context.queueEntryId || context.subagentInput || context.taskDispatch || context.taskContinuation
       || context.decisionContinuation || context.feedback ? null : new Date().toISOString();
     const clientRequestId = context.clientRequestId === undefined ? undefined : this.messageRequest(context.clientRequestId);
     const actorUserId = clientRequestId ? this.messageActor(context.actorUserId) : undefined;
+    const executorChange = context.executorChange === undefined ? undefined : executorChoiceInput(context.executorChange);
+    if (executorChange && (!clientRequestId || !actorUserId || !context.workspaceCredential || context.queueEntryId || context.subagentInput
+      || context.externalStart || context.taskDispatch || context.taskContinuation || context.decisionContinuation || context.dispatchId || context.feedback))
+      throw new AppContextError(403, "executor_owner_required", "Send the executor change directly from the owner chat.");
+    if (executorChange && executorChange.expectedRevision !== (context.selectionRevision ?? 0))
+      throw new AppContextError(409, "selection_conflict", "Review the executor selection before sending.");
     if (context.feedback && (context.feedback.version !== 1 || typeof context.feedback.dispatchId !== "string"
       || !clientRequestId || context.feedback.dispatchId.toLowerCase() !== clientRequestId))
       throw new AppContextError(400, "feedback_reference_invalid", "Feedback presentation must reference this exact admitted message.");
@@ -4504,6 +4642,7 @@ export class SessionManager {
     // The reference is derived from the message UUID, not independent admission input. Keep the
     // existing fingerprint so accepted/uncertain receipts from before cards remain replayable.
     const fingerprint = clientRequestId ? createHash("sha256").update(JSON.stringify({
+      ...(executorChange ? { executorChange } : {}),
       ...(context.promptSuggestions === true ? { promptSuggestions: true } : {}),
       ...(context.subagentInput ? { subagentInput: context.subagentInput, subagentRunId: context.subagentRunId } : {}),
       actorUserId, text, attachments, appContextRevision: context.expectedRevision ?? 0,
@@ -4515,6 +4654,8 @@ export class SessionManager {
     const preparation = this.serialize(id, async () => {
       const session = await this.requireLive(id);
       const retryFamilyInput = this.beforeSubagentStart(session.record, context.subagentRunId);
+      if (executorChange && (session.record.createdBy !== actorUserId || !this.connections?.remote))
+        throw new AppContextError(403, "executor_owner_required", "Only the owner can change the executor of a provider chat.");
       if (clientRequestId) {
         const receipt = await this.store.readMessageReceipt(id, clientRequestId);
         if (receipt) {
@@ -4527,6 +4668,8 @@ export class SessionManager {
             throw new AppContextError(409, "message_request_rejected", "This message was not sent. Review its rejection before starting another turn.");
           if (result.state === "accepted") return result;
         }
+        if (!executorChange && session.record.executorChanges?.some(change => change.requestId === clientRequestId))
+          throw new AppContextError(409, "message_request_conflict", "This request must include the executor selection reviewed for the original send.");
       }
       await context.verifyAgentLaunch?.(session.record);
       if (context.externalStart) {
@@ -4613,7 +4756,7 @@ export class SessionManager {
       }
       if (this.executionMode !== undefined && session.record.executionMode !== this.executionMode)
         throw new WorkerError("worker_recovery_required", "Recover the previous worker before resuming this conversation in the selected application runtime.");
-      if ((context.selectionRevision ?? 0) !== (session.record.selectionRevision ?? 0)) throw new AppContextError(409, "selection_conflict", "Model selection changed. Review it before sending.");
+      if (!executorChange && (context.selectionRevision ?? 0) !== (session.record.selectionRevision ?? 0)) throw new AppContextError(409, "selection_conflict", "Model selection changed. Review it before sending.");
       const docker = session.record.executionMode === "docker";
       let dispatched = false;
       let messageReceipt: StoredMessageReceipt | undefined;
@@ -4625,15 +4768,17 @@ export class SessionManager {
         session.subagentRunId = context.subagentRunId;
         let selectedAdapter = this.adapter;
         if (this.connections) {
-          let binding = this.bindingFor(session.record);
+          let binding = executorChange ? await this.connections.binding(executorChange.connectionId) : this.bindingFor(session.record);
           if (!binding) throw new ConnectionError(409, "provider_required", "Choose the provider for this chat before sending a message.");
+          if (executorChange && (!binding.selection || agentSelectionId(binding.selection) !== executorChange.expectedBinding))
+            throw new ConnectionError(409, "provider_connection_changed", "Review the selected provider connection before sending.");
           await withAgentAuthority(async () => session.record.taskDispatch && session.record.taskExecutionId
             ? { kind: "task", dispatch: session.record.taskDispatch, executionId: session.record.taskExecutionId }
             : workspaceCredential ?? session.credential ?? "", async () => {
             const saved = binding!;
             try { release = await this.connections!.reserve(saved); }
             catch (error) {
-              if (!(error instanceof ConnectionError && error.code === "provider_connection_changed") || !credential
+              if (executorChange || !(error instanceof ConnectionError && error.code === "provider_connection_changed") || !credential
                 || actorUserId !== session.record.createdBy || !clientRequestId || context.subagentInput || context.externalStart
                 || context.taskDispatch || context.decisionContinuation || context.dispatchId || !session.record.providerExecution) throw error;
               const current = await this.connections!.resolveCurrentBinding?.(saved);
@@ -4655,21 +4800,20 @@ export class SessionManager {
         const snapshot = await captureContext(this.providers, session.record.appIds ?? [], revision, context.withoutDetails === true);
         // Resolved before anything is written, so a name that is not a stored name fails the whole
         // message rather than leaving a user_message event that names a file the harness never got.
-        await this.messageQueues.retainAcceptedAttachments(session.record, attachments);
         const attached: Array<{ name: string; path: string; size: number }> = [];
-        for (const name of attachments) {
-          const file = this.store.attachmentPath(id, name);
-          if (file === null) {
-            throw new Error("attachments need a workspace, and this gateway has none");
+        try {
+          await this.messageQueues.retainAcceptedAttachments(session.record, attachments);
+          for (const name of attachments) {
+            const file = this.store.attachmentPath(id, name);
+            if (file === null) throw new Error("attachments need a workspace, and this gateway has none");
+            const info = await stat(file).catch(() => null);
+            if (!info?.isFile()) throw new Error(`attachment not found: ${name}`);
+            attached.push({ name, path: file, size: info.size });
           }
-          // A well-formed name is not a stored file. Without this, `missing.txt` — or any name after
-          // the cache was lost or restored without it — would be written into the transcript and handed
-          // to the harness as a path to read, and the model would report on a file that is not there.
-          const info = await stat(file).catch(() => null);
-          if (info === null || !info.isFile()) {
-            throw new Error(`attachment not found: ${name}`);
-          }
-          attached.push({ name, path: file, size: info.size });
+        } catch (error) {
+          if (executorChange && !session.record.executorChanges?.some(change => change.requestId === clientRequestId))
+            throw new AppContextError(409, "executor_attachments_rejected", "The attachments could not be prepared. Review them before sending.");
+          throw error;
         }
         if (context.workspaceCredential !== undefined) {
           session.workspaceCredential = context.workspaceCredential;
@@ -4712,6 +4856,33 @@ export class SessionManager {
             await this.store.saveRecord(session.record);
           }
         }
+        const providerMessage = (body: string) => {
+          const message = attachmentRequestText(body, attached.length);
+          return snapshot.apps.length || snapshot.revision > 0 ? withAppContext(message, snapshot) : message;
+        };
+        let transferredPrompt: string | undefined;
+        const prepareFreshReply = (reply: string) => {
+          transferredPrompt = providerMessage(executorMessage(reply, text));
+          // The public runs.start input allows up to 1,048,576 Unicode characters.
+          if (transferredPrompt.length > 1_048_576 && [...transferredPrompt].length > 1_048_576)
+            throw new AppContextError(413, "executor_input_too_large", "The complete previous reply and new message exceed the provider input limit.");
+        };
+        if (executorChange)
+          await this.applyExecutorChangeLocked(session, executorChange, clientRequestId!, actorUserId!, context.workspaceCredential!, fingerprint!, prepareFreshReply);
+        const transfer = session.record.executorChanges?.find(change => change.requestId === session.record.providerExecution?.contextId);
+        if (transferredPrompt === undefined && transfer?.reply && transfer.reply.deliveryRequestId !== null) {
+          // A definitive pre-start rejection restores the operator's editable draft. Its replacement
+          // uses another UUID, but the reviewed quote still belongs to this native context's first send.
+          const previous = await this.store.readMessageReceipt(id, transfer.reply.deliveryRequestId ?? transfer.requestId);
+          if (previous?.state === "accepted") transfer.reply.deliveryRequestId = null;
+          else {
+            if (previous?.state === "unknown") throw new AppContextError(409, "message_outcome_unknown", "Resolve the previous executor send before retrying.");
+            if (!clientRequestId || actorUserId !== session.record.createdBy || context.subagentInput || context.feedback || context.externalStart
+              || context.taskDispatch || context.taskContinuation || context.decisionContinuation || context.dispatchId)
+              throw new AppContextError(409, "executor_owner_required", "Send the first message in this context from the owner chat.");
+            prepareFreshReply(this.reviewedReply(await this.store.readEvents(id, transfer.reply.seq - 1), transfer.reply));
+          }
+        }
         if (context.dispatchId && session.record.handoffDispatch) {
           // Persist before any externally observable dispatch. A crash in this window is unknown,
           // never permission to execute the same accepted handoff again.
@@ -4740,6 +4911,7 @@ export class SessionManager {
           };
         });
         session.sourceAdmissionInFlight = { id: admissionRunId, settled };
+        if (transferredPrompt !== undefined && transfer?.reply) transfer.reply.deliveryRequestId = clientRequestId;
         session.record.sourceAdmission = { ...(clientRequestId ? { clientRequestId } : {}), runId: admissionRunId, state: "preparing",
           ...(this.connections?.remote && clientRequestId && !context.subagentInput && !context.taskDispatch &&
             !context.feedback && !context.decisionContinuation && !context.taskContinuation
@@ -4865,15 +5037,19 @@ export class SessionManager {
         }
         this.scheduleMcpRefresh(id);
         if (this.connections?.remote) this.providerFiles.set(id, attached);
-        const message = this.connections?.remote
-          ? attachmentRequestText(text, attached.length)
-          : withAttachedPaths(text, attached.map(file => file.path));
-        const prompt = message + (this.development?.available && !this.connections?.remote ? "\n\n" + workspaceInstructions(await this.developmentMcp.project(session.record.developmentWorkspaces ?? []) as DevelopmentWorkspace[], this.mcpPolicy.canonicalCore ? { sessionId: id, leaseId: session.record.developmentLease } : undefined) : "");
+        let prompt: string;
+        if (this.connections?.remote) {
+          prompt = transferredPrompt ?? providerMessage(text);
+        } else {
+          const message = withAttachedPaths(text, attached.map(file => file.path));
+          const localPrompt = message + (this.development?.available ? "\n\n" + workspaceInstructions(await this.developmentMcp.project(session.record.developmentWorkspaces ?? []) as DevelopmentWorkspace[], this.mcpPolicy.canonicalCore ? { sessionId: id, leaseId: session.record.developmentLease } : undefined) : "");
+          prompt = snapshot.apps.length || snapshot.revision > 0 ? withAppContext(localPrompt, snapshot) : localPrompt;
+        }
         if (session.record.sourceAdmission?.state !== "dispatching") {
           session.record.sourceAdmission!.state = "dispatching"; await this.store.saveRecord(session.record);
         }
         dispatched = true;
-        session.run.send(snapshot.apps.length || snapshot.revision > 0 ? withAppContext(prompt, snapshot) : prompt);
+        session.run.send(prompt);
         if (context.dispatchId && session.record.handoffDispatch) {
           if (session.record.handoffDispatch.state === "unknown") session.record.handoffDispatch.state = "running";
           await this.store.saveRecord(session.record);
@@ -4916,6 +5092,9 @@ export class SessionManager {
           await this.store.saveRecord(session.record);
         }
         if (messageReceipt && !dispatched) await this.setStatus(id, "failed");
+        if (executorChange && !dispatched && !messageReceipt && !session.record.executorChanges?.some(change => change.requestId === clientRequestId)
+          && (error instanceof ConnectionError || error instanceof AgentApiError) && error.status === 503)
+          throw new AppContextError(503, "executor_target_unavailable", error.message);
         throw error;
       } finally { release?.(); }
     });

@@ -40,7 +40,7 @@ export function SessionProfileField({ controller }: { controller: ReturnType<typ
     <FieldTitle>Agent profile</FieldTitle>
     {locked ? <>
       <div className="flex items-center gap-2 text-sm" aria-label="Current agent profile"><LockKeyhole className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" /><span className="wrap-anywhere">{session.agentProfile?.name ?? "No profile"}</span></div>
-      <FieldDescription>{session.taskExecutionId ? "Fixed for this task." : "Fixed after the first message."}</FieldDescription>
+      <FieldDescription>{session.taskExecutionId ? "Fixed for this task." : "Selected for the current context."}</FieldDescription>
     </> : <>
 
     <DropdownMenu onOpenChange={open => { if (open) refresh(); }}><DropdownMenuTrigger asChild>
