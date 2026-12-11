@@ -98,6 +98,27 @@ it("deduplicates identical result delivery and makes conflicting results explici
   expect(items).toHaveLength(1); expect(items[0]).toMatchObject({ commandResults: { 1: { status: "unknown", conflict: true } } });
 });
 
+it("keeps a reordered receipt separate without one earlier recorded call from the same turn and provider generation", () => {
+  const run = "9ba7e7b0-7c31-41c4-8cf5-89d743a28610";
+  const generation = "c0892982-ded2-4e8d-a5af-e69ab980e7bf";
+  const scope = { toolUseId: "one", providerGeneration: generation };
+  const call = event(2, "tool_use", { ...scope, toolName: "Command", providerEventId: `${run}:tool:root:a` });
+  const result = event(3, "tool_result", { ...scope, providerEventId: `${run}:output:root:a:completed`, status: "completed", output: "output" });
+  const command = event(4, "command_result", { ...scope, providerEventId: `${run}:command:root:a:completed`, status: "completed" });
+  for (const tail of [
+    [],
+    [{ ...call, seq: 5 }],
+    [{ ...call, providerGeneration: undefined }],
+    [{ ...call, providerEventId: `${run}:tool:child:a` }],
+    [event(6, "user_message"), call],
+    [call, { ...call, seq: 1 }],
+    [{ ...call, toolName: "ToolSearch" }, { ...call, seq: 1, toolName: "Read" }],
+  ]) {
+    const items = transcriptItems([result, command, ...tail], new Set(), new Map(), true);
+    expect(items.slice(0, 2).map(item => item.key)).toEqual(["event-3", "event-4"]);
+  }
+});
+
 it.each([event(2, "result", { status: "success" }), event(2, "error"), ...["idle", "cancelled", "failed", "abandoned"].map(status => event(2, "session_status", { status }))])("does not associate a late result after a terminal turn boundary: %j", boundary => {
   const items = transcriptItems([event(1, "tool_use", { toolName: "Command", toolUseId: "command:run:1" }), boundary, event(3, "command_result", { toolUseId: "command:run:1", status: "completed", exitCode: 0 })], new Set());
   expect(items[0]).toMatchObject({ commandResults: {} }); expect(items.at(-1)).toMatchObject({ key: "event-3", kind: "event" });
