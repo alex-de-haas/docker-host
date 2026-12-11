@@ -19,7 +19,7 @@ public sealed partial class CoreLifecycleServiceTests
     public async Task WorkspaceDelete_ReturnsConfirmedLiveAppAfterBrowserClosesBeforeRemovingSource()
     {
         const string appId = "test.created", browser = "deletion-reviewer";
-        var (f, owner, workspaces, tree, _, _) = await LocalHandoffFixture();
+        var (f, owner, workspaces, tree, _, _) = await LocalHandoffFixture(shortPaths: true);
         await AddManifestPackageRuntime(f, tree);
         await f.Service.StartAsync(appId);
         await f.Service.ExecuteTargetAsync(await ExecutionRequest(f, owner, "workspace", tree), default);

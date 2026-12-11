@@ -1,6 +1,6 @@
 ---
 created: 2026-10-14
-updated: 2026-11-25
+updated: 2026-12-11
 summary: Parent-managed child Core environments with ordinary applications and accounts, private copied or workspace builds, lifecycle recovery and unified Dashboard controls.
 components: [apps/core, apps/harness, apps/shell, apps/demo-app, packages/app-sdk]
 ---
@@ -97,6 +97,10 @@ The resulting child session stays private in the parent-owned child root. The JS
 uses that child account, supports bounded relative `/api/` requests, and rejects redirects/streaming.
 Normal Core authorization and installation review remain in effect: an administrator API request
 does not bypass an app-install confirmation. API writes retain the called endpoint's replay rules.
+For an agent's own integration check, the agent signs in as its submitting child administrator,
+reviews the requested app, runtime and access on the child confirmation page, completes the
+in-scope installation and verifies the running app. A preview requested for operator inspection
+is handed over after verification. Explicit MCP Ask and Disabled settings still apply.
 An operator signs into the child Core normally; Harness lists Core and running app preview links.
 Dashboard also exposes [Get access](../environment-administrator-access/feature.md) for ordinary
 setup or recovery, including after an agent has registered an administrator.

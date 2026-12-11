@@ -13,6 +13,9 @@ follow the operator's editable instructions.
 
 A workspace can include several repositories. Use one registered worktree per repository and retain
 both the aggregate workspace ID and each worktree ID. Use the worktree ID for source and Git tools.
+When preparing a workspace, express the task briefly in English in the `name` argument
+(for example `Fix sign-in`). Core derives the new Git branch from this name and returns the
+exact ref to use. Continue the conversation in the operator's language.
 
 For one Git repository use `source`. For several, declare a `sources` object keyed by name and
 refer to an entry from a service with `sourceRef`. Use `primarySource` to identify the named entry
