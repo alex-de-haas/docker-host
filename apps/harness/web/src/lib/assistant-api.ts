@@ -33,6 +33,7 @@ export type AssistantQuestion = {
 export type AssistantSession = {
   recoverableQuestionIds?: string[];
   parentSessionId?: string;
+  waitingForProviderCapacity?: true;
   subagents?: SessionSubagent[];
   providerStatusContact?: { runId: string; observedAt: string; reason: "unavailable" | "denied" | "invalid" };
   providerHistoryContact?: { runId: string; observedAt: string; reason: "denied" | "invalid" | "unavailable" };

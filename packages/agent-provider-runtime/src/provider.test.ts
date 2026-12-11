@@ -130,6 +130,24 @@ describe("independent provider admission", () => {
     expect(await f.controller.startRun(f.sessionId, id, command, body, actor)).toEqual(run);
     expect(f.driver.start).toHaveBeenCalledOnce();
   });
+  it("uses a changed installation limit for new admissions while preserving existing runs and exact retries", async () => {
+    const { controller, driver, sessionId, store } = await fixture();
+    let limit = 1;
+    controller.connections.concurrencyLimit = { read: async () => limit, update: async value => { limit = value; } };
+    const second = randomUUID(), third = randomUUID(), firstRun = randomUUID(), secondRun = randomUUID();
+    for (const id of [second, third]) await controller.createSession(id, create, JSON.stringify(create), actor);
+    const command = input("1"), bytes = JSON.stringify(command);
+    await controller.startRun(sessionId, firstRun, command, bytes, actor);
+    await expect(controller.startRun(second, secondRun, command, bytes, actor)).rejects.toMatchObject({ status: 409, code: "provider_busy" });
+    limit = 2;
+    const admitted = await controller.startRun(second, secondRun, command, bytes, actor);
+    limit = 1;
+    expect(await controller.startRun(second, secondRun, command, bytes, actor)).toEqual(admitted);
+    await expect(controller.startRun(third, randomUUID(), command, bytes, actor)).rejects.toMatchObject({ code: "provider_busy" });
+    expect(store.occupiedSlots()).toBe(2);
+    expect(driver.start).toHaveBeenCalledTimes(2);
+    expect(driver.cancel).not.toHaveBeenCalled();
+  });
   it("a before-admission cancellation fences a delayed identical start without a native effect", async () => {
     const f = await fixture(), id = randomUUID(), command = input("1"), body = JSON.stringify(command);
     const cancel = { requestId: randomUUID(), fenceIfNotAdmitted: { sessionId: f.sessionId, startDigest: bytesHash(body) } };
