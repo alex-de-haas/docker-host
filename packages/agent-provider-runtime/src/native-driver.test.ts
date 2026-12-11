@@ -37,7 +37,7 @@ async function setup(block = false) {
   controller.driver = driver; await driver.initialize(); closers.push(() => controller.close());
   const sessionId = randomUUID(), input = { configuration: { connection: { id: "connection", revision: "1" } } };
   await controller.createSession(sessionId, input, JSON.stringify(input), actor);
-  return { controller, driver, store, authority, sessionId, starts, sent, adapter, counts: () => ({ stops, claims }) };
+  return { controller, driver, store, authority, directory, sessionId, starts, sent, adapter, counts: () => ({ stops, claims }) };
 }
 async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean): Promise<T> {
   const deadline = Date.now() + 5000;
@@ -45,6 +45,25 @@ async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean): 
   throw new Error("Provider state did not reach the expected condition.");
 }
 describe("native execution behind the public lifecycle", () => {
+  it("starts an admitted native turn when the saved limit overrides a zero environment limit", async () => {
+    const f = await setup(), runId = randomUUID();
+    const connections = { ...f.controller.connections, concurrencyLimit: { read: async () => 1, update: vi.fn() } };
+    const controller = new ProviderController(f.store, f.authority, connections, fixtureCapabilities, 0);
+    controller.driver = f.driver;
+    // Admission commits before the production supervisor initializes its private worker.
+    vi.spyOn(f.driver, "start").mockResolvedValueOnce(undefined);
+    const command: AgentRunInput = { expectedSessionRevision: "1", configurationRevision: "1", continuation: "start", input: { text: "Start after raising the limit" } };
+    await controller.startRun(f.sessionId, runId, command, JSON.stringify(command), actor);
+    const driver = new NativeExecution(controller, f.store, f.authority, connections,
+      new AttachmentStore(path.join(f.directory, "assets"), provider), f.directory, () => "http://127.0.0.1:1", undefined, undefined, runId);
+    controller.driver = driver;
+    closers.push(() => controller.close());
+    await driver.initialize();
+    const run = await until(() => controller.snapshot(runId), snapshot => snapshot.stopConfirmed);
+    expect(run.state).toBe("succeeded");
+    expect(f.sent).toEqual(["Start after raising the limit"]);
+  });
+
   it("releases staged native output only with its public event and cursor, and can retry a failed commit", async () => {
     const f = await setup(), id = randomUUID();
     const session = await f.store.load(f.sessionId);

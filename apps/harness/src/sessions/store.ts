@@ -731,6 +731,7 @@ export class SessionStore {
       if (!current || current.contextId !== observed.contextId || current.runId !== observed.runId || current.sessionId !== observed.sessionId)
         throw new Error("The provider observation belongs to an earlier execution.");
       const next = { ...current, run: observed.run, cursor: observed.cursor, historyClock: observed.historyClock };
+      delete next.capacityWaitRunId;
       await durableWriteFile(this.executionFile(id, current.contextId), JSON.stringify(next));
       return next;
     }, true);

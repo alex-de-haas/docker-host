@@ -57,7 +57,8 @@ async function reload() { await act(async () => root.unmount()); root = createRo
 beforeEach(() => {
   vi.stubGlobal("indexedDB", {});
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); localStorage.clear(); sessionStorage.clear(); vi.resetAllMocks();
-  delete session.storageRecovery; delete session.sourceAdmission; delete session.sourceAdmissionInFlight; delete session.stopUnconfirmed; session.status = "idle";
+  delete session.storageRecovery; delete session.sourceAdmission; delete session.sourceAdmissionInFlight; delete session.stopUnconfirmed;
+  delete session.waitingForProviderCapacity; session.status = "idle";
   vi.mocked(api.getStorageRecovery).mockResolvedValue({ issues: [] });
   vi.mocked(api.stopSession).mockResolvedValue();
   localRows = []; queue = { version: 1, revision: 0, ownerId: "owner", installationId: "installation", entries: [], paused: false, updatedAt: "" };
@@ -292,10 +293,11 @@ it("keeps a draft and attachments visible across reload while storage is unavail
 });
 
 it("dismisses a retained Stop notice across reload without issuing another command", async () => {
-  session.status = "running"; session.stopUnconfirmed = true;
+  session.status = "running"; session.stopUnconfirmed = true; session.waitingForProviderCapacity = true;
   localStorage.setItem(draftKey, original.draftText);
   await mount();
   expect(container.querySelector('[aria-label="Execution status"]')?.textContent).toContain("Waiting for stop confirmation");
+  expect(container.textContent).not.toContain("concurrent session limit");
   await act(async () => button("Dismiss").click());
   await reload();
   expect(container.querySelector('[aria-label="Execution status"]')).toBeNull();

@@ -26,6 +26,22 @@ async function fixture(options: Partial<ProviderSettingsOptions> = {}) {
   return { registry, isConnectionInUse, coreFetch, request: (route: string, method = "GET", body?: unknown, headers: Record<string, string> = { authorization: "Bearer hostyg_synthetic" }) => fetch(origin + route, { method, headers: { ...headers, ...(body !== undefined ? { "content-type": "application/json" } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) }) };
 }
 describe("independent provider settings", () => {
+  it("exposes the parallel session setting only when the provider supports it and requires admin access to save", async () => {
+    const concurrencyLimit = { read: vi.fn(async () => 4), update: vi.fn(async () => {}) };
+    const f = await fixture({ connections: { ...connections(), concurrencyLimit } });
+    const route = "/api/settings/concurrency", change = { maxConcurrentRuns: 8, expectedMaxConcurrentRuns: 4 };
+    expect(await (await f.request("/settings")).text()).toContain("Maximum parallel sessions");
+    expect(await (await f.request("/api/settings/connections")).json()).toMatchObject({ maxConcurrentRuns: 4 });
+    expect((await f.request(route, "PUT", change, {})).status).toBe(403);
+    expect((await f.request(route, "PUT", change, { "sec-fetch-site": "same-origin" })).status).toBe(401);
+    expect((await f.request(route, "PUT", {})).status).toBe(400);
+    expect(concurrencyLimit.update).not.toHaveBeenCalled();
+    expect((await f.request(route, "PUT", change)).status).toBe(200);
+    expect(concurrencyLimit.update).toHaveBeenCalledWith(8, 4);
+    const other = await fixture();
+    expect(await (await other.request("/settings")).text()).not.toContain("Maximum parallel sessions");
+    expect((await other.request(route, "PUT", change)).status).toBe(404);
+  });
   it("serves a credential-free settings shell without importing accounts or requiring Harness", async () => {
     const f = await fixture(); const page = await f.request("/settings", "GET", undefined, {});
     expect(page.status).toBe(200); expect(await page.text()).toContain("Sign in through Hosty"); expect(f.registry.list).not.toHaveBeenCalled(); expect(f.coreFetch).not.toHaveBeenCalled();

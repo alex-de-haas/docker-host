@@ -75,6 +75,50 @@ async function fixture() {
 }
 
 describe("Harness admission against the actual public provider controller", () => {
+  it("recovers the fifth request after a slot frees and its acceptance response is lost", async () => {
+    const f = await fixture();
+    const occupied: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const session = await f.client.createSession(randomUUID(), { configuration: f.configuration });
+      const run = await f.client.startRun(session.ref.id, randomUUID(), {
+        expectedSessionRevision: session.revision, configurationRevision: session.configurationRevision,
+        continuation: "start", input: { text: "Occupy a slot" },
+      });
+      occupied.push(run.ref.id);
+    }
+
+    const fifth = f.run();
+    cleanup.push(() => fifth.detach());
+    fifth.send("Run when there is room");
+    await expect(fifth.waitForAdmission()).rejects.toMatchObject({ status: 409, code: "provider_busy" });
+    const restored = f.durable();
+    const request = Object.values(restored.mutations!)[0]!;
+    expect(restored.capacityWaitRunId).toBe(request.runId);
+    expect(f.start).toHaveBeenCalledTimes(4);
+    const recovery = new ProviderExecution(f.client, restored, f.persistence);
+    await expect(recovery.reconcileMutation(request)).rejects.toMatchObject({ code: "provider_busy" });
+
+    await f.store.exclusive(async () => {
+      const { record, session } = await f.store.run(occupied[0]!);
+      record.snapshot.state = "succeeded";
+      record.snapshot.phase = "terminal";
+      record.snapshot.stopConfirmed = true;
+      session.session.activeRun = null;
+      f.store.lifecycle(record);
+      await f.store.save(session);
+    });
+    f.loseResponse();
+    await expect(recovery.reconcileMutation(request)).rejects.toThrow("Admission response lost");
+    expect(f.durable().capacityWaitRunId).toBeUndefined();
+    const run = await f.client.run(request.runId!);
+    await recovery.acknowledgeObservedStart(run);
+    expect(f.durable().mutations).toEqual({});
+    expect(f.sent.filter(sent => sent.path.endsWith("/runs/" + run.ref.id)).map(sent => sent.body))
+      .toEqual([request.body, request.body, request.body]);
+    expect(f.start).toHaveBeenCalledTimes(5);
+    expect(f.store.occupiedSlots()).toBe(4);
+  });
+
   it("keeps an accepted cancellation's exact bytes across repeated Stop and serialized consumer recovery while exit remains unknown", async () => {
     const f = await fixture(), run = f.run(); cleanup.push(() => run.detach());
     f.controller.driver.cancel = vi.fn(async runId => {

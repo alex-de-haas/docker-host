@@ -86,6 +86,23 @@ describe("provider connections", () => {
     secret: `synthetic-${name}`,
   });
 
+  it("persists one parallel session limit for the installation and preserves a configured environment default", async () => {
+    const reset = captureEnv({ AGENT_MAX_CONCURRENCY: "0" });
+    try {
+      expect(await registry.concurrencyLimit.read()).toBe(0);
+      process.env.AGENT_MAX_CONCURRENCY = "6";
+      expect(await registry.concurrencyLimit.read()).toBe(6);
+      for (const invalid of [0, -1, 1.5, Infinity, NaN])
+        await expect(registry.concurrencyLimit.update(invalid, 6)).rejects.toMatchObject({ status: 400 });
+      await registry.concurrencyLimit.update(9, 6);
+      await expect(registry.concurrencyLimit.update(2, 6)).rejects.toMatchObject({ status: 409 });
+      await registry.update(api());
+      await registry.shutdown();
+      registry = new AgentConnections(data, cache, secrets);
+      expect(await registry.concurrencyLimit.read()).toBe(9);
+    } finally { reset(); }
+  });
+
   it("defaults the first provider and preserves later operator choices", async () => {
     const first = await registry.update(api("first"));
     expect((await registry.list()).defaultId).toBe(first.id);

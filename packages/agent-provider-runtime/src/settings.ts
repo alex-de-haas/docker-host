@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isValidCodeVerifier, resolveAppAuthProtocol } from "@hosty-sdk/app/app-code";
 import { readAppContinuity, type AppContinuity } from "@hosty-sdk/app/continuity";
-import { AgentConnections, ConnectionError } from "./internal/connections/registry.js";
+import { AgentConnections, ConnectionError, type ProviderConnections } from "./internal/connections/registry.js";
 
 export type UsagePresentationPolicy = {
   grouping?: "model" | "account"; accountGroups?: string[]; knownGroups?: string[]; scopedGroupPrefixes?: string[]; resetLabels?: boolean;
@@ -17,7 +17,7 @@ export type ProviderSettingsDefinition = {
   usage?: UsagePresentationPolicy;
 };
 export type ProviderSettingsOptions = {
-  definition: ProviderSettingsDefinition; connections: Pick<AgentConnections, "list" | "get" | "update" | "remove" | "setDefault" | "startLogin" | "fetchLogin" | "cancelLogin" | "usage">;
+  definition: ProviderSettingsDefinition; connections: Pick<AgentConnections, "list" | "get" | "update" | "remove" | "setDefault" | "startLogin" | "fetchLogin" | "cancelLogin" | "usage"> & Pick<ProviderConnections, "concurrencyLimit">;
   isConnectionInUse: (id: string) => Promise<boolean>; env?: NodeJS.ProcessEnv; fetch?: typeof fetch;
 };
 type Actor = { userId: string; hostRole: string; activeUntil?: string | null; activityRequired?: boolean; continuity?: AppContinuity };
@@ -75,12 +75,13 @@ export function createProviderSettings(options: ProviderSettingsOptions): (reque
   const inactive = async (id: string) => { if (await options.isConnectionInUse(id)) throw new SettingsError(409, "connection_in_use", "Stop and reconcile this connection's active execution before changing it."); };
   const inventory = async () => {
     const result = await options.connections.list();
-    return { kind: definition.kind, defaultId: result.defaultId, defaults: result.defaults, connections: result.connections.filter(c => c.kind === definition.kind).map(c => ({ id: c.id, name: c.name, kind: c.kind, auth: c.auth, revision: String(c.revision), baseUrl: c.baseUrl, hostDirectory: c.hostDirectory, ...(definition.authentication.find(method => method.id === c.auth)?.interfaceChoices ? { publishedInterfaces: c.publishedInterfaces ?? [], settingsRevision: String(c.settingsRevision ?? c.revision) } : {}), available: c.available, reason: c.reason })) };
+    const maxConcurrentRuns = await options.connections.concurrencyLimit?.read();
+    return { kind: definition.kind, defaultId: result.defaultId, defaults: result.defaults, maxConcurrentRuns, connections: result.connections.filter(c => c.kind === definition.kind).map(c => ({ id: c.id, name: c.name, kind: c.kind, auth: c.auth, revision: String(c.revision), baseUrl: c.baseUrl, hostDirectory: c.hostDirectory, ...(definition.authentication.find(method => method.id === c.auth)?.interfaceChoices ? { publishedInterfaces: c.publishedInterfaces ?? [], settingsRevision: String(c.settingsRevision ?? c.revision) } : {}), available: c.available, reason: c.reason })) };
   };
   return async (request, response, pathname) => {
     const method = request.method ?? "GET";
     if (method === "GET" && (pathname === "/" || pathname === "/settings")) {
-      response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" }); response.end(settingsHtml(definition)); return true;
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" }); response.end(settingsHtml(definition, !!options.connections.concurrencyLimit)); return true;
     }
     const assetType = (pathname === "/settings-browser.mjs" || pathname === "/settings-bootstrap.js") ? "text/javascript; charset=utf-8"
       : pathname === "/settings.css" || pathname === "/hosty-theme.css" ? "text/css; charset=utf-8"
@@ -111,6 +112,15 @@ export function createProviderSettings(options: ProviderSettingsOptions): (reque
       const resolved = await session(readCredential(request));
       if (resolved.status !== "active") { if (resolved.status === "expired") response.setHeader("set-cookie", `${cookie}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax`); throw new SettingsError(["unavailable", "misconfigured"].includes(resolved.status) ? 503 : resolved.status === "forbidden" ? 403 : 401, "app_identity_required", "Sign in to this provider through Hosty Core as an administrator."); }
       if (pathname === "/api/settings/connections" && method === "GET") { json(response, 200, await inventory()); return true; }
+      if (pathname === "/api/settings/concurrency" && method === "PUT" && options.connections.concurrencyLimit) {
+        const input = await body(request);
+        const { maxConcurrentRuns, expectedMaxConcurrentRuns } = input;
+        if (typeof maxConcurrentRuns !== "number" || typeof expectedMaxConcurrentRuns !== "number"
+          || Object.keys(input).some(key => key !== "maxConcurrentRuns" && key !== "expectedMaxConcurrentRuns"))
+          throw new SettingsError(400, "invalid_concurrency", "Send the new and previously observed parallel session limits.");
+        await options.connections.concurrencyLimit.update(maxConcurrentRuns, expectedMaxConcurrentRuns);
+        json(response, 200, { maxConcurrentRuns }); return true;
+      }
       const usageRoute = /^\/api\/settings\/connections\/([A-Za-z0-9-]{1,80})\/usage$/.exec(pathname);
       if (usageRoute && method === "GET") {
         const query = new URL(request.url ?? pathname, "http://provider.invalid").searchParams;
@@ -159,7 +169,7 @@ export function createProviderSettings(options: ProviderSettingsOptions): (reque
   };
 }
 const htmlText = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
-export function settingsHtml(definition: ProviderSettingsDefinition): string {
+export function settingsHtml(definition: ProviderSettingsDefinition, editableConcurrency = false): string {
   const kind = htmlText(definition.kind), name = htmlText(definition.name), host = definition.hostDirectory, url = definition.baseUrl;
   const login = definition.login ?? { name: "provider", description: "Complete this account's browser sign-in." };
   const descriptor = JSON.stringify(definition).replaceAll("<", "\\u003c");
@@ -167,7 +177,11 @@ export function settingsHtml(definition: ProviderSettingsDefinition): string {
 <title>${name} provider settings</title><script src="/settings-bootstrap.js"></script><link rel="stylesheet" href="/hosty-theme.css"><link rel="stylesheet" href="/settings.css"></head>
 <body data-provider-kind="${kind}"><script id="provider-definition" type="application/json">${descriptor}</script><main class="settings-page"><header class="app-heading"><h1>${name} provider</h1></header>
 <div class="access-status"><p id="message" role="status">Checking Hosty access…</p><div class="access-actions"><button id="signin" class="button button-outline" type="button">Sign in through Hosty</button><button id="refresh" class="button button-outline button-sm" type="button">Refresh</button></div></div>
-<div id="protected" hidden><section class="providers" aria-labelledby="providers-heading"><div class="section-heading"><div><h2 id="providers-heading">Providers</h2></div><button id="add-provider" class="button button-outline button-sm" type="button">+ Add provider</button></div><div id="connections" class="connections" aria-live="polite" aria-busy="true"></div></section></div></main>
+<div id="protected" hidden><section class="providers" aria-labelledby="providers-heading"><div class="section-heading"><div><h2 id="providers-heading">Providers</h2></div><button id="add-provider" class="button button-outline button-sm" type="button">+ Add provider</button></div><div id="connections" class="connections" aria-live="polite" aria-busy="true"></div></section>
+${editableConcurrency ? `<form id="concurrency-form" class="field" hidden>
+<label for="concurrency-limit">Maximum parallel sessions</label>
+<div class="concurrency-actions"><input id="concurrency-limit" type="number" min="1" max="${Number.MAX_SAFE_INTEGER}" step="1" required aria-describedby="concurrency-help"><button class="button button-outline button-sm" type="submit">Save limit</button></div>
+<p id="concurrency-help" class="field-description">Shared by all connections. Changes apply to new runs. Active sessions can finish.</p></form>` : ""}</div></main>
 <dialog id="editor" aria-labelledby="form-title" aria-describedby="form-description" class="dialog"><form id="connection-form" class="dialog-form"><div class="dialog-header"><h2 id="form-title">Add provider</h2><p id="form-description">Configure this provider’s connection.</p></div><button id="editor-close" class="dialog-close button button-ghost button-icon" aria-label="Close" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button><div class="dialog-body"><fieldset id="connection-fields" class="form-fields">
 <div class="field"><label for="name">Connection name</label><input id="name" maxlength="100" placeholder="My ${name}" required></div>
 <div class="field"><label for="auth">Authentication</label><select id="auth"></select></div>
