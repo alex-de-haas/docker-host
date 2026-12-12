@@ -1,6 +1,6 @@
 {
   "name": "@hosty/codex-provider",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -15,7 +15,7 @@
   "dependencies": {
     "@hosty/agent-provider-runtime": "*",
     "@hosty-sdk/app": "*",
-    "@openai/codex": "0.167.0",
+    "@openai/codex": "0.177.3",
     "js-tiktoken": "1.0.21",
     "ws": "8.23.1"
   },

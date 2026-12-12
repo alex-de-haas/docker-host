@@ -1,6 +1,6 @@
 ---
 created: 2026-09-17
-updated: 2026-12-10
+updated: 2026-12-12
 summary: Harness discovers independent local agent providers and pins qualified accounts while provider applications own credentials, native execution and history.
 components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime]
 ---
@@ -71,6 +71,10 @@ Configured readiness does not prove paid inference, remote model entitlement or 
 reachability. Model discovery and the first execution can report a missing server, removed model,
 expired credential or upstream failure. Optional quota diagnostics distinguish unavailable,
 unsupported and not-applicable data from an account's execution readiness.
+
+Codex Provider reads picker-visible models and reasoning efforts from the native client for the
+selected account. A model can require a newer client. GPT-6.3-Astra requires Codex 0.177.0 or
+later, and the provider bundles 0.177.3. [Codex model catalog](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json)
 
 Each provider resolves its own pinned runtime dependencies. Codex and Claude native execution
 belongs to their respective applications. Ollama Provider connects to an operator-managed server;

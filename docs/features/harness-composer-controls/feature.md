@@ -1,6 +1,6 @@
 ---
 created: 2026-11-03
-updated: 2026-12-11
+updated: 2026-12-12
 summary: Responsive composer controls with a durable message stack, transcript suggestions, shared agent settings and capability-aware dictation.
 components: [apps/harness]
 ---
@@ -55,6 +55,10 @@ the selected model's advertised choices in catalog order, including On and Off w
 Default effort delegates the decision to the provider. A model without effort controls shows an
 explanation. Saved selections stay readable while a catalog loads. An unavailable saved value
 remains visible so the owner can review it.
+
+**Refresh models** reads the provider catalog for the selected connection in Agent settings and
+the profile editor. Providers may briefly cache the catalog. An unsuccessful read offers
+**Retry models**. Refreshing preserves the chat selection and unsaved profile fields.
 
 Changing the model or provider retains an explicit effort when the destination model advertises
 the same effort ID. Otherwise the setting returns to Default effort and the UI explains the
@@ -186,6 +190,8 @@ recording available.
   exact reviewed request and a visible context boundary with earlier unanswered decisions.
 - Verify the keyboard and pointer in the same effort picker, explicit Default, binary thinking,
   single-level and unsupported catalogs, unavailable values, retries and save failure.
+- Refresh a loaded catalog in a chat and a profile. Check new choices, retained model and effort,
+  unchanged profile edits, and a delayed response after switching connections.
 - Change between models and providers with shared and different effort IDs. Check the confirmed
   and staged button labels, fallback notice, exact sent settings, and staged validation when the
   settings panel closes. Refresh connections in the context dialog and confirm the reviewed effort.

@@ -138,7 +138,7 @@ export class CodexHarnessAdapter implements HarnessAdapter {
         if (models.length > 1000) throw new Error("Model catalog exceeds its limit.");
       } while (cursor);
       return catalog(models, defaultModel);
-    } finally { client.close(); }
+    } finally { await client.closeAndWait(); }
   }
 
   start(options: HarnessStartOptions): HarnessRun {
@@ -273,8 +273,7 @@ class CodexRun implements HarnessRun {
     // session of one gateway, not to the machine.
     const mcp = toCodexMcpConfig(options.mcpServers);
     this.workspaceServer = mcp.workspaceServer;
-    // The pinned 0.167 CLI exposes multi_agent as a stable feature. Make the advertised default
-    // explicit for this process instead of inheriting an operator's mutable native config.
+    // Set the advertised collaboration policy explicitly for this process.
     const toolPolicy = options.restrictedHost ? restrictedFeatures.flatMap(feature => ["-c", `features.${feature}=false`]) : ["-c", "features.multi_agent=true"];
     const providerArgs = ["app-server", "-c", "features.default_mode_request_user_input=true", ...toolPolicy, ...(auth.managedHome ? ["-c", 'cli_auth_credentials_store="file"'] : []), ...mcp.args];
     const target = spawnTarget(providerArgs);
@@ -389,7 +388,7 @@ class CodexRun implements HarnessRun {
       const completed = new Promise<void>(resolve => { terminal = resolve; });
       const waiters = this.interruptedTurns.get(turnId) ?? new Set<() => void>(); waiters.add(terminal); this.interruptedTurns.set(turnId, waiters);
       try {
-        // An interrupt ACK does not stop unified-exec background terminals. The pinned 0.167
+        // An interrupt ACK does not stop unified-exec background terminals. The native
         // protocol permits their typed completion after turn/completed; keep the stream alive
         // through bounded thread cleanup rather than treating the turn terminal as command exit.
         await Promise.race([

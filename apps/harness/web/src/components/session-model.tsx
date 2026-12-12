@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
+import { ActionButton } from "./action-feedback";
 import { FieldGroup } from "@/components/ui/field";
 import { effortFallbackNotice, modelSelectionLabels, ModelEffortFields } from "./agent-setting-fields";
 import { reconcileModelSelection } from "../../../shared/model-selection";
@@ -15,10 +15,12 @@ type ModelField = "model" | "effort";
 
 export function useSessionModel({ session, busy, onChange, onSavingChange, catalogRefresh }: ModelProps) {
   const binding = JSON.stringify([session.id, session.connectionId, session.connectionRevision, catalogRefresh]);
-  const [catalogResult, setCatalogResult] = useState<{ binding: string; value?: ModelCatalog; error?: Error } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [catalogResult, setCatalogResult] = useState<{ binding: string; attempt: number; value?: ModelCatalog; error?: Error } | null>(null);
   const currentCatalog = session.connectionId && catalogResult?.binding === binding ? catalogResult : null;
   const catalog = currentCatalog?.value ?? null;
-  const failure = currentCatalog?.error;
+  const loading = !!session.connectionId && currentCatalog?.attempt !== attempt;
+  const failure = loading ? undefined : currentCatalog?.error;
   let catalogError = failure?.message ?? "";
   if (failure instanceof AssistantApiError && failure.code === "provider_connection_changed") {
     if (session.taskExecutionId) catalogError = "This task's saved provider connection is unavailable. Select a current connection for a new task attempt.";
@@ -28,16 +30,15 @@ export function useSessionModel({ session, busy, onChange, onSavingChange, catal
   const [savingField, setSavingField] = useState<ModelField | null>(null);
   const saving = savingField !== null;
   const [fallback, setFallback] = useState<{ revision: number | undefined; text: string } | null>(null);
-  const [retry, setRetry] = useState(0);
   const savingRef = useRef(false);
   useEffect(() => {
     let disposed = false;
-    if (session.connectionId) void getSessionModels(session.id).then(value => { if (!disposed) setCatalogResult({ binding, value }); })
-      .catch(cause => { if (!disposed) setCatalogResult({ binding, error: cause instanceof Error ? cause : new Error("Model choices unavailable.") }); });
+    if (session.connectionId) void getSessionModels(session.id).then(value => { if (!disposed) setCatalogResult({ binding, attempt, value }); })
+      .catch(cause => { if (!disposed) setCatalogResult({ binding, attempt, error: cause instanceof Error ? cause : new Error("Model choices unavailable.") }); });
     return () => { disposed = true; };
-  }, [session.id, session.connectionId, session.connectionRevision, binding, retry]);
+  }, [session.id, session.connectionId, binding, attempt]);
   const selected = session.executionSelection ?? { model: null, reasoningEffort: null };
-  const disabled = !!session.taskExecutionId || busy || saving || !session.connectionId || ["running", "awaiting_approval", "awaiting_question"].includes(session.status);
+  const disabled = !!session.taskExecutionId || busy || saving || loading || !session.connectionId || ["running", "awaiting_approval", "awaiting_question"].includes(session.status);
   async function save(next: typeof selected, field: ModelField) {
     if (disabled || savingRef.current || (next.model === selected.model && next.reasoningEffort === selected.reasoningEffort)) return;
     setFallback(null);
@@ -54,7 +55,7 @@ export function useSessionModel({ session, busy, onChange, onSavingChange, catal
   const { modelLabel, effortLabel } = modelSelectionLabels(catalog, selected);
   const notice = fallback?.revision === session.selectionRevision ? fallback?.text : undefined;
   return { session, catalog, catalogError, error, saving, savingField, selected, disabled, save, modelLabel, effortLabel, notice,
-    loading: !!session.connectionId && !currentCatalog, retry: () => setRetry(value => value + 1) };
+    loading, refresh: () => setAttempt(attempt + 1) };
 }
 
 export function SessionModel(props: ModelProps) {
@@ -62,7 +63,7 @@ export function SessionModel(props: ModelProps) {
 }
 
 export function SessionModelFields({ controller }: { controller: ReturnType<typeof useSessionModel> }) {
-  const { session, catalog, catalogError, error, saving, savingField, selected, disabled, save, notice, loading, retry } = controller;
+  const { session, catalog, catalogError, error, saving, savingField, selected, disabled, save, notice, loading, refresh } = controller;
   return <FieldGroup className="gap-4">
     <ModelEffortFields catalog={catalog} selection={selected} disabled={disabled} loading={loading} savingField={savingField}
       modelDescription={session.taskExecutionId ? "Model and effort are fixed for this task." : undefined}
@@ -70,7 +71,10 @@ export function SessionModelFields({ controller }: { controller: ReturnType<type
       onEffortChange={reasoningEffort => void save({ ...selected, reasoningEffort }, "effort")} />
     {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
     {saving && <span role="status" className="sr-only">Saving model…</span>}
-    {catalogError && <div className="flex flex-col gap-2"><p role="alert" className="text-xs text-destructive-foreground wrap-anywhere">{catalogError}</p><Button type="button" size="sm" variant="outline" disabled={disabled} onClick={retry}>Retry models</Button></div>}
+    {catalogError && <p role="alert" className="text-xs text-destructive-foreground wrap-anywhere">{catalogError}</p>}
+    {session.connectionId && <ActionButton type="button" size="sm" variant="outline" disabled={disabled} busy={loading} busyLabel="Loading models…" onClick={refresh}>
+      {catalogError ? "Retry models" : "Refresh models"}
+    </ActionButton>}
     {error && <p role="alert" className="text-xs text-destructive-foreground wrap-anywhere">{error}</p>}
   </FieldGroup>;
 }

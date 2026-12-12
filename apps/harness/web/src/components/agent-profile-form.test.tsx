@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import { AgentProfileForm } from "./agent-profile-form";
 import { connectionModels, type AgentProfileConfig } from "@/lib/profiles-api";
+import type { ModelCatalog } from "@/lib/assistant-api";
 vi.mock("@/lib/profiles-api", () => ({ connectionModels: vi.fn() }));
 let root: Root, container: HTMLDivElement;
 const change = vi.fn();
@@ -29,6 +30,39 @@ it("preserves the form when model discovery fails and gives a retry action", asy
   expect(container.textContent).toContain("Worker offline"); expect((input("Name") as unknown as HTMLInputElement).value).toBe("Developer"); expect(change).not.toHaveBeenCalled();
   const retry = [...container.querySelectorAll<HTMLButtonElement>("button")].find(n => n.textContent === "Retry models")!;
   await act(async () => retry.click()); expect(connectionModels).toHaveBeenCalledTimes(2);
+});
+
+it("refreshes the profile's model choices while preserving unsaved settings", async () => {
+  const draft = { ...config, instructions: "Unsaved instructions" };
+  await act(async () => root.render(<AgentProfileForm value={draft} onChange={change} connections={[...connections]} defaultConnectionId="a" skills={[]} />));
+  let resolve!: (catalog: ModelCatalog) => void;
+  vi.mocked(connectionModels).mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  const refresh = [...container.querySelectorAll("button")].find(button => button.textContent === "Refresh models")!;
+  await act(async () => { refresh.click(); refresh.click(); });
+  expect(refresh.disabled).toBe(true);
+  expect(connectionModels).toHaveBeenCalledTimes(2);
+  await act(async () => resolve({ revision: "updated", models: [
+    { id: "one", label: "One", efforts: [{ id: "high", label: "High" }] },
+    { id: "new", label: "New model", efforts: [] },
+  ] }));
+  expect([...input("Model").options].map(option => option.value)).toContain("new");
+  expect(input("Model").value).toBe("one");
+  expect(input("Reasoning effort").value).toBe("high");
+  expect(input("Role instructions").value).toBe("Unsaved instructions");
+  expect(change).not.toHaveBeenCalled();
+});
+
+it("ignores a delayed profile catalog refresh after a connection switch", async () => {
+  await render();
+  let resolve!: (catalog: ModelCatalog) => void;
+  vi.mocked(connectionModels).mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await act(async () => [...container.querySelectorAll("button")].find(button => button.textContent === "Refresh models")!.click());
+  vi.mocked(connectionModels).mockResolvedValueOnce({ revision: "b", models: [{ id: "b-model", label: "B", efforts: [] }] });
+  const next = { ...config, connectionId: "b", model: null, reasoningEffort: null };
+  await act(async () => root.render(<AgentProfileForm value={next} onChange={change} connections={[...connections]} defaultConnectionId="a" skills={[]} />));
+  await act(async () => resolve({ revision: "a-late", models: [{ id: "a-model", label: "A", efforts: [] }] }));
+  expect([...input("Model").options].map(option => option.value)).toEqual(["", "b-model"]);
+  expect(change).not.toHaveBeenCalled();
 });
 
 it("shows Core provenance and keeps platform guidance included while app development remains selectable", async () => {

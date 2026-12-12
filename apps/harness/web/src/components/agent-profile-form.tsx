@@ -16,22 +16,24 @@ export function AgentProfileForm({ value, onChange, connections, defaultConnecti
   const uid = useId(), [filter, setFilter] = useState("");
   const connectionId = value.connectionId ?? defaultConnectionId;
   const connection = connections.find(c => c.id === connectionId);
-  const binding = `${connectionId}:${connection?.revision}`;
-  const [loaded, setLoaded] = useState<{ binding: string; catalog?: ModelCatalog; error?: string; retrying?: boolean } | null>(null);
+  const binding = JSON.stringify([connectionId, connection?.revision, connection?.bindingRevision]);
+  const [loaded, setLoaded] = useState<{ binding: string; catalog?: ModelCatalog; error?: string; refreshing?: boolean } | null>(null);
   const lifetime = useRef<AbortSignal | null>(null);
+  const pending = useRef<AbortSignal | null>(null);
   const notify = useActionToast();
-  const loadModels = useCallback((signal: AbortSignal, retry = false) => {
-    if (!connectionId) return;
+  const loadModels = useCallback((signal: AbortSignal, refresh = false) => {
+    if (!connectionId || signal.aborted || pending.current === signal) return;
+    pending.current = signal;
     return connectionModels(connectionId).then(catalog => {
       if (signal.aborted) return;
       setLoaded({ binding, catalog });
-      if (retry) notify("Agent models reloaded.");
+      if (refresh) notify("Agent models reloaded.");
     }, reason => {
       if (signal.aborted) return;
       const error = reason instanceof Error ? reason.message : "Could not load models.";
       setLoaded({ binding, error });
-      if (retry) notify(`Reloading agent models failed. ${error}`, "error");
-    });
+      if (refresh) notify(`Reloading agent models failed. ${error}`, "error");
+    }).finally(() => { if (pending.current === signal) pending.current = null; });
   }, [connectionId, binding, notify]);
   useEffect(() => {
     const controller = new AbortController();
@@ -70,13 +72,16 @@ export function AgentProfileForm({ value, onChange, connections, defaultConnecti
           {model?.efforts.map(e => <option key={e.id} value={e.id}>{e.label}</option>)}
         </select></div>
     </div>
-    {modelError && <div className="text-sm"><p role="alert">{modelError}</p>
-      <ActionButton type="button" variant="outline" size="sm" busy={loaded?.retrying} busyLabel="Reloading…"
+    {modelError && <p role="alert" className="text-sm">{modelError}</p>}
+    {connection && loaded?.binding === binding &&
+      <ActionButton type="button" variant="outline" size="sm" busy={loaded.refreshing} busyLabel="Reloading…"
         onClick={() => {
-          if (!lifetime.current) return;
-          setLoaded(current => current && { ...current, retrying: true });
+          if (!lifetime.current || pending.current === lifetime.current) return;
+          setLoaded(current => current && { ...current, refreshing: true });
           void loadModels(lifetime.current, true);
-        }}>Retry models</ActionButton></div>}
+        }}>
+        {modelError ? "Retry models" : "Refresh models"}
+      </ActionButton>}
     <div className="space-y-1"><label htmlFor={`${uid}-instructions`} className="text-sm font-medium">Role instructions</label>
       <p id={`${uid}-guidance`} className="text-xs text-muted-foreground">Describe this role&apos;s approach, specialization and expected output. Shared workflow and repository rules belong in Common instructions.</p>
       <Textarea id={`${uid}-instructions`} aria-describedby={`${uid}-guidance`} className="min-h-40" maxLength={8000} value={value.instructions} onChange={e => update({ instructions: e.target.value })} /></div>
