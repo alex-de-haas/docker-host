@@ -14,7 +14,7 @@ type ModelProps = {
 type ModelField = "model" | "effort";
 
 export function useSessionModel({ session, busy, onChange, onSavingChange, catalogRefresh }: ModelProps) {
-  const binding = JSON.stringify([session.id, session.connectionId, session.connectionRevision, catalogRefresh]);
+  const binding = JSON.stringify([session.id, session.connectionId, session.connectionRevision, session.connectionIdentity, catalogRefresh]);
   const [attempt, setAttempt] = useState(0);
   const [catalogResult, setCatalogResult] = useState<{ binding: string; attempt: number; value?: ModelCatalog; error?: Error } | null>(null);
   const currentCatalog = session.connectionId && catalogResult?.binding === binding ? catalogResult : null;
