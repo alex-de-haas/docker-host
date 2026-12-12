@@ -28,31 +28,45 @@ export function couldUseLegacyHome(row: ProcessRow, store: string, current: stri
   return /(?:^|[\s"'])app-server(?:["']?(?:\s*$|\s+["']?-c(?:["']?\s|=)))/i.test(command);
 }
 
-const windowsInventory = `
+// Checking every unrelated desktop renderer's owner is slow, and an unrelated
+// process exiting between enumeration and GetOwnerSid can abort the entire scan.
+// Keep a superset of couldUseLegacyHome, including opaque argv and this service.
+// The managed store always lives under provider-runtime. No command text is
+// interpolated into the script. Both passes share one PowerShell startup and timeout.
+const windowsInventory = String.raw`
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$rows = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='node.exe' OR Name LIKE 'codex%.exe' OR CommandLine LIKE '%app-server%' OR CommandLine LIKE '%provider-runtime%' OR CommandLine LIKE '%--hosty-attempt%'" | ForEach-Object {
-  if ($_.ProcessId -ne $PID) {
-    $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid
-    if ($owner.ReturnValue -ne 0) { throw 'Process owner unavailable' }
-    if ($owner.Sid -eq $sid) {
-      [PSCustomObject]@{pid=[int]$_.ProcessId; name=[string]$_.Name; command=[string]$_.CommandLine}
+function Get-HostyProcessSnapshot {
+  $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='node.exe' OR Name LIKE 'codex%.exe' OR CommandLine LIKE '%app-server%' OR CommandLine LIKE '%provider-runtime%' OR CommandLine LIKE '%--hosty-attempt%'" | ForEach-Object {
+    $command = [string]$_.CommandLine
+    if ($_.ProcessId -ne $PID -and ($_.ProcessId -eq ${process.pid} -or [string]::IsNullOrWhiteSpace($command) -or
+        $command -match 'app-server|provider-runtime' -or $command.Trim() -match '^[\[(]?(?:node|codex)(?:\.exe)?[\])]?$')) {
+      $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid
+      if ($owner.ReturnValue -ne 0 -or !$owner.Sid) { throw 'Process owner unavailable' }
+      if ($owner.Sid -eq $sid) {
+        [PSCustomObject]@{pid=[int]$_.ProcessId; name=[string]$_.Name; command=$command}
+      }
     }
-  }
-})
-ConvertTo-Json -InputObject $rows -Compress
+  })
+  [PSCustomObject]@{rows=$rows}
+}
+$snapshots = @(Get-HostyProcessSnapshot; Get-HostyProcessSnapshot)
+ConvertTo-Json -InputObject $snapshots -Depth 4 -Compress
 `;
 
-async function inventory(): Promise<ProcessRow[]> {
-  if (process.platform === "win32") {
-    const system = process.env.SystemRoot;
-    if (!system || !path.isAbsolute(system)) throw new Error("Windows process inventory unavailable.");
-    const ps = path.join(system, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const { stdout } = await run(ps, ["-NoProfile", "-NonInteractive", "-Command", windowsInventory], processBudget);
-    const rows: unknown = JSON.parse(stdout.replace(/^\uFEFF/, ""));
+export function windowsInventoryDrained(stdout: string, store: string, current: string): boolean {
+  const snapshots: unknown = JSON.parse(stdout.replace(/^\uFEFF/, ""));
+  if (!Array.isArray(snapshots) || snapshots.length !== 2) throw new Error("Incomplete process inventory.");
+  for (const snapshot of snapshots) {
+    const rows: unknown = snapshot?.rows;
     if (!Array.isArray(rows) || !rows.some(row => row?.pid === process.pid)) throw new Error("Incomplete process inventory.");
-    return rows;
+    if (rows.some(row => couldUseLegacyHome(row, store, current))) return false;
   }
+  return true;
+}
+
+async function inventory(): Promise<ProcessRow[]> {
   if (process.platform !== "linux" && process.platform !== "darwin") throw new Error("Unsupported process inventory.");
   const uid = process.getuid?.();
   if (uid === undefined) throw new Error("Process owner unavailable.");
@@ -70,6 +84,13 @@ async function inventory(): Promise<ProcessRow[]> {
 export async function legacyProcessesDrained(store: string, current: string): Promise<boolean> {
   // Other managed launchers and detached generations are fenced by the caller. Check
   // wrappers and their native handoff twice. Never print argv or return it to a client.
+  if (process.platform === "win32") {
+    const system = process.env.SystemRoot;
+    if (!system || !path.isAbsolute(system)) throw new Error("Windows process inventory unavailable.");
+    const ps = path.join(system, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const { stdout } = await run(ps, ["-NoProfile", "-NonInteractive", "-Command", windowsInventory], processBudget);
+    return windowsInventoryDrained(stdout, store, current);
+  }
   for (let pass = 0; pass < 2; pass++) {
     const rows = await inventory();
     if (rows.some(row => couldUseLegacyHome(row, store, current))) return false;

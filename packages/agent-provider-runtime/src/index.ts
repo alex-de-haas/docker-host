@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { acquireAttemptScope, AttemptSupervisors, needsSupervisor } from "./attempt-supervisor.js";
+import { acquireAttemptScope, AttemptSupervisors, needsAttemptProcess, needsSupervisor } from "./attempt-supervisor.js";
+import { maintainDecisions } from "./decision-continuation.js";
 import { createServer } from "node:http";
 import { verifyLegacyQuiescence } from "./provider-cutover.js";
 import { DatabaseSync } from "node:sqlite";
@@ -90,13 +91,13 @@ export async function startAgentProvider<C extends EngineConnections>(options: {
     }, 1000);
     stopDeadline.unref();
     try {
-      if (needsSupervisor(run)) {
+      if (needsAttemptProcess(run)) {
         await new Promise<void>((resolve, reject) => { listener.once("error", reject); listener.listen(0, "127.0.0.1", resolve); });
         const address = listener.address();
         if (!address || typeof address === "string") throw new Error("Missing attempt transport.");
         localPort = address.port;
         await native.initialize();
-        while (needsSupervisor((await store.run(id)).record)) {
+        while (needsAttemptProcess((await store.run(id)).record)) {
           await controller.resumeCommands(id).catch(() => {});
           await delay(350);
         }
@@ -111,7 +112,7 @@ export async function startAgentProvider<C extends EngineConnections>(options: {
     process.exit(0);
   }
   controller.driver = driver;
-  await driver.initialize(writerScope?.kind === "windows-job");
+  await driver.initialize(writerScope?.kind === "windows-job", record => maintainDecisions(store, controller, authority, record));
   const api = agentRoutes(controller, attachments);
   const interfaces = options.engine.openInterfaces?.(connections, data);
   const maintenance = options.engine.storageMaintenance;

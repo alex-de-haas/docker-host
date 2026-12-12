@@ -286,10 +286,20 @@ export class ProviderStore {
     if (!record) throw new AgentApiError("run_not_found", "Run not found.", 404);
     return { session, record };
   }
-  private async inventory(where: string, args: string[], skipUnavailable = false, onlyDue = false): Promise<SessionRecord[]> {
-    const ids = this.history.database(db => db.prepare("SELECT id FROM execution_sessions " + where).all(...args));
+  /** A finished continuation can drop out of the partial session between decision polls. */
+  continuationTarget(session: SessionRecord, id: string): Readonly<Omit<RunRecord, "events">> | undefined {
+    if (session.runs[id]) return session.runs[id];
+    const row = this.history.database(db => db.prepare("SELECT body FROM execution_runs WHERE session=? AND id=?").get(session.id, id));
+    return row && JSON.parse(String(row.body));
+  }
+  loadedRevision(record: SessionRecord): number {
+    return this.versions.get(record)!.version;
+  }
+  private async inventory(where: string, args: string[], skipUnavailable = false, onlyDue = false, deferred?: ReadonlyMap<string, number>): Promise<SessionRecord[]> {
+    const ids = this.history.database(db => db.prepare("SELECT id,revision FROM execution_sessions " + where).all(...args));
     const records: SessionRecord[] = [];
     for (const row of ids) {
+      if (deferred?.get(String(row.id)) === row.revision) continue;
       try { records.push(await this.load(String(row.id), undefined, onlyDue ? "" : undefined)); }
       catch (error) {
         if (!skipUnavailable) throw error;
@@ -302,9 +312,9 @@ export class ProviderStore {
     return currentInstallationOnly ? this.inventory("WHERE installation=?", [this.providerKey()], skipUnavailable)
       : this.inventory("", [], skipUnavailable);
   }
-  async recordsDue(): Promise<SessionRecord[]> {
+  async recordsDue(deferred?: ReadonlyMap<string, number>): Promise<SessionRecord[]> {
     await this.reclaimExpiredReplay();
-    return this.inventory("WHERE installation=? AND due=1", [this.providerKey()], true, true);
+    return this.inventory("WHERE installation=? AND due=1", [this.providerKey()], true, true, deferred);
   }
   occupiedSlots(): number {
     return this.history.database(db => Number(db.prepare("SELECT COUNT(*) AS n FROM execution_sessions WHERE installation=? AND occupied=1")
