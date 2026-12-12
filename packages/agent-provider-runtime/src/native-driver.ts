@@ -3,13 +3,12 @@ import { automaticParkId, overdueBlockingQuestion } from "./native-parking.js";
 import { TrackedNativeProcesses } from "./tracked-process.js";
 import { trackedAdapter } from "./tracked-adapter.js";
 import { questionAnswers } from "./decision-answers.js";
-import { syncDecisionDeliveries } from "./decision-continuation.js";
+import { maintainDecisions, syncDecisionDeliveries } from "./decision-continuation.js";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import type { AgentResponseInput, AgentRunControlInput, AgentPendingDecision, AgentQuestionResponse, AgentAuthorizationRequest } from "@hosty-sdk/app/agent";
+import type { AgentResponseInput, AgentRunControlInput, AgentPendingDecision, AgentAuthorizationRequest } from "@hosty-sdk/app/agent";
 import { AgentApiError } from "@hosty-sdk/app/agent";
-import type { DecisionAnswers, DecisionRecord } from "@hosty-sdk/app/decisions";
 import { WorkerEngine } from "./internal/worker/engine.js";
 import { WorkerJournal } from "./internal/worker/journal.js";
 import { WorkerApiError, type WorkerRunRequest } from "./internal/worker/contracts.js";
@@ -23,15 +22,6 @@ import { projectEvent, projectReceipt, publicToolId, publicSource } from "./proj
 import { ProviderStore, increment, type ConfigurationRecord, type SessionRecord, type RunRecord } from "./store.js";
 
 const stableUuid = (input: string) => { const hash = createHash("sha256").update(input).digest("hex"); return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`; };
-/** Core stores a bounded summary; the public/provider decision retains its original detail. */
-export function coreDecisionTitle(value: string | undefined, fallback: string): string {
-  let title = "";
-  for (const character of (value ?? "").replace(/\p{Cc}/gu, " ").trim()) {
-    if (title.length + character.length > 160) break;
-    title += character;
-  }
-  return title.trim() || fallback;
-}
 export class NativeExecution implements ExecutionDriver {
   readonly engine: WorkerEngine;
   readonly mcp: ProviderMcp;
@@ -433,8 +423,7 @@ export class NativeExecution implements ExecutionDriver {
         }
       }
       await this.parkOverdueQuestion(id).catch(() => {});
-      if (record.snapshot.pending.length) await this.decisions(session, record).catch(() => {});
-      if (record.decisionLinks || record.decisionDeliveries || record.snapshot.pending.length) await syncDecisionDeliveries(this.store, this.controller, this.authority, id).catch(() => {});
+      if (record.decisionLinks || record.decisionDeliveries || record.snapshot.pending.length) await maintainDecisions(this.store, this.controller, this.authority, record).catch(() => {});
     }
   }
   private async renewExecution(session: SessionRecord, record: RunRecord): Promise<void> {
@@ -465,33 +454,6 @@ export class NativeExecution implements ExecutionDriver {
     await this.engine.park(id, { controlId: automaticParkId(id, native.receipt.generation, frame.sequence),
       expectedRevision: native.receipt.revision, eventId: frame.sequence, id: frame.event.questionId });
     await this.synchronize(id);
-  }
-  private async decisions(session: SessionRecord, record: RunRecord): Promise<void> {
-    const client = this.authority.decisions(record.admissionRef), id = record.snapshot.ref.id;
-    for (const pending of record.snapshot.pending) {
-      let decisionId = record.decisionLinks?.[pending.id];
-      if (!decisionId) {
-        const created = await client.create({ requestId: stableUuid(`${id}:${pending.id}:decision`), input: { correlationKey: `${id}:${pending.id}`, title: coreDecisionTitle(pending.title, pending.kind === "approval" ? "Allow agent tool execution?" : "Agent needs your answer"),
-          subject: { kind: "agent-run", id, revision: record.snapshot.generation }, waitReference: record.admissionRef,
-          questions: pending.kind === "approval" ? [{ id: "approval", question: pending.toolName ?? "Allow this action?", options: [{ id: "allow", label: "Allow" }, { id: "deny", label: "Deny" }], allowText: true }]
-            : (pending.questions ?? []).map(q => ({ id: q.id, question: q.text, header: q.header, options: q.options, allowText: q.allowText, multiple: q.multiple })) } });
-        decisionId = created.id;
-        await this.store.exclusive(async () => { const fresh = await this.store.run(id); (fresh.record.decisionLinks ??= {})[pending.id] = created.id; await this.store.save(fresh.session); });
-      }
-      const decision = await client.get(decisionId);
-      if (decision.state !== "answered" || !decision.resolution) continue;
-      const response = responseFromDecision(pending, decision.resolution.answers), fresh = await this.store.run(id);
-      const current = fresh.record.snapshot.pending.find(value => value.id === pending.id); if (!current) continue;
-      const input: AgentResponseInput = { requestId: stableUuid(`${decision.id}:${decision.resolution.revision}:deliver`), expectedGeneration: fresh.record.snapshot.generation, expectedRevision: fresh.record.snapshot.revision,
-        decisionId: current.id, decisionRevision: current.revision, response };
-      await this.store.exclusive(async () => {
-        const fresh = await this.store.run(id), deliveries = fresh.record.decisionDeliveries ??= {};
-        deliveries[decision.id] ??= { decisionId: decision.id, resolutionRevision: decision.resolution!.revision,
-          input, commandId: stableUuid(`${decision.id}:${decision.resolution!.revision}:continuation`) };
-        await this.store.save(fresh.session);
-      });
-      await syncDecisionDeliveries(this.store, this.controller, this.authority, id);
-    }
   }
   private async observeWriterClosure(id: string, record: RunRecord): Promise<void> {
     if (record.snapshot.writerScopeClosed === true || record.nativeRevision < 0) return;
@@ -562,15 +524,4 @@ function requirePinnedSnapshot(configuration: ConfigurationRecord, pinned: Await
     || !Array.isArray(pinned.skills) || identities(pinned.skills) !== identities(configuration.resolvedSkills))
     throw new AgentApiError("skill_snapshot_changed", "The original immutable skill snapshot could not be revalidated.", 409);
 }
-export function responseFromDecision(pending: AgentPendingDecision, answers: DecisionAnswers): AgentResponseInput["response"] {
-  if (pending.kind === "approval") return { kind: "approval", decision: answers.approval?.optionIds?.includes("allow") ? "allow" : "deny", ...(answers.approval?.text ? { message: answers.approval.text } : {}) };
-  return { kind: "question", answers: Object.fromEntries((pending.questions ?? []).flatMap(q => {
-    const answer = answers[q.id]; if (!answer) return [];
-    const ids = answer.optionIds ?? [], text = answer.text?.trim();
-    const value = text ? [...ids.map(id => (() => { const option = q.options?.find(option => option.id === id); return option && q.options!.filter(other => other.label === option.label).length > 1 ? `${option.label} [${option.id}]` : option?.label ?? id; })()), text].join(", ")
-      : ids.length === 1 ? ids[0]! : ids;
-    return [[q.id, value]];
-  })) };
-}
-
 function workspaceRevision(value: string): number { if (!/^(0|[1-9][0-9]*)$/.test(value) || !Number.isSafeInteger(Number(value))) throw new AgentApiError("invalid_resource", "A Core worktree requires its numeric participation revision.", 422); return Number(value); }

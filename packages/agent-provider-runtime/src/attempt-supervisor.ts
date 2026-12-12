@@ -20,11 +20,18 @@ export function acquireAttemptScope(directory: string, id: string): DatabaseSync
   }
 }
 
-export function needsSupervisor(run: RunRecord): boolean {
+/** Native work requires a detached process. Answer delivery alone can use the HTTP service. */
+export function needsAttemptProcess(run: RunRecord): boolean {
   if (Object.values(run.controls).some(control => control.receipt.state === "accepted")) return true;
   if (!run.input || run.reservedFor) return false;
-  return !run.snapshot.stopConfirmed || run.workspaceRelease?.state !== "released"
-    || run.snapshot.pending.some(decision => decision.delivery === "next_turn")
+  return !run.snapshot.stopConfirmed || run.workspaceRelease?.state !== "released";
+}
+
+/** Durable work, including decisions. Also fences cleanup and drives the existing due index. */
+export function needsSupervisor(run: RunRecord): boolean {
+  if (needsAttemptProcess(run)) return true;
+  if (!run.input || run.reservedFor) return false;
+  return run.snapshot.pending.some(decision => decision.delivery === "next_turn")
     || Object.values(run.decisionLinks ?? {}).some(id => !run.retiredDecisionIds?.includes(id))
     || Object.values(run.decisionDeliveries ?? {}).some(delivery => !delivery.done);
 }
@@ -39,6 +46,11 @@ export class AttemptSupervisors implements ExecutionDriver {
   private readonly children = new Map<string, { generation: string; process: ChildProcess }>();
   private timer?: NodeJS.Timeout;
   private scan?: Promise<void>;
+  private readonly deferred = new Map<string, number>();
+  private nextPoll = 0;
+  private readonly waiting = new Set<string>();
+  private readonly polling = new Map<string, Promise<void>>();
+  private poll?: (record: RunRecord) => Promise<void>;
   private readonly unavailable = new Set<string>();
   private closed = false;
   private windowsJobAvailable = false;
@@ -46,7 +58,8 @@ export class AttemptSupervisors implements ExecutionDriver {
   constructor(private readonly store: ProviderStore, data: string, private readonly entry = process.env.HOSTY_PROVIDER_ENTRY ?? process.argv[1]!) {
     this.directory = path.join(data, "attempt-scopes-v2");
   }
-  async initialize(windowsJobAvailable = false): Promise<void> {
+  async initialize(windowsJobAvailable: boolean, poll: (record: RunRecord) => Promise<void>): Promise<void> {
+    this.poll = poll;
     this.windowsJobAvailable = windowsJobAvailable;
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     await this.reconcile();
@@ -57,17 +70,54 @@ export class AttemptSupervisors implements ExecutionDriver {
     return this.scan ??= (async () => {
       let sessions;
       try {
-        sessions = await this.store.recordsDue();
+        if (Date.now() >= this.nextPoll) {
+          this.deferred.clear();
+          this.nextPoll = Date.now() + 15_000;
+        }
+        sessions = await this.store.recordsDue(this.deferred);
         this.unavailable.delete("inventory");
       } catch {
         this.reportUnavailable("inventory");
         return;
       }
       for (const session of sessions) {
-        for (const run of Object.values(session.runs)) if (needsSupervisor(run)) this.wake(run.snapshot.ref.id, run.snapshot.generation);
+        let idle = true;
+        for (const run of Object.values(session.runs)) {
+          const id = run.snapshot.ref.id;
+          if (needsAttemptProcess(run)) {
+            idle = false;
+            this.waiting.delete(id);
+            this.wake(id, run.snapshot.generation);
+          } else if (needsSupervisor(run) && !this.polling.has(id)) this.waiting.add(id);
+        }
+        // A new control, Stop or admission changes the persisted session revision immediately.
+        if (idle) this.deferred.set(session.id, this.store.loadedRevision(session));
       }
+      this.drain();
       for (const [id, until] of this.launches) if (until <= Date.now()) this.launches.delete(id);
     })().finally(() => { this.scan = undefined; });
+  }
+  private drain(): void {
+    // Slow or unavailable Core requests must not block admission of other native runs.
+    for (const id of this.waiting) {
+      if (this.closed || this.polling.size >= 4) return;
+      this.waiting.delete(id);
+      const task = this.inspect(id).catch(() => this.reportUnavailable(id)).finally(() => {
+        this.polling.delete(id);
+        this.drain();
+      });
+      this.polling.set(id, task);
+    }
+  }
+  private async inspect(id: string): Promise<void> {
+    // A previous bundle may still be delivering this decision. Never race that owner.
+    const scope = acquireAttemptScope(this.directory, id);
+    if (!scope) return;
+    try {
+      const { record } = await this.store.run(id);
+      if (needsSupervisor(record) && !needsAttemptProcess(record)) await this.poll!(record);
+      this.unavailable.delete(id);
+    } finally { scope.close(); }
   }
   private reportUnavailable(id: string): void {
     if (!this.unavailable.has(id)) {
@@ -124,5 +174,7 @@ export class AttemptSupervisors implements ExecutionDriver {
     this.closed = true;
     clearInterval(this.timer);
     await this.scan;
+    this.waiting.clear();
+    await Promise.allSettled(this.polling.values());
   }
 }

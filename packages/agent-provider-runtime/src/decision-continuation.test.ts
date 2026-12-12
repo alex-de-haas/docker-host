@@ -8,8 +8,7 @@ import { AgentApiError } from "@hosty-sdk/app/agent";
 import { ProviderStore, type VerifiedOperation } from "./store.js";
 import { ProviderController } from "./controller.js";
 import type { ProviderAuthority } from "./core.js";
-import { syncDecisionDeliveries } from "./decision-continuation.js";
-import { responseFromDecision } from "./native-driver.js";
+import { syncDecisionDeliveries, responseFromDecision } from "./decision-continuation.js";
 import { questionAnswers } from "./decision-answers.js";
 import type { AgentPendingDecision } from "@hosty-sdk/app/agent";
 import type { DecisionContinue, DecisionRecord } from "@hosty-sdk/app/decisions";
@@ -56,6 +55,20 @@ it("keeps next-turn answers blocked until fresh consumer authorization and follo
   await f.sync(); expect(f.remote().continuation!.state).toBe("admitted");
   const fresh = await f.store.run(f.reservedId!); fresh.record.snapshot.state = "running"; fresh.record.snapshot.phase = "executing"; await f.store.save(fresh.session);
   await f.sync(); expect(f.remote().continuation!.state).toBe("running");
+});
+it("reports a completed continuation even after a newer run replaced it between polls", async () => {
+  const f = await fixture(true), { session, record } = await f.store.run(f.runId);
+  record.controls[f.requestId]!.receipt.continuation!.state = "admitted";
+  const target = session.runs[f.reservedId!]!;
+  target.snapshot.state = "succeeded"; target.snapshot.phase = "terminal";
+  target.workspaceRelease = { state: "released", requestId: randomUUID() };
+  const next = randomUUID();
+  session.runs[next] = f.store.makeRun(session, next, { ...session.owner, admissionRef: "new", operation: "runs.start", provider: f.store.provider }, "{}");
+  await f.store.save(session);
+  expect((await f.store.run(f.runId)).session.runs[f.reservedId!]).toBeUndefined();
+  await f.sync();
+  expect(f.remote().continuation!.state).toBe("completed");
+  expect((await f.store.run(f.runId)).record.decisionDeliveries![f.coreId]!.done).toBe(true);
 });
 it("recovers a lost metadata response using the same durable UUID and exact expected revision", async () => {
   const f = await fixture(); f.lose(); await expect(f.sync()).rejects.toThrow("lost");

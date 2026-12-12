@@ -1,6 +1,6 @@
 ---
 created: 2026-11-25
-updated: 2026-12-10
+updated: 2026-12-12
 summary: Provider-owned attempts, durable chat delivery and server-owned removal in the agent v2 execution protocol.
 components: [apps/core, apps/harness, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -21,7 +21,11 @@ Harness persists the original Core authorization reference and the exact prepare
 
 The native account, skill directory and process tracker use the same typed adapter wrapper. It forwards every run method and binds it to its original instance. Adding an optional run method requires updating that wrapper. An explicit Stop observes primary exit, and the adapter returns a separate completion for output and cleanup. The shared Codex profile attempts its credential handoff before the next turn can use it. A handoff error is recorded in the provider's diagnostics and preserves the confirmed process exit.
 
-The production HTTP process wakes an independent supervisor for work due in its indexed store. The supervisor owns native admission and lifecycle observation. The packaged Local runner holds its bundle generation while it runs. Build and runtime readers prevent garbage collection of an active generation. This matters when an older supervisor outlives the HTTP service that accepted its command.
+The production HTTP process wakes an independent supervisor for native work and accepted controls in its indexed store. The supervisor owns native admission, lifecycle observation and workspace release. The packaged Local runner holds its bundle generation while it runs. Build and runtime readers prevent garbage collection of an active generation. This matters when an older supervisor outlives the HTTP service that accepted its command.
+
+After confirmed exit and workspace release, the service checks outstanding next-turn questions and continuation receipts itself. It takes the original attempt lock for each check so an older supervisor can finish safely. Up to four checks run concurrently. The two-second scheduler skips unchanged idle sessions between polls, with a fifteen-second polling interval rounded up to the next tick. A changed session revision makes new work visible on the next scan. Restart recovers the queue from the durable due index.
+
+An expired, withdrawn or stale Core question closes the matching unanswered question on a stopped run. A parked run becomes cancelled when its last question closes and no continuation is waiting. A completed run keeps its result. An answer still requires fresh authorization for a new turn.
 
 First-party providers on macOS and Linux advertise ordinary editing through `workspace.edit`. An authorized chat can edit its selected worktree with its existing account and tool permissions. A successful Windows Job Object probe also enables ordinary editing on Windows. The optional `scope.workspace-writers` capability advertises verified process containment. Windows assigns a named Job Object at launch. On qualified Linux hosts, the provider uses a delegated cgroup v2 and verifies that the cgroup is empty, including descendants that created a separate process group. An operation requiring this guarantee can request it explicitly.
 
@@ -34,6 +38,10 @@ The provider retains each positioned public observation for its destination inst
 Harness publishes one attempt summary for the conversation header, workspace participants and navigation counts. Contact freshness, transcript gaps and execution phase have different meanings. Losing contact preserves the last known phase and its observation time. A fresh run snapshot clears the contact warning even at the same event position. Confirmed native exit also clears the warning when it arrives through the installation history stream or is already saved with an older conversation. Status refresh on its own cannot mark a run failed. An early native child result retains its source identity while its parent relationship is pending. In a managed browser test, three silent but running chats stayed current through 45 seconds of idle workspace observations. Loss and restoration of contact with one attempt updated all three views together. Two disjoint history gaps recovered in reverse order while new messages remained visible. The complete transcripts contained each expected message once. The installation's compact status snapshot can already show a terminal run while its positioned tool output is still arriving. A reinstall test reads two distinct marked tool results from the provider's committed delivery and from the browser's authenticated chat stream. After the provider's data is wiped and the operator starts a fresh native context, the same results are still readable in the original chat and are absent from the fresh model input.
 
 ## Stop and removal
+
+When an authorized context removal encounters a next-turn question on the original stopped attempt, the provider returns `discard_pending` before probing other generations. The consumer can then submit its separate Stop for that attempt. A superseded reservation that never received Start authority is covered by its original response receipt. Final removal still requires the complete set of origins and proof of closure.
+
+The provider shares a running generation check across at most four waiting operations. Each operation verifies ownership while the generation locks remain held. Failed checks defer further probes for 15 seconds, doubling to a maximum of five minutes. A later successful check resets the delay. The log identifies the category of failure without exposing command lines. On Windows, Codex collects both legacy process snapshots in one PowerShell invocation and checks ownership for possible readers. Either snapshot can block cleanup.
 
 A confirmed chat deletion records the selected chat and its cleanup references before retiring it from navigation. Cleanup continues server-side through browser disconnects and Harness restarts. The owning service addresses the original attempt. A replacement installation has its own authority. Chat removal, provider delivery cleanup and removal of a Core-owned workspace are independently observable. The original native account can retain its own SDK transcript.
 
@@ -93,6 +101,9 @@ creates the v2 store marker while preserving the original evidence. Start Harnes
 afterward.
 
 ## Testing Expectations
+
+- Start a packaged provider with seven stopped questions. Check that the service releases all attempt locks between polls, survives restart and settles changed questions. Exercise an unavailable Core, a previous owner, repeated answers and Stop during cleanup.
+- Exercise a burst of 179 unsuccessful removal requests. Check that an uncertain inventory blocks every mutation, retries back off and recovery requires a fresh check under lock.
 
 - Restore a chat with a saved contact warning. Verify a fresh run observation at the same event position or a confirmed native exit clears the warning in the open chat and the session list.
 - Exercise dropped and reordered submissions, duplicate Stop, generation changes, concurrent owners and service loss on either side of admission. Count native dispatches and check the durable public outcome.
