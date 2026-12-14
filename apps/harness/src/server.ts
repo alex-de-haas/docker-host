@@ -537,6 +537,7 @@ async function route(
 
   const connectionModels = url.pathname.match(/^\/api\/connections\/([a-zA-Z0-9-]+)\/models$/);
   if (connections && connectionModels && method === "GET") {
+    response.setHeader("Cache-Control", "no-store");
     sendJson(response, 200, await connections.models(connectionModels[1]!)); return;
   }
 
@@ -938,7 +939,10 @@ async function route(
       : await manager.changeContext(sessionId, actor.userId, credential, await readJson(request));
     sendJson(response, 200, result); return;
   }
-  if (rest === "/models" && method === "GET") { sendJson(response, 200, await manager.modelCatalog(sessionId)); return; }
+  if (rest === "/models" && method === "GET") {
+    response.setHeader("Cache-Control", "no-store");
+    sendJson(response, 200, await manager.modelCatalog(sessionId)); return;
+  }
   if (rest === "/model" && method === "PUT") { sendJson(response, 200, await manager.setModel(sessionId, await readJson(request))); return; }
 
   if (rest === "/provider" && method === "PUT") {

@@ -511,7 +511,7 @@ export async function changeSessionContext(id: string, input: SessionContextRequ
   return (await call(`/sessions/${encodeURIComponent(id)}/context`, { method: "POST", body: JSON.stringify(input) })).json();
 }
 export async function getSessionModels(id: string): Promise<ModelCatalog> {
-  return (await call(`/sessions/${encodeURIComponent(id)}/models`)).json() as Promise<ModelCatalog>;
+  return (await call(`/sessions/${encodeURIComponent(id)}/models`, { cache: "no-store" })).json() as Promise<ModelCatalog>;
 }
 export async function setSessionModel(id: string, selection: NonNullable<AssistantSession["executionSelection"]>, expectedRevision: number): Promise<AssistantSession> {
   return (await call(`/sessions/${encodeURIComponent(id)}/model`, { method: "PUT", body: JSON.stringify({ selection, expectedRevision }) })).json() as Promise<AssistantSession>;
