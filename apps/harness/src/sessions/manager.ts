@@ -4229,8 +4229,8 @@ export class SessionManager {
     await Promise.all(Array.from({ length: Math.min(pending.length, 4) }, work));
   }
 
-  async listSessions(): Promise<SessionRecord[]> {
-    const records = (await this.store.listRecords()).filter(record => !record.handoffPending && !this.removals.read(record.id));
+  async listSessions(owner?: string): Promise<SessionRecord[]> {
+    const records = (await this.store.listRecords(owner)).filter(record => !record.handoffPending && !this.removals.read(record.id));
     return Promise.all(records.map(async record => {
       // On a cold read the start outbox can be newer than the conversation checkpoint.
       if (record.selection && record.sourceAdmission && !record.storageRecovery && !this.providerStates.has(record.id)) {

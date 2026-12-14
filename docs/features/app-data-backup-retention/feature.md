@@ -1,6 +1,6 @@
 ---
 created: 2026-06-03
-updated: 2026-11-27
+updated: 2026-12-14
 summary: Coverage, restore behavior and retention for primary-data, settings-only and versioned storage-group checkpoints.
 components: [apps/core, apps/shell]
 ---
@@ -139,7 +139,21 @@ hosty apps restore <app-id> <backup-id> [--pre-restore-backup]
 
 Destructive CLI commands require `--yes`. Manual filesystem cleanup remains a recovery fallback, not the preferred workflow.
 
+### Recovery of primary data and explicit deletion
+
+Core journals a full directory replacement before extracting primary data. An interrupted
+switch restores the previous directory unless the commit record is durable. Recovery
+checks the installation and directory identities before cleanup and runs before start.
+An explicit deletion removes the archive first. A failed operation retains the metadata
+for a retry and returns a lifecycle error. A missing archive permits metadata cleanup.
+Ambiguous metadata requires operator review. Shell confirms deletion only when Core
+explicitly reports success.
+
 ## Testing Expectations
+
+- Reject a corrupt ZIP. Interrupt a full restore at each directory move and after commit, then recover twice.
+- Lock each backup file in turn on Windows and retry explicit deletion after release.
+- Verify that misnamed, duplicate and incomplete records cannot orphan an existing archive.
 
 - Retention policy, cleanup preview/apply digests, and malformed-metadata tolerance — `AppBackupServiceTests`.
 - Orphan-digest caching — `AppBackupServiceTests`: a rewrite that preserves the file's identity is served from the cache, one that changes its length is re-hashed, and a backups list still reports retention status now that it shares its parsed records with the plan builder.

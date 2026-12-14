@@ -180,6 +180,7 @@ export async function cleanDocuments(cache: DocumentCache, dataRoot: string, act
       if (receipt.files.length && await directoryExists(cache.directory)) {
         const permitted = observation ? new Set((await candidates()).map(file => file.identity)) : null;
         await authorize();
+        cache.invalidateDiskIndex();
         if (!await directoryExists(stage)) await mkdir(stage, { mode: 0o700 });
         for (const file of receipt.files) {
           const pending = path.join(stage, file.name);

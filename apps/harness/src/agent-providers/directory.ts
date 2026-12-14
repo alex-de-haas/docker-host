@@ -35,6 +35,9 @@ const legacyPreference = (id: string) => /^[0-9a-f]{64}$/.test(id);
 /** Harness owns connection preferences. Each operation obtains its authority from Core. */
 export class AgentConnectionDirectory {
   private tail: Promise<unknown> = Promise.resolve();
+  // Routing hints only. Every lookup still obtains the current Core inventory and
+  // reads the provider's accounts under the caller's authority.
+  private readonly routes = new Map<string, AgentProviderEntry["ref"]>();
   constructor(private readonly dataDir: string, private readonly backend: AgentDirectoryBackend,
     private readonly retainedSelections?: () => Promise<AgentConnectionSelection[]>) {}
   private get file(): string { return path.join(this.dataDir, "agent-provider-preferences.json"); }
@@ -50,26 +53,32 @@ export class AgentConnectionDirectory {
     }
   }
 
+  private async accounts(provider: AgentProviderEntry, authority: AgentConsumerAuthority): Promise<DiscoveredAgentConnection[]> {
+    if (!provider.available) return [];
+    try {
+      const entries = (await this.backend.connections(provider.ref, authority)).map(connection => {
+        const selection: AgentConnectionSelection = { provider: provider.ref, connection: { id: connection.id, revision: connection.revision } };
+        return { ...connection, id: agentConnectionId(selection), selection, providerName: provider.displayName,
+          provider: { ...provider.ref, name: provider.displayName } };
+      });
+      for (const entry of entries) {
+        this.routes.set(entry.id, provider.ref);
+        if (this.routes.size > 10_000) this.routes.delete(this.routes.keys().next().value!);
+      }
+      return entries;
+    } catch (error) {
+      provider.available = false;
+      provider.reason = error instanceof Error ? error.message : "Provider connections are unavailable.";
+      return [];
+    }
+  }
+
   async list(authority: AgentConsumerAuthority): Promise<{
     connections: DiscoveredAgentConnection[]; defaultId: string | null;
     providers: Array<AgentProviderEntry["ref"] & { name: string; available: boolean; reason?: string }>;
   }> {
     const [providers, preferences] = await Promise.all([this.backend.providers(authority), this.preferences()]);
-    const entries = await Promise.all(providers.map(async provider => {
-      if (!provider.available) return [];
-      try {
-        return (await this.backend.connections(provider.ref, authority)).map(connection => {
-          const selection: AgentConnectionSelection = { provider: provider.ref, connection: { id: connection.id, revision: connection.revision } };
-          return { ...connection, id: agentConnectionId(selection), selection, providerName: provider.displayName,
-            provider: { ...provider.ref, name: provider.displayName } };
-        });
-      } catch (error) {
-        // An unavailable/denied provider never supplies accounts from an old directory cache.
-        provider.available = false;
-        provider.reason = error instanceof Error ? error.message : "Provider connections are unavailable.";
-        return [];
-      }
-    }));
+    const entries = await Promise.all(providers.map(provider => this.accounts(provider, authority)));
     return { connections: entries.flat(), defaultId: preferences.default ? agentConnectionId(preferences.default) : null,
       providers: providers.map(provider => ({ ...provider.ref, name: provider.displayName, available: provider.available,
         ...(provider.reason ? { reason: provider.reason } : {}) })) };
@@ -105,7 +114,16 @@ export class AgentConnectionDirectory {
   }
 
   async get(id: string, authority: AgentConsumerAuthority): Promise<DiscoveredAgentConnection> {
-    const { connections } = await this.list(authority);
+    const route = this.routes.get(id);
+    let connections: DiscoveredAgentConnection[] | undefined;
+    if (route) {
+      const providers = (await this.backend.providers(authority)).filter(({ ref }) =>
+        ref.appId === route.appId && ref.key === route.key && (ref.implementationId ?? null) === (route.implementationId ?? null));
+      if (providers.length === 1 && providers[0]!.ref.installationId === route.installationId)
+        connections = await this.accounts(providers[0]!, authority);
+      else this.routes.delete(id);
+    }
+    connections ??= (await this.list(authority)).connections;
     const logical = legacyPreference(id) ? (await this.legacyAliases([id], connections)).get(id) : id;
     const matches = connections.filter(candidate => candidate.id === logical);
     if (matches.length !== 1) throw new ConnectionError(409, "provider_connection_changed", "The selected provider installation or account changed. Select it again explicitly.");

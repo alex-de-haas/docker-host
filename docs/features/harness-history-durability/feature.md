@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-12-10
+updated: 2026-12-14
 summary: Per-conversation append-only storage keeps finalized provider records in order, streams drafts from memory and isolates damaged history without replaying execution.
 components: [apps/harness]
 ---
@@ -212,8 +212,12 @@ the journal when the process stopped. Only one exactly identified pending contex
 event may explain a checkpoint one sequence ahead of the journal; an outbox does
 not excuse missing earlier input.
 
-The single writer retains a bounded, payload-free cache of validated journal
-high water, byte count and physical generation. Clean append/checkpoint pairs
+The single writer keeps one payload-free summary per retained conversation with
+validated journal high water, byte count, prompt time and physical generation.
+Owner-specific lists skip unrelated journals before projecting runtime state.
+The owner index skips a checkpoint only when its physical generation still
+matches a different owner's record. Every returned record is decoded afresh.
+Deletion and inventory scans evict removed sessions. Clean append/checkpoint pairs
 reuse it after a generation check; confirmed appends advance it only after the
 flush and expected file identity/size checks. A changed or missing file, torn
 tail, corruption, uncertain write or deletion invalidates the proof. Actual
@@ -376,8 +380,11 @@ ILCompiler advisory/analyzer warnings and complete without errors.
 
 - Inject failed/delayed writes, sync, replacement and publication; check the
   acknowledgement/dispatch boundary and the affected mutation fence.
+- Repeat inventory walks at 256, 257 and 1,000 sessions. A warm walk reads no
+  unchanged journals in full. An external append revalidates just one journal.
+  Verify deletion, damage, owner filtering and checkpoint replacement.
 - Count full journal reads across repeated append/checkpoint pairs. Keep validated
-  high-water reuse bounded and payload-free; revalidate replaced, missing or
+  high-water reuse payload-free and revalidate replaced, missing or
   modified files, and keep torn tails uncached until their evidence is repaired.
   Reject multi-event checkpoint gaps even when an outbox is present, while allowing
   the exact one-ahead outbox to reopen and complete.

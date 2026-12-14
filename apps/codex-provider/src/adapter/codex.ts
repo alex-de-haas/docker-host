@@ -288,11 +288,9 @@ class CodexRun implements HarnessRun {
       : spawn(target.command, target.args, { ...spawnOptions, stdio: ["pipe", "pipe", "pipe"] });
     this.child.stdin.on("error", () => {});
     this.child.on("error", () => {
-      this.failed = true;
-
       for (const pending of this.pendingRequests.values()) pending.reject(new Error("Codex process could not start."));
       this.pendingRequests.clear();
-      if (!this.stopped) this.emit({ type: "error", message: "Codex process could not start." });
+      this.failRun("Codex process could not start.");
     });
     this.child.stdout.setEncoding("utf8").on("data", (chunk: string) => this.onStdout(chunk));
     this.child.stderr.on("data", (chunk: Buffer) => {
@@ -304,11 +302,7 @@ class CodexRun implements HarnessRun {
       }
     });
     this.child.on("exit", (code) => {
-      this.failed = true;
-
-      if (!this.stopped) {
-        this.emit({ type: "error", message: `The Codex app-server exited unexpectedly (code ${code ?? "unknown"}).` });
-      }
+      this.failRun(`The Codex app-server exited unexpectedly (code ${code ?? "unknown"}).`);
       for (const [, pending] of this.pendingRequests) {
         pending.reject(new Error("codex app-server exited"));
       }
@@ -317,6 +311,12 @@ class CodexRun implements HarnessRun {
     this.ready = this.handshake();
     // Stop can race initialization before send() attaches its own failure handler.
     void this.ready.catch(() => {});
+  }
+
+  private failRun(message: string): void {
+    if (this.failed || this.stopped) return;
+    this.failed = true;
+    this.emit({ type: "error", message });
   }
 
   inheritInstructionEstimates(previous: CodexRun): void {
@@ -625,7 +625,7 @@ class CodexRun implements HarnessRun {
 
   /** One turn at a time: Codex rejects a second turn/start while one is running. */
   private async pump(): Promise<void> {
-    if (this.turnActive || this.completingTurn || this.commandCalls.size || this.stopped) {
+    if (this.turnActive || this.completingTurn || this.commandCalls.size || this.stopped || this.failed) {
       return;
     }
     const text = this.queue.shift();
@@ -641,6 +641,7 @@ class CodexRun implements HarnessRun {
     this.activity.reset();
     try {
       await this.ready;
+      if (this.stopped || this.failed) return;
       if (!this.threadId) {
         throw new Error("Codex did not return a thread id.");
       }
@@ -658,7 +659,7 @@ class CodexRun implements HarnessRun {
     } catch (error) {
       this.turnActive = false;
 
-      if (!this.stopped) {
+      if (!this.stopped && !this.failed) {
         this.emit({ type: "error", message: error instanceof Error ? error.message : String(error) });
       }
       return;
@@ -986,11 +987,14 @@ class CodexRun implements HarnessRun {
       this.turnActive = false;
       // WorkerEngine stops the native process when it consumes result. Enqueue factual late
       // command completions before result, outside the engine's exclusive journal operation.
-      this.completingTurn = this.completeTurn(params).finally(() => {
+      this.completingTurn = this.completeTurn(params).catch(() => {
+        // A rejected checkpoint leaves completion uncertain. Keep its durable
+        // evidence for recovery and fence queued work before releasing this turn.
+        this.failRun("Codex could not finalize the turn. Reopen the conversation to reconcile its retained history.");
+      }).finally(() => {
         this.completingTurn = null;
         if (!this.stopped && !this.failed) void this.pump();
       });
-      void this.completingTurn.catch(() => {});
       return;
     }
 

@@ -1418,6 +1418,24 @@ it("opens the backup archive for a stopped logs-only app after package return wi
   expect(container.querySelector<HTMLButtonElement>('[aria-label="Restore"]')?.disabled).toBe(true);
 });
 
+it.each([true, false])("only confirms a successful backup deletion when deleted is true (deleted=%s)", async deleted => {
+  apps = [{ ...target, capabilities: ["backup"], runtimeState: "stopped" }];
+  const path = `/api/apps/${target.id}/backups`;
+  const saved = { appId: target.id, backupId: "archive", reason: "manual", createdAt: "2026-11-20T10:00:00Z", fileCount: 1, archiveSize: 42 };
+  overrideRequests(request => request === path ? Response.json({ backups: [saved] })
+    : request === path + "/archive" ? Response.json({ deleted }) : undefined);
+  setRoute(getManageAppHref(target.id, "backups")); await mount();
+  const row = [...container.querySelectorAll("tr")].find(item => item.textContent.includes("archive"))!;
+  await act(async () => row.querySelector<HTMLButtonElement>('[aria-label="Delete"]')!.click());
+  expect(callsTo(path + "/archive", "DELETE")).toHaveLength(1);
+  expect(callsTo(path, "GET")).toHaveLength(2);
+  if (deleted) expect(fixture.toast.success).toHaveBeenCalledWith("Backup deleted", { description: "archive" });
+  else {
+    expect(fixture.toast.success).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Core did not confirm backup deletion.");
+  }
+});
+
 it("lists mixed backup coverage and confirms exactly what each archive will replace", async () => {
   const coverage = { version: 1, mode: "settings-only", files: ["connections.json"] } as const;
   apps = [{ ...target, capabilities: ["backup"], runtimeState: "stopped", backupCoverage: { ...coverage, files: [...coverage.files] } }];

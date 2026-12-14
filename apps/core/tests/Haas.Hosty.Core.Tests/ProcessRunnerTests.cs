@@ -3,10 +3,74 @@ using Haas.Hosty.Core;
 
 namespace Haas.Hosty.Core.Tests;
 
-// These exercise real child processes via a POSIX shell, so they are scoped to non-Windows hosts
-// (CI runs on Linux; dev on macOS). Each returns early on Windows rather than assert nothing.
+// POSIX-only fixtures return early on Windows. The inherited-pipe test runs on both platforms.
 public sealed class ProcessRunnerTests
 {
+    [Fact]
+    public async Task DeadlineAlsoAppliesAfterParentExitsWithInheritedPipes()
+    {
+        var info = Shell("printf ready; sleep 6 &");
+        if (OperatingSystem.IsWindows())
+        {
+            info = new ProcessStartInfo("powershell.exe") { CreateNoWindow = true };
+            info.ArgumentList.Add("-NoProfile");
+            info.ArgumentList.Add("-Command");
+            info.ArgumentList.Add("[Console]::WriteLine('ready'); [Console]::Out.Flush(); $p = New-Object System.Diagnostics.ProcessStartInfo; " +
+                "$p.FileName='powershell.exe'; $p.Arguments='-NoProfile -Command Start-Sleep -Seconds 6'; " +
+                "$p.UseShellExecute=$false; $p.CreateNoWindow=$true; $p.RedirectStandardInput=$true; " +
+                "$child = [System.Diagnostics.Process]::Start($p); $child.StandardInput.Close(); [Console]::WriteLine('exiting')");
+        }
+        var sw = Stopwatch.StartNew();
+        var result = await ProcessRunner.RunAsync(info, TimeSpan.FromSeconds(2), outputLimit: 1024);
+        Assert.True(result.TimedOut);
+        Assert.Contains("ready", result.StandardOutput);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), sw.Elapsed.ToString());
+    }
+
+    [Fact]
+    public async Task FetchDeadline_StopsScanningDuringDelayedCancellation()
+    {
+        var scans = 0;
+        var coordinator = new SourceRepositoryFetchCoordinator(new SystemClock(), TimeSpan.FromMilliseconds(50), _ => ++scans);
+        var failure = await Assert.ThrowsAsync<AppLifecycleException>(() => coordinator.FetchAsync("", "sample", "main", true, async token =>
+        {
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { await Task.Delay(80); }
+            return "unreachable";
+        }, default));
+        Assert.Equal("workspace_git_timeout", failure.Code);
+        Assert.Equal(1, scans);
+    }
+
+    [Fact]
+    public async Task FetchDeadline_BoundsUnresponsiveTransportAndSerializesRetry()
+    {
+        var coordinator = new SourceRepositoryFetchCoordinator(new SystemClock(), TimeSpan.FromMilliseconds(100), _ => 0);
+        var pending = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        Task<string> Start() => coordinator.FetchAsync("", "sample", "main", true, _ =>
+        {
+            calls++;
+            return pending.Task;
+        }, default);
+        var first = Start();
+        var second = Start();
+        try
+        {
+            foreach (var request in new[] { first, second })
+            {
+                var error = await Assert.ThrowsAsync<AppLifecycleException>(() => request.WaitAsync(TimeSpan.FromSeconds(4)));
+                Assert.Equal("workspace_git_timeout", error.Code);
+            }
+            await Assert.ThrowsAsync<AppLifecycleException>(Start);
+            Assert.Equal(1, calls);
+            Assert.Null(coordinator.LastFetched("sample", "main"));
+        }
+        finally { pending.SetResult("head"); }
+        Assert.Equal("head", await Start());
+        Assert.Equal(2, calls);
+    }
+
     [Fact]
     public async Task RunAsync_OutputLimitStillDrainsBothPipes()
     {

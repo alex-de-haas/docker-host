@@ -402,7 +402,8 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
     // In-window spans (start >= sinceNano), optionally app-filtered, newest-start first, capped to
     // `scanCap`. The query service groups these by trace id into fleet summaries (like Core's per-app
     // Query feeding TraceAccumulator). Spans are attributed (AppId carried).
-    public IReadOnlyList<ParsedOtlpSpan> QueryInWindowSpans(long sinceNano, IReadOnlyCollection<string>? appFilter, int scanCap, string? callerAppId = null)
+    public IReadOnlyList<ParsedOtlpSpan> QueryInWindowSpans(long sinceNano, IReadOnlyCollection<string>? appFilter, int scanCap,
+        string? callerAppId = null, string? exactTraceId = null)
     {
         if (scanCap <= 0)
         {
@@ -419,6 +420,11 @@ internal sealed partial class SqliteTelemetryStore : IDisposable
             {
                 sql += " AND app_id = 'hosty.core' AND json_extract(attrs_json, '$.\"hosty.caller.app.id\"') = $caller";
                 AddParam(cmd, "$caller", callerAppId.Trim());
+            }
+            if (exactTraceId is not null)
+            {
+                sql += " AND trace_id = $trace";
+                AddParam(cmd, "$trace", exactTraceId.ToLowerInvariant());
             }
             sql += " ORDER BY start_nano DESC LIMIT $limit;";
             cmd.CommandText = sql;

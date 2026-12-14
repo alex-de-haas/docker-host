@@ -224,23 +224,44 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
 
     public async Task<bool> DeleteBackupAsync(string appId, string backupId, CancellationToken cancellationToken = default)
     {
-        var record = (await ReadBackupRecordsAsync(appId, cancellationToken))
-            .FirstOrDefault(candidate => string.Equals(candidate.BackupId, backupId, StringComparison.Ordinal));
-        if (record is null)
-        {
-            return false;
-        }
-
         var gate = retentionGates.GetOrAdd(appId, _ => new(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
         {
-            // Explicit deletion is allowed even when this archive is the recovery point.
-            // Leave the ID recorded: exact entry replay must not recreate the deleted copy.
-            var backupRoot = GetBackupRoot(appId);
-            if (IsSafeBackupPath(record.ArchivePath, backupRoot, ArchiveExtension(record.Coverage))) TryDelete(record.ArchivePath);
-            var metadataPath = MetadataPath(backupRoot, backupId, record.Coverage);
-            if (IsSafeBackupPath(metadataPath, backupRoot, MetadataExtension(record.Coverage))) TryDelete(metadataPath);
+            var record = (await ReadBackupRecordsAsync(appId, cancellationToken, deletingId: backupId))
+                .FirstOrDefault(candidate => string.Equals(candidate.BackupId, backupId, StringComparison.Ordinal));
+            if (record is null) return false;
+
+            // Keep the recovery ID for exact entry replay. The metadata is also the retry
+            // handle, so never discard it on a failed archive delete. File.Delete tolerates ENOENT.
+            var root = GetBackupRoot(appId);
+            var metadata = MetadataPath(root, backupId, record.Coverage);
+            var archive = ArchivePath(root, backupId, record.Coverage);
+            if (!IsSafeBackupPath(metadata, root, MetadataExtension(record.Coverage)) ||
+                !IsSafeBackupPath(archive, root, ArchiveExtension(record.Coverage)) ||
+                (!string.IsNullOrEmpty(record.ArchivePath) && !string.Equals(record.ArchivePath, archive,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+                throw new AppLifecycleException("backup_delete_failed", "The backup paths do not match the selected backup.");
+            try
+            {
+                if (!string.IsNullOrEmpty(record.ArchivePath)) File.Delete(archive);
+                else
+                {
+                    // A legacy record can omit the path. Only an absent archive makes
+                    // that record safe to discard without deleting a file it never named.
+                    try
+                    {
+                        _ = File.GetAttributes(archive);
+                        throw new AppLifecycleException("backup_delete_failed", "The backup metadata does not identify its archive.");
+                    }
+                    catch (FileNotFoundException) { }
+                }
+                File.Delete(metadata);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new AppLifecycleException("backup_delete_failed", "Could not delete all backup files. Check file access and retry.");
+            }
             return true;
         }
         finally { gate.Release(); }
@@ -319,40 +340,7 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
             return record;
         }
 
-        var dataPath = GetAppDataPath(appId);
-        Directory.CreateDirectory(Path.GetDirectoryName(dataPath)!);
-        var stagingPath = $"{dataPath}.restore-{Guid.NewGuid():N}.tmp";
-        var replacedPath = $"{dataPath}.replaced-{Guid.NewGuid():N}.tmp";
-        try
-        {
-            Directory.CreateDirectory(stagingPath);
-            ZipFile.ExtractToDirectory(payload, stagingPath, overwriteFiles: true);
-
-            if (Directory.Exists(dataPath))
-            {
-                Directory.Move(dataPath, replacedPath);
-            }
-
-            try
-            {
-                Directory.Move(stagingPath, dataPath);
-            }
-            catch
-            {
-                if (!Directory.Exists(dataPath) && Directory.Exists(replacedPath))
-                {
-                    Directory.Move(replacedPath, dataPath);
-                }
-
-                throw;
-            }
-        }
-        finally
-        {
-            TryDeleteDirectory(stagingPath);
-        }
-
-        TryDeleteDirectory(replacedPath);
+        await GroupedRestore.RestorePrimaryAsync(paths, appId, installed?.InstalledAt ?? default, payload, cancellationToken);
         return record;
     }
 
@@ -486,7 +474,8 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
     // returning so the sweep can collect it as a missing-archive candidate, and an operator who moves
     // HOSTY_DATA_ROOT leaves every stored path stale without their backups deserving to vanish from the
     // listing. Every path that reads, extracts or deletes an archive runs IsSafeBackupPath first.
-    private async Task<IReadOnlyList<AppBackupRecord>> ReadBackupRecordsAsync(string appId, CancellationToken cancellationToken, WorkspaceReturnBackup? recoveryPoint = null)
+    private async Task<IReadOnlyList<AppBackupRecord>> ReadBackupRecordsAsync(string appId, CancellationToken cancellationToken,
+        WorkspaceReturnBackup? recoveryPoint = null, string? deletingId = null)
     {
         var backupRoot = GetBackupRoot(appId);
         if (!Directory.Exists(backupRoot))
@@ -540,6 +529,10 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
                     appId);
                 continue;
             }
+
+            if (record.BackupId == deletingId && (claimedBackupIds.Contains(record.BackupId) ||
+                !string.Equals(metadataPath, MetadataPath(backupRoot, record.BackupId, record.Coverage), StringComparison.Ordinal)))
+                throw new AppLifecycleException("backup_delete_failed", "The backup metadata does not uniquely match the selected backup.");
 
             // Ordinal enumeration makes "first file wins" deterministic across runs.
             if (!claimedBackupIds.Add(record.BackupId))
@@ -862,36 +855,6 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
         => path.EndsWith(Path.DirectorySeparatorChar) || path.EndsWith(Path.AltDirectorySeparatorChar)
             ? path
             : path + Path.DirectorySeparatorChar;
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best-effort cleanup; explicit delete can be retried by the operator.
-        }
-    }
-
-    private static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path))
-            {
-                Directory.Delete(path, recursive: true);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best-effort cleanup; explicit delete can be retried by the operator.
-        }
-    }
 
     private static bool TryDeleteExisting(string path)
     {

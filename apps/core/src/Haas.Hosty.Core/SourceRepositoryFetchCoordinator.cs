@@ -4,7 +4,7 @@ namespace Haas.Hosty.Core;
 
 // Shared by workspace mutations and document reads. Waiting/cancelling a caller never cancels
 // another caller's fetch, and no repository holds a process-wide workspace lock during transport.
-internal sealed class SourceRepositoryFetchCoordinator(IClock clock)
+internal sealed class SourceRepositoryFetchCoordinator(IClock clock, TimeSpan? fetchTimeout = null, Func<string, long>? measure = null)
 {
     internal static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
     internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
@@ -13,6 +13,7 @@ internal sealed class SourceRepositoryFetchCoordinator(IClock clock)
     {
         internal readonly object Gate = new();
         internal Task<string>? Running;
+        internal Task? Draining;
         internal string? Head;
         internal DateTimeOffset? FetchedAt;
         internal bool RunningAnonymous;
@@ -52,6 +53,8 @@ internal sealed class SourceRepositoryFetchCoordinator(IClock clock)
         Task<string> pending;
         lock (entry.Gate)
         {
+            if (entry.Draining is { IsCompleted: false }) return entry.Running!.WaitAsync(ct);
+            entry.Draining = null;
             if (entry.Running is { IsCompleted: false } active)
                 pending = anonymous && !entry.RunningAnonymous
                     ? AfterPrivateAsync(active, path, repository, branch, refresh, fetch, ct) : active;
@@ -79,23 +82,27 @@ internal sealed class SourceRepositoryFetchCoordinator(IClock clock)
     private async Task<string> RunAsync(Entry entry, string path, Func<CancellationToken, Task<string>> fetch, bool anonymous)
     {
         await Task.Yield();
-        using var deadline = new CancellationTokenSource(Timeout);
-        var initialSize = DirectorySize(path);
-        var transfer = fetch(deadline.Token);
-        while (!transfer.IsCompleted)
-        {
-            var tick = Task.Delay(200, deadline.Token);
-            if (await Task.WhenAny(transfer, tick) == transfer) break;
-            if (DirectorySize(path) - initialSize <= TransferLimit) continue;
-            deadline.Cancel();
-            try { await transfer; } catch (OperationCanceledException) { }
-            throw DevelopmentWorkspaceService.Error("fetch_limit", "Repository fetch exceeded its transfer size limit.");
-        }
+        using var deadline = new CancellationTokenSource(fetchTimeout ?? Timeout);
+        long Size() => measure?.Invoke(path) ?? DirectorySize(path, deadline.Token);
+        Task<string>? transfer = null;
         try
         {
-            var head = await transfer;
-            if (DirectorySize(path) - initialSize > TransferLimit)
+            var initialSize = Size();
+            deadline.Token.ThrowIfCancellationRequested();
+            transfer = fetch(deadline.Token);
+            while (!transfer.IsCompleted)
+            {
+                if (await Task.WhenAny(transfer, Task.Delay(200, deadline.Token)) == transfer) break;
+                deadline.Token.ThrowIfCancellationRequested();
+                if (Size() - initialSize <= TransferLimit) continue;
+                deadline.Cancel();
                 throw DevelopmentWorkspaceService.Error("fetch_limit", "Repository fetch exceeded its transfer size limit.");
+            }
+            deadline.Token.ThrowIfCancellationRequested();
+            var head = await transfer;
+            if (Size() - initialSize > TransferLimit)
+                throw DevelopmentWorkspaceService.Error("fetch_limit", "Repository fetch exceeded its transfer size limit.");
+            deadline.Token.ThrowIfCancellationRequested();
             lock (entry.Gate)
             {
                 entry.Head = head; entry.FetchedAt = clock.UtcNow;
@@ -107,14 +114,27 @@ internal sealed class SourceRepositoryFetchCoordinator(IClock clock)
         {
             throw DevelopmentWorkspaceService.Error("git_timeout", "Repository fetch exceeded its time limit.");
         }
+        finally
+        {
+            // Callers share a bounded timeout. A transport ignoring cancellation must
+            // finish before another fetch can write to the same branch.
+            if (transfer is not null && deadline.IsCancellationRequested)
+            {
+                await Task.WhenAny(transfer, Task.Delay(TimeSpan.FromMilliseconds(250)));
+                if (!transfer.IsCompleted) lock (entry.Gate) entry.Draining = transfer;
+                _ = transfer.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
     }
 
-    private static long DirectorySize(string path)
+    private static long DirectorySize(string path, CancellationToken ct)
     {
         if (!Directory.Exists(path)) return 0;
         long size = 0;
         foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
         {
+            ct.ThrowIfCancellationRequested();
             try { size += new FileInfo(file).Length; }
             catch (IOException) { } // Git may replace a temporary pack while it is inspected.
         }

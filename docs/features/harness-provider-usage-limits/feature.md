@@ -1,6 +1,6 @@
 ---
 created: 2026-10-28
-updated: 2026-12-09
+updated: 2026-12-14
 summary: Optional connection-level quota and credit observations for Codex and Claude, with bounded diagnostics, retained snapshots and shared Limits controls.
 components: [apps/harness, packages/agent-provider-runtime, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider]
 ---
@@ -91,7 +91,13 @@ connection. A new listener joins an in-flight read or starts a fresh one. Each s
 the current actor, connection access and exact provider operation.
 A failed check delivers an unavailable snapshot. Native updates become visible on the next sample,
 and manual refresh reads the current snapshot with the same provider-side one-minute refresh guard.
-The browser shares subscriptions, closes hidden-page streams, and reloads on reconnect/visibility.
+The browser shares subscriptions and closes hidden-page streams. On open and reconnect
+the first stream sample supplies the snapshot. If the stream fails before that sample
+or the sample takes over five seconds, the browser requests one HTTP fallback.
+Harness remembers which provider supplied each logical connection ID. Each lookup
+checks the current Core inventory and reads the selected provider's current accounts
+under the caller's authority. A missing route or replaced installation triggers full
+discovery. The route stores no quota or account data.
 Sequence ordering and request guards prevent a late HTTP response from replacing newer stream data.
 
 The Limits popover lists quota windows, credits, provider status, localized amounts and absolute
@@ -187,6 +193,10 @@ The new conversation-title scenarios use component event/response regressions wi
 live model turn. No new child Core is created for this existing authorized live trial.
 
 ## Testing Expectations
+
+- Check initial stream delivery without a parallel HTTP read, delayed fallback, hide and
+  manual refresh. A known connection skips unrelated providers while still checking
+  permission changes, account revision and installation replacement.
 
 - Normalization covers missing/invalid values, zero, exceeded limits, multiple buckets, partial
   updates, scope, currencies/credit units, unknown/unlimited distinction and elapsed resets.

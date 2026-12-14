@@ -37,6 +37,19 @@ it("reclaims reviewed entries, retains unrelated files and replays without delet
   await expect(cleanDocuments(cache, data, "apply", apply, { ...actor, userId: "other-admin" }, allow)).rejects.toMatchObject({ status: 409 });
 });
 
+it("serializes cleanup with a queued write and preserves the new generation", async () => {
+  const { cache, data } = await setup();
+  const plan = await cleanDocuments(cache, data, "preview", input, actor, allow);
+  if (!("planDigest" in plan)) throw new Error("Expected a preview.");
+  const apply = { ...input, requestId: randomUUID(), planDigest: plan.planDigest };
+  const [receipt] = await Promise.all([
+    cleanDocuments(cache, data, "apply", apply, actor, allow),
+    cache.write(blobSha("fresh"), "docs/root.md", "fresh"),
+  ]);
+  expect(receipt).toMatchObject({ removedFiles: 1 });
+  expect(await readdir(cache.directory)).toEqual([blobSha("fresh") + ".json"]);
+});
+
 it("rejects a stale preview and rechecks authority before reading or removing files", async () => {
   const { cache, data, name } = await setup();
   const plan = await cleanDocuments(cache, data, "preview", input, actor, allow);

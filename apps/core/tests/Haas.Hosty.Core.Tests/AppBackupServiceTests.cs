@@ -5,6 +5,102 @@ namespace Haas.Hosty.Core.Tests;
 
 public sealed class AppBackupServiceTests
 {
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task PrimaryRestore_RecoversInterruptedMovesAndChecksInstallation(int moves, bool committed)
+    {
+        const string id = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        var paths = fixture.Paths;
+        var now = fixture.Clock.UtcNow;
+        var app = new AppRecord(id, "Notes", null, "1.0.0", "runtime", false, "installed", null, null, null,
+            "stopped", "stopped", null, null, [], new Dictionary<string, AppSettingValue>(), [], [], [], now, now);
+        var token = Guid.NewGuid().ToString("N");
+        var root = Path.GetDirectoryName(fixture.DataPath)!;
+        var stage = $"data.restore-{token}.tmp";
+        var old = $"data.replaced-{token}.tmp";
+        Directory.CreateDirectory(Path.Combine(root, stage));
+        File.WriteAllText(Path.Combine(root, stage, "value"), "new");
+        File.WriteAllText(Path.Combine(root, "data", "value"), "old");
+        // Windows refuses recursive deletion of a tree containing a read-only file.
+        // Both rollback and committed cleanup must retire the journal in that case.
+        var discarded = Path.Combine(root, committed ? "data" : stage, "value");
+        File.SetAttributes(discarded, File.GetAttributes(discarded) | FileAttributes.ReadOnly);
+        var swap = new GroupedRestoreSwap("data", RestoreIdentity.Of(StorageFileSystem.ReadManagedEntry(root, "data")),
+            RestoreIdentity.Of(StorageFileSystem.ReadManagedEntry(root, stage)));
+        var journal = new GroupedRestoreJournal(id, now, token, committed ? GroupedRestore.PrimaryCommitted : GroupedRestore.PrimarySwitch, [], [swap]);
+        await JsonStorage.WriteDurablePrivateAsync(Path.Combine(paths.CoreRoot, "group-restores", id, "transaction.json"), journal, default);
+        if (moves >= 1) Directory.Move(fixture.DataPath, Path.Combine(root, old));
+        if (moves >= 2) Directory.Move(Path.Combine(root, stage), fixture.DataPath);
+        await Assert.ThrowsAsync<AppLifecycleException>(() => GroupedRestore.RecoverAsync(paths, app with { InstalledAt = now.AddDays(1) }, default));
+        Assert.True(GroupedRestore.IsPending(paths, id));
+        await GroupedRestore.RecoverAsync(paths, app, default);
+        await GroupedRestore.RecoverAsync(paths, app, default);
+        Assert.Equal(committed ? "new" : "old", File.ReadAllText(Path.Combine(fixture.DataPath, "value")));
+        Assert.False(GroupedRestore.IsPending(paths, id));
+        Assert.Empty(Directory.GetDirectories(root, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task PrimaryRestore_CorruptArchiveRollsBackStaging()
+    {
+        var fixture = BackupFixture.Create();
+        File.WriteAllText(Path.Combine(fixture.DataPath, "value"), "old");
+        const string id = "com.example.notes";
+        using var invalid = new MemoryStream([0, 1, 2]);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            GroupedRestore.RestorePrimaryAsync(fixture.Paths, id, fixture.Clock.UtcNow, invalid, default));
+        Assert.False(GroupedRestore.IsPending(fixture.Paths, id));
+        Assert.Empty(Directory.GetDirectories(Path.GetDirectoryName(fixture.DataPath)!, "*.tmp"));
+        Assert.Equal("old", File.ReadAllText(Path.Combine(fixture.DataPath, "value")));
+    }
+
+    [Theory]
+    [InlineData("unrelated.json", true)]
+    [InlineData("b2.json", false)]
+    [InlineData("duplicate.json", true)]
+    public async Task ExplicitDelete_RefusesAmbiguousMetadata(string filename, bool hasPath)
+    {
+        const string id = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        Directory.CreateDirectory(fixture.BackupRoot);
+        var archive = Path.Combine(fixture.BackupRoot, "b2.zip");
+        var metadata = Path.Combine(fixture.BackupRoot, filename);
+        File.WriteAllText(archive, "archive");
+        File.WriteAllText(metadata, MetadataJson(id, "b2", hasPath ? archive : null));
+        if (filename == "duplicate.json") File.Copy(metadata, Path.Combine(fixture.BackupRoot, "b2.json"));
+        var error = await Assert.ThrowsAsync<AppLifecycleException>(() => fixture.Service.DeleteBackupAsync(id, "b2"));
+        Assert.Equal("backup_delete_failed", error.Code);
+        Assert.True(File.Exists(archive));
+        Assert.True(File.Exists(metadata));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExplicitDelete_PreservesRetryOnSharingViolation(bool archiveLocked)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string id = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        File.WriteAllText(Path.Combine(fixture.DataPath, "value"), "content");
+        var backup = Assert.IsType<AppBackupRecord>(await fixture.Service.CreateBackupAsync(id, "manual"));
+        var metadata = Path.Combine(fixture.BackupRoot, backup.BackupId + ".json");
+        using (File.Open(archiveLocked ? backup.ArchivePath : metadata, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var error = await Assert.ThrowsAsync<AppLifecycleException>(() => fixture.Service.DeleteBackupAsync(id, backup.BackupId));
+            Assert.Equal("backup_delete_failed", error.Code);
+            Assert.Equal(archiveLocked, File.Exists(backup.ArchivePath));
+            Assert.True(File.Exists(metadata));
+        }
+        Assert.True(await fixture.Service.DeleteBackupAsync(id, backup.BackupId));
+        Assert.False(File.Exists(metadata));
+        Assert.False(File.Exists(backup.ArchivePath));
+    }
+
     [Fact]
     public async Task RestoreBackupAsync_ReplacesDataWithArchiveContent()
     {

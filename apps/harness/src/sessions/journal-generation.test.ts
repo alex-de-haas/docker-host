@@ -39,6 +39,52 @@ it("reconciles a long journal once across streaming append/checkpoint pairs and 
   expect(reads).toBe(2);
 });
 
+it("keeps unchanged inventory walks free of full journal reads across 256, 257 and 1,000 chats", async () => {
+  const index = new SessionStore(root);
+  const line = JSON.stringify(event(1)) + "\n";
+  await actual.writeFile(target, line);
+  const journalReads = () => vi.mocked(fs.readFile).mock.calls.filter(([file]) => String(file).endsWith(".ndjson")).length;
+  let count = 1, previous = 0;
+  for (const size of [256, 257, 1000]) {
+    while (count < size) {
+      await Promise.all(Array.from({ length: Math.min(32, size - count) }, async () => {
+        const id = "chat-" + ++count, folder = path.join(root, "sessions", id);
+        await actual.mkdir(folder);
+        await actual.writeFile(path.join(folder, "record.json"), JSON.stringify({ ...record, id, agentConsumerVersion: 3 }));
+        await actual.writeFile(path.join(folder, "transcript.ndjson"), line);
+      }));
+    }
+    vi.mocked(fs.readFile).mockClear();
+    expect(await index.listRecords(record.createdBy)).toHaveLength(size);
+    expect(journalReads()).toBe(size - previous);
+    previous = size;
+    vi.mocked(fs.readFile).mockClear();
+    expect(await index.listRecords()).toHaveLength(size);
+    expect(journalReads()).toBe(0);
+  }
+  await actual.appendFile(target, JSON.stringify(event(2)) + "\n");
+  expect((await index.listRecords()).find(row => row.id === record.id)?.lastEventSeq).toBe(2);
+  expect(journalReads()).toBe(1);
+  await index.deleteSession(record.id);
+  expect(await index.listRecords()).toHaveLength(999);
+  expect(journalReads()).toBe(1);
+}, 60_000);
+
+it("filters other owners before journal validation and refreshes the index on checkpoint replacement", async () => {
+  await actual.writeFile(target, JSON.stringify(event(1)) + "\n");
+  expect(await store.listRecords("other")).toEqual([]);
+  vi.mocked(fs.readFile).mockClear();
+  expect(await store.listRecords("other")).toEqual([]);
+  expect(fs.readFile).not.toHaveBeenCalled();
+  expect(reads).toBe(0);
+  await actual.writeFile(path.join(root, "sessions", record.id, "record.json"), JSON.stringify({ ...record, createdBy: "other-owner" }));
+  expect((await store.listRecords("other-owner")).map(row => row.id)).toEqual([record.id]);
+  expect(reads).toBe(1);
+  await actual.appendFile(target, "broken\n");
+  expect((await store.listRecordInventory("other-owner")).unavailableIds).toEqual([record.id]);
+  expect(reads).toBe(2);
+});
+
 it("recovers prompt recency from retained input without re-reading the warm transcript", async () => {
   const legacyPrompt = "2026-11-13T00:00:00.000Z";
   const submittedAt = "2026-11-14T00:00:00.000Z";

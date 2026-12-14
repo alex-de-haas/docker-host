@@ -1,6 +1,6 @@
 ---
 created: 2026-06-16
-updated: 2026-10-26
+updated: 2026-12-14
 summary: A Core-owned per-user notification inbox with app and Core producers and live delivery to any client.
 components: [apps/core, apps/shell]
 ---
@@ -181,6 +181,8 @@ stream's semantics.
   carries a distinct success/warning/error/information shape and an accessible severity label,
   using the shared semantic colors; unknown levels remain neutral. Selecting a row retains its
   existing mark-read action and safe HTTP(S) navigation. Mark all read stays available.
+  Reads started before a mark-read action or live delivery cannot overwrite newer state. Overlapping
+  writes or delivery during a write trigger a single inbox reconciliation after the last write.
 - **Swift client**: `CoreEventStream` models the `notification` event and consumes the stream, so the
   transport is in place; raising an OS banner from it shipped with
   [agent-background-sessions](../agent-background-sessions/feature.md).
@@ -234,6 +236,9 @@ runtime under AOT rather than at build time, which is what the round-trip test e
 - Retention never deletes unread records, and the per-user cap never displaces one.
 
 ## Testing Expectations
+
+- Deliver a delayed inbox response after a successful mark-read action and a new notification while
+  marking all read. Verify both the visible rows and the unread count.
 
 - Producer refuses a missing or invalid service token and an unknown app; input validation is unit-
   tested directly against the pure validator (title required and bounded, body bounded, level and

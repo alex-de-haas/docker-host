@@ -260,11 +260,16 @@ class ClaudeRun implements HarnessRun {
     // Claude keys answers by question text. Qualify duplicate wording in the updated tool input
     // so two distinct questions cannot overwrite each other at the native boundary.
     const raw = pending.input.questions as Record<string, unknown>[];
-    const nativeAnswers: Record<string, string> = {};
+    const nativeAnswers: Record<string, string> = Object.create(null);
+    const reserved = new Set(pending.questions.map(q => q.question));
     const nativeQuestions = raw.map((question, index) => {
       const normalized = pending.questions[index]!;
       const duplicate = pending.questions.filter(q => q.question === normalized.question).length > 1;
-      const key = duplicate ? `${normalized.question} [${normalized.id}]` : normalized.question;
+      let key = normalized.question;
+      if (duplicate) {
+        do { key += ` [${normalized.id}]`; } while (reserved.has(key));
+        reserved.add(key);
+      }
       nativeAnswers[key] = accepted[normalized.id ?? normalized.question]!;
       return duplicate ? { ...question, question: key } : question;
     });

@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-12-11
+updated: 2026-12-14
 summary: Independent Local agent apps expose installation-qualified HTTP/SSE execution with provider-owned native state and Core-scoped authority.
 components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -523,6 +523,9 @@ identified text assignment when available, and a message marked as the final ans
 reports the prompt of a single-recipient native spawn and the completed recipient's reply when
 its collaboration events carry them. Interrupted, missing or superseded child history marks tools
 coverage as truncated. Closing an already verified completed child preserves its recorded history.
+If finalizing a turn fails while reading or committing child observations, Codex reports one
+error and stops dispatching queued prompts. The retained checkpoint supports recovery.
+An explicit stop during finalization retains ownership of the terminal outcome.
 
 Claude keeps an observed background Bash invocation pending until the native task reports a terminal
 outcome for that exact run and tool call. The command card then shows completion, failure or
@@ -750,6 +753,10 @@ releases and selected lock closures are described in the
 [repository release model](../repository-release-model/feature.md).
 
 ## Testing Expectations
+
+- Inject checkpoint read and write failures at Codex turn completion. Verify a single
+  error, retained evidence, duplicate terminal suppression and no further turn starts.
+  Verify that Stop during a pending flush suppresses the failed completion.
 
 - Cover authenticated inspection and reconfiguration of a retained context across an installation
   change. Check exact actor/account/thread identity, rejected busy/foreign records, replay of

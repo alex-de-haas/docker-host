@@ -83,8 +83,11 @@ export function watchWorkspaceInventory(coreOrigin: string, read: () => Promise<
   document.addEventListener("visibilitychange", visibility);
   window.addEventListener("pagehide", pageHide);
   window.addEventListener("pageshow", pageShow);
+  // Resolve access before requesting the optional topic. Once enabled, its acknowledgement
+  // owns reconnect synchronization so the ordinary open does not queue a duplicate read.
+  resync();
   const stopOrdinary = subscribeToCoreEvents(coreOrigin, {
-    names: [CoreEventNames.appChanged, CoreEventNames.appRemoved], onSync: resync,
+    names: [CoreEventNames.appChanged, CoreEventNames.appRemoved], onSync: () => { if (!workspaceEnabled && !running) resync(); },
     onEvent: changed, receiveWhileSyncing: true,
   });
   return () => {

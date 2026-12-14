@@ -1,8 +1,8 @@
 ---
 created: 2026-08-17
-updated: 2026-10-28
+updated: 2026-12-14
 summary: Stored logs, traces and resource metrics exposed as an MCP interface behind a scoped credential.
-components: [apps/telemetry-backend, apps/core]
+components: [apps/telemetry-backend, apps/telemetry-ui, apps/core]
 ---
 
 # Telemetry Over MCP
@@ -121,9 +121,14 @@ logging ~2k/h looked quiet through a 1-hour, newest-500 view. So every result ca
 ```
 
 An agent that cannot see the clamp reports "no errors" when it means "none in the newest 500" — a
-false statement about the host rather than a report about the query. `truncated` is derived from a
-full page, and is deliberately "there may be more" rather than a count: the store gives no other
-signal, and overstating it would send an agent hunting for data that is not there.
+false statement about the host rather than a report about the query. A full page sets `truncated`
+because additional rows may exist.
+
+For `list_traces`, `window.pageFull` describes the result page. `window.scanTruncated` reports
+whether more than 20,000 spans matched the storage filters before aggregation and text search.
+Either condition sets `window.truncated`. The UI warns about incomplete scans even on an empty
+page. A 32-digit hexadecimal query uses the trace ID index before applying the scan limit and keeps
+the selected time, application and caller filters.
 
 Two ways this contract can lie about itself, both closed and both tested. The reported default has to
 be the one the store actually uses — it was 100 against a real default of 50, so a full page of 50
@@ -154,6 +159,9 @@ the connector then exports these tools like any other app's.
 
 ## Testing Expectations
 
+- Compare 20,000 spans with 20,001 where only the oldest root matches. Verify the scan warning
+  independently of page fullness and recover the trace by exact ID within the selected app.
+
 - **Current MCP credentials.** Assistant and scoped tokens use MCP-purpose introspection, with the
   called tool name when applicable. Each request revalidates; revocation, missing scope, non-admin
   roles and unavailable Core are covered. Ordinary query authentication rejects MCP-only tokens.
@@ -171,8 +179,8 @@ the connector then exports these tools like any other app's.
   the unconfigured backend refusing rather than allowing.
 - **Cross-type replay** in both directions — a delegated token relabelled as an app identity, and the
   Core-side twin of that check.
-- **The truncation contract in every direction.** A full page reports `truncated`, a partial page does
-  not; an over-large request reports `rangeClamped`/`limitClamped`, an ordinary one reports neither,
+- **The truncation contract in every direction.** A full page reports `truncated`. A partial page
+  from a complete scan clears it. An over-large request reports `rangeClamped`/`limitClamped`, an ordinary one reports neither,
   and a request *below* the minimum reports them too. A flag that is always true says nothing. The
   reported trace default is asserted against the store's own, since a mismatch there hides truncation
   inside the very contract that exists to reveal it.

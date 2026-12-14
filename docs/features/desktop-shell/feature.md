@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-12-08
+updated: 2026-12-14
 summary: Hosty Desktop provides movable application windows, a glass dock, personal appearance and role-aware app access beside the management Shell.
 components: [apps/desktop]
 ---
@@ -76,6 +76,8 @@ Restored routes determine the selected page and endpoint even when manifest navi
 Container queries keep a narrow tiled window's own controls usable.
 
 Administrators share one Core event stream for app changes and refresh on reconnect.
+After the initial session check, the [shared event client](../core-event-bus/feature.md) owns
+administrator synchronization on session renewal and visibility changes.
 Ordinary users refresh every 20 seconds while visible because the current Core domain stream
 is administrator-only. Both refresh on visibility, focus and restored sessions. Refresh failures
 retain the visible desktop and expose retry feedback; identity gating belongs to the SDK.
@@ -181,6 +183,8 @@ in-app browser connection is unavailable; the managed runtime integration suite 
 for this presentation-only change.
 
 ## Testing Expectations
+
+- Verify that session renewal refreshes regular users directly and administrators through the shared stream.
 
 - Run `npm run desktop:test`, `npm run desktop:lint` and `npm run desktop:build`.
 - Verify role-based visibility, per-service readiness using Core's nullable string health readings (including unrelated starting/unhealthy services), URL validation, corrupted storage,

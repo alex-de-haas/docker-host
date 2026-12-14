@@ -181,6 +181,34 @@ public class TelemetryMcpEndpointTests
     }
 
     [Fact]
+    public void TraceSearchReportsScanOverflowEvenOnAnEmptyPageAndPushesExactIdsIntoSql()
+    {
+        using var fixture = new StoreFixture();
+        const string traceId = "0123456789abcdef0123456789abcdef";
+        const string request = """{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_traces","arguments":{"query":"needle"}}}""";
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
+        ParsedOtlpSpan Span(int i) => new("app", new OtlpSpan(i < 2 ? traceId : "background", i.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            i == 1 ? "0" : null, i == 0 ? "needle" : "other", "server", now + i, now + i + 1, "ok", null,
+            new Dictionary<string, string>(StringComparer.Ordinal)));
+        fixture.Store.RecordSpans(Enumerable.Range(0, 20_000).Select(Span).ToArray());
+        var fullScan = Window(Handle(request, fixture.Query));
+        Assert.False(fullScan["scanTruncated"]!.GetValue<bool>());
+        Assert.Equal(1, fullScan["returned"]!.GetValue<int>());
+
+        fixture.Store.RecordSpans([Span(20_000)]);
+        var partial = Window(Handle(request, fixture.Query));
+        Assert.True(partial["scanTruncated"]!.GetValue<bool>());
+        Assert.False(partial["pageFull"]!.GetValue<bool>());
+        Assert.True(partial["truncated"]!.GetValue<bool>());
+        Assert.Equal(0, partial["returned"]!.GetValue<int>());
+
+        var exact = fixture.Query.GetFleetTraces(300, 50, ["app"], traceId.ToUpperInvariant());
+        Assert.False(exact.ScanTruncated);
+        Assert.Equal("needle", Assert.Single(exact.Traces).RootName);
+        Assert.Empty(fixture.Query.GetFleetTraces(300, 50, ["other"], traceId).Traces);
+    }
+
+    [Fact]
     public void TheReportedTraceDefaultIsTheOneTheStoreActuallyUses()
     {
         // It was 100 here against a store default of 50, so a full page of 50 reported limit:100 and

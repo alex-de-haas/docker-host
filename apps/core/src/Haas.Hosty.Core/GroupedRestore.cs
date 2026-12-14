@@ -15,7 +15,7 @@ internal sealed record GroupedRestoreStage(string Root, RestoreIdentity Identity
 internal sealed record GroupedRestoreJournal(string AppId, DateTimeOffset Installation, string Token, string Phase,
     GroupedRestoreStage[] Stages, GroupedRestoreSwap[] Swaps);
 
-internal static class GroupedRestore
+internal static partial class GroupedRestore
 {
     private static string JournalPath(CoreDataPaths paths, string id)
         => Path.Combine(CoreDataPaths.ResolveContainedPath(Path.Combine(paths.CoreRoot, "group-restores"), id), "transaction.json");
@@ -299,6 +299,11 @@ internal static class GroupedRestore
         GroupedRestoreJournal? journal;
         await using (var input = StorageFileSystem.OpenManagedFile(paths.CoreRoot, relative, observed) ?? throw Incompatible())
             journal = await JsonSerializer.DeserializeAsync(input, CoreJson.TypeInfo<GroupedRestoreJournal>(), ct);
+        if (journal is { Phase: PrimarySwitch or PrimaryCommitted })
+        {
+            RecoverPrimary(paths, app.Id, app.InstalledAt, journal);
+            return;
+        }
         if (journal is null || journal.AppId != app.Id || journal.Installation != app.InstalledAt || !Guid.TryParseExact(journal.Token, "N", out _)
             || journal.Phase is not ("staging" or "switching" or "committed" or "rolled-back") || journal.Stages is null || journal.Swaps is null)
             throw Incompatible();
