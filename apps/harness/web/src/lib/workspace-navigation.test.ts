@@ -85,6 +85,29 @@ it("uses newer authorized own-session changes without aliasing a foreign session
   expect(workspaceCounts(space, [mine], now)).toEqual({ working: 1, waiting: 1, failed: 0, unknown: 0 });
   expect(workspaceCounts(space, [{ ...mine, status: "idle" }], now)).toEqual({ working: 0, waiting: 1, failed: 0, unknown: 0 });
 });
+it("clears only failed activity after completion, including native executions and pinned chats", () => {
+  const mine = { id: "mine", title: "My chat", status: "failed", createdAt: "" };
+  const space = workspace([
+    { ...participant("mine", "idle", true), activityGroup: "group" },
+    { ...participant("native", "failed"), kind: "execution", activityGroup: "group" },
+    participant("other", "failed"), participant("busy", "running"), participant("waiting", "awaiting_question"),
+    participant("unconfirmed", "unknown"),
+  ]);
+  const sessions = [mine, { ...mine, id: "solo" }];
+  const pins = new Set(["session:mine"]);
+  const failures = () => Object.fromEntries(navigationItems([space], sessions, now, undefined, pins).map(row => [row.key, row.counts.failed]));
+  const active = { "workspace:shared": 2, "session:mine": 1, "session:solo": 1 };
+  expect(failures()).toEqual(active);
+  space.workflow = { state: "deferred", revision: 2 };
+  expect(failures()).toEqual(active);
+  space.workflow = { state: "completed", revision: 3 };
+  expect(failures()).toEqual({ "workspace:shared": 0, "session:mine": 0, "session:solo": 1 });
+  expect(workspaceCounts(space, sessions, now)).toEqual({ working: 1, waiting: 1, failed: 0, unknown: 1 });
+  expect(workspaceActivityRows(space, sessions, now).map(row => row.status))
+    .toEqual(["idle", "idle", "idle", "running", "awaiting_question", "unknown"]);
+  space.workflow = { state: "in-progress", revision: 4 };
+  expect(failures()).toEqual(active);
+});
 it("ranks a workspace by the newest prompt in its attached chats", () => {
   const space = workspace([participant("first", "idle", true), participant("second", "idle", true), participant("foreign", "running")]);
   const first: AssistantSession = { id: "first", title: "First chat", status: "idle", createdAt: new Date(now - 90_000).toISOString(), lastUserPromptAt: new Date(now - 60_000).toISOString() };

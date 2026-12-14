@@ -106,6 +106,12 @@ it("keeps a pinned chat shortcut when the chat is attached to an independently c
   expect(selected).toHaveLength(1);
   await act(async () => selected[0].click());
   expect(onWorkspace).toHaveBeenCalledExactlyOnceWith(workspace, renamed);
+  const failed = { ...renamed, status: "failed" };
+  await render([workspace], failed);
+  expect(container.querySelector('section[aria-label="Pinned"] [aria-label="Failed"]')).not.toBeNull();
+  await render([{ ...workspace, workflow: { state: "completed", revision: 1 } }], failed);
+  expect(container.querySelector('section[aria-label="Pinned"] [aria-label="Failed"]')).toBeNull();
+  expect(container.querySelector('section[aria-label="Pinned"]')?.textContent).toContain("Idle");
   await click("Pin Target workspace");
   expect(pinnedRows()).toEqual([renamed.title, workspace.name]);
   expect(container.querySelector("h1")?.textContent).toBe("Sessions 2");

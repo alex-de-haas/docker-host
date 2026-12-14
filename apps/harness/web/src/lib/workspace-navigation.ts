@@ -18,6 +18,10 @@ export function workspaceSessionIds(workspace: DevelopmentWorkspace): string[] {
   return workspace.participation ? attachedWorkspaceSessionIds(workspace.participation)
     : workspace.owner.kind === "assistant" && workspace.owner.appId === "hosty.harness" ? [workspace.owner.reference] : [];
 }
+/** Completion clears failure indicators without changing the recorded outcome of the last turn. */
+export function workspaceActivityStatus(status: string, workspace?: DevelopmentWorkspace): string {
+  return status === "failed" && workspace?.workflow.state === "completed" ? "idle" : status;
+}
 export function workspaceOriginSessionId(workspace: DevelopmentWorkspace): string | undefined {
   const { owner, participation } = workspace;
   if (owner.kind !== "assistant" || !owner.appId || ["deleting", "deleted"].includes(workspace.workflow.state)) return;
@@ -56,7 +60,7 @@ export function workspaceActivityRows(workspace: DevelopmentWorkspace, sessions:
     const status = own ? observedSessionStatus(own) : active && (!Number.isFinite(observed) || now - observed > 45_000) ? "unknown" : binding.status;
     const lastSeen = own ? lastSeenStatus(own) : status === "unknown" && binding.status !== "unknown"
       ? { status: binding.status, observedAt: binding.activityAt } : undefined;
-    return { binding, status, lastSeen, counted: binding.kind === "execution" || !linked };
+    return { binding, status: workspaceActivityStatus(status, workspace), lastSeen, counted: binding.kind === "execution" || !linked };
   });
 }
 export function workspaceCounts(workspace: DevelopmentWorkspace, sessions: readonly AssistantSession[], now = Date.now()): ActivityCounts {
@@ -64,7 +68,8 @@ export function workspaceCounts(workspace: DevelopmentWorkspace, sessions: reado
   if (workspace.participation) {
     for (const row of workspaceActivityRows(workspace, sessions, now)) if (row.counted) countStatus(counts, row.status, row.lastSeen);
   } else {
-    for (const session of workspaceChats(workspace, sessions)) countStatus(counts, observedSessionStatus(session), lastSeenStatus(session));
+    for (const session of workspaceChats(workspace, sessions))
+      countStatus(counts, workspaceActivityStatus(observedSessionStatus(session), workspace), lastSeenStatus(session));
   }
   return counts;
 }
@@ -106,7 +111,8 @@ export function navigationItems(workspaces: readonly DevelopmentWorkspace[], ses
     const key = `session:${session.id}`;
     const parentWorkspace = represented.get(session.id);
     if (hiddenSessionIds?.has(session.id) || (parentWorkspace && !pins?.has(key))) continue;
-    const counts = emptyCounts(); countStatus(counts, observedSessionStatus(session), lastSeenStatus(session));
+    const counts = emptyCounts();
+    countStatus(counts, workspaceActivityStatus(observedSessionStatus(session), parentWorkspace), lastSeenStatus(session));
     const label = session.title?.trim() || "Untitled session";
     items.push({ key, label, session, parentWorkspace, counts, at: promptTime(session.lastUserPromptAt), matches: [],
       search: [label, ...session.contextApps?.map(a => a.displayName) ?? [], ...session.appIds ?? []].join(" ").toLowerCase() });

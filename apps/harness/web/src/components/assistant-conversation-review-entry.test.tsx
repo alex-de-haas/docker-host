@@ -137,6 +137,20 @@ const writeDraft = async (text: string) => {
   const field = messageField()!;
   await act(async () => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text); field.dispatchEvent(new Event("input", { bubbles: true })); });
 };
+it("retires the failure badge and filter count when the attached workspace completes", async () => {
+  const record = { id: "session-one", title: "Conversation", status: "failed", createdAt: "" };
+  vi.mocked(api.listSessions).mockResolvedValue([record]);
+  vi.mocked(api.getSession).mockResolvedValue(record);
+  const badge = () => [...container.querySelectorAll('[data-slot="badge"]')].find(node => node.textContent === "failed");
+  await act(async () => root.render(<AssistantConversation fullPage />));
+  expect(badge()).toBeDefined();
+  expect(workspaceButton("session-workspace").querySelector('[aria-label="Failed: 1"]')).not.toBeNull();
+  controls.workspaces = [{ ...controls.workspaces[0], workflow: { state: "completed", revision: 1 } }];
+  await act(async () => root.render(<AssistantConversation fullPage />));
+  expect(badge()).toBeUndefined();
+  expect(workspaceButton("session-workspace").querySelector('[aria-label="Failed: 1"]')).toBeNull();
+  expect(button("Failed0")).toBeDefined();
+});
 const blockedWorkflows = [
   { state: "completed", revision: 1 },
   { state: "deferred", revision: 1 },
