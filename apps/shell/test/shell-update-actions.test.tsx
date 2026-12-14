@@ -1470,6 +1470,203 @@ it.each(["host.admin", "host.user"])("routes the contextual Logs shortcut to the
   expect(callsTo(`/api/apps/${target.id}/logs`, "GET")).toHaveLength(0);
 });
 
+const backupApp: CoreApp = { ...target, capabilities: ["backup", "logs"], installationId: "first", runtimeState: "stopped" };
+const otherBackupApp = { ...backupApp, id: "another.app", displayName: "Another app" };
+const archivePath = (app: CoreApp) => `/api/apps/${app.id}/backups`;
+const archive = (app: CoreApp, backupId = "archive-" + app.id) => ({
+  appId: app.id, backupId, reason: "manual", createdAt: "2026-11-20T10:00:00Z", fileCount: 1, archiveSize: 42,
+});
+const prunePlan = (app: CoreApp, planDigest = "prune-" + app.id) => ({
+  appId: app.id, planDigest, candidates: [archive(app)],
+});
+function backupButton(label: string) {
+  return [...container.querySelectorAll("button")].find(button =>
+    button.textContent.trim() === label || button.getAttribute("aria-label") === label)!;
+}
+async function visitBackups(app = backupApp) {
+  setRoute(getManageAppHref(app.id, "backups"));
+  await mount();
+}
+function mockArchives() {
+  apps = [backupApp, otherBackupApp];
+  overrideRequests((path, init) => {
+    const owner = apps.find(app => path === archivePath(app));
+    if (owner && !init?.method) return Response.json({ backups: [archive(owner)] });
+  });
+}
+
+it.each([200, 503])("does not display another application's late plan or error (%s)", async status => {
+  mockArchives();
+  const preview = deferred<Response>();
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? preview.promise : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  await visitBackups(otherBackupApp);
+  await act(async () => preview.resolve(Response.json(status === 200 ? prunePlan(backupApp) : { message: "Old preview error" }, { status })));
+  expect(container.textContent).toContain(archive(otherBackupApp).backupId);
+  expect(container.textContent).not.toContain(prunePlan(backupApp).planDigest);
+  expect(container.textContent).not.toContain("Old preview error");
+  expect(backupButton("Apply prune")).toBeUndefined();
+  expect(callsTo(archivePath(otherBackupApp) + "/cleanup")).toHaveLength(0);
+});
+
+it("refuses a confirmed plan after a list refresh invalidates it on the same visit", async () => {
+  mockArchives();
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? Response.json(prunePlan(backupApp)) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  const decision = deferred<boolean>();
+  fixture.confirm.mockReturnValueOnce(decision.promise);
+  await act(async () => backupButton("Apply prune").click());
+  await act(async () => backupButton("Refresh").click());
+  expect(callsTo(archivePath(backupApp), "GET")).toHaveLength(2);
+  await act(async () => decision.resolve(true));
+  expect(callsTo(archivePath(backupApp) + "/cleanup")).toHaveLength(0);
+});
+
+it.each([200, 503])("ignores an old preview (%s) even after returning to the same app", async status => {
+  mockArchives();
+  const first = deferred<Response>(), second = deferred<Response>();
+  let count = 0;
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? (++count === 1 ? first.promise : second.promise) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  await visitBackups(otherBackupApp);
+  expect(container.textContent).toContain(archive(otherBackupApp).backupId);
+  await visitBackups();
+  expect(backupButton("Preview prune").disabled).toBe(false);
+  await act(async () => backupButton("Preview prune").click());
+  await act(async () => first.resolve(Response.json(status === 200 ? prunePlan(backupApp, "old-plan") : { message: "Old preview error" }, { status })));
+  expect(container.textContent).not.toMatch(/old-plan|Old preview error/);
+  expect(backupButton("Preview prune").disabled).toBe(true);
+  await act(async () => second.resolve(Response.json(prunePlan(backupApp, "new-plan"))));
+  expect(container.textContent).toContain("new-plan");
+  expect(backupButton("Preview prune").disabled).toBe(false);
+});
+
+it("cancels a backup still waiting for CSRF before dispatch when the visit ends", async () => {
+  mockArchives();
+  const csrf = deferred<Response>();
+  overrideRequests(path => path === "/api/auth/csrf" ? csrf.promise : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Create backup").click());
+  expect(callsTo("/api/auth/csrf", "GET")).toHaveLength(1);
+  await visitBackups(otherBackupApp);
+  await act(async () => csrf.resolve(Response.json({ token: "csrf" })));
+  expect(callsTo(archivePath(backupApp))).toHaveLength(0);
+  expect(fixture.toast.error).not.toHaveBeenCalled();
+});
+
+it.each(["Delete", "Restore", "Apply prune", "Create backup"])("lets a dispatched %s finish without changing the other app's list", async action => {
+  mockArchives();
+  const result = deferred<Response>();
+  const path = archivePath(backupApp);
+  const postPath = path + ({ Delete: "/archive-routine.app", Restore: "/archive-routine.app/restore",
+    "Apply prune": "/cleanup", "Create backup": "" }[action] ?? "");
+  overrideRequests((url, init) => url.endsWith("/cleanup/plan") ? Response.json(prunePlan(backupApp))
+    : url === postPath && init?.method ? result.promise : undefined);
+  await visitBackups();
+  if (action === "Apply prune") await act(async () => backupButton("Preview prune").click());
+  await act(async () => backupButton(action).click());
+  const sent = callsTo(postPath, action === "Delete" ? "DELETE" : "POST");
+  expect(sent).toHaveLength(1);
+  await visitBackups(otherBackupApp);
+  expect(sent[0][1].signal?.aborted ?? false).toBe(false);
+  await act(async () => result.resolve(Response.json({ backup: archive(backupApp), deleted: true, skipped: [] })));
+  expect(callsTo(path, "GET")).toHaveLength(1);
+  expect(container.textContent).toContain(archive(otherBackupApp).backupId);
+  expect(container.textContent).not.toContain(archive(backupApp).backupId);
+  expect(fixture.toast.success).not.toHaveBeenCalled();
+});
+
+it.each(["user", "installation", "tab"])("invalidates the plan and an open confirmation on a change of %s", async change => {
+  mockArchives();
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? Response.json(prunePlan(backupApp))
+    : path.endsWith("/logs") ? Response.json({ text: "Runtime output" }) : undefined);
+  await mount(); // Capture this Shell's refresh action before App Details replaces the route children.
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  const decision = deferred<boolean>();
+  fixture.confirm.mockReturnValueOnce(decision.promise);
+  await act(async () => backupButton("Apply prune").click());
+  expect(fixture.confirm).toHaveBeenCalledTimes(1);
+  if (change === "tab") {
+    setRoute(getManageAppHref(backupApp.id, "logs")); await mount();
+    await visitBackups();
+  } else {
+    if (change === "installation") apps = [{ ...backupApp, installationId: "second" }];
+    else overrideRequests(path => path === "/api/auth/session"
+      ? Response.json({ authenticated: true, user: { id: "other-admin", role: "host.admin" } }) : undefined);
+    await act(async () => actions.refresh());
+  }
+  expect(container.textContent).not.toContain(prunePlan(backupApp).planDigest);
+  expect(callsTo(archivePath(backupApp), "GET")).toHaveLength(2);
+  await act(async () => decision.resolve(true));
+  expect(callsTo(archivePath(backupApp) + "/cleanup")).toHaveLength(0);
+});
+
+it("discards a cleanup preview returned for a different application", async () => {
+  mockArchives();
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? Response.json(prunePlan(otherBackupApp)) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  expect(backupButton("Apply prune")).toBeUndefined();
+  expect(container.textContent).not.toContain(prunePlan(otherBackupApp).planDigest);
+  expect(fixture.confirm).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("refreshes the current list and only reports a created backup for a record (created=%s)", async created => {
+  mockArchives();
+  const path = archivePath(backupApp);
+  overrideRequests((url, init) => url === path && init?.method === "POST"
+    ? Response.json({ backup: created ? archive(backupApp) : null }) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Create backup").click());
+  expect(callsTo(path, "GET")).toHaveLength(2);
+  if (created) expect(fixture.toast.success).toHaveBeenCalledWith("Backup created", { description: backupApp.displayName });
+  else {
+    expect(fixture.toast.success).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("No backup was created");
+  }
+});
+
+it("shows a saved archive despite restart failure without sending a second creation request", async () => {
+  mockArchives();
+  const path = archivePath(backupApp);
+  const message = "Backup saved. The app could not be restarted.";
+  overrideRequests((url, init) => url !== path ? undefined : init?.method === "POST"
+    ? Response.json({ code: "restart_failed", message, backupOutcome: "created", runtimeRecovery: "failed", backupId: "saved" }, { status: 500 })
+    : Response.json({ backups: callsTo(path).length ? [archive(backupApp, "saved-after-restart-error")] : [] }));
+  await visitBackups();
+  await act(async () => backupButton("Create backup").click());
+  expect(callsTo(path)).toHaveLength(1);
+  expect(container.textContent).toContain("saved-after-restart-error");
+  expect(container.textContent).toContain(message);
+  expect(fixture.toast.error).toHaveBeenCalledWith("Backup operation incomplete", expect.objectContaining({ description: message }));
+  expect(fixture.toast.success).not.toHaveBeenCalled();
+});
+
+it("distinguishes a saved backup from a runtime still waiting to resume", async () => {
+  mockArchives();
+  overrideRequests((path, init) => path === archivePath(backupApp) && init?.method === "POST"
+    ? Response.json({ backup: archive(backupApp), runtimeRecovery: "waiting" }) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Create backup").click());
+  expect(fixture.toast.warning).toHaveBeenCalledWith("Backup created", expect.objectContaining({ description: expect.stringMatching(/waiting/i) }));
+  expect(fixture.toast.success).not.toHaveBeenCalled();
+});
+
+it("also checks the backup result on the general action path", async () => {
+  mockArchives();
+  overrideRequests((path, init) => path === archivePath(backupApp) && init?.method === "POST"
+    ? Response.json({ backup: null }) : undefined);
+  await mount();
+  await act(async () => actions.runAppAction(backupApp, "backup"));
+  expect(callsTo(archivePath(backupApp))).toHaveLength(1);
+  expect(fixture.toast.success).not.toHaveBeenCalled();
+  expect(fixture.toast.error).toHaveBeenCalledWith("Backup operation incomplete", expect.objectContaining({ description: expect.stringContaining("No backup was created") }));
+});
+
 it("does not show a late backup read failure after navigating to Logs", async () => {
   apps = [{ ...target, updateCheck: null, capabilities: ["backup", "logs"] }];
   const backups = deferred<Response>();
