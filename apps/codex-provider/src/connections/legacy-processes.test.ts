@@ -1,5 +1,7 @@
 import { expect, test } from "vitest";
-import { couldUseLegacyHome, windowsInventoryDrained } from "./legacy-processes.js";
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+import { couldUseLegacyHome, windowsInventory, windowsInventoryDrained } from "./legacy-processes.js";
 
 const store = "/apps/provider/cache/provider-runtime/codex-provider";
 const current = store + "/g-current";
@@ -17,6 +19,25 @@ test("protects old wrappers, detached helpers, plain native probes and opaque na
   expect(couldRead("/usr/bin/git status", "git")).toBe(false);
   expect(couldRead("/usr/bin/codex --version", "codex")).toBe(false);
 });
+
+test.runIf(process.platform === "win32")("checks owners only for possible readers and fails closed on opaque Codex", () => {
+  const snapshot = (name: string, command: string) => execFileSync(
+    path.join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0/powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", `
+      function Get-CimInstance {
+        [pscustomobject]@{ ProcessId=${process.pid}; Name='node.exe'; CommandLine='current/main.mjs' }
+        [pscustomobject]@{ ProcessId=0; Name='${name}'; CommandLine='${command}' }
+      }
+      function Invoke-CimMethod($InputObject, $MethodName) {
+        if ($InputObject.ProcessId -eq 0) { throw 'Owner denied' }
+        [pscustomobject]@{ ReturnValue=0; Sid=$sid }
+      }
+      ${windowsInventory}`],
+    { encoding: "utf8", windowsHide: true, timeout: 7000, stdio: "pipe" });
+  expect(windowsInventoryDrained(snapshot("codex-windows-sandbox-service.exe", ""), store, current)).toBe(true);
+  for (const name of ["codex.exe", "node.exe"]) expect(() => snapshot(name, "")).toThrow("Owner denied");
+  expect(() => snapshot("helper.exe", "helper app-server")).toThrow("Owner denied");
+}, 30_000);
 
 test("requires both Windows snapshots to see the service and exclude legacy clients", () => {
   const self = { pid: process.pid, name: "node.exe", command: current + "/main.mjs" };

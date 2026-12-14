@@ -101,7 +101,11 @@ export class SessionRemovals {
 
   defer(id: string, reason: string, now: number): void {
     this.receipts.delete(id);
-    this.open().prepare("UPDATE removals SET reason=?, due=? + min(60000, 1000 * (1 << min(failures,6))), failures=min(failures+1,6) WHERE sessionId=? AND state='pending'").run(reason, now, id);
+    // Keep active stop and closure retries prompt. Persistent provider and evidence
+    // failures otherwise replay the full retained history every minute indefinitely.
+    const slow = reason === "closure_record_unavailable" || this.localErased(id);
+    this.open().prepare(`UPDATE removals SET reason=?, due=? + min(?, 1000 * (1 << min(failures,10))),
+      failures=min(failures+1,?) WHERE sessionId=? AND state='pending'`).run(reason, now, slow ? 900_000 : 60_000, slow ? 10 : 6, id);
   }
 
   close(): void { this.database?.close(); this.database = undefined; this.receipts.clear(); }

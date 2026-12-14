@@ -7,6 +7,8 @@ const processBudget = { timeout: 7_000, maxBuffer: 8 * 1024 * 1024, windowsHide:
 
 type ProcessRow = { pid: number; name: string; command: string };
 
+const opaqueName = /^(?:[\[(])?(?:node|codex)(?:\.exe)?(?:[\])])?$/i;
+
 // The private runtime store survives generation reclamation. Match command paths as well
 // as native app-server invocations so orphan wrappers remain visible after their parent exits.
 export function couldUseLegacyHome(row: ProcessRow, store: string, current: string) {
@@ -18,7 +20,6 @@ export function couldUseLegacyHome(row: ProcessRow, store: string, current: stri
     return process.platform === "win32" ? slashes.toLowerCase() : slashes;
   };
   const command = normalize(row.command);
-  const opaqueName = /^(?:[\[(])?(?:node|codex)(?:\.exe)?(?:[\])])?$/i;
   if (!command.trim()) return opaqueName.test(path.basename(row.name));
   if (opaqueName.test(command.trim())) return true;
   if (command.includes(normalize(store) + "/") && !command.includes(normalize(current) + "/")) return true;
@@ -33,15 +34,18 @@ export function couldUseLegacyHome(row: ProcessRow, store: string, current: stri
 // Keep a superset of couldUseLegacyHome, including opaque argv and this service.
 // The managed store always lives under provider-runtime. No command text is
 // interpolated into the script. Both passes share one PowerShell startup and timeout.
-const windowsInventory = String.raw`
+export const windowsInventory = String.raw`
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 function Get-HostyProcessSnapshot {
   $rows = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='node.exe' OR Name LIKE 'codex%.exe' OR CommandLine LIKE '%app-server%' OR CommandLine LIKE '%provider-runtime%' OR CommandLine LIKE '%--hosty-attempt%'" | ForEach-Object {
     $command = [string]$_.CommandLine
-    if ($_.ProcessId -ne $PID -and ($_.ProcessId -eq ${process.pid} -or [string]::IsNullOrWhiteSpace($command) -or
-        $command -match 'app-server|provider-runtime' -or $command.Trim() -match '^[\[(]?(?:node|codex)(?:\.exe)?[\])]?$')) {
+    # A SYSTEM service such as codex-windows-sandbox-service.exe can deny both argv and
+    # GetOwnerSid. Only query opaque executables that couldUseLegacyHome treats as readers.
+    $opaqueReader = [string]::IsNullOrWhiteSpace($command) -and $_.Name -match '${opaqueName.source}'
+    if ($_.ProcessId -ne $PID -and ($_.ProcessId -eq ${process.pid} -or $opaqueReader -or
+        $command -match 'app-server|provider-runtime' -or $command.Trim() -match '${opaqueName.source}')) {
       $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid
       if ($owner.ReturnValue -ne 0 -or !$owner.Sid) { throw 'Process owner unavailable' }
       if ($owner.Sid -eq $sid) {
