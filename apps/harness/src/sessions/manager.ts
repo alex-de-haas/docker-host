@@ -15,7 +15,9 @@ import { SuggestionPreferences } from "./suggestion-preferences.js";
 import { SessionSubagents, stoppedAssignment } from "../subagents/service.js";
 import type { ChildLaunch, ChildWait, SessionSubagent } from "../subagents/types.js";
 import { SuggestionHistory, legacyCompatibleSuggestion } from "./suggestion-history.js";
-import { MessageQueue, type QueueAttempt, type QueueSnapshot } from "./message-queue.js";
+import { MessageQueue, type QueueSnapshot } from "./message-queue.js";
+import { MessageQueueDispatcher, QUEUE_STOP_UNCONFIRMED, queueBinding, queueAttemptFingerprint } from "./message-queue-dispatcher.js";
+import { SessionRecovery, SessionNotFoundError, isWorktreeBinding, type LiveSession, type SessionListener } from "./session-recovery.js";
 import type { Readable } from "node:stream";
 import { profileConfig, type ProfileStore } from "../profiles/store.js";
 import type { AgentProfileConfig } from "../profiles/types.js";
@@ -45,10 +47,10 @@ import { isWaitingStatus, WaitingNotifier } from "../notifications.js";
 import { HOST_SYSTEM_PROMPT, DOCKER_SYSTEM_PROMPT, PROVIDER_SYSTEM_PROMPT } from "./host-prompt.js";
 import { createHash, randomUUID } from "node:crypto";
 import { deriveTitleFromMessage, normalizeTitle } from "./title.js";
-import type { HarnessAdapter, HarnessEvent, HarnessRun } from "../harness/adapter.js";
+import type { HarnessAdapter, HarnessEvent } from "../harness/adapter.js";
 import { sanitizeCommandResult } from "../harness/command-result.js";
 import { sanitizeToolResult, shouldRetainToolOutput } from "../harness/tool-result.js";
-import { workingActivity, type SessionActivity, type HarnessActivity } from "../harness/activity.js";
+import { workingActivity, type HarnessActivity } from "../harness/activity.js";
 import { PROVIDER_TRANSCRIPT_VERSION, SessionStorageError, latestUserPromptAt, messageRequestId, type MessageReceipt, type StoredMessageReceipt, type SessionRecord, type SessionStatus, type SessionStore, type StoredEvent } from "./store.js";
 import type { FeedbackMessageReference } from "../feedback/presentation.js";
 import { isUserPrompt, type TranscriptWindow } from "./chat-transcript.js";
@@ -91,12 +93,6 @@ import type { McpProxy, MintedToken } from "../mcp/proxy.js";
  */
 const DRAIN_DEADLINE_MS = 2_000;
 const QUEUE_STOPPING = "Queue paused while stopping the response.";
-const QUEUE_STOP_UNCONFIRMED = "Waiting for the provider to confirm Stop.";
-
-function isWorktreeBinding(value: unknown): value is DevelopmentWorkspace {
-  return !!value && typeof value === "object" && "id" in value && typeof value.id === "string"
-    && "path" in value && typeof value.path === "string" && value.path.length > 0;
-}
 
 /** Browser hints are optional defaults, never an instruction to replace a profile or saved chat. */
 function browserSessionDefaults(input: unknown, ownerId: string): { connectionId?: string; models?: Record<string, unknown> } {
@@ -125,9 +121,7 @@ function browserModelDefault(models: Record<string, unknown> | undefined, connec
 // monotonic seq (the SSE reattach cursor), and status transitions driven by harness events.
 // Deltas fan out live but are not persisted — the final assistant_text is the transcript record.
 
-export interface SessionListener {
-  (event: StoredEvent): void;
-}
+export { SessionNotFoundError, type SessionListener };
 
 /** Provider content records that change only the transcript, never the chat record. */
 const TRANSCRIPT_ONLY_EVENTS = new Set(["assistant_text", "tool_use", "tool_result", "command_result", "provider_history_order", "native_agent_details", "native_agent_status", "notice"]);
@@ -160,53 +154,6 @@ function projectedIds(events: StoredEvent[]): Set<string> {
     }
   }
   return seen;
-}
-
-interface LiveSession {
-  externalOpeningCredential?: string;
-  sourceAdmissionInFlight?: { id: string; settled: Promise<void> };
-  subagentRunId?: string;
-  suggestionAllowed?: boolean;
-  suggestionContext?: string;
-  suggestion?: { revision: number; attemptId?: string; state: "empty" | "collecting" | "available" | "unavailable"; text?: string; reason?: string };
-  activityRunStarted?: boolean;
-  toolOutputCalls?: Map<string, string | null>;
-  runEpoch?: string;
-  activity: SessionActivity;
-  mcpSignature?: string;
-  mcpTargetSignature?: string;
-  mcpNoticeSignature?: string;
-  mcpAuthorizationNotice?: boolean;
-  record: SessionRecord;
-  run: HarnessRun | null;
-  listeners: Set<SessionListener>;
-  /**
-   * The apps whose MCP servers this session was actually given, in the order they were offered.
-   * Skills follow this rather than the policy: instructions for tools a session does not have read
-   * as a capability rather than as an absence.
-   */
-  mcpAppIds: string[];
-  /** approvalId -> toolName, so approval decisions can be audited with what they approved. */
-  pendingApprovals: Map<string, string>;
-  /** questionId -> the question texts, which are the keys the answers must come back under. */
-  pendingQuestions: Map<string, string[]>;
-  /**
-   * The gateway's own credential for this session, kept alive by self-refresh so app tokens can be
-   * re-minted mid-turn. Null once the chain's absolute lifetime has run out, at which point the
-   * session keeps working with its host tools and simply loses app MCP until the operator speaks.
-   */
-  credential: string | null;
-  /** This app's identity for its own apps.sources.full operations; never exchanged for another app. */
-  workspaceCredential: string | null;
-  credentialRefreshPending?: boolean;
-  refreshTimer: NodeJS.Timeout | null;
-  workspaceActivityTimer?: NodeJS.Timeout;
-  /**
-   * Harness-facing names of app tools that may run without an approval card: an app the operator
-   * marked trusted, crossed with the tools that app declares read-only. Empty until proven otherwise,
-   * which is the only safe default — an unknown tool asks.
-   */
-  autoAllowed: Set<string>;
 }
 
 /** An owner can delete completed history after its original provider installation is gone. */
@@ -329,7 +276,7 @@ export class SessionManager {
   private readonly environmentCreations = new Map<string, { active: number; settled: number }>();
   private environmentSequence = 0;
   private readonly live = new Map<string, LiveSession>();
-  private readonly loadingSessions = new Map<string, Promise<LiveSession>>();
+  private readonly recovery: SessionRecovery;
   private readonly suggestionEpoch = randomUUID();
   private readonly suggestionPreferenceGenerations = new Map<string, number>();
   private readonly providerProjections = new Map<string, AgentRunProjection>();
@@ -347,8 +294,7 @@ export class SessionManager {
   private readonly providerAgentStatuses = new Map<string, Map<string, NativeAgentStatusEvent>>();
   private readonly operations = new Map<string, Promise<unknown>>();
   private readonly actorCredentialRefreshes = new Map<string, { credential: string }>();
-  private readonly queuePumps = new Map<string, Promise<void>>();
-  private readonly queueWakeRequested = new Set<string>();
+  private readonly queueDispatcher: MessageQueueDispatcher;
   private readonly subagents: SessionSubagents;
   readonly launchAccess: AgentLaunchAccess;
   private readonly messageQueues: MessageQueue;
@@ -498,6 +444,25 @@ export class SessionManager {
     this.messageQueues = new MessageQueue(store);
     this.suggestionHistory = new SuggestionHistory(store, (id, payload) => this.append(id, payload));
     this.observations = new AgentObservations(store);
+    this.recovery = new SessionRecovery(store, this.live, this.providerStates, () => !!this.connections?.remote, this.executionMode);
+    this.queueDispatcher = new MessageQueueDispatcher(this.messageQueues, store, {
+      serialize: (id, action) => this.serialize(id, action),
+      requireLive: id => this.requireLive(id),
+      stopping: () => this.stopping,
+      removing: id => !!this.removals.read(id),
+      isProviderStopUnconfirmed: record => this.isProviderStopUnconfirmed(record),
+      assertQueueSession: record => this.assertQueueSession(record),
+      publish: session => this.publishMessageQueue(session),
+      endSuggestions: id => this.endSuggestions(id),
+      publicReceipt: (receipt, owner) => this.publicMessageReceipt(receipt, owner),
+      observations: this.observations,
+      inFlight: this.inFlightEvents,
+      post: async (id, { entryId, attempt, credential }) => this.postMessage(id, attempt.text, credential, attempt.attachments, {
+        queueEntryId: entryId, clientRequestId: attempt.clientRequestId, actorUserId: (await this.getSession(id))!.createdBy,
+        expectedRevision: attempt.appContextRevision, selectionRevision: attempt.selectionRevision,
+        withoutDetails: attempt.withoutAppDetails, promptSuggestions: attempt.promptSuggestions, workspaceCredential: credential,
+      }),
+    });
     this.mcpPolicy = new McpToolPolicy(settings,
       (id, event) => this.serialize(id, async () => {
         const session = this.live.get(id);
@@ -2200,24 +2165,13 @@ export class SessionManager {
     }
   }
 
-  async recoverMessageQueues(): Promise<void> {
-    for (const record of await this.store.listRecords()) if (record.messageQueue?.entries.length) {
-      try { if (!record.storageRecovery) { await this.requireLive(record.id); this.wakeMessageQueue(record.id); } } catch { /* Isolate unavailable source sessions. */ }
-    }
+  recoverMessageQueues(): Promise<void> {
+    return this.queueDispatcher.recover();
   }
 
   private queueEvent(session: LiveSession): StoredEvent {
     return { type: "session_message_queue", seq: -3, ts: new Date().toISOString(), sessionId: session.record.id,
       lastUserPromptAt: session.record.lastUserPromptAt, queue: this.messageQueues.snapshot(session.record) };
-  }
-  private queueBinding(record: SessionRecord): string {
-    return createHash("sha256").update(JSON.stringify([record.connectionId, record.connectionRevision, record.connectionIdentity, record.harnessKind,
-      record.executionMode, record.autonomyRevision, record.autonomy, record.agentProfile?.id, record.agentProfile?.revision, record.skillIds,
-      record.workspaceAssociation, record.developmentWorkspaces?.map(tree => [tree.id, tree.state, tree.observation?.head])])).digest("hex");
-  }
-  private queueAttemptFingerprint(attempt: QueueAttempt): string {
-    const { payloadFingerprint: _stored, ...payload } = attempt;
-    return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
   }
   private publishMessageQueue(session: LiveSession, promptTimeChanged = false): void {
     this.fanOut(session, this.queueEvent(session), promptTimeChanged);
@@ -2267,7 +2221,7 @@ export class SessionManager {
       this.publishMessageQueue(session, session.record.lastUserPromptAt !== previousPromptTime);
       return result;
     });
-    this.wakeMessageQueue(id); return result;
+    this.queueDispatcher.wake(id); return result;
   }
   async uploadQueueAttachment(id: string, owner: string, uploadId: string, name: string, body: Readable) {
     return this.serialize(id, async () => {
@@ -2298,137 +2252,6 @@ export class SessionManager {
       return [...(await this.suggestionHistory.read(session.record)).values()].map(legacyCompatibleSuggestion);
     });
   }
-  private wakeMessageQueue(id: string): void {
-    if (this.stopping) return;
-    if (this.queuePumps.has(id)) { this.queueWakeRequested.add(id); return; }
-    const work = new Promise<void>(resolve => setImmediate(resolve)).then(() => this.advanceMessageQueue(id));
-    this.queuePumps.set(id, work); this.inFlightEvents.add(work);
-    void work.catch(() => { /* The persisted claim remains recoverable; never replay a failed pump blindly. */ }).finally(() => {
-      if (this.queuePumps.get(id) === work) this.queuePumps.delete(id); this.inFlightEvents.delete(work);
-      if (this.queueWakeRequested.delete(id)) this.wakeMessageQueue(id);
-    });
-  }
-  private async queueWaiting(session: LiveSession, code: string, message: string): Promise<void> {
-    if (session.record.messageQueue?.waiting?.code === code && session.record.messageQueue.waiting.message === message) return;
-    await this.messageQueues.change(session.record, next => { next.waiting = { code, message }; }); this.publishMessageQueue(session);
-  }
-  private async advanceMessageQueue(id: string): Promise<void> {
-    let stopSuggestions = false, again = false;
-    const dispatch = await this.serialize(id, async (): Promise<{ entryId: string; attempt: QueueAttempt; credential: string } | undefined> => {
-      if (this.stopping) return;
-      const session = await this.requireLive(id), queue = this.messageQueues.state(session.record), entry = queue.entries[0];
-      if (!entry || queue.paused || this.removals.read(session.record.id) || session.record.providerRetirement || entry.state === "editing" || entry.state === "failed") return;
-      if (this.isProviderStopUnconfirmed(session.record)) {
-        await this.messageQueues.change(session.record, next => { next.paused = true; next.reason = QUEUE_STOP_UNCONFIRMED; });
-        this.publishMessageQueue(session);
-        return;
-      }
-      if (entry.attempt && ["sending", "unknown"].includes(entry.state)) {
-        let receipt: StoredMessageReceipt | null;
-        try { receipt = await this.store.readMessageReceipt(id, entry.attempt.clientRequestId); }
-        catch {
-          const unavailable = (next: import("./message-queue.js").MessageQueueRecord) => { const head = next.entries[0]!; head.state = "unknown";
-            head.error = { code: "queue_receipt_unavailable", message: "The saved admission receipt is unavailable. Preserve this message and inspect execution recovery." };
-            next.paused = true; next.reason = head.error.message; };
-          try { await this.messageQueues.change(session.record, unavailable); }
-          catch (error) {
-            if (!(error instanceof SessionStorageError)) throw error;
-            // Corrupt evidence seals durable writes; keep a read-only diagnostic in the live view.
-            const next = structuredClone(this.messageQueues.state(session.record)); unavailable(next); session.record.messageQueue = next;
-          }
-          this.publishMessageQueue(session); return;
-        }
-        if (receipt) {
-          await this.messageQueues.settle(session.record, entry.id, this.publicMessageReceipt(receipt, session.record.createdBy));
-          this.publishMessageQueue(session); again = receipt.state === "accepted"; return;
-        }
-      }
-      if (session.record.sourceAdmission) {
-        await this.queueWaiting(session, "source_admission_recovery_required", "An earlier message has an unresolved admission. Inspect execution recovery before continuing the queue."); return;
-      }
-      if (session.record.status === "suggesting") { stopSuggestions = true; return; }
-      if (!session.run && !session.record.workerRun && session.record.agentRunId
-        && await this.observations.change(state => state.runs.some(run => run.id === session.record.agentRunId && !run.stopConfirmed))) {
-        await this.queueWaiting(session, "worker_recovery_required", "The previous native execution has no confirmed exit. Inspect execution recovery before continuing the queue."); return;
-      }
-      if (session.record.workerRun || ["running", "awaiting_approval", "awaiting_question"].includes(session.record.status)) return;
-      const credential = session.workspaceCredential ?? session.credential;
-      if (!credential || credential.startsWith("hosty_delegated.")) {
-        await this.queueWaiting(session, "queue_sign_in_required", "Sign in to Harness to continue this saved queue."); return;
-      }
-      const identity = await resolveAppSession(credential, AbortSignal.timeout(5_000));
-      if (identity.status !== "active" || identity.identity.userId !== session.record.createdBy || identity.identity.hostRole !== "host.admin") {
-        await this.queueWaiting(session, "queue_sign_in_required", identity.status === "unavailable" ? "Hosty identity is unavailable. Refresh the queue when Core is ready." : "Sign in to Harness to continue this saved queue."); return;
-      }
-      if (this.stopping) return;
-      try {
-        this.assertQueueSession(session.record);
-        if (session.record.workerRecovery?.state === "pending" || session.record.developmentLeaseState === "admitting")
-          throw new AppContextError(409, "worker_recovery_required", "Confirm the prior execution has stopped before continuing the queue.");
-        const next = structuredClone(queue), head = next.entries[0]!;
-        if (!head.attempt) {
-          head.attempt = { clientRequestId: randomUUID(), text: head.text, attachments: [], appContextRevision: session.record.appContextRevision ?? 0,
-            selectionRevision: session.record.selectionRevision ?? 0, withoutAppDetails: head.withoutAppDetails === true,
-            bindingKey: this.queueBinding(session.record),
-            ...(head.promptSuggestions ? { promptSuggestions: true } : {}) };
-          head.attempt.attachments = await this.messageQueues.materialize(session.record, head);
-        } else {
-          const materialized = await this.messageQueues.materialize(session.record, head);
-          if (JSON.stringify(materialized) !== JSON.stringify(head.attempt.attachments)) throw new Error("Retained attachment identities changed.");
-        }
-        if (head.attempt?.bindingKey && head.attempt.bindingKey !== this.queueBinding(session.record))
-          throw new AppContextError(409, "queue_settings_conflict", "Agent settings or workspace changed after this send was claimed. Review it before retrying.");
-        const previousFingerprint = head.attempt.payloadFingerprint;
-        const payloadFingerprint = this.queueAttemptFingerprint(head.attempt);
-        if (previousFingerprint && previousFingerprint !== payloadFingerprint)
-          throw new AppContextError(409, "queue_claim_conflict", "The frozen send details changed. Preserve this attempt for recovery.");
-        head.attempt.payloadFingerprint = payloadFingerprint;
-        head.state = "sending"; delete head.error; delete next.waiting;
-        await this.messageQueues.save(session.record, next); this.publishMessageQueue(session);
-        return { entryId: head.id, attempt: structuredClone(head.attempt), credential };
-      } catch (error) {
-        const message = error instanceof AppContextError ? error.message : "The queued message could not be prepared. Reattach unavailable files or retry.";
-        await this.messageQueues.change(session.record, next => {
-          const head = next.entries[0]!; head.state = "failed"; head.error = { code: error instanceof AppContextError ? error.code : "queue_prepare_failed", message };
-          next.paused = true; next.reason = message;
-        }); this.publishMessageQueue(session); return;
-      }
-    });
-    if (stopSuggestions) { await this.endSuggestions(id); setImmediate(() => this.wakeMessageQueue(id)); return; }
-    if (again) { setImmediate(() => this.wakeMessageQueue(id)); return; }
-    if (!dispatch || this.stopping) return;
-    try {
-      const input = dispatch.attempt;
-      const receipt = await this.postMessage(id, input.text, dispatch.credential, input.attachments, { queueEntryId: dispatch.entryId,
-        clientRequestId: input.clientRequestId, actorUserId: (await this.getSession(id))!.createdBy,
-        expectedRevision: input.appContextRevision, selectionRevision: input.selectionRevision, withoutDetails: input.withoutAppDetails,
-        promptSuggestions: input.promptSuggestions, workspaceCredential: dispatch.credential });
-      if (!receipt) throw new Error("Missing queued admission receipt.");
-      await this.serialize(id, async () => { const session = await this.requireLive(id); await this.messageQueues.settle(session.record, dispatch.entryId, receipt); this.publishMessageQueue(session); });
-    } catch (error) {
-      await this.serialize(id, async () => {
-        const session = await this.requireLive(id);
-        const head = session.record.messageQueue?.entries[0];
-        if (head?.attempt?.clientRequestId !== dispatch.attempt.clientRequestId || !["sending", "unknown"].includes(head.state)) return;
-        let existing: StoredMessageReceipt | null;
-        try { existing = await this.store.readMessageReceipt(id, dispatch.attempt.clientRequestId); }
-        catch {
-          await this.messageQueues.change(session.record, next => {
-            const entry = next.entries.find(candidate => candidate.id === dispatch.entryId && candidate.attempt?.clientRequestId === dispatch.attempt.clientRequestId);
-            if (!entry) return;
-            entry.state = "unknown"; entry.error = { code: "queue_receipt_unavailable", message: "The saved admission receipt is unavailable. Preserve this message and inspect execution recovery." };
-            next.paused = true; next.reason = entry.error.message;
-          });
-          this.publishMessageQueue(session); return;
-        }
-        const receipt: MessageReceipt = existing ? this.publicMessageReceipt(existing, session.record.createdBy) : {
-          clientRequestId: dispatch.attempt.clientRequestId, state: "rejected", error: { code: error instanceof AppContextError || error instanceof ConnectionError || error instanceof WorkerError ? error.code : "queue_dispatch_failed",
-            message: error instanceof AppContextError || error instanceof ConnectionError || error instanceof WorkerError ? error.message : "The queued message was not admitted. Review it and retry." } };
-        await this.messageQueues.settle(session.record, dispatch.entryId, receipt); this.publishMessageQueue(session);
-      });
-    }
-  }
-
   async recoverMcpApprovals(): Promise<void> {
     for (const record of await this.store.listRecords()) {
       if (!record.mcpPendingApprovals?.length || this.live.has(record.id)) continue;
@@ -2492,7 +2315,7 @@ export class SessionManager {
       }
       session.credentialRefreshPending = false;
     });
-    this.wakeMessageQueue(id);
+    this.queueDispatcher.wake(id);
     const record = this.live.get(id)?.record;
     if (record?.subagentsPending) this.subagents.kick(id);
     if (record?.parentSessionId && record.subagentStartPending) this.subagents.kick(record.parentSessionId);
@@ -3729,8 +3552,8 @@ export class SessionManager {
     const head = next.messageQueue?.entries[0];
     if (automaticResume && head?.state === "sending" && head.attempt?.clientRequestId === input.requestId) {
       // The already-validated owner send retains its payload and verified native thread across the reinstall.
-      head.attempt.bindingKey = this.queueBinding(next);
-      head.attempt.payloadFingerprint = this.queueAttemptFingerprint(head.attempt);
+      head.attempt.bindingKey = queueBinding(next);
+      head.attempt.payloadFingerprint = queueAttemptFingerprint(head.attempt);
     } else if (!automaticResume && next.messageQueue?.entries.length) {
       next.messageQueue.paused = true; next.messageQueue.reason = "Review queued messages before sending them to the new context.";
       next.messageQueue.revision++; next.messageQueue.updatedAt = ts;
@@ -4829,7 +4652,7 @@ export class SessionManager {
         const head = queue.entries[0]!;
         if (!context.queueEntryId || head.id !== context.queueEntryId || head.attempt?.clientRequestId !== clientRequestId || queue.paused)
           throw new AppContextError(409, "queue_pending", "Use the conversation queue while accepted messages are waiting.");
-        if (head.attempt?.bindingKey && head.attempt.bindingKey !== this.queueBinding(session.record))
+        if (head.attempt?.bindingKey && head.attempt.bindingKey !== queueBinding(session.record))
           throw new AppContextError(409, "queue_settings_conflict", "Agent settings or workspace changed after this send was claimed. Review it before retrying.");
       } else if (context.queueEntryId) throw new AppContextError(409, "queue_entry_missing", "The claimed message is no longer queued.");
       if (session.record.taskExecutionId && (!context.taskDispatch || clientRequestId !== session.record.taskExecutionId && !context.decisionContinuation && !context.taskContinuation))
@@ -5698,7 +5521,7 @@ export class SessionManager {
     await this.store.saveRecord(record);
     if (entry) {
       this.publishMessageQueue(session);
-      if (settled.state === "accepted") this.wakeMessageQueue(record.id);
+      if (settled.state === "accepted") this.queueDispatcher.wake(record.id);
     }
   }
 
@@ -5989,110 +5812,8 @@ export class SessionManager {
     }
   }
 
-  private async reconcileRuntime(record: SessionRecord): Promise<void> {
-    let changed = false;
-    // Older records may contain participation or commit-review metadata in the source cache.
-    // Remove only non-worktree entries; lease identities remain conservative recovery evidence.
-    const bindings = record.developmentWorkspaces?.filter(isWorktreeBinding);
-    if (bindings && bindings.length !== record.developmentWorkspaces!.length) {
-      record.developmentWorkspaces = bindings;
-      changed = true;
-    }
-    if (this.executionMode !== undefined && record.executionMode !== this.executionMode) {
-      record.executionMode = this.executionMode;
-      changed = true;
-    }
-    if (changed) await this.store.saveRecord(record);
-  }
-
-  private async reconcileSourceAdmission(record: SessionRecord): Promise<void> {
-    const admission = record.sourceAdmission;
-    if (!admission?.clientRequestId) return;
-    let receipt: StoredMessageReceipt | null;
-    try { receipt = await this.store.readMessageReceipt(record.id, admission.clientRequestId); }
-    catch { return; } // Keep the fence and allow read-only recovery/queue diagnostics.
-    if (receipt && receipt.state !== "unknown" && record.sourceAdmission === admission) {
-      // Older versions saved this rejection before restoring the draft or queue and idle status.
-      // Leave the fence for recoverUnpreparedDraft to verify the start journal and finish those writes.
-      if (receipt.state === "rejected" && receipt.error?.code === "draft_not_accepted" && admission.draft) return;
-      if (record.externalStart && admission.clientRequestId === record.id && receipt.state === "rejected") {
-        record.externalOpeningRejected = true;
-        if (receipt.error?.code === "draft_not_accepted" && record.status === "running") record.status = "idle";
-      }
-      // Settling source metadata cannot replay input; native exit remains governed by its run.
-      delete record.sourceAdmission; await this.store.saveRecord(record);
-    }
-  }
-
-  private async requireLive(id: string): Promise<LiveSession> {
-    const existing = this.live.get(id);
-    if (existing) {
-      if (existing.record.storageRecovery) throw new SessionStorageError(id, existing.record.storageRecovery.code, existing.record.storageRecovery.message);
-      if (this.connections?.remote && existing.record.agentConsumerVersion !== PROVIDER_TRANSCRIPT_VERSION)
-        throw new ConnectionError(409, "provider_cutover_required", "Legacy conversation history cannot be imported or resumed. Complete the documented clean provider cutover.");
-      await this.reconcileSourceAdmission(existing.record);
-      await this.reconcileRuntime(existing.record);
-      await this.hydrateProviderState(existing.record);
-      return existing;
-    }
-
-    const loading = this.loadingSessions.get(id);
-    if (loading) return loading;
-    const first = this.loadLive(id);
-    this.loadingSessions.set(id, first);
-    try { return await first; } finally { if (this.loadingSessions.get(id) === first) this.loadingSessions.delete(id); }
-  }
-
-  private async loadLive(id: string): Promise<LiveSession> {
-    // A session created before the last gateway restart: rehydrate the record; the harness run
-    // itself restarts lazily on the next message (with resume when possible).
-    const record = await this.store.readRecord(id);
-    if (!record) {
-      throw new SessionNotFoundError(id);
-    }
-
-    if (record.storageRecovery) throw new SessionStorageError(id, record.storageRecovery.code, record.storageRecovery.message);
-    if (this.connections?.remote && record.agentConsumerVersion !== PROVIDER_TRANSCRIPT_VERSION)
-      throw new ConnectionError(409, "provider_cutover_required", "Legacy conversation history cannot be imported or resumed. Complete the documented clean provider cutover.");
-    await this.hydrateProviderState(record);
-    const loaded = this.live.get(id);
-    if (loaded) return loaded;
-    await this.reconcileSourceAdmission(record);
-    await this.reconcileRuntime(record);
-
-    if (record.workspaceActivation?.state === "queued") {
-      record.workspaceActivation = { ...record.workspaceActivation, state: "blocked", error: "Harness restarted before dispatch. Review Core state and retry the original operation explicitly." };
-      await this.store.saveRecord(record);
-    }
-    if (record.workflowCompletion?.state === "queued") {
-      record.workflowCompletion = { ...record.workflowCompletion, state: "blocked", error: "Harness restarted before completion was confirmed. Refresh Core state and retry explicitly." };
-      await this.store.saveRecord(record);
-    }
-    const session: LiveSession = {
-      activity: { epoch: randomUUID(), revision: 0, activity: null },
-      record,
-      run: null,
-      listeners: new Set(),
-      mcpAppIds: [],
-      pendingApprovals: new Map(),
-      pendingQuestions: new Map(),
-      credential: null,
-      workspaceCredential: null,
-      refreshTimer: null,
-      autoAllowed: new Set(),
-    };
-    this.live.set(id, session);
-    return session;
-  }
-
-  private async hydrateProviderState(record: SessionRecord): Promise<void> {
-    if (!record.selection) return;
-    const state = this.providerStates.get(record.id) ?? await this.store.readProviderExecution(record.id);
-    if (!state) return;
-    if (agentSelectionId(state.selection) !== agentSelectionId(record.selection))
-      throw new ConnectionError(409, "provider_connection_changed", "The retained execution belongs to a different provider installation or account.");
-    this.providerStates.set(record.id, state);
-    record.providerExecution = state; record.harnessSessionId = state.sessionId;
+  private requireLive(id: string): Promise<LiveSession> {
+    return this.recovery.requireLive(id);
   }
 
   /** Starts an event handler and keeps it, so `shutdown` can wait for it. */
@@ -6585,7 +6306,7 @@ export class SessionManager {
       type: "session_status",
       status,
     });
-    if (status === "idle") this.wakeMessageQueue(id);
+    if (status === "idle") this.queueDispatcher.wake(id);
     if (session.record.subagentsPending && ["idle", "failed", "cancelled", "abandoned"].includes(status)) this.subagents.kick(id);
   }
 
@@ -6598,12 +6319,6 @@ export class SessionManager {
     if (JSON.stringify(activity) === JSON.stringify(session.activity.activity)) return;
     session.activity = { ...session.activity, revision: session.activity.revision + 1, activity };
     this.fanOut(session, this.activityEvent(session));
-  }
-}
-
-export class SessionNotFoundError extends Error {
-  constructor(id: string) {
-    super(`session not found: ${id}`);
   }
 }
 

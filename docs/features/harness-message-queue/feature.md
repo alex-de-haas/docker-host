@@ -1,6 +1,6 @@
 ---
 created: 2026-11-09
-updated: 2026-12-11
+updated: 2026-12-14
 summary: Harness confirms composer submissions to a durable ordered queue with immutable attachments and edit reservations.
 components: [apps/harness]
 ---
@@ -117,6 +117,12 @@ the transcript's resume cursor.
 
 ## Dispatch, Authority And Restart
 
+`MessageQueueDispatcher` runs one dispatch loop per conversation. Concurrent wake requests
+schedule a single follow-up pass. The loop freezes a claim under the session mutation lock,
+releases it for message admission, then reacquires it to reconcile the same entry and request.
+`MessageQueue` owns the durable queue changes. On restart, concurrent loads share a single live
+session. If an admission response was lost, a stored acceptance retires the row without a new send.
+
 Dispatch claims only the eligible head after prior execution cleanup. It freezes message content,
 attachment paths, settings/context revisions, a settings binding, payload fingerprint and a separate
 `clientRequestId` before calling `postMessage`. Provider/account, runtime, profile, skills
@@ -214,6 +220,8 @@ the parent verifies Finish and child resource removal.
   barriers, cancellation and concurrent queue changes without losing full reorder identities.
 - Exercise owner and same-origin guards, capacity refusal, command replay, revision races and
   retired-entry tombstones, including competing clients without browser locks.
+- Hold message admission open while queuing another message and restarting queue recovery.
+  Verify that only one claim is active and a lost acceptance response never causes a second send.
 - Inject interruption around frozen claims, receipt persistence, provider dispatch and acceptance.
   Unknown or unreadable evidence never authorizes another execution; settings changes do not
   replace frozen inputs, and missing native-stop evidence blocks overlap.
