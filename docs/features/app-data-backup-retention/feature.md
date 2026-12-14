@@ -126,6 +126,19 @@ Shell backup details can:
 - preview retention cleanup;
 - apply cleanup with confirmation and plan digest verification.
 
+Each visit to Backups owns its list, cleanup preview, pending actions and errors.
+Changing Core, user, app, installation or tab ends that visit, even when the
+operator immediately returns. A queued command is cancelled before dispatch.
+An operation that Core has accepted can finish,
+but its late response cannot refresh another visit or change its controls.
+Shell rechecks that a cleanup plan belongs to the current app before asking for
+confirmation and again before submitting it.
+
+Shell reports a manual backup as created only when Core returns a backup record.
+If Core returns no record, Shell reports that no backup was created. A saved
+backup with a waiting runtime gets a warning. A restart failure preserves the
+message from Core and refreshes the archive list without resending the request.
+
 CLI commands:
 
 ```text
@@ -150,6 +163,11 @@ Ambiguous metadata requires operator review. Shell confirms deletion only when C
 explicitly reports success.
 
 ## Testing Expectations
+
+- Delay list, preview and action responses across app, installation, user and
+  tab changes, including a return to the original app. Check that the current
+  list, plan, errors and pending actions stay independent. A current operation
+  refreshes its own list. A null creation result never displays success.
 
 - Reject a corrupt ZIP. Interrupt a full restore at each directory move and after commit, then recover twice.
 - Lock each backup file in turn on Windows and retry explicit deletion after release.
