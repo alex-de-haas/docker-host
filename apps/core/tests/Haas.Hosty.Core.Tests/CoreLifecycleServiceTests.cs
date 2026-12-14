@@ -1605,6 +1605,7 @@ public sealed partial class CoreLifecycleServiceTests
             new AppManualBackupRequest("manual"));
         var app = await fixture.Apps.GetAppAsync("com.example.notes");
 
+        Assert.Equal("restored", result.RuntimeRecovery);
         Assert.Equal("manual", result.Backup?.Reason);
         // App was stopped for the copy and restarted afterwards.
         Assert.Equal("running", app?.RuntimeState);
@@ -1627,6 +1628,7 @@ public sealed partial class CoreLifecycleServiceTests
             new AppManualBackupRequest("manual"));
         var app = await fixture.Apps.GetAppAsync("com.example.notes");
 
+        Assert.Equal("not_required", result.RuntimeRecovery);
         Assert.Equal("manual", result.Backup?.Reason);
         Assert.Equal("stopped", app?.RuntimeState);
         Assert.Equal(0, fixture.Adapter.StopCount);

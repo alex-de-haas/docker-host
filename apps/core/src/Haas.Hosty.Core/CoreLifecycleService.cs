@@ -3199,37 +3199,19 @@ internal sealed partial class CoreLifecycleService(
             throw new AppLifecycleException("backup_reason_reserved", $"{reason} backup reason is reserved for Core lifecycle and app-initiated operations.");
         }
 
-        // Stop the app while its data directory is copied so the snapshot is consistent.
-        // Core zips the live data directory with no app-side coordination, so a running app
-        // could be mid-write (e.g. an open SQLite transaction) and produce a torn archive.
-        // The other Core-initiated backups (pre-update/-runtime-switch/-restore) already copy
-        // stopped data; this mirrors that stop->operate->restart pattern for operator backups.
-        var wasRunning = AppRuntimeStates.IsUp(app.RuntimeState);
-        try
-        {
-            // Stop inside the try so the finally restart still runs if the stop sequence itself
-            // throws partway (e.g. UpdateAppAsync fails after the runtime is already stopped).
-            if (wasRunning)
+        // Already under the non-reentrant application lock. Only use unlocked lifecycle methods here.
+        return await ManualBackupOperation.RunAsync(
+            AppRuntimeStates.IsUp(app.RuntimeState),
+            async ct =>
             {
-                var selection = await LoadSelectionForAppAsync(app, cancellationToken);
+                var selection = await LoadSelectionForAppAsync(app, ct);
                 _ = await ResolveAdapter(selection.RuntimeProfile.Type)
-                    .StopAsync(await CreateRuntimeContextAsync(app, selection, cancellationToken), cancellationToken);
-                _ = await apps.UpdateAppAsync(appId, current => current with { RuntimeState = "stopped" }, cancellationToken);
-            }
-
-            return new AppBackupResponse(await backups.CreateBackupAsync(appId, reason, cancellationToken: cancellationToken));
-        }
-        finally
-        {
-            // Always attempt to restore the prior running state, even if the backup failed or was
-            // cancelled, so an operator-triggered backup never silently leaves a running app stopped.
-            // Use CancellationToken.None so a cancelled backup still restarts; a restart failure
-            // surfaces through StartAsync (recorded + thrown), which is the right signal.
-            if (wasRunning)
-            {
-                _ = await StartCoreAsync(appId, afterOwnStop: true, CancellationToken.None);
-            }
-        }
+                    .StopAsync(await CreateRuntimeContextAsync(app, selection, ct), ct);
+                _ = await apps.UpdateAppAsync(appId, current => current with { RuntimeState = "stopped" }, ct);
+            },
+            ct => backups.CreateBackupAsync(appId, reason, cancellationToken: ct),
+            ct => StartCoreAsync(appId, afterOwnStop: true, ct),
+            cancellationToken);
     }
 
     public Task<AppBackupResponse> RestoreBackupAsync(string appId, string backupId, AppRestoreBackupRequest request, CancellationToken cancellationToken = default)
@@ -7528,7 +7510,9 @@ internal sealed record AppRuntimeSwitchPlan(
 
 internal sealed record AppBackupsResponse(IReadOnlyList<AppBackupRecord> Backups);
 
-internal sealed record AppBackupResponse(AppBackupRecord? Backup);
+internal sealed record AppBackupResponse(AppBackupRecord? Backup,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? RuntimeRecovery = null);
 
 internal sealed record AppBackupDeleteResponse(bool Deleted);
 
