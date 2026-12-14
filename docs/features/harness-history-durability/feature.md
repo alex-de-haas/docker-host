@@ -226,6 +226,12 @@ history reads still parse and validate the complete retained transcript.
 A removal accepted while a record read is in flight hides the transcript from that read; the read
 reports the conversation as absent instead of sealing it as damaged.
 
+The session list excludes pending handoffs and checks for accepted removals again after
+all provider reads finish. On a cold read, an outstanding admission can have a newer
+provider execution record than the conversation checkpoint. Reading that record leaves
+the checkpoint and journal unchanged. Both list and individual reads look up recovery
+details by conversation ID. The recovery overview still lists all reported issues.
+
 Chats in the previous SQLite-backed consumer format (version 2) are not opened or imported.
 They are listed with a `session_format_unsupported` storage notice and receive no provider history.
 Delete erases their local data only; their provider keeps any native context it still retains.
@@ -353,6 +359,10 @@ ILCompiler advisory/analyzer warnings and complete without errors.
 
 ## Testing Expectations
 
+- Delay one provider read and remove another conversation during the wait. Check that
+  the owner sees neither the removed chat nor another owner's chat or a pending handoff.
+  Verify that a newer provider record appears on a cold read and that a damaged record
+  affects only its conversation. Listing must not enumerate the recovery overview.
 - Run `HOSTY_LIVE_HISTORY_ACCEPTANCE=1 npm run test:integration -- agent-providers` with Chrome
   and Playwright. Use two signed-in owners and three chats. Interrupt delivery twice, including a
   Harness restart, and hold the first chat's ranges. The other chats show a new live message at once;

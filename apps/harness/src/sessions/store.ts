@@ -328,6 +328,10 @@ export class SessionStore {
   /** Physical generation verified at this read. A concurrent append can give two snapshots different stamps. */
   transcriptGeneration(snapshot: SessionRecord | StoredEvent[]): string | undefined { return this.transcriptGenerations.get(snapshot); }
 
+  recoveryIssueFor(id: string): { code: SessionStorageError["code"]; message: string } | undefined {
+    const issue = this.issues.get(id);
+    return issue && { code: issue.code, message: issue.message };
+  }
   recoveryIssues(): { sessionId: string; code: SessionStorageError["code"]; message: string }[] {
     return [...this.issues.values()].map(({ sessionId, code, message }) => ({ sessionId, code, message }));
   }
