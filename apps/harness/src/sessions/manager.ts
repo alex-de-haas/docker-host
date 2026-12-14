@@ -67,6 +67,7 @@ import { workflowTools } from "@hosty-sdk/app/agent/workflow-tools";
 import { AGENT_CAPABILITIES, AGENT_PROFILE_MANAGEMENT_WORKFLOW_TOOLS, AGENT_SUBAGENT_WORKFLOW_TOOLS, AGENT_SESSION_WORKFLOW_TOOLS, AgentApiError, type AgentAttachment, type AgentMcpSelection, type AgentPendingDecision, type AgentRunInput, type AgentRunSnapshot, type AgentSource, type AgentRunControlInput, type AgentSessionWorkflowBinding, type AgentSessionWorkflowRequest, type AgentWatchItem } from "@hosty-sdk/app/agent";
 import type { MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import { SessionRemovals } from "./removals.js";
+import { SessionListReader } from "./session-list-reader.js";
 import { CoreAgentBackend } from "../agent-providers/core.js";
 import { ProviderHistoryFeeds, type DeliveryDraft, type HistoryContactIssue, type HistoryReceipt } from "../agent-providers/history.js";
 import type { AgentHistoryObservation, AgentHistorySessionState, AgentProviderRef } from "@hosty-sdk/app/agent";
@@ -280,6 +281,7 @@ export class SessionManager {
   private readonly suggestionPreferenceGenerations = new Map<string, number>();
   private readonly providerProjections = new Map<string, AgentRunProjection>();
   private readonly providerStates = new Map<string, ProviderExecutionState>();
+  private readonly sessionList: SessionListReader;
   private readonly historyFeeds?: ProviderHistoryFeeds;
   private historyIndex?: Promise<void>;
   private historyIndexIncomplete = false;
@@ -386,7 +388,9 @@ export class SessionManager {
     readonly profiles: ProfileStore | null = null,
     private readonly agentBackend: CoreAgentBackend | null = null,
   ) {
-    store.setRemovalFence(id => !!this.removals.read(id));
+    const isRemoving = (id: string) => !!this.removals.read(id);
+    store.setRemovalFence(isRemoving);
+    this.sessionList = new SessionListReader(store, isRemoving, id => this.providerStates.has(id), executionMode);
     if (agentBackend) this.historyFeeds = new ProviderHistoryFeeds(store, agentBackend, {
       importItem: (id, provider, fact) => this.serialize(id, () => this.importInstallationObservation(id, provider, fact)),
       fragment: (id, provider, draft, offset, text) => this.forwardProviderFragment(id, provider, draft, offset, text),
@@ -4052,16 +4056,8 @@ export class SessionManager {
     await Promise.all(Array.from({ length: Math.min(pending.length, 4) }, work));
   }
 
-  async listSessions(owner?: string): Promise<SessionRecord[]> {
-    const records = (await this.store.listRecords(owner)).filter(record => !record.handoffPending && !this.removals.read(record.id));
-    return Promise.all(records.map(async record => {
-      // On a cold read the start outbox can be newer than the conversation checkpoint.
-      if (record.selection && record.sourceAdmission && !record.storageRecovery && !this.providerStates.has(record.id)) {
-        try { record.providerExecution = await this.store.readProviderExecution(record.id) ?? record.providerExecution; }
-        catch (error) { if (!(error instanceof SessionStorageError)) throw error; }
-      }
-      return this.runtimeProjection(record);
-    }));
+  listSessions(owner?: string): Promise<SessionRecord[]> {
+    return this.sessionList.list(owner);
   }
 
   async getSession(id: string): Promise<SessionRecord | null> {
@@ -4073,7 +4069,7 @@ export class SessionManager {
       if (record.taskBarrier?.state === "resuming" && retained?.runId && retained.runId !== record.taskBarrier.runId)
         (record.decisionRunIds ??= {})[record.taskBarrier.commandId] = retained.runId;
     }
-    return record ? this.runtimeProjection(record) : null;
+    return record ? this.sessionList.project(record) : null;
   }
 
   isSourceAdmissionInFlight(record: SessionRecord): boolean {
@@ -5814,13 +5810,6 @@ export class SessionManager {
       clearInterval(session.refreshTimer);
       session.refreshTimer = null;
     }
-  }
-
-  private runtimeProjection(record: SessionRecord): SessionRecord {
-    const issue = this.store.recoveryIssues().find(candidate => candidate.sessionId === record.id);
-    if (this.executionMode === undefined && !issue) return record;
-    return { ...record, ...(this.executionMode === undefined ? {} : { executionMode: this.executionMode }),
-      ...(issue ? { storageRecovery: { state: "required" as const, code: issue.code, message: issue.message } } : {}) };
   }
 
   private requireLive(id: string): Promise<LiveSession> {

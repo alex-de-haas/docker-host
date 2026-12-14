@@ -727,6 +727,7 @@ internal static class CoreJson
 [JsonSerializable(typeof(AppRuntimeSwitchPlan))]
 [JsonSerializable(typeof(AppBackupsResponse))]
 [JsonSerializable(typeof(AppBackupResponse))]
+[JsonSerializable(typeof(ManualBackupErrorResponse))]
 [JsonSerializable(typeof(AppInitiatedBackupResponse))]
 [JsonSerializable(typeof(NotificationView))]
 [JsonSerializable(typeof(ResourceUsageResponse))]
