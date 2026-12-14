@@ -1,6 +1,6 @@
 ---
 created: 2026-05-12
-updated: 2026-12-08
+updated: 2026-12-14
 summary: The repository layout, release artifacts and versioning rules for every component.
 ---
 
@@ -333,27 +333,6 @@ integration commands.
 
 The root `npm run ci` command remains a local convenience sequence for primary components; it does not replace automatically selected CI or feature-specific acceptance.
 
-### Pull request review
-
-`claude-code-review.yml` runs the Claude Code `code-review` plugin once per pull request - when it is
-opened as a non-draft, or when a draft is marked ready for review - and posts its findings as inline
-comments. It is advisory: the check is not required, and it does not run on later pushes. A green advisory workflow does not prove a fresh review of a later revision; the upstream plugin can also stop after finding its existing review comment. The job is skipped, not
-failed, for drafts, fork pull requests, and bot-authored pull requests such as Dependabot's, because
-GitHub withholds repository secrets from the latter two.
-
-It authenticates with the `CLAUDE_CODE_OAUTH_TOKEN` repository secret, a Claude subscription token, and
-posts through a Claude GitHub App token obtained via OIDC, so the workflow's own `GITHUB_TOKEN` stays
-read-only. The action refuses to run when the workflow file differs from the copy on `main`, so a pull
-request that changes the workflow itself gets no review.
-
-In the action's agent mode Claude starts with no tools beyond those the workflow names in
-`--allowedTools`, and the plugin's frontmatter is not reliably applied to its subagents, so the workflow
-repeats the plugin's own `gh pr`, `gh issue` and `gh search` forms alongside the inline-comment tool. All
-of them are read-only except `gh pr comment`, which posts the summary when nothing is found; `gh api` is
-left out because it cannot be limited to GET and would write with the App token. The step also sets
-`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so the subagents run in the foreground and the session cannot
-end before they report.
-
 ## Release Artifacts
 
 Application releases contain an immutable `app.0.2` manifest, release descriptor and referenced
@@ -468,4 +447,3 @@ Bump the relevant component's version in the same change that ships the work.
 - Version aliases stay on their first digest across same-version rebuilds and recovery.
 
 - Cardputer host tests and the ESP32-S3 firmware build pass, the binary fits a 3.8125 MiB OTA slot, and release assets carry checksums and provenance.
-- The Claude review job runs only on eligible pull requests (non-draft, same-repository, human-authored) and is skipped rather than failed otherwise; it is advisory, not a required check.
