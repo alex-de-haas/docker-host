@@ -1,6 +1,6 @@
 ---
 created: 2026-10-23
-updated: 2026-11-21
+updated: 2026-12-14
 ---
 
 # Ideas
@@ -468,7 +468,7 @@ plan. Serialized work can be scoped to a task or resource where needed rather th
   `concurrency` with `cancel-in-progress`, answers "a newer revision arrived during review".
 - Schedules people read: RFC 5545 RRULE ("every second Tuesday") alongside cron.
 - Review automation reference: PR-Agent (open source, any LLM including Ollama). This repository
-  already runs hosted Codex and Claude reviews, so a Hosty review app earns its place through local
+  already runs hosted Codex reviews, so a Hosty review app earns its place through local
   models or workspace context.
 
 **Known pitfalls:**
