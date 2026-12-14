@@ -4025,7 +4025,11 @@ export class SessionManager {
             this.removals.erased(job.sessionId);
           }
           let failure: unknown;
+          const blocked = new Set<string>();
           for (const origin of this.removals.origins(job.sessionId)) {
+            const provider = providerIdentityParts(origin.provider);
+            const context = JSON.stringify([provider, origin.sessionId]);
+            if (blocked.has(context) || blocked.has(JSON.stringify(provider))) continue;
             try {
               if (!this.agentBackend) throw new AppContextError(503, "provider_unavailable", "Waiting for the original provider.");
               const client = this.agentBackend.cleanupClient(origin.provider, origin.admissionRef);
@@ -4043,7 +4047,16 @@ export class SessionManager {
               if (result.state !== "discarded" || result.nativeContextDeleted !== true || result.runId !== origin.runId || result.requestId !== job.requestId)
                 throw new AppContextError(502, "discard_receipt_invalid", "The provider returned a different removal receipt.");
               this.removals.discarded(job.sessionId, origin.runId);
-            } catch (error) { failure ??= error; }
+            } catch (error) {
+              failure ??= error;
+              // A busy context already has its admissions. Keep every unconfirmed receipt
+              // for replay. In particular, native_context_pending still needs other runs.
+              if (error instanceof AgentApiError) {
+                if (error.code === "native_context_busy") blocked.add(context);
+                if (error.code === "provider_unavailable" && job.reason === error.code)
+                  blocked.add(JSON.stringify(provider));
+              }
+            }
           }
           if (failure) throw failure;
           this.removals.completed(job.sessionId);

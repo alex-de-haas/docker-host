@@ -526,6 +526,48 @@ it("keeps a confirmed chat hidden across provider loss and Harness restart, then
   expect(f.starts).toHaveLength(1);
 });
 
+it("probes a busy context once and replays every admission with the same removal request", async () => {
+  const f = await fixture();
+  f.complete(f.runId);
+  await vi.waitFor(async () => expect((await f.store.readRecord(f.session.id))?.providerStopProof?.runId).toBe(f.runId));
+  await f.manager.postMessage(f.session.id, "Second input", f.credential);
+  const request = randomUUID();
+  const discard = vi.spyOn(AgentClient.prototype, "discardDelivery")
+    .mockRejectedValueOnce(new AgentApiError("native_context_busy", "Inventory unavailable.", 409));
+  await f.manager.confirmSessionRemoval(f.session.id, f.owner, request, f.credential);
+  await vi.waitFor(() => expect(f.manager.removalStatus(f.session.id, f.owner)?.reason).toBe("native_context_busy"));
+  expect(discard).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => {
+    f.manager.wakeRemovalCleanup();
+    expect(f.manager.removalStatus(f.session.id, f.owner)?.state).toBe("removed");
+  }, { timeout: 5000 });
+  expect(discard.mock.calls.slice(1).map(([id]) => id)).toEqual(f.starts.map(start => start.runId));
+  expect(discard.mock.calls.every(([, id]) => id === request)).toBe(true);
+});
+
+it("tries every admission on first loss, then probes the unavailable provider once per job", async () => {
+  const f = await fixture();
+  f.complete(f.runId);
+  await vi.waitFor(async () => expect((await f.store.readRecord(f.session.id))?.providerStopProof?.runId).toBe(f.runId));
+  await f.manager.postMessage(f.session.id, "Second input", f.credential);
+  const request = randomUUID();
+  const unavailable = new AgentApiError("provider_unavailable", "Offline", 503);
+  const discard = vi.spyOn(AgentClient.prototype, "discardDelivery")
+    .mockRejectedValueOnce(unavailable).mockRejectedValueOnce(unavailable).mockRejectedValueOnce(unavailable);
+  await f.manager.confirmSessionRemoval(f.session.id, f.owner, request, f.credential);
+  await vi.waitFor(() => expect(f.manager.removalStatus(f.session.id, f.owner)?.reason).toBe("provider_unavailable"));
+  expect(discard).toHaveBeenCalledTimes(2);
+  await vi.waitFor(() => {
+    f.manager.wakeRemovalCleanup();
+    expect(f.manager.removalStatus(f.session.id, f.owner)?.state).toBe("removed");
+  }, { timeout: 7000 });
+  const [first, second] = f.starts;
+  expect(discard.mock.calls.map(([id]) => id)).toEqual([
+    first!.runId, second!.runId, first!.runId, first!.runId, second!.runId,
+  ]);
+  expect(discard.mock.calls.every(([, id]) => id === request)).toBe(true);
+}, 12_000);
+
 it("erases the local payload and other deliveries before an unavailable original delivery retries after restart", async () => {
   const f = await fixture();
   f.complete(f.runId);

@@ -416,6 +416,14 @@ Harness chat deletion asks each original provider installation to discard both d
 native context. Providers match the removal to the chat's recorded admissions and verify
 that writers have closed. The durable receipt distinguishes confirmed native removal from
 delivery-only discard. Unavailable original installations leave the removal job pending.
+When a provider reports a busy native context, Harness defers the other admissions for
+that same installation, implementation and session until the next pass. It still verifies
+each individual receipt. If a provider remains unavailable on a retry, Harness skips
+its remaining admissions for that job and continues with other providers.
+Retries after local erasure or missing closure records back
+off to fifteen minutes across restarts. Active stop recovery keeps its one-minute cap.
+On Windows, Codex checks owners of opaque Node and Codex processes and matching launch
+commands. Unrelated services with an unreadable command line do not block the inventory.
 [Chat deletion and recovery](../provider-reinstallation-recovery/feature.md#provider-cleanup)
 
 The provider stores sessions, runs, immutable admission identities, accepted controls and
