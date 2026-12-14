@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-12-08
+updated: 2026-12-14
 summary: Read current application documentation, source-defined plans and workspace progress from Git, with version-aware links, attention and assistant drafts.
 components: [apps/documents, apps/core, scripts]
 ---
@@ -87,6 +87,9 @@ can diagnose a stale generated index; partial snapshots cannot.
 Indexing is bounded to 2,000 documents and 32 MiB per source version. Oversized indexes remain
 partial with an explicit diagnostic; focused document links still use Core's bounded content API.
 Disk and validated-memory caches each have a 32 MiB LRU budget and retain no source authority.
+The first disk write indexes existing files in modification order. Reads promote entries and writes
+adjust their sizes under the storage lock. Cleanup, a changed directory timestamp or a mismatch on
+read invalidates the index so the next write reconciles it with disk.
 [Documentation Workflow](../documentation-workflow/feature.md) defines the source-owned monotonic
 idea reservation counter and retired IDs, including merge-base collision checks.
 
@@ -168,6 +171,9 @@ a concrete specification-driven consumer and does not approve a generic provider
 remains usable without Documents and with unrelated third-party reader identities.
 
 ## Testing Expectations
+
+- Check linear filesystem work across consecutive write batches, restart with a full cache, LRU
+  promotion, missing files and a write queued during cleanup.
 
 - Run Documents tests, lint, TypeScript and production/Docker builds. Cover every source kind,
   optional/invalid files, filters, links, same-version anchors/backlinks, source changes during reads,

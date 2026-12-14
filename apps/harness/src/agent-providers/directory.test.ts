@@ -68,6 +68,33 @@ describe("consumer-owned agent selections", () => {
     expect(await directory.currentSelection(old, authority)).toBeNull();
     await expect(directory.get(hash, authority)).rejects.toMatchObject({ code: "provider_connection_changed" });
   });
+  it("resolves a known account without waiting for unrelated providers and revalidates the current binding", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "hosty-agent-directory-")); roots.push(root);
+    const make = (key: string) => ({ ref: { appId: "example", installationId: "v1", key }, displayName: key, available: true });
+    const selected = make("selected"), other = make("other");
+    const reads: string[] = [];
+    let revision = "1";
+    const directory = new AgentConnectionDirectory(root, {
+      providers: async () => structuredClone([selected, other]),
+      connections: async (ref, actor) => {
+        reads.push(ref.key);
+        if (await actor() !== "allowed") throw new Error("Access revoked");
+        return [{ id: "account", name: "Example", available: true, revision }];
+      },
+    });
+    const allowed = async () => "allowed";
+    const id = (await directory.list(allowed)).connections[0]!.id;
+    reads.length = 0;
+    revision = "2";
+    expect((await directory.get(id, allowed)).revision).toBe("2");
+    await expect(directory.get(id, async () => "denied")).rejects.toMatchObject({ code: "provider_connection_changed" });
+    expect(reads).toEqual(["selected", "selected"]);
+    selected.ref.installationId = "v2";
+    reads.length = 0;
+    expect((await directory.get(id, allowed)).selection.provider.installationId).toBe("v2");
+    expect(reads).toEqual(["selected", "other"]);
+  });
+
   it("does not reuse previously visible accounts after access is revoked", async () => {
     const { directory, deny } = await fixture();
     expect((await directory.list(authority)).connections).toHaveLength(1);

@@ -72,8 +72,11 @@ internal sealed class TelemetryQueryService(SqliteTelemetryStore store)
         var sinceNano = DateTimeOffset.UtcNow.AddSeconds(-range).ToUnixTimeMilliseconds() * 1_000_000L;
         var trimmedQuery = string.IsNullOrWhiteSpace(query) ? null : query.Trim();
 
+        // A complete OTLP id can use the trace index before applying the fleet scan bound.
+        var exactTraceId = trimmedQuery is { Length: 32 } && trimmedQuery.All(char.IsAsciiHexDigit) ? trimmedQuery : null;
+        var spans = store.QueryInWindowSpans(sinceNano, appIds, MaxSpansScan + 1, callerAppId, exactTraceId);
         var groups = new Dictionary<string, TraceAccumulator>(StringComparer.OrdinalIgnoreCase);
-        foreach (var parsed in store.QueryInWindowSpans(sinceNano, appIds, MaxSpansScan, callerAppId))
+        foreach (var parsed in spans.Take(MaxSpansScan))
         {
             if (!groups.TryGetValue(parsed.Span.TraceId, out var group))
             {
@@ -113,7 +116,8 @@ internal sealed class TelemetryQueryService(SqliteTelemetryStore store)
             }
         }
 
-        return new BackendTracesResponse(range, CountApps(present), summaries, store.GetCoreTraceCheckpoint()?.Coverage);
+        return new BackendTracesResponse(range, CountApps(present), summaries, store.GetCoreTraceCheckpoint()?.Coverage,
+            ScanTruncated: spans.Count > MaxSpansScan);
     }
 
     // The count is reported and rendered as a number of *apps*. Hosty Core contributes records under a

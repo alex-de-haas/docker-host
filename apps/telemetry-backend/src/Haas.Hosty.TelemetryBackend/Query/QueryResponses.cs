@@ -50,7 +50,7 @@ internal sealed record BackendTraceSummary(
 internal sealed record BackendTracesResponse(
     long RangeSeconds,
     int AppCount,
-    IReadOnlyList<BackendTraceSummary> Traces, CoreTraceCoverage? CoreTracing = null);
+    IReadOnlyList<BackendTraceSummary> Traces, CoreTraceCoverage? CoreTracing = null, bool ScanTruncated = false);
 
 // One span of a trace-detail response, tagged with its source app id. Start/Duration are fractional
 // unix-ms; ParentSpanId is null for the root span.

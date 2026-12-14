@@ -47,6 +47,32 @@ it("announces severity without relying on color and preserves row and bulk mark-
   expect(send).toHaveBeenLastCalledWith("https://core.example/api/notifications/read", { ids: null });
   expect(container.querySelector("button")?.getAttribute("aria-label")).toBe("Notifications");
 });
+it("ignores an older inbox response after marking all read", async () => {
+  await act(async () => root.render(<NotificationBell />));
+  const stale = Promise.withResolvers<Response>();
+  const snapshot = Response.json({ notifications: items, unreadCount: items.length });
+  read.mockReturnValueOnce(stale.promise);
+  await openMenu();
+  const all = [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent?.includes("Mark all read"))!;
+  await act(async () => all.click());
+  await act(async () => stale.resolve(snapshot));
+  expect(container.querySelector("button")?.getAttribute("aria-label")).toBe("Notifications");
+  expect(all.disabled).toBe(true);
+});
+it("keeps a notification delivered after the server marked all read while the POST response is delayed", async () => {
+  await act(async () => root.render(<NotificationBell />)); await openMenu();
+  const pending = Promise.withResolvers<Response>();
+  send.mockReturnValueOnce(pending.promise);
+  const all = [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent?.includes("Mark all read"))!;
+  await act(async () => all.click());
+  const latest = notification("Latest", "info");
+  items = [latest, ...items.map(item => ({ ...item, read: true }))];
+  await act(async () => stream.mock.calls[0][1].onEvent("notification", latest));
+  await act(async () => pending.resolve(Response.json({ unreadCount: 0 })));
+  expect(container.querySelector("button")?.getAttribute("aria-label")).toBe("Notifications, 1 unread");
+  expect(row("Latest")).toBeTruthy();
+  expect(all.disabled).toBe(false);
+});
 it("keeps unknown severity neutral and preserves safe navigation without executing unsafe links", async () => {
   items = [notification("Unknown", "future", "javascript:alert(1)"), notification("Open details", "info", "/settings")];
   const opened = vi.spyOn(window, "open").mockReturnValue(null);

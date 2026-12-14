@@ -110,8 +110,11 @@ export class OpusWorker implements TranslationEngine {
       });
       if (!value || typeof value !== 'object') throw new Error('Invalid worker response');
       if ('error' in value) {
-        const code = value.error === 'translation_segment_too_large' ? 'translation_segment_too_large' : 'translation_failed';
-        throw new ProviderError(code, code === 'translation_segment_too_large' ? 'A prose fragment exceeds the 512-token model limit; shorten that sentence.' : 'The local model could not translate this fragment.', code === 'translation_segment_too_large' ? 413 : 502);
+        if (value.error === 'translation_segment_too_large')
+          throw new ProviderError(value.error, 'A prose fragment exceeds the 512-token model limit. Split that sentence and try again.', 413);
+        if (value.error === 'translation_result_too_large')
+          throw new ProviderError(value.error, 'The translation reached the 512-token output limit. Split the source into shorter sentences and try again.', 502);
+        throw new ProviderError('translation_failed', 'The local model could not translate this fragment.', 502);
       }
       if (!('translations' in value) || !Array.isArray(value.translations) || value.translations.length !== texts.length || value.translations.some(v => typeof v !== 'string'))
         throw new ProviderError('translation_result_invalid', 'The worker returned incomplete translation output.', 502);

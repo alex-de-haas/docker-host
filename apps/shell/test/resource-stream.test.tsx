@@ -62,6 +62,43 @@ beforeEach(() => {
 });
 afterEach(() => { for (const dispose of disposers) dispose(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+describe("Shared hint subscriptions", () => {
+  it("reads once on open and renewal, and reconciles a hint during a slow read", async () => {
+    const pending = defer<void>();
+    const sync = vi.fn().mockReturnValueOnce(pending.promise);
+    disposers.push(subscribeToCoreEvents(origin, { names: [CoreEventNames.appChanged], onSync: sync }));
+    expect(sync).not.toHaveBeenCalled();
+    latestSource().open();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(sync).toHaveBeenCalledTimes(1);
+    latestSource().emit("app.changed", {});
+    await vi.advanceTimersByTimeAsync(300);
+    expect(sync).toHaveBeenCalledTimes(1);
+    pending.resolve(); await settle();
+    expect(sync).toHaveBeenCalledTimes(2);
+    window.dispatchEvent(new Event("hosty:app-activity-renewed"));
+    expect(sync).toHaveBeenCalledTimes(2);
+    latestSource().open(); await vi.advanceTimersByTimeAsync(2500);
+    expect(sync).toHaveBeenCalledTimes(3);
+    latestSource().error(); latestSource().open(); await settle();
+    expect(sync).toHaveBeenCalledTimes(4);
+    visible(false); visible(true); await settle();
+    expect(sync).toHaveBeenCalledTimes(5);
+  });
+  it("backs up a delayed stream with one read and drops a previous user's timer", async () => {
+    const previous = vi.fn(), next = vi.fn();
+    const stop = subscribeToCoreEvents(origin, { names: [], onSync: previous });
+    const stale = latestSource();
+    stop();
+    disposers.push(subscribeToCoreEvents(origin, { names: [], onSync: next }));
+    stale.open(); await vi.advanceTimersByTimeAsync(5000);
+    expect(previous).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledTimes(1);
+    latestSource().open(); await settle();
+    expect(next).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("Dashboard resource delivery", () => {
   it("subscribes before its one history read and renders two minutes of samples without another GET", async () => {
     const view = watch();

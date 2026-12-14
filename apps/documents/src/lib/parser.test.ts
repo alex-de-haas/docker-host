@@ -2,7 +2,7 @@ import { documentLinks, headings, ideaReservations, ideaEvolution } from "../../
 import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { parseSourceDocument } from "./parser";
 
@@ -15,7 +15,8 @@ function canonicalVerdict(repositoryRoot: string, path: string, kind: string): s
   const functions = validatorSource.slice(validatorSource.indexOf("function checkPrintable"), validatorSource.indexOf("// Walk docs/ and build the index."));
   const schemas = { plan: { required: ["status", "created", "updated", "summary"], optional: ["components"] }, feature: { required: ["created", "updated", "summary"], optional: ["components"] }, vision: { required: ["created", "updated"], optional: [] } };
   const run = new Function("repoRoot", "errors", "rel", "existsSync", "readFileSync", "statSync", "writeFileSync", "join", "dirname", "mode", "PLAN_STATUSES", "SUMMARY_MAX", "SCHEMAS", "documentLinks", "headings", "ideaReservations", "ideaEvolution", "execFileSync", `${functions}\nreturn readDoc;`);
-  const readDoc = run(repositoryRoot, errors, (file: string) => file.slice(repositoryRoot.length + 1), existsSync, readFileSync, statSync, writeFileSync, join, dirname, "print", ["In Progress", "Ready", "Blocked", "Draft", "On Hold"], 200, schemas, documentLinks, headings, ideaReservations, ideaEvolution, execFileSync);
+  const rel = (file: string) => file.slice(repositoryRoot.length + 1).split(sep).join("/");
+  const readDoc = run(repositoryRoot, errors, rel, existsSync, readFileSync, statSync, writeFileSync, join, dirname, "print", ["In Progress", "Ready", "Blocked", "Draft", "On Hold"], 200, schemas, documentLinks, headings, ideaReservations, ideaEvolution, execFileSync);
   readDoc(join(repositoryRoot, path), kind);
   return errors;
 }

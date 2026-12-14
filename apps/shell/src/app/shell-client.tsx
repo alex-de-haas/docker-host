@@ -1538,8 +1538,10 @@ export function ShellClient({
       const actionKey = `${app.id}:delete-backup:${backup.backupId}`;
       setBusyAction(actionKey);
       try {
-        await sendCsrfJson(appEndpoint(app, `/backups/${encodeURIComponent(backup.backupId)}`), undefined, "DELETE");
+        const response = await sendCsrfJson(appEndpoint(app, `/backups/${encodeURIComponent(backup.backupId)}`), undefined, "DELETE");
+        const result = await response.json() as { deleted?: boolean };
         await loadAppBackups(app, false);
+        if (result?.deleted !== true) throw new Error("Core did not confirm backup deletion. Check the backup list before retrying.");
         toast.success("Backup deleted", { description: backup.backupId });
       } catch (error) {
         if (isAuthRequiredRedirectError(error)) {

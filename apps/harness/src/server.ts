@@ -764,7 +764,7 @@ async function route(
   }
 
   if (url.pathname === "/api/sessions" && method === "GET") {
-    const records = (await manager.listSessions()).filter(record => record.createdBy === actor.userId)
+    const records = (await manager.listSessions(actor.userId)).filter(record => record.createdBy === actor.userId)
       .map(record => ({ ...record, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(record) || undefined,
         waitingForProviderCapacity: manager.isWaitingForProviderCapacity(record) || undefined,
         stopUnconfirmed: manager.isProviderStopUnconfirmed(record) || undefined }));

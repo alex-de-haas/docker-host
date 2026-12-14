@@ -234,7 +234,6 @@ const MAX_VERIFIED_ATTACHMENT_GENERATIONS = 256;
 
 interface JournalRead { missing?: boolean; events: StoredEvent[]; raw: Buffer; keepBytes: number; repair: boolean; needsNewline: boolean }
 interface JournalTail { high: number; bytes: number; needsNewline: boolean; lastUserPromptAt?: string | null; generation?: string; identity?: string; repair?: JournalRead }
-const MAX_VALIDATED_JOURNAL_TAILS = 256;
 const MAX_CACHED_TRANSCRIPTS = 32;
 const fileIdentity = (info: BigIntStats) => [info.dev, info.ino].join(":");
 const absent = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === "ENOENT";
@@ -316,8 +315,10 @@ export class SessionStore {
   private readonly issues = new Map<string, SessionStorageError>();
   // Cache only an integrity-checked physical generation, never attachment payload buffers.
   private readonly verifiedAttachments = new Map<string, string>();
-  // Retain only clean-tail identity/high water; transcript payloads remain on disk.
+  // One payload-free summary per retained conversation. A fixed-size LRU thrashes
+  // when the inventory walks more sessions than it can hold in the same order.
   private readonly journalTails = new Map<string, JournalTail>();
+  private readonly recordOwners = new Map<string, { owner: string; generation: string }>();
   private readonly observers = new Map<(id: string) => Promise<void>, ObserverState>();
   // Parsed transcripts of recently used chats, keyed by their physical generation.
   private readonly eventCache = new Map<string, { generation: string; events: StoredEvent[] }>();
@@ -337,6 +338,7 @@ export class SessionStore {
   }
   private problem(id: string, error: unknown, message = "This conversation's retained source needs recovery."): SessionStorageError {
     this.journalTails.delete(id);
+    this.recordOwners.delete(id);
     const issue = error instanceof SessionStorageError ? error : new SessionStorageError(id,
       isUncertainWrite(error) ? "session_storage_uncertain" : "session_storage_corrupt", message, { cause: error });
     this.issues.set(id, issue); this.sealed.set(id, issue); return issue;
@@ -554,6 +556,7 @@ export class SessionStore {
         throw this.problem(record.id, new Error("checkpoint exceeds retained transcript"), "The checkpoint references missing transcript input. Preserve this conversation for recovery.");
       next.lastEventSeq = Math.max(next.lastEventSeq, committedHigh, journal.high);
       await durableWriteFile(path.join(this.sessionDir(record.id), "record.json"), JSON.stringify(next, null, 2));
+      if (this.recordOwners.get(record.id)?.owner !== next.createdBy) this.recordOwners.delete(record.id);
       record.lastEventSeq = Math.max(record.lastEventSeq, next.lastEventSeq);
       if (next.lastUserPromptAt)
         record.lastUserPromptAt = latestUserPromptAt(record.lastUserPromptAt, next.lastUserPromptAt);
@@ -760,11 +763,22 @@ export class SessionStore {
       return receipt;
     } catch (error) { throw this.problem(id, error, "The saved admission receipt needs recovery; do not submit this request again."); }
   }
-  async readRecord(id: string): Promise<SessionRecord | null> {
+  async readRecord(id: string, owner?: string): Promise<SessionRecord | null> {
     return this.serialize(id, async () => {
       if (await this.deleted(id)) return null;
+      const file = path.join(this.sessionDir(id), "record.json");
       let raw: string;
-      try { raw = await readFile(path.join(this.sessionDir(id), "record.json"), "utf8"); }
+      let recordGeneration: string | undefined;
+      try {
+        // Only use the index to skip a different owner's unchanged record.
+        // A returned conversation always comes from a freshly decoded checkpoint.
+        const indexed = this.recordOwners.get(id);
+        if (owner !== undefined && indexed?.owner !== owner) {
+          recordGeneration = attachmentGeneration(await lstat(file, { bigint: true }));
+          if (indexed?.generation === recordGeneration) return null;
+        }
+        raw = await readFile(file, "utf8");
+      }
       catch (error) {
         if (absent(error)) {
           try { await stat(this.sessionDir(id)); } catch (directoryError) { if (absent(directoryError)) return null; throw this.problem(id, directoryError); }
@@ -775,6 +789,8 @@ export class SessionStore {
       try {
         record = decodeSessionRecord(id, raw);
       } catch (error) { throw this.problem(id, error); }
+      if (recordGeneration) this.recordOwners.set(id, { owner: record.createdBy, generation: recordGeneration });
+      if (owner !== undefined && record.createdBy !== owner) return null;
       if (record.agentConsumerVersion === 2) {
         this.unsupported.add(id);
         return { ...record, storageRecovery: { state: "required", code: "session_format_unsupported", message: UNSUPPORTED_FORMAT },
@@ -806,7 +822,7 @@ export class SessionStore {
       return snapshot;
     });
   }
-  async listRecordInventory(): Promise<{ records: SessionRecord[]; unavailableIds: string[] }> {
+  async listRecordInventory(owner?: string): Promise<{ records: SessionRecord[]; unavailableIds: string[] }> {
     const records: SessionRecord[] = [], unavailable = new Set<string>();
     let markers: string[];
     try { markers = await readdir(this.deletionRoot()); }
@@ -821,22 +837,23 @@ export class SessionStore {
       if (absent(error)) return { records, unavailableIds: [...unavailable] };
       throw this.problem("inventory", error, "The source conversation inventory is unavailable.");
     }
+    const retained = new Set(entries.filter(entry => entry.isDirectory()).map(entry => entry.name));
+    for (const id of this.journalTails.keys()) if (!retained.has(id)) this.journalTails.delete(id);
+    for (const id of this.recordOwners.keys()) if (!retained.has(id)) this.recordOwners.delete(id);
     for (const entry of entries) {
       if (!entry.isDirectory() || !/^[a-zA-Z0-9-]+$/.test(entry.name)) continue;
       try {
-        const record = await this.readRecord(entry.name);
+        const record = await this.readRecord(entry.name, owner);
         if (record) { records.push(record); if (record.storageRecovery) unavailable.add(entry.name); }
       } catch { unavailable.add(entry.name); }
     }
     return { records: records.sort((a, b) => b.createdAt.localeCompare(a.createdAt)), unavailableIds: [...unavailable] };
   }
-  async listRecords(): Promise<SessionRecord[]> { return (await this.listRecordInventory()).records; }
+  async listRecords(owner?: string): Promise<SessionRecord[]> { return (await this.listRecordInventory(owner)).records; }
 
   private rememberJournalTail(id: string, tail: JournalTail): void {
-    this.journalTails.delete(id);
-    if (this.sealed.has(id) || !tail.generation || tail.repair) return;
+    if (this.sealed.has(id) || !tail.generation || tail.repair) { this.journalTails.delete(id); return; }
     this.journalTails.set(id, tail);
-    if (this.journalTails.size > MAX_VALIDATED_JOURNAL_TAILS) this.journalTails.delete(this.journalTails.keys().next().value!);
   }
   private async hasProviderTranscript(id: string) {
     if (this.providerTranscripts.has(id)) return true;
@@ -866,7 +883,7 @@ export class SessionStore {
     }
     if (!before.isFile() || before.isSymbolicLink()) throw this.problem(id, new Error("invalid transcript source file"));
     const generation = attachmentGeneration(before), cached = this.journalTails.get(id);
-    if (cached?.generation === generation) { this.rememberJournalTail(id, cached); return cached; }
+    if (cached?.generation === generation) return cached;
     this.journalTails.delete(id);
     const journal = await this.journal(id);
     let after: BigIntStats;
@@ -1015,7 +1032,7 @@ export class SessionStore {
 
   async deleteSession(id: string): Promise<void> {
     await this.serialize(id, async () => {
-      this.journalTails.delete(id); this.eventCache.delete(id); this.unsupported.delete(id);
+      this.journalTails.delete(id); this.recordOwners.delete(id); this.eventCache.delete(id); this.unsupported.delete(id);
       await durableMkdir(this.deletionRoot());
       this.tombstones.delete(id);
       if (!await this.deleted(id)) await durableCreateFile(path.join(this.deletionRoot(), id + ".json"), JSON.stringify({ version: 1, sessionId: id }));

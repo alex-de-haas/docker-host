@@ -11,7 +11,8 @@ const FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_TTL_MS = 60_000;
 
 type CacheEntry = {
-  document: string | null;
+  document: string;
+  bytes: number;
   expiry: number;
 };
 
@@ -21,29 +22,66 @@ type Logger = (message: string) => void;
 // CatalogService converts null into a user-visible diagnostic rather than an opaque server error.
 export class HttpCatalogDocumentFetcher implements CatalogDocumentFetcher {
   private readonly cache = new Map<string, CacheEntry>();
+  private readonly pending = new Map<string, { refresh: boolean; request: Promise<string | null> }>();
+  private cacheBytes = 0;
 
   constructor(
     private readonly now: () => number = Date.now,
     private readonly log: Logger = message => console.warn(message),
     private readonly ttlMs: number = DEFAULT_TTL_MS,
+    private readonly maxEntries = 128,
+    private readonly maxBytes = 16 * 1024 * 1024,
   ) {}
 
   async fetch(source: string, options: { refresh?: boolean; blockPrivateHosts?: boolean } = {}): Promise<string | null> {
-    const key = normalizeHttpUrl(source);
-    if (!key) {
+    const url = normalizeHttpUrl(source);
+    if (!url) {
       this.log(`Marketplace document source '${source}' is not an HTTP(S) URL.`);
       return null;
     }
 
+    const blockPrivateHosts = options.blockPrivateHosts === true;
+    const key = (blockPrivateHosts ? "entry:" : "catalog:") + url;
+    const refresh = options.refresh === true;
+    const active = this.pending.get(key);
+    if (active && (!refresh || active.refresh)) return active.request;
+
     const now = this.now();
+    for (const [id, entry] of this.cache) if (entry.expiry <= now) this.evict(id, entry);
     const cached = this.cache.get(key);
-    if (!options.refresh && cached && cached.expiry > now) {
-      return cached.document;
+    if (cached) {
+      this.cache.delete(key);
+      if (!refresh) {
+        this.cache.set(key, cached);
+        return cached.document;
+      }
+      this.cacheBytes -= cached.bytes;
     }
 
-    const document = await this.fetchRaw(key, options.blockPrivateHosts === true);
-    this.cache.set(key, { document, expiry: now + this.ttlMs });
-    return document;
+    const request = this.fetchRaw(url, blockPrivateHosts);
+    this.pending.set(key, { refresh, request });
+    try {
+      const document = await request;
+      // An explicit refresh supersedes a slower ordinary read, even if the refresh finished first.
+      if (this.pending.get(key)?.request !== request || document === null) return document;
+      const bytes = Buffer.byteLength(document) + Buffer.byteLength(key);
+      if (bytes <= this.maxBytes) {
+        this.cache.set(key, { document, bytes, expiry: this.now() + this.ttlMs });
+        this.cacheBytes += bytes;
+        for (const [id, entry] of this.cache) {
+          if (this.cache.size <= this.maxEntries && this.cacheBytes <= this.maxBytes) break;
+          this.evict(id, entry);
+        }
+      }
+      return document;
+    } finally {
+      if (this.pending.get(key)?.request === request) this.pending.delete(key);
+    }
+  }
+
+  private evict(key: string, entry: CacheEntry) {
+    this.cache.delete(key);
+    this.cacheBytes -= entry.bytes;
   }
 
   private async fetchRaw(source: string, blockPrivateHosts: boolean): Promise<string | null> {

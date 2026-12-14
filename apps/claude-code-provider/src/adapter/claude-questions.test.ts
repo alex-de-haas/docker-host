@@ -130,6 +130,18 @@ describe("claude adapter questions", () => {
     } });
   });
 
+  it("keeps all answers when a literal question already uses a generated suffix", async () => {
+    const { canUseTool, events, run } = await startRun();
+    const questions = ["Server?", "Server?", "Server? [q1]"].map(question => ({ ...QUESTION_INPUT.questions[0]!, question }));
+    const pending = canUseTool("AskUserQuestion", { questions });
+    const asked = events.find(e => e.type === "question_request");
+    if (asked?.type !== "question_request") throw new Error("Expected question");
+    expect(run.resolveQuestion(asked.questionId, { q1: "Alpha", q2: "Beta", q3: "Gamma" })).toBe(true);
+    const { updatedInput } = await pending as { updatedInput: { questions: typeof questions; answers: Record<string, string> } };
+    expect(updatedInput.questions[2]!.question).toBe("Server? [q1]");
+    expect(updatedInput.questions.map(q => updatedInput.answers[q.question])).toEqual(["Alpha", "Beta", "Gamma"]);
+  });
+
   it("rejects secret or malformed questions without a pending card", async () => {
     const { canUseTool, events } = await startRun();
     await expect(canUseTool("AskUserQuestion", { questions: [{ ...QUESTION_INPUT.questions[0], isSecret: true }] })).resolves.toMatchObject({ behavior: "deny" });

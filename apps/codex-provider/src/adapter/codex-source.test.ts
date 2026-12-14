@@ -4,7 +4,7 @@ import { PassThrough, Writable } from "node:stream";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { CodexHarnessAdapter } from "./codex.js";
 import { isNodeEntry, resolveCodexCommand } from "./codex-binary.js";
-import type { HarnessEvent } from "@hosty/agent-provider-runtime/harness/adapter";
+import type { HarnessEvent, NativeObservationCheckpoint } from "@hosty/agent-provider-runtime/harness/adapter";
 
 describe("Codex app-server collaboration summaries", () => {
   it("accepts only root-linked collaboration records and never treats child completion as root output", async () => {
@@ -58,7 +58,7 @@ describe("Codex app-server collaboration summaries", () => {
 });
 
 
-it("reads only an observed completed child and drains its typed command before the root result", async () => {
+function fixture(nativeObservations?: NativeObservationCheckpoint) {
   const events: HarnessEvent[] = [], requests: Array<{ id: number; method: string; params: Record<string, unknown> }> = [], stdout = new PassThrough();
   const child = Object.assign(new EventEmitter(), { stdout, stderr: new PassThrough(), exitCode: null as number | null, signalCode: null as NodeJS.Signals | null,
     stdin: new Writable({ write(chunk, _encoding, done) {
@@ -74,8 +74,52 @@ it("reads only an observed completed child and drains its typed command before t
       }
       done();
     } }), kill: (_signal?: string) => { child.signalCode = "SIGTERM"; queueMicrotask(() => child.emit("exit", null, "SIGTERM")); return true; } });
-  const run = new CodexHarnessAdapter({ apiKey: "isolated-test-placeholder", dataDir: "/private/tmp", isolated: true }).start({ sessionId: "logical-session", cwd: "/private/tmp", model: "model", reasoningEffort: "medium", processTransport: { spawn: () => child as unknown as ChildProcessWithoutNullStreams }, onEvent: event => events.push(event) });
+  const run = new CodexHarnessAdapter({ apiKey: "isolated-test-placeholder", dataDir: "/private/tmp", isolated: true }).start({ sessionId: "logical-session", cwd: "/private/tmp", model: "model", reasoningEffort: "medium", nativeObservations, processTransport: { spawn: () => child as unknown as ChildProcessWithoutNullStreams }, onEvent: event => events.push(event) });
   const notification = (method: string, params: Record<string, unknown>) => stdout.write(JSON.stringify({ method, params }) + "\n");
+  return { run, events, requests, stdout, notification };
+}
+
+it.each(["read", "write", "stop"])("fences queued turns when child checkpoint finalization fails during %s", async failure => {
+  let saved: unknown, release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const flush = vi.fn(async () => { await gate; });
+  const { run, events, requests, notification } = fixture({
+    read() { if (failure === "read") throw new Error("private diagnostic"); return saved; },
+    write(value) {
+      if (!(value as { items: unknown[] }).items.length) throw new Error("private diagnostic");
+      saved = structuredClone(value);
+    },
+    flush,
+  });
+  try {
+    run.send("Start"); run.send("Queued");
+    await vi.waitFor(() => expect(requests.some(rpc => rpc.method === "turn/start")).toBe(true));
+    if (failure !== "read") {
+      // A late spawn correlates a retained earlier observation. Its durable
+      // removal can only happen after the correlated events have drained.
+      for (const kind of ["interacted", "started"]) notification("item/completed", {
+        threadId: "root-thread", turnId: "root-turn", item: { type: "subAgentActivity", id: kind, kind, agentThreadId: "child-thread" },
+      });
+    }
+    const finish = () => notification("turn/completed", { threadId: "root-thread", turn: { id: "root-turn", status: "completed" } });
+    finish(); finish();
+    if (failure !== "read") {
+      await vi.waitFor(() => expect(flush).toHaveBeenCalledOnce());
+      if (failure === "stop") await run.stop();
+    }
+    release();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    finish(); run.send("After failure");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const terminal = events.filter(event => event.type === "error" || event.type === "result");
+    expect(terminal).toEqual(failure === "stop" ? [] : [{ type: "error", message: expect.stringContaining("finalize") }]);
+    expect(requests.filter(rpc => rpc.method === "turn/start")).toHaveLength(1);
+    if (failure !== "read") expect(saved).toMatchObject({ items: [expect.objectContaining({ kind: "interacted" })] });
+  } finally { release(); await run.stopAndWait?.(); }
+});
+
+it("reads only an observed completed child and drains its typed command before the root result", async () => {
+  const { run, events, requests, stdout, notification } = fixture();
   try {
     run.send("Start"); await vi.waitFor(() => expect(requests.some(rpc => rpc.method === "turn/start")).toBe(true));
     const started = { type: "subAgentActivity", id: "spawn-call", kind: "started", agentThreadId: "child-thread", agentPath: "/root/fixture" };

@@ -33,18 +33,24 @@ export function Desktop({ appId, coreOrigin }: { appId: string; coreOrigin: stri
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void refresh();
     const visible = () => { if (document.visibilityState === "visible") void refresh(); };
-    window.addEventListener("focus", visible); document.addEventListener("visibilitychange", visible);
-    window.addEventListener(APP_SESSION_RESTORED, visible); window.addEventListener(APP_ACTIVITY_RENEWED, visible);
-    return () => { request.current?.abort(); window.removeEventListener("focus", visible); document.removeEventListener("visibilitychange", visible);
-      window.removeEventListener(APP_SESSION_RESTORED, visible); window.removeEventListener(APP_ACTIVITY_RENEWED, visible); };
+    window.addEventListener("focus", visible);
+    window.addEventListener(APP_SESSION_RESTORED, visible);
+    return () => { request.current?.abort(); window.removeEventListener("focus", visible);
+      window.removeEventListener(APP_SESSION_RESTORED, visible); };
   }, [refresh]);
   const admin = data?.user.role === "host.admin";
   useEffect(() => {
-    if (!data?.user.id) return;
     if (admin) return subscribeToCoreEvents(coreOrigin, { names: [CoreEventNames.appChanged, CoreEventNames.appRemoved], onSync: refresh });
     // Current Core sends domain events only to administrators. Visibility bounds this fallback.
-    const timer = setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 20_000);
-    return () => clearInterval(timer);
+    const visible = () => { if (document.visibilityState === "visible") void refresh(); };
+    document.addEventListener("visibilitychange", visible);
+    window.addEventListener(APP_ACTIVITY_RENEWED, visible);
+    const timer = data?.user.id ? setInterval(visible, 20_000) : undefined;
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener(APP_ACTIVITY_RENEWED, visible);
+    };
   }, [admin, coreOrigin, data?.user.id, refresh]);
   if (!data) return <div className="boot-screen"><DesktopMark size={40} /><p>{error || "Opening your desktop…"}</p>{error && <button className="subtle-button" onClick={refresh}>Try again</button>}</div>;
   return <WorkspaceDesktop key={data.user.id} {...data} ownId={appId} coreOrigin={coreOrigin} refresh={refresh} connectionError={error} />;

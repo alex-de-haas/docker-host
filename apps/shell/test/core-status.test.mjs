@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readCoreStatus, reconcileCoreUpdate } from "../src/app/shell/core-status.ts";
-import { subscribeToCoreEvents } from "../src/app/shell/events/core-event-stream.ts";
+import { subscribeToCoreEvents } from "../../../shared/web/core-event-stream.ts";
 
 const origin = "http://core.test";
 const core = (version) => ({ component: "hosty-core", status: "running", version });
@@ -38,6 +38,8 @@ test("a reconnect refreshes the displayed Core version after a restart, includin
   // runSync's continuation must finish as well as the underlying read before the next reconnect.
   const settle = async () => { await pending; await new Promise(resolve => setImmediate(resolve)); };
   try {
+    assert.equal(requests.length, 0);
+    FakeEventSource.current.onopen();
     await settle();
     assert.equal(displayed.version, "0.98.0");
     for (const expected of ["0.98.0", "0.98.0", "0.99.0"]) {
@@ -48,6 +50,8 @@ test("a reconnect refreshes the displayed Core version after a restart, includin
     const oldSource = FakeEventSource.current;
     answers.push(core("0.99.1"));
     listeners.get("hosty:app-activity-renewed")();
+    assert.equal(requests.length, 4);
+    FakeEventSource.current.onopen();
     await settle();
     assert.notEqual(FakeEventSource.current, oldSource);
     assert.equal(displayed.version, "0.99.1");

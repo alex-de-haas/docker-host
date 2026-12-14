@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-12-09
+updated: 2026-12-14
 summary: Hosty Harness, the optional administrator assistant app hosting operator chat sessions on a host-resident agent harness.
 components: [apps/harness, apps/shell]
 ---
@@ -233,7 +233,8 @@ questions. MCP invocation policy is enforced at dispatch by the broker.
 #### Questions
 
 - When Claude invokes `AskUserQuestion`, the provider presents the questions and waits for
-  the operator's answers.
+  the operator's answers. For repeated wording it adds a question ID suffix, preserving
+  every original question and every previously assigned key when choosing a unique label.
 - The answer travels back as `updatedInput.answers` on an **allow**, keyed by question text, so the
   tool runs and returns the answers to the model as an ordinary tool result. This is the SDK's
   designed path: `AskUserQuestionInput` carries an optional `answers` map documented as "User
@@ -418,6 +419,9 @@ See [Harness Provider Usage Limits](../harness-provider-usage-limits/feature.md)
 staleness and separation from conversation context.
 
 ## Testing Expectations
+
+- In Claude, combine two identical questions with a third whose text already contains
+  the first question's generated suffix. All three native answers retain their own values.
 
 - Settings UI refactors retain keyboard navigation, labelled form controls, modal focus return,
   pending-save guards and provider-login polling. Verify Providers, System prompt and MCP access

@@ -43,20 +43,27 @@ export function NotificationBell() {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const mounted = useRef(true);
+  const revision = useRef(0);
+  const writes = useRef(0);
+  const reconcile = useRef(false);
   // Ids already counted toward `unread`, so a re-delivered or already-loaded notification
   // is not double-counted by the SSE stream.
   const knownIds = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     mounted.current = true;
+    const lifetime = revision;
     return () => {
       mounted.current = false;
+      lifetime.current++;
     };
   }, []);
 
-  const load = useCallback(() =>
-    fetchNotifications(coreOrigin).then((data) => {
-      if (!data || !mounted.current) {
+  const load = useCallback(async () => {
+    if (writes.current) { reconcile.current = true; return; }
+    const current = ++revision.current;
+    await fetchNotifications(coreOrigin).then((data) => {
+      if (!data || !mounted.current || current !== revision.current) {
         return;
       }
 
@@ -65,7 +72,8 @@ export function NotificationBell() {
       setUnread(data.unreadCount);
     }, () => {
       // Transient network error; the next poll or SSE event recovers.
-    }), [coreOrigin]);
+    });
+  }, [coreOrigin]);
 
   // Polling fallback for when the stream is unavailable entirely. The initial load comes from the
   // subscription below, which syncs on connect — no need to fire the same request twice on mount.
@@ -95,6 +103,7 @@ export function NotificationBell() {
             return;
           }
 
+          revision.current++;
           const isNew = !knownIds.current.has(view.id);
           knownIds.current.add(view.id);
           setItems((current) => [view, ...current.filter((n) => n.id !== view.id)].slice(0, LIST_LIMIT));
@@ -113,17 +122,31 @@ export function NotificationBell() {
     }
   }, [open, load]);
 
+  const markRead = useCallback(async (ids: string[] | null) => {
+    const current = ++revision.current;
+    writes.current++;
+    try {
+      const response = await sendCsrfJson(`${coreOrigin}/api/notifications/read`, { ids });
+      const data = (await response.json()) as NotificationMarkReadResponse;
+      if (!mounted.current || current !== revision.current) return;
+      setUnread(data.unreadCount);
+      if (ids === null) setItems((items) => items.map(n => n.read ? n : { ...n, read: true }));
+    } finally {
+      // Re-read after overlapping writes or an SSE delivery: the POST count and the
+      // new notification may describe different snapshots of the inbox.
+      if (current !== revision.current) reconcile.current = true;
+      writes.current--;
+      if (mounted.current && !writes.current && reconcile.current) {
+        reconcile.current = false;
+        void load();
+      }
+    }
+  }, [coreOrigin, load, sendCsrfJson]);
+
   const markAllRead = useCallback(async () => {
     setBusy(true);
     try {
-      const response = await sendCsrfJson(`${coreOrigin}/api/notifications/read`, { ids: null });
-      const data = (await response.json()) as NotificationMarkReadResponse;
-      if (!mounted.current) {
-        return;
-      }
-
-      setUnread(data.unreadCount);
-      setItems((current) => current.map((n) => (n.read ? n : { ...n, read: true })));
+      await markRead(null);
     } catch (error) {
       // sendCsrfJson throws on failure (auth-required triggers a login redirect, so stay silent there);
       // any other failure is surfaced so "mark all read" doesn't silently no-op (S-M1).
@@ -137,7 +160,7 @@ export function NotificationBell() {
         setBusy(false);
       }
     }
-  }, [coreOrigin, sendCsrfJson]);
+  }, [markRead]);
 
   const activate = useCallback(
     async (notification: ShellNotification) => {
@@ -145,11 +168,7 @@ export function NotificationBell() {
         setItems((current) => current.map((n) => (n.id === notification.id ? { ...n, read: true } : n)));
         setUnread((current) => Math.max(0, current - 1));
         try {
-          const response = await sendCsrfJson(`${coreOrigin}/api/notifications/read`, { ids: [notification.id] });
-          const data = (await response.json()) as NotificationMarkReadResponse;
-          if (mounted.current) {
-            setUnread(data.unreadCount);
-          }
+          await markRead([notification.id]);
         } catch {
           // Optimistic update stands; the next load reconciles.
         }
@@ -161,7 +180,7 @@ export function NotificationBell() {
         setOpen(false);
       }
     },
-    [coreOrigin, sendCsrfJson],
+    [markRead],
   );
 
   return (

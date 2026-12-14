@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-12-08
+updated: 2026-12-14
 summary: Independent OPUS-MT Big CPU translation app for English-to-Russian text and protected Markdown, with pinned native dependencies and verified model caching.
 components: [apps/opus]
 ---
@@ -9,7 +9,7 @@ components: [apps/opus]
 
 ## Application And Integration
 
-OPUS Translate (`hosty.opus`, version 0.2.3) is a headless native runtime app in `apps/opus`, with
+OPUS Translate (`hosty.opus`, version 0.2.4) is a headless native runtime app in `apps/opus`, with
 independent version, manifest, main feed and icon. It is the repository’s sole supplied translation app;
 Harness, Codex Provider and Claude Code Provider do not provide translation. It has local and
 development profiles, app-owned cache storage, logs and HTTP health. It has no
@@ -67,8 +67,9 @@ invocation token on every request before reading document content. Responses dis
 - Markdown accepts up to 128,000 Unicode characters, plain text up to 16,000. Request and output
   bodies are bounded at one MiB; Markdown has at most 8,192 prose fragments.
 - Prose is split into sentences and batches of at most 32 fragments. Every fragment, including its
-  language prefix, must fit 512 model tokens. Overlong fragments and decoding-limit output are
-  refused explicitly; input is not silently truncated.
+  language prefix, must fit 512 model tokens. Overlong input returns `translation_segment_too_large`
+  (413). Output at the decoding limit returns `translation_result_too_large` (502). Both errors
+  suggest splitting the source into shorter sentences.
 - One request owns the worker at a time; concurrent translation receives HTTP 429. Model preparation
   exposes unavailable capabilities; translation receives 503 until ready.
 - Requests have a 600-second deadline. Client disconnection, timeout or cancellation terminates active
@@ -114,6 +115,8 @@ invocation and Documents/Shell UI integration were not exercised. No ordinary in
 selection, user data or running Core was changed. Linux and Windows native inference were not run.
 
 ## Testing Expectations
+
+- Exercise both size errors through the worker protocol and verify the code, status and recovery hint.
 
 - `npm run opus:build`: type check and bundle the shipped entry point.
 - `npm run test:bundle --workspace @haas/hosty-opus`: after building, start the shipped entry point

@@ -75,7 +75,7 @@ internal static class TelemetryMcpEndpoint
             {
                 ["range_seconds"] = Prop("integer", "How far back to look, in seconds. Capped at 3600 (1 hour)."),
                 ["apps"] = Prop("string", "Comma-separated app ids to restrict to."),
-                ["query"] = Prop("string", "Substring the trace's root name must contain."),
+                ["query"] = Prop("string", "Search root name or trace ID. A complete 32-digit hexadecimal ID selects that trace before the scan limit."),
                 ["caller_app_id"] = Prop("string", "Verified calling app on Core spans. Trace counts are sampled, not request counts."),
                 ["limit"] = Prop("integer", "Maximum traces. Capped at 200."),
             }),
@@ -185,7 +185,16 @@ internal static class TelemetryMcpEndpoint
         // 50, matching TelemetryQueryService.DefaultTracesLimit. It was 100 here, so a full page of
         // 50 reported limit:100 and truncated:false — recreating the silent truncation this
         // contract exists to prevent, inside the contract itself.
-        return WithWindow(new JsonObject { ["traces"] = rows, ["coreTracing"] = Coverage(result.CoreTracing), ["countingNote"] = "Trace counts are sampled. Exact app-to-Core request totals are hosty_core_api_requests_total metrics, separated by run_id and installation_id." }, rows.Count, requestedRange, requestedLimit, 3600, 200, 50);
+        var payload = WithWindow(new JsonObject { ["traces"] = rows, ["coreTracing"] = Coverage(result.CoreTracing), ["countingNote"] = "Trace counts are sampled. Exact app-to-Core request totals are hosty_core_api_requests_total metrics, separated by run_id and installation_id." }, rows.Count, requestedRange, requestedLimit, 3600, 200, 50);
+        var window = payload["window"]!.AsObject();
+        window["scanTruncated"] = result.ScanTruncated;
+        window["pageFull"] = window["truncated"]!.GetValue<bool>();
+        if (result.ScanTruncated)
+        {
+            window["truncated"] = true;
+            payload["note"] = "Only the newest matching spans were scanned. Earlier matches or root spans may be missing. Narrow the window or supply an exact trace ID.";
+        }
+        return payload;
     }
 
     private static JsonObject GetTrace(JsonNode? arguments, TelemetryQueryService query)
