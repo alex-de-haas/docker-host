@@ -1,6 +1,6 @@
 ---
 created: 2026-10-25
-updated: 2026-12-09
+updated: 2026-12-14
 summary: Core workspaces support concurrent private sessions, permission-based source access, attributable activity and independent conversation lifetimes.
 components: [apps/core, apps/harness, apps/codex-provider]
 ---
@@ -131,6 +131,11 @@ not become fictitious session counts. Search includes disclosed titles and app c
 match selects that chat. Filters retain any workspace with matching participant activity. Ordering
 uses source/workflow changes, own session changes and bounded participant changes, excluding heartbeats.
 
+While Core reports a workspace as completed, Harness shows failed sessions and executions as idle
+in Sessions. The chat header, pinned shortcuts, workspace counts and Failed filter all reflect this
+change. The transcript retains the failure. Pausing keeps the indicators visible, and resuming
+restores the recorded status until the next session update.
+
 Session links retain the containing workspace and chat. Workspace links represent external or empty
 selections; each workspace remembers the user's last accessible chat with a recent-chat fallback.
 In-place route updates report to Shell without reopening the page. Drafts and approval state remain
@@ -219,6 +224,8 @@ fresh consumer checks.
   subsequent events update it and a late creation response preserves a newer chat selection.
 - Exercise the activity disclosure with one and multiple native executions, a private conversation,
   an unresolved origin and accessible child chats. Check navigation and workspace activity counts.
+- Complete a workspace with failed chats and check the header, sidebar, pins and Failed filter.
+  Verify that unrelated failures remain visible and Resume restores the recorded status.
 
 - Continue dirty external and hosted allocations through a replacement session: review through MCP,
   commit through the session API, merge the updated target with the current lease, and recover the same

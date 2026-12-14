@@ -50,6 +50,23 @@ it("keeps the embedded history waiting label and session action with a decorativ
   } finally { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); }
 });
 
+it("clears a completed workspace failure in history without changing the selected record", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const chat = { id: "chat", title: "Chat", status: "failed", createdAt: "2026-10-23T12:00:00Z" };
+  const onPick = vi.fn();
+  try {
+    await act(async () => root.render(<SessionList sessions={[chat]} activeId={null} onPick={onPick} onRename={vi.fn()} onDelete={vi.fn()}
+      workspaces={[{ id: "workspace", state: "active", workflow: { state: "completed", revision: 1 }, worktrees: [],
+        owner: { kind: "assistant", appId: "hosty.harness", label: "Owner", reference: chat.id } }]} />));
+    const row = container.querySelector("button")!;
+    expect(row.textContent).toContain("idle");
+    await act(async () => row.click());
+    expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ id: chat.id, status: "failed" }));
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
+});
+
 it("closes inline confirmation and hides actions for sessions being deleted", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.createElement("div"); document.body.append(container); const root = createRoot(container);

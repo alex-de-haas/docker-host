@@ -53,7 +53,7 @@ import { feedbackCardForEvent, useFeedbackTranscript } from "@/lib/feedback-tran
 import { resolveTranscriptReview, type TranscriptReviewReference } from "@/lib/transcript-edits";
 import { InputGroup, InputGroupAddon } from "@/components/ui/input-group";
 import { useWorkspaceSessionActions } from "@/lib/use-workspace-session-actions";
-import { rememberWorkspaceSession, rememberedWorkspaceSession, workspaceSessionIds } from "@/lib/workspace-navigation";
+import { rememberWorkspaceSession, rememberedWorkspaceSession, workspaceActivityStatus, workspaceSessionIds } from "@/lib/workspace-navigation";
 import { readWorkSelection, rememberWorkSelection } from "@/lib/work-selection";
 import { ColumnResizeHandle } from "@/components/column-resize-handle";
 import { COLUMN_DEFAULTS, COLUMN_MIN, useConversationColumns } from "@/lib/use-conversation-columns";
@@ -421,7 +421,7 @@ export function AssistantConversation({ fullPage = false }: { fullPage?: boolean
   const observedActivity = !!activity?.activity && connection === "connected" && !storageBlocker && !capacityWait
     && !session?.stopUnconfirmed && session?.workerRecovery?.state !== "pending";
   const activityUnconfirmed = recoveryVisible && !observedActivity;
-  const displayedStatus = capacityWait ? "queued" : session?.providerStatusContact ? "unknown" : status;
+  const displayedStatus = capacityWait ? "queued" : session?.providerStatusContact ? "unknown" : workspaceActivityStatus(status, sessionWorkspace);
   const lastSeen = session && lastSeenStatus({ ...session, status });
   const composerBlocked = composerHidden || storageBlocked;
   const composerBlockedRef = useRef(composerBlocked);

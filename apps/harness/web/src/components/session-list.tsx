@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Check, Diamond, Loader2, Pencil, Pin, Trash2, X } from "lucide-react";
 import { AppContextIcons } from "@/components/app-context-icons";
 import { isWaiting, observedSessionStatus } from "@/lib/attention";
+import { workspaceActivityStatus, workspaceSessionIds } from "@/lib/workspace-navigation";
 import { cn } from "@/lib/utils";
 import { useNavigationPins } from "@/lib/navigation-pins";
 import type { AssistantSession } from "@/lib/assistant-api";
@@ -58,6 +59,10 @@ export function SessionList({
     return <p className="p-3 text-xs text-muted-foreground">No sessions yet. Start a new session when you’re ready.</p>;
   }
 
+  const workspaceBySession = new Map<string, DevelopmentWorkspace>();
+  for (const workspace of workspaces ?? []) {
+    for (const id of workspaceSessionIds(workspace)) workspaceBySession.set(id, workspace);
+  }
   const pinnedSessions = sessions.filter(record => pins.has(`session:${record.id}`));
   const orderedSessions = pinnedSessions.length
     ? [...pinnedSessions, ...sessions.filter(record => !pins.has(`session:${record.id}`))]
@@ -66,7 +71,7 @@ export function SessionList({
     <div className="min-h-0 flex-1 overflow-y-auto p-2">
       {!!pinnedSessions.length && <h3 className="px-2 py-1 text-xs font-medium text-muted-foreground">Pinned</h3>}
       {orderedSessions.map((record, index) => {
-        const status = observedSessionStatus(record);
+        const status = workspaceActivityStatus(observedSessionStatus(record), workspaceBySession.get(record.id));
         const pinned = index < pinnedSessions.length;
         const pinLabel = pinned ? "Unpin" : "Pin";
         const row = <div

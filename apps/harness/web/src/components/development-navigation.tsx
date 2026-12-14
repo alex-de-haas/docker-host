@@ -4,7 +4,7 @@ import { Hammer, Loader2, MessageSquarePlus, Trash2, Search, ListFilter, Diamond
 import type { AssistantSession } from "@/lib/assistant-api";
 import type { DevelopmentWorkspace, WorkspaceRemoval } from "@/lib/development-api";
 import { observedSessionStatus } from "@/lib/attention";
-import { navigationItems, workspaceSessionIds } from "@/lib/workspace-navigation";
+import { navigationItems, workspaceActivityStatus, workspaceSessionIds } from "@/lib/workspace-navigation";
 import { useNavigationPins } from "@/lib/navigation-pins";
 import { WorkspaceRowStatus } from "./workspace-row-status";
 import { WorkspaceActivityCounts } from "./workspace-activity-counts";
@@ -102,6 +102,7 @@ export function DevelopmentNavigation({ userId, sessions, listStatus = "ready", 
   };
   const renderItem = (item: typeof items[number]) => {
     const { workspace, session, parentWorkspace, label } = item;
+    const status = session && workspaceActivityStatus(observedSessionStatus(session), parentWorkspace);
     const context = workspace ?? parentWorkspace;
     const removing = (context && workspaceRemovals.pending.has(context.id)) || (session && (deletingSessionIds?.has(session.id) || deletingIds.has(session.id)));
     const removalPending = context?.workflow.state === "deleting";
@@ -119,11 +120,11 @@ export function DevelopmentNavigation({ userId, sessions, listStatus = "ready", 
         {workspace ? <Hammer className="size-3.5 shrink-0 text-muted-foreground" role="img" aria-label="Workspace" /> : <MessageSquare className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />}
         <span className="min-w-0 flex-1 text-left">
           <span className="flex min-w-0 items-center gap-2"><span className="block min-w-0 flex-1 truncate text-sm font-normal" title={label}>{label}</span>
-            {!removing && !removalPending && (workspace ? <WorkspaceActivityCounts counts={item.counts} /> : session && <SessionActivityIndicator status={observedSessionStatus(session)} />)}
+            {!removing && !removalPending && (workspace ? <WorkspaceActivityCounts counts={item.counts} /> : status && <SessionActivityIndicator status={status} />)}
           </span>
           {removing || removalPending ? <span role="status" className="flex items-center gap-1 text-xs text-muted-foreground">
             {removing && <Loader2 className="size-3 motion-safe:animate-spin" aria-hidden />} {removing ? "Deleting…" : "Deletion pending"}
-          </span> : workspace ? <WorkspaceRowStatus workspace={workspace} now={now} /> : session && <SessionRowStatus session={session} now={now} />}
+          </span> : workspace ? <WorkspaceRowStatus workspace={workspace} now={now} /> : session && status && <SessionRowStatus session={session} status={status} now={now} />}
         </span>
       </Button>
       {userId && !removing && !removalPending && <Button type="button" variant="ghost" size="icon-sm" aria-label={pinLabel} title={pinLabel} data-pin-key={item.key}
