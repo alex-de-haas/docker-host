@@ -27,7 +27,13 @@ test(`${installed ? 'installed' : 'injected fake'} Codex metadata/context/predic
   try {
     if (!installed) process.env.HOSTY_HARNESS_CODEX_COMMAND = fileURLToPath(new URL('./fake-codex-native-controls.mjs', import.meta.url));
     client = new CodexLogin(home); await client.initialize();
-    assert.ok(Array.isArray((await client.request('model/list', { limit: 100, includeHidden: false })).data));
+    const models = (await client.request('model/list', { limit: 100, includeHidden: false })).data;
+    assert.ok(Array.isArray(models));
+    if (installed) {
+      const astra = models.find(model => model.model === 'gpt-6.3-astra');
+      assert.ok(astra?.supportedReasoningEfforts.some(option => option.reasoningEffort === 'high'),
+        'The pinned client exposes GPT-6.3-Astra and its reasoning controls in a clean home');
+    }
     assert.equal(await client.request('account/rateLimits/read', {}).then(() => 'unexpected', () => 'unavailable'), 'unavailable');
     await client.closeAndWait(); client = undefined;
     await checkPredictionProtocol(home, { fake: !installed });
@@ -155,6 +161,8 @@ test('installed Codex resumes the exact persisted thread and supplies its retain
     }
   } finally {
     await seed?.closeAndWait(); await resumed?.stopAndWait();
-    server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await rm(data, { recursive: true, force: true }); await rm(cache, { recursive: true, force: true });
+    server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+    await rm(data, { recursive: true, force: true, maxRetries: 5 });
+    await rm(cache, { recursive: true, force: true });
   }
 });

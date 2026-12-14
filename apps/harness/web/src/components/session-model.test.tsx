@@ -60,6 +60,44 @@ it("preserves the current selection and reports a stale-update error", async () 
   expect(container.querySelector('[aria-label="Reasoning effort"]')?.textContent).toBe("High");
 });
 
+it("refreshes available models once while preserving the current model and effort", async () => {
+  await render();
+  let resolve!: (catalog: api.ModelCatalog) => void;
+  vi.mocked(api.getSessionModels).mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  const refresh = [...container.querySelectorAll("button")].find(button => button.textContent === "Refresh models")!;
+  await act(async () => { refresh.click(); refresh.click(); });
+  expect(refresh.disabled).toBe(true);
+  expect(api.getSessionModels).toHaveBeenCalledTimes(2);
+  expect(container.querySelector('[aria-label="Model"]')?.textContent).toBe("First");
+  await act(async () => resolve({ revision: "updated", models: [
+    { id: "first", label: "First", efforts: [{ id: "high", label: "High" }] },
+    { id: "new", label: "New model", efforts: [] },
+  ] }));
+  expect(container.querySelector('[aria-label="Reasoning effort"]')?.textContent).toBe("High");
+  await act(async () => {
+    container.querySelector('[aria-label="Model"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  });
+  expect([...document.querySelectorAll('[role="menuitemradio"]')].map(item => item.textContent)).toContain("New model");
+  expect(api.setSessionModel).not.toHaveBeenCalled();
+  expect(changed).not.toHaveBeenCalled();
+});
+
+it("ignores an older installation's pending refresh when the chat adopts a restored account", async () => {
+  const showInstallation = (connectionIdentity: string) => act(async () => root.render(<SessionModel
+    session={{ ...record, connectionRevision: "1", connectionIdentity }} busy={false} onChange={changed} onSavingChange={saving} />));
+  await showInstallation("original");
+  let resolveOriginal!: (catalog: api.ModelCatalog) => void;
+  vi.mocked(api.getSessionModels).mockReturnValueOnce(new Promise(resolve => { resolveOriginal = resolve; }));
+  await act(async () => [...container.querySelectorAll("button")].find(button => button.textContent === "Refresh models")!.click());
+
+  vi.mocked(api.getSessionModels).mockResolvedValueOnce({ revision: "restored", models: [{ id: "first", label: "Restored model", efforts: [] }] });
+  await showInstallation("replacement");
+  await act(async () => resolveOriginal({ revision: "older", models: [{ id: "first", label: "Old model", efforts: [] }] }));
+  expect(container.querySelector('[aria-label="Model"]')?.textContent).toBe("Restored model");
+  expect(api.getSessionModels).toHaveBeenCalledTimes(3);
+  expect(api.setSessionModel).not.toHaveBeenCalled();
+});
+
 it("recovers an unavailable model catalog explicitly without changing the selected model or effort", async () => {
   vi.mocked(api.getSessionModels).mockRejectedValueOnce(new Error("Model catalog temporarily unavailable"));
   await render();

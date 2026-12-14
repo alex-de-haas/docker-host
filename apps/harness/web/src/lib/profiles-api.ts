@@ -5,7 +5,7 @@ import type { AgentProfileConfig, ProfileDirectory } from "../../../src/profiles
 export type ProfileSkill = { id: string; name: string; description: string; sourceKind?: string; coreVersion?: string; introductionPath?: string | null };
 export const listProfiles = async (): Promise<ProfileDirectory> => (await call("/profiles")).json();
 export const profileSkills = async (): Promise<{ skills: ProfileSkill[] }> => (await call("/skills")).json();
-export const connectionModels = async (id: string): Promise<ModelCatalog> => (await call(`/connections/${encodeURIComponent(id)}/models`)).json();
+export const connectionModels = async (id: string): Promise<ModelCatalog> => (await call(`/connections/${encodeURIComponent(id)}/models`, { cache: "no-store" })).json();
 export const saveProfile = async (profile: AgentProfileConfig, expectedRevision: number, id?: string): Promise<ProfileDirectory> =>
   (await call(id ? `/profiles/${encodeURIComponent(id)}` : "/profiles", { method: id ? "PUT" : "POST", body: JSON.stringify({ profile, expectedRevision }) })).json();
 export const deleteProfile = async (id: string, expectedRevision: number): Promise<ProfileDirectory> =>
