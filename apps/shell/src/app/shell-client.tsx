@@ -1,6 +1,6 @@
 "use client";
 
-import { backupRestoreDescription } from "./shell/backup-coverage";
+import { useAppBackups } from "./shell/backups/use-app-backups";
 import { ToolActivityProvider } from "./shell/chrome/tool-activity";
 import { PanelPreferencesProvider } from "./shell/chrome/panel-preferences";
 
@@ -82,11 +82,7 @@ import type {
   AppPageLink,
   AppPendingUpdatePlanResponse,
   AppsResponse,
-  BackupsResponse,
   CoreApp,
-  CoreBackup,
-  CoreBackupCleanupApplyResponse,
-  CoreBackupCleanupPlan,
   CoreSettingsState,
   CoreGlobalMount,
   SharedMountsLoadStatus,
@@ -201,7 +197,7 @@ export function ShellClient({
     }
     lastWarnings.current = warnings;
   }, [state.status?.warnings]);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [generalBusyAction, setBusyAction] = useState<string | null>(null);
   const [pendingAppActions, setPendingAppActions] = useState<Record<string, AppAction>>({});
   const appActionActivations = useRef(new Set<string>());
   const [panelSelection, setActivePanel] = useState<ActivePanel | null>(null);
@@ -536,7 +532,10 @@ export function ShellClient({
   }, [coreOrigin]);
 
   const sendCsrfJson = useCallback(
-    async (endpoint: string, body?: unknown, method = "POST", signal?: AbortSignal) => {
+    async (endpoint: string, body?: unknown, method = "POST", cancellation?: AbortSignal | { untilDispatch: AbortSignal }) => {
+      // Leaving Backups cancels queued work. Once dispatched, a mutation can be
+      // copying files or restarting an app, so let Core finish it independently.
+      const signal = cancellation && "untilDispatch" in cancellation ? cancellation.untilDispatch : cancellation;
       signal?.throwIfAborted();
       const previousOperation = csrfOperationQueue.current;
       let releaseOperation = () => {};
@@ -560,7 +559,7 @@ export function ShellClient({
             "X-Hosty-CSRF": csrf,
           },
           body: body === undefined ? undefined : JSON.stringify(body),
-          signal,
+          signal: cancellation && "untilDispatch" in cancellation ? undefined : signal,
         });
 
         signal?.throwIfAborted();
@@ -944,6 +943,15 @@ export function ShellClient({
     [],
   );
 
+  const selectedApp = activePanel ? state.apps.find((app) => app.id === activePanel.appId) ?? null : null;
+  const backups = useAppBackups({
+    app: canManageApps && activePanel?.view === "backups" ? selectedApp : null,
+    userId: canManageApps ? activeUserId : null,
+    coreOrigin, appEndpoint, confirm, sendCsrfJson, refresh,
+  });
+  const { createManualBackup } = backups;
+  const busyAction = backups.busyAction ?? generalBusyAction;
+
   const runAppAction = useCallback(
     async (app: CoreApp, action: AppAction) => {
       // Claim synchronously, before confirmation or the CSRF queue yields. A single busyAction
@@ -968,11 +976,12 @@ export function ShellClient({
         }
 
         setPendingAppActions(current => ({ ...current, [app.id]: action }));
+        if (action === "backup") return await createManualBackup(currentApp);
         setBusyAction(actionKey);
         setState((current) => ({ ...current, error: null }));
-        const endpoint = action === "backup" ? appEndpoint(app, "/backups") : appEndpoint(app, `/${action}`);
+        const endpoint = appEndpoint(app, `/${action}`);
         try {
-          await sendCsrfJson(endpoint, action === "backup" ? { reason: "manual" } : action === "autostart" ? { autostart: !isAppAutostartEnabled(currentApp) } : {});
+          await sendCsrfJson(endpoint, action === "autostart" ? { autostart: !isAppAutostartEnabled(currentApp) } : {});
         } catch (error) {
           // Core finishes an admitted restart even when stopping Shell kills this request's proxy.
           // Recover the page after transport loss; explicit Core refusals still surface normally.
@@ -994,7 +1003,7 @@ export function ShellClient({
         }
 
         await refresh();
-        if (action === "backup" || action === "autostart") toast.success(`${app.displayName}: ${action} complete`);
+        if (action === "autostart") toast.success(`${app.displayName}: ${action} complete`);
       } catch (error) {
         if (isAuthRequiredRedirectError(error)) {
           return;
@@ -1013,7 +1022,7 @@ export function ShellClient({
         setBusyAction((current) => (current === actionKey ? null : current));
       }
     },
-    [confirm, appEndpoint, refresh, refreshApps, sendCsrfJson, shellAppId, state.apps],
+    [confirm, createManualBackup, appEndpoint, refresh, refreshApps, sendCsrfJson, shellAppId, state.apps],
   );
 
   const installationClient = useMemo(() => createInstallationClient({
@@ -1155,37 +1164,6 @@ export function ShellClient({
         setBusyAction(current => current === actionKey ? null : current);
       }
     }, [appEndpoint, confirm, coreOrigin, installationClient, invalidateUpdateStatus, refresh, refreshApps, sendCsrfJson, shellAppId, state.apps],
-  );
-
-  const loadAppBackups = useCallback(
-    async (app: CoreApp, activate = true) => {
-      const requestToken = ++detailRequestRef.current;
-      if (activate) {
-        setActivePanel({ appId: app.id, view: "backups" });
-      }
-      setDetailPanel({ loading: true, error: null, backups: null, backupCleanupPlan: null, updatePlan: null });
-      try {
-        const response = await fetchCore(appEndpoint(app, "/backups"), { credentials: "include" });
-        redirectToCoreLoginIfAuthRequired(response, coreOrigin);
-        if (!response.ok) {
-          throw new Error(await readCoreError(response));
-        }
-
-        const payload = (await response.json()) as BackupsResponse;
-        if (requestToken !== detailRequestRef.current) {
-          return;
-        }
-
-        setDetailPanel({ loading: false, error: null, backups: payload.backups, backupCleanupPlan: null, updatePlan: null });
-      } catch (error) {
-        if (isAuthRequiredRedirectError(error) || requestToken !== detailRequestRef.current) {
-          return;
-        }
-
-        setDetailPanel({ loading: false, error: error instanceof Error ? error.message : "Core backups are unavailable.", backups: null, backupCleanupPlan: null, updatePlan: null });
-      }
-    },
-    [appEndpoint, coreOrigin],
   );
 
   const recoveredExecution = useRef(new Set<string>());
@@ -1457,182 +1435,10 @@ export function ShellClient({
     [applyUpdateFromRow, removeApp, router],
   );
 
-  const loadedBackups = useRef<string | null>(null);
-  useEffect(() => {
-    if (!managementAppId || managementTab !== "backups") { loadedBackups.current = null; return; }
-    if (loadedBackups.current !== managementAppId) {
-      const app = state.apps.find(item => item.id === managementAppId);
-      if (app) { loadedBackups.current = managementAppId; void loadAppBackups(app, false); }
-    }
-  }, [managementAppId, managementTab, loadAppBackups, state.apps]);
-
   const closeAppPanel = useCallback(() => {
     detailRequestRef.current += 1;
     setActivePanel(null);
   }, []);
-
-  const createManualBackup = useCallback(
-    async (app: CoreApp) => {
-      const actionKey = `${app.id}:backup`;
-      setBusyAction(actionKey);
-      try {
-        await sendCsrfJson(appEndpoint(app, "/backups"), { reason: "manual" });
-        await refresh();
-        if (activePanel?.appId === app.id && activePanel.view === "backups") {
-          await loadAppBackups(app, false);
-        }
-        toast.success("Backup created", { description: app.displayName });
-      } catch (error) {
-        if (isAuthRequiredRedirectError(error)) {
-          return;
-        }
-
-        const message = error instanceof Error ? error.message : "Backup failed.";
-        if (activePanel?.appId === app.id && activePanel.view === "backups") {
-          setDetailPanel((current) => ({ ...current, loading: false, error: message }));
-        }
-        toast.error("Backup failed", { description: message, appId: app.id });
-      } finally {
-        setBusyAction((current) => (current === actionKey ? null : current));
-      }
-    },
-    [activePanel, appEndpoint, loadAppBackups, refresh, sendCsrfJson],
-  );
-
-  const restoreBackup = useCallback(
-    async (app: CoreApp, backup: CoreBackup) => {
-      if (!await confirm({ title: "Restore backup?", description: backupRestoreDescription(app, backup), action: "Restore backup", destructive: true })) {
-        return;
-      }
-
-      const actionKey = `${app.id}:restore:${backup.backupId}`;
-      setBusyAction(actionKey);
-      try {
-        await sendCsrfJson(appEndpoint(app, `/backups/${encodeURIComponent(backup.backupId)}/restore`), { createPreRestoreBackup: true });
-        await refresh();
-        await loadAppBackups(app, false);
-        toast.success("Backup restored", { description: backup.backupId });
-      } catch (error) {
-        if (isAuthRequiredRedirectError(error)) {
-          return;
-        }
-
-        setDetailPanel((current) => ({
-          ...current,
-          loading: false,
-          error: error instanceof Error ? error.message : "Restore failed.",
-        }));
-      } finally {
-        setBusyAction((current) => (current === actionKey ? null : current));
-      }
-    },
-    [confirm, appEndpoint, loadAppBackups, refresh, sendCsrfJson],
-  );
-
-  const deleteBackup = useCallback(
-    async (app: CoreApp, backup: CoreBackup) => {
-      if (!await confirm({ title: "Delete backup?", description: `${app.displayName} · ${backup.backupId}. This backup will be permanently deleted.`, action: "Delete backup", destructive: true })) {
-        return;
-      }
-
-      const actionKey = `${app.id}:delete-backup:${backup.backupId}`;
-      setBusyAction(actionKey);
-      try {
-        const response = await sendCsrfJson(appEndpoint(app, `/backups/${encodeURIComponent(backup.backupId)}`), undefined, "DELETE");
-        const result = await response.json() as { deleted?: boolean };
-        await loadAppBackups(app, false);
-        if (result?.deleted !== true) throw new Error("Core did not confirm backup deletion. Check the backup list before retrying.");
-        toast.success("Backup deleted", { description: backup.backupId });
-      } catch (error) {
-        if (isAuthRequiredRedirectError(error)) {
-          return;
-        }
-
-        setDetailPanel((current) => ({
-          ...current,
-          loading: false,
-          error: error instanceof Error ? error.message : "Backup delete failed.",
-        }));
-      } finally {
-        setBusyAction((current) => (current === actionKey ? null : current));
-      }
-    },
-    [confirm, appEndpoint, loadAppBackups, sendCsrfJson],
-  );
-
-  const previewBackupCleanup = useCallback(
-    async (app: CoreApp) => {
-      const actionKey = `${app.id}:backup-cleanup-plan`;
-      setBusyAction(actionKey);
-      try {
-        const response = await fetchCore(appEndpoint(app, "/backups/cleanup/plan"), { credentials: "include" });
-        redirectToCoreLoginIfAuthRequired(response, coreOrigin);
-        if (!response.ok) {
-          throw new Error(await readCoreError(response));
-        }
-
-        const payload = (await response.json()) as CoreBackupCleanupPlan;
-        setDetailPanel((current) => ({
-          ...current,
-          loading: false,
-          error: null,
-          backupCleanupPlan: payload,
-        }));
-      } catch (error) {
-        if (isAuthRequiredRedirectError(error)) {
-          return;
-        }
-
-        setDetailPanel((current) => ({
-          ...current,
-          loading: false,
-          error: error instanceof Error ? error.message : "Backup cleanup preview failed.",
-        }));
-      } finally {
-        setBusyAction((current) => (current === actionKey ? null : current));
-      }
-    },
-    [appEndpoint, coreOrigin],
-  );
-
-  const applyBackupCleanup = useCallback(
-    async (app: CoreApp, plan: CoreBackupCleanupPlan) => {
-      if (!await confirm({ title: "Delete backup cleanup candidates?", description: `${app.displayName}: permanently delete ${plan.candidates.length} backups from the reviewed cleanup plan.`, action: "Delete backups", destructive: true })) {
-        return;
-      }
-
-      const actionKey = `${app.id}:backup-cleanup`;
-      setBusyAction(actionKey);
-      try {
-        const response = await sendCsrfJson(appEndpoint(app, "/backups/cleanup"), { planDigest: plan.planDigest });
-        const result = (await response.json()) as CoreBackupCleanupApplyResponse;
-        await loadAppBackups(app, false);
-        if (result.skipped.length > 0) {
-          setDetailPanel((current) => ({
-            ...current,
-            loading: false,
-            error: `${result.skipped.length} backup cleanup candidates were skipped; refresh and preview again.`,
-            backupCleanupPlan: null,
-          }));
-        } else {
-          toast.success("Backup cleanup complete", { description: `${result.deleted.length} deleted` });
-        }
-      } catch (error) {
-        if (isAuthRequiredRedirectError(error)) {
-          return;
-        }
-
-        setDetailPanel((current) => ({
-          ...current,
-          loading: false,
-          error: error instanceof Error ? error.message : "Backup cleanup failed.",
-        }));
-      } finally {
-        setBusyAction((current) => (current === actionKey ? null : current));
-      }
-    },
-    [confirm, appEndpoint, loadAppBackups, sendCsrfJson],
-  );
 
   const revealAppSetting = useCallback(
     async (app: CoreApp, key: string) => {
@@ -1907,7 +1713,6 @@ export function ShellClient({
   );
   const effectiveView = logsPageAccessible && !canManageApps ? "home" : getAuthorizedShellView(shellRoute.view, Boolean(canManageApps), shellRoute.settingsTab);
   const workspaceSurfaceActive = Boolean(workspace || activeWorkspaceRoute);
-  const selectedApp = activePanel ? state.apps.find((app) => app.id === activePanel.appId) ?? null : null;
   const resetWorkspaceLaunch = useCallback(
     (options: { clearOptimisticRoute?: boolean; error?: string } = {}) => {
       pendingWorkspaceRoute.current = null;
@@ -2445,14 +2250,14 @@ export function ShellClient({
             canManageApps={Boolean(canManageApps)}
             isShell={selectedApp.id === shellAppId}
             busyAction={busyAction}
-            detail={detailPanel}
+            detail={activePanel.view === "backups" ? backups.detail : detailPanel}
             onClose={managementAppId && !dialogPanel ? () => router.push(canManageApps ? "/dashboard" : "/") : closeAppPanel}
-            onRefreshBackups={(app) => loadAppBackups(app, false)}
+            onRefreshBackups={backups.loadAppBackups}
             onCreateBackup={createManualBackup}
-            onRestoreBackup={restoreBackup}
-            onDeleteBackup={deleteBackup}
-            onPreviewBackupCleanup={previewBackupCleanup}
-            onApplyBackupCleanup={applyBackupCleanup}
+            onRestoreBackup={backups.restoreBackup}
+            onDeleteBackup={backups.deleteBackup}
+            onPreviewBackupCleanup={backups.previewBackupCleanup}
+            onApplyBackupCleanup={backups.applyBackupCleanup}
             onConfigure={configureApp}
             onConfigureMounts={configureMounts}
             onConfigureSource={configureAppSource}
