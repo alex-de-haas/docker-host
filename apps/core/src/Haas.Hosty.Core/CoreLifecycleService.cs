@@ -217,8 +217,8 @@ internal sealed partial class CoreLifecycleService(
     }
 
     // Reviewed install plans awaiting apply, keyed by the random single-use plan id (an install has no
-    // app record yet, so unlike update plans the app id cannot key this). Same TTL rationale as
-    // ReviewedUpdatePlanTtl: a stale plan means the operator wandered off and should re-review.
+    // app record yet, so unlike update plans the app id cannot key this). Like update plans,
+    // a stale install plan must be reviewed again.
     private readonly ConcurrentDictionary<string, CachedInstallPlan> reviewedInstallPlans = new(StringComparer.Ordinal);
 
     private static readonly TimeSpan ReviewedInstallPlanTtl = TimeSpan.FromHours(1);
@@ -2119,19 +2119,10 @@ internal sealed partial class CoreLifecycleService(
         var confirmed = await ResolveConfirmedUpdatePlan(appId, request.PlanDigest);
         var app = await RequireAppAsync(appId, cancellationToken);
         var currentSelection = await LoadSelectionForAppAsync(app, cancellationToken);
+        await RequireReviewedBaseAsync(confirmed, app, currentSelection.ManifestDigest);
         ValidateUnapprovedUpdate(app, confirmed.Selection.Manifest, request, currentSelection.Manifest);
         if (requireRoutine && confirmed.Plan.RequiresReview)
             throw new AppLifecycleException("approval_required", "This update changes the app configuration or authority. Review it in Core.");
-        if (app.PermissionRevision != confirmed.PreviousPermissionRevision ||
-            !string.Equals(app.Version, confirmed.Plan.CurrentVersion, StringComparison.Ordinal) ||
-            !string.Equals(app.SelectedRuntime, confirmed.Plan.CurrentRuntime, StringComparison.Ordinal) ||
-            !string.Equals(currentSelection.ManifestDigest, confirmed.CurrentManifestDigest, StringComparison.Ordinal))
-        {
-            await EvictReviewedPlan(appId, confirmed);
-            throw new AppLifecycleException(
-                "update_plan_stale",
-                "The app changed since this update was reviewed. Reopen the update to review the current plan, then apply.");
-        }
 
         // Atomic single-flight per app: the in-memory slot is the authority (the persisted
         // `"updating"` marker is display state — it can be stale across a restart until the boot
@@ -2435,12 +2426,10 @@ internal sealed partial class CoreLifecycleService(
             await ClearUpdateAvailability(appId);
     }
 
-    private static readonly TimeSpan ReviewedUpdatePlanTtl = TimeSpan.FromHours(1);
-
     private async Task<CachedUpdatePlan?> TryGetFreshReviewedPlan(string appId)
     {
         var cached = (await ReadUpdateSnapshotAsync(await RequireAppAsync(appId, CancellationToken.None), CancellationToken.None))?.Plan;
-        if (cached is not null && clock.UtcNow - cached.CreatedAt > ReviewedUpdatePlanTtl)
+        if (cached is not null && UpdatePlanValidator.IsExpired(cached, clock.UtcNow))
         {
             await EvictReviewedPlan(appId, cached);
             return null;
@@ -2463,30 +2452,25 @@ internal sealed partial class CoreLifecycleService(
     // Never rebuilds: the point is to apply exactly what was reviewed.
     private async Task<CachedUpdatePlan> ResolveConfirmedUpdatePlan(string appId, string planDigest)
     {
-        var cached = (await ReadUpdateSnapshotAsync(await RequireAppAsync(appId, CancellationToken.None), CancellationToken.None, rejectStale: true))?.Plan;
-        if (cached is null)
+        var app = await RequireAppAsync(appId, CancellationToken.None);
+        var cached = (await ReadUpdateSnapshotAsync(app, CancellationToken.None, rejectStale: true))?.Plan;
+        try
         {
-            throw new AppLifecycleException(
-                "update_plan_expired",
-                "No reviewed update plan is pending for this app. Reopen the update to review it, then apply.");
+            return UpdatePlanValidator.RequireConfirmed(cached, planDigest, clock.UtcNow);
         }
-
-        if (clock.UtcNow - cached.CreatedAt > ReviewedUpdatePlanTtl)
+        catch (AppLifecycleException error) when (cached is not null && error.Code == "update_plan_expired")
         {
             await EvictReviewedPlan(appId, cached);
-            throw new AppLifecycleException(
-                "update_plan_expired",
-                "The reviewed update plan has expired. Reopen the update to review the current plan, then apply.");
+            throw;
         }
+    }
 
-        if (!string.Equals(cached.Plan.PlanDigest, planDigest, StringComparison.Ordinal))
-        {
-            throw new AppLifecycleException(
-                "update_plan_digest_mismatch",
-                "Update plan digest does not match the current update plan. Reopen the update to review it, then apply.");
-        }
-
-        return cached;
+    private async Task RequireReviewedBaseAsync(CachedUpdatePlan reviewed, AppRecord app, string manifestDigest)
+    {
+        if (UpdatePlanValidator.MatchesBase(reviewed, app, manifestDigest)) return;
+        await EvictReviewedPlan(app.Id, reviewed);
+        throw new AppLifecycleException("update_plan_stale",
+            "The app changed since this update was reviewed. Reopen the update to review the current plan, then apply.");
     }
 
     private async Task<AppLifecycleResponse> ApplyUpdateCoreAsync(string appId, AppUpdateApplyRequest request, CancellationToken cancellationToken, bool preserveGrants, bool requireRoutine)
@@ -2503,21 +2487,8 @@ internal sealed partial class CoreLifecycleService(
         var app = await RequireAppAsync(appId, cancellationToken);
         var currentSelection = await LoadSelectionForAppAsync(app, cancellationToken);
 
-        // Base-state guard, under the app lock: the plan was reviewed against a specific installed
-        // version/runtime/manifest. If the app moved since (a concurrent update landed before this apply
-        // took the lock, or the plan sat open across one), applying the stale plan could move it somewhere
-        // the operator never saw — including a silent downgrade. Cheap and local; no network, no rebuild.
-        if (app.PermissionRevision != confirmed.PreviousPermissionRevision || app.PrivateSources != confirmed.PreviousPrivateSources ||
-            (plan.WillCreatePreUpdateBackup && !AppBackupScope.Same(plan.BackupCoverage, AppBackupScope.For(app.Backup, app.StorageGroups))) ||
-            !string.Equals(app.Version, plan.CurrentVersion, StringComparison.Ordinal) ||
-            !string.Equals(app.SelectedRuntime, plan.CurrentRuntime, StringComparison.Ordinal) ||
-            !string.Equals(currentSelection.ManifestDigest, confirmed.CurrentManifestDigest, StringComparison.Ordinal))
-        {
-            await EvictReviewedPlan(appId, confirmed);
-            throw new AppLifecycleException(
-                "update_plan_stale",
-                "The app changed since this update was reviewed. Reopen the update to review the current plan, then apply.");
-        }
+        // Recheck under the app lock even when admission already validated this plan.
+        await RequireReviewedBaseAsync(confirmed, app, currentSelection.ManifestDigest);
 
         await SetUpdateProgressAsync(appId, "preparing", null, cancellationToken);
         var selection = confirmed.Selection;
@@ -2583,70 +2554,28 @@ internal sealed partial class CoreLifecycleService(
 
         var adapter = ResolveAdapter(currentSelection.RuntimeProfile.Type);
         var wasRunning = AppRuntimeStates.IsUp(app.RuntimeState);
+        async Task ConfirmStopped(AppRecord current, CancellationToken ct)
+        {
+            if (previousStorageManifest is not null)
+            {
+                await ConfirmStorageRuntimeStoppedAsync(current, previousStorageManifest, ct);
+                return;
+            }
+            var stopped = await adapter.StopAsync(await CreateRuntimeContextAsync(current, currentSelection, ct), ct);
+            if (stopped.RuntimeState != AppRuntimeStates.Stopped)
+                throw new AppLifecycleException("runtime_stop_failed", "Runtime did not confirm that the app stopped. Update was not applied.");
+        }
+
         if (previousStorageManifest is not null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             cancellationToken = hostLifetime?.ApplicationStopping ?? CancellationToken.None;
         }
-        if (wasRunning)
-        {
-            try
-            {
-                // Publish the lifecycle and update phase together before teardown, as an ordinary
-                // stop does. Every client sees Stopping while the runtime may still hold its ports.
-                app = (await apps.UpdateAppAsync(appId, current => current with
-                {
-                    RuntimeState = AppRuntimeStates.Stopping,
-                    OperationStatus = "updating",
-                    LastOperation = "update",
-                    UpdateProgress = new AppUpdateProgress("stopping", clock.UtcNow),
-                }, cancellationToken)).App;
-                if (previousStorageManifest is not null)
-                    await ConfirmStorageRuntimeStoppedAsync(app, previousStorageManifest, cancellationToken);
-                else
-                {
-                    var stopped = await adapter.StopAsync(await CreateRuntimeContextAsync(app, currentSelection, cancellationToken), cancellationToken);
-                    if (stopped.RuntimeState != AppRuntimeStates.Stopped)
-                        throw new AppLifecycleException("runtime_stop_failed", "Runtime did not confirm that the app stopped. Update was not applied.");
-                }
-                // The old process no longer owns these paths. Carry this stopped snapshot into the target
-                // record as well, including when incomplete configuration intentionally prevents restart.
-                app = (await apps.UpdateAppAsync(appId, current => current with
-                {
-                    RuntimeState = AppRuntimeStates.Stopped,
-                    Health = null,
-                    ActiveMountPaths = null,
-                    ActiveSourcePaths = null,
-                }, cancellationToken)).App;
-            }
-            catch
-            {
-                // A failed or cancelled stop cannot leave a permanent transition. Retain path
-                // authority while its result is unknown; the outer update flow settles its outcome.
-                await SettleTransitionalStateAsync(appId, CancellationToken.None);
-                throw;
-            }
-        }
-
-        if (!wasRunning && previousStorageManifest is not null)
-            await ConfirmStorageRuntimeStoppedAsync(app, previousStorageManifest, cancellationToken);
-
-        AppBackupRecord? backup = null;
-        if (plan.WillCreatePreUpdateBackup)
-        {
-            await SetUpdateProgressAsync(appId, "backing-up", null, cancellationToken);
-            try
-            {
-                backup = await backups.CreateBackupAsync(appId, "pre-update", cancellationToken: cancellationToken);
-            }
-            catch (AppLifecycleException error) when (error.Code == "backup_source_busy")
-            {
-                var message = await SettleBusyUpdateBackupAsync(appId, wasRunning, error.Message);
-                if (message != error.Message)
-                    throw new AppLifecycleException(error.Code, message);
-                throw;
-            }
-        }
+        var operation = new ApplyUpdateOperation(apps, backups, clock, SettleTransitionalStateAsync,
+            SettleBusyUpdateBackupAsync, SetUpdateProgressAsync);
+        var checkpoint = await operation.CheckpointAsync(app, plan, previousStorageManifest is not null, ConfirmStopped, cancellationToken);
+        app = checkpoint.App;
+        var backup = checkpoint.Backup;
 
         await SetUpdateProgressAsync(appId, "installing", null, cancellationToken);
         var appRoot = GetAppRoot(appId);
