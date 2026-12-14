@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { inputSnapshot, prepare, repository } from './local-runtime.mjs';
 import { AgentClient, acknowledgeAgentHistory, readAgentHistoryRange, readAgentHistoryStates } from '@hosty-sdk/app/agent/client';
 import { ProviderStore } from '../src/store.ts';
+import { acquireAttemptScope } from '../src/attempt-supervisor.ts';
 import { commonAssets } from './build-config.mjs';
 import { initializeGeneration, takeUnusedGeneration, useGeneration } from './generation-use.mjs';
 
@@ -62,6 +63,72 @@ it('preserves fixture data until the detached supervisor releases its generation
   } finally { release(); await removing; }
   await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' });
 });
+
+it('a packaged service alone observes stopped questions and recovers after an HTTP restart', async () => {
+  const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'hosty-idle-')));
+  const data = path.join(directory, 'data'), cache = path.join(directory, 'cache'), root = path.join(directory, 'source');
+  const provider = { appId: 'test.provider', installationId: randomUUID(), key: 'default' };
+  const owner = { userId: 'user', principalId: 'owner', callerAppId: 'chat', callerInstallation: 'test' };
+  const store = new ProviderStore(path.join(data, 'agent-sessions'), provider);
+  const questions = new Map(), reads = new Set();
+  let generation, state = 'pending', service;
+  const core = createServer((request, response) => {
+    const key = request.url.split('/').at(-1);
+    if (questions.get(key) && request.headers['x-hosty-agent-execution'] === questions.get(key)) {
+      reads.add(key);
+      response.end(JSON.stringify({ id: key, state }));
+    } else { response.writeHead(404); response.end('{}'); }
+  });
+  const reservation = createServer(), port = await listen(reservation);
+  await new Promise(resolve => reservation.close(resolve));
+  const origin = 'http://127.0.0.1:' + await listen(core);
+  async function stop() {
+    if (!service || service.exitCode !== null || service.signalCode !== null) return;
+    const exited = once(service, 'exit'); service.kill(); await exited;
+  }
+  try {
+    generation = await prepareFixture(root, cache, 'ollama-provider');
+    await store.initialize();
+    for (let i = 0; i < 7; i++) {
+      const id = randomUUID(), sid = randomUUID(), decision = randomUUID();
+      const configuration = { connection: { id: 'fixture', revision: '1' } };
+      await store.create(sid, owner, '{}', { configuration }, { configuration, digest: 'test', resolvedSkills: [] });
+      const session = await store.load(sid), run = store.makeRun(session, id, { ...owner, admissionRef: id }, '{}',
+        { expectedSessionRevision: '1', configurationRevision: '1', continuation: 'start', input: { text: 'Question' } });
+      session.runs[id] = run;
+      Object.assign(run.snapshot, { state: 'succeeded', phase: 'terminal', stopConfirmed: true,
+        pending: [{ id: 'q', revision: '1', kind: 'question', delivery: 'next_turn' }] });
+      run.workspaceRelease = { state: 'released', requestId: randomUUID() };
+      run.decisionLinks = { q: decision };
+      questions.set(decision, id);
+      await store.save(session);
+    }
+    for (state of ['pending', 'expired']) {
+      reads.clear();
+      service = spawn(process.execPath, [path.join(root, 'packages/agent-provider-runtime/scripts/local-runtime.mjs'), 'start', 'ollama-provider'], {
+        stdio: 'ignore', windowsHide: true, env: { ...process.env, HOSTY_APP_DATA_DIR: data, HOSTY_APP_CACHE_DIR: cache,
+          HOSTY_CORE_ORIGIN: origin, HOSTY_APP_SERVICE_TOKEN: 'fixture', HOSTY_APP_ID: provider.appId,
+          HOSTY_APP_INSTALLATION_ID: provider.installationId, HOSTY_PORT_HTTP: String(port) },
+      });
+      await vi.waitFor(() => expect(reads.size).toBe(7), { timeout: 15000 });
+      await vi.waitFor(async () => {
+        expect(await store.recordsDue()).toHaveLength(state === 'pending' ? 7 : 0);
+        for (const id of questions.values()) {
+          const scope = acquireAttemptScope(path.join(data, 'attempt-scopes-v2'), id);
+          expect(scope).toBeDefined();
+          scope.close();
+        }
+      }, { timeout: 5000 });
+      expect(store.occupiedSlots()).toBe(0);
+      await stop();
+    }
+  } finally {
+    await stop();
+    core.closeAllConnections(); core.close();
+    store.history?.close();
+    await removeStoppedFixture(directory, generation);
+  }
+}, 60000);
 
 // Feed the same atomic publication path as the supervisor. The consumer stays offline until
 // after Stop, and the real native inference is still connected throughout this write.

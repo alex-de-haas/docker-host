@@ -341,10 +341,24 @@ export class ProviderController {
     if (this.store.history.hasOtherDiscard(actor, sessionId, requestId) || session.nativeRemoval && session.nativeRemoval.requestId !== requestId)
       throw new AgentApiError("request_conflict", "A different removal owns an attempt in this context.", 409);
     const fresh = !session.nativeRemoval, removal = session.nativeRemoval ??= { requestId, origins: [] };
-    if (run && !removal.origins.includes(runId)) {
-      removal.origins.push(runId);
-      await this.store.save(session);
-    } else if (fresh) await this.store.save(session);
+    const before = removal.origins.length;
+    if (run && !removal.origins.includes(runId)) removal.origins.push(runId);
+    // A superseded reservation never acquired its own Start authority. Only the exact
+    // source receipt can cover it, and all writer checks still apply before erasure.
+    for (const { receipt } of Object.values(run?.controls ?? {})) {
+      if (receipt.continuation?.state !== "superseded") continue;
+      const id = receipt.continuation.run.id;
+      if (removal.origins.includes(id)) continue;
+      const target = this.store.continuationTarget(session, id);
+      if (target && !target.snapshot.admissionRef && !target.input && !target.reservedFor && !target.startIntent &&
+          !target.nativeGeneration && target.nativeRevision === -1 && target.snapshot.state === "cancelled" && target.snapshot.stopConfirmed)
+        removal.origins.push(id);
+    }
+    if (fresh || before !== removal.origins.length) await this.store.save(session);
+    // Let the original consumer fence its own outstanding question before an expensive
+    // generation check or a wait for other origins. Only a separate, authorized Stop can do so.
+    if (run && !run.decisionsFenced && run.snapshot.pending.some(item => item.delivery === "next_turn"))
+      throw new AgentApiError("discard_pending", "Stop the original pending continuation before removal.", 409, true);
     const total = this.store.history.database(db => Number(db.prepare("SELECT COUNT(*) AS n FROM execution_runs WHERE session=?").get(sessionId)!.n));
     if (removal.origins.length !== total)
       throw new AgentApiError("native_context_pending", "Each original attempt must confirm the same context removal.", 409, true);

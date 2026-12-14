@@ -12,31 +12,66 @@ export type StorageNativeGate = <T>(operation: () => Promise<T>) => Promise<{ ac
 /** A destructive native operation needs the installed launcher and a stable generation boundary. */
 export function createStorageNativeGate(data: string, cache: string | null, runtimeName: string,
   checkLegacy?: (store: string, current: string) => Promise<boolean>): StorageNativeGate {
-  return async operation => {
+  // One burst of chat removals can contain hundreds of retained runs. Admit only
+  // a bounded batch while probing, and hold the generation locks through every
+  // separate ownership check and mutation. Never reuse a successful probe.
+  const pending: Array<() => Promise<void>> = [];
+  let checking: Promise<void> | undefined, executing = false;
+  let retryAt = 0, retryMs = 15_000, lastReason: string | undefined;
+  function defer(reason: string) {
+    retryAt = performance.now() + retryMs;
+    retryMs = Math.min(300_000, retryMs * 2);
+    // Inventory errors can contain private paths, arguments and credentials.
+    if (reason !== lastReason) console.warn("[agent-provider] Storage maintenance deferred", { reason });
+    lastReason = reason;
+  }
+  async function check() {
     const generation = process.env.HOSTY_PROVIDER_GENERATION;
-    if (!cache || !generation) return { acquired: false };
-    let current: string, store: string;
+    if (!cache || !generation) return;
+    let reason = "invalid_generation";
     try {
-      current = await realpath(generation);
-      store = path.join(await realpath(cache), "provider-runtime", runtimeName);
+      const current = await realpath(generation);
+      const store = path.join(await realpath(cache), "provider-runtime", runtimeName);
       if (path.dirname(current) !== store || await realpath(store) !== store ||
-          !/^g-[a-f0-9-]{36}$/.test(path.basename(current)) || !(await lstat(generation)).isDirectory()) return { acquired: false };
-    } catch { return { acquired: false }; }
+          !/^g-[a-f0-9-]{36}$/.test(path.basename(current)) || !(await lstat(generation)).isDirectory()) return defer(reason);
+      reason = "generation_busy";
+      await withOtherGenerationsDrained(current, async () => {
+        reason = "legacy_execution_unconfirmed";
+        await verifyLegacyQuiescence(data);
+        if (checkLegacy) {
+          reason = "process_inventory_unavailable";
+          if (!await checkLegacy(store, current)) { reason = "legacy_process_present"; return; }
+        }
+        executing = true;
+        lastReason = undefined;
+        retryMs = 15_000;
+        const deadline = performance.now() + 2000;
+        for (const run of pending) {
+          await run();
+          // A slow inventory or operation leaves the remaining callers retryable.
+          if (performance.now() >= deadline) break;
+        }
+      });
+    } catch (cause) {
+      // Preserve failures releasing the lock once a mutation could have started.
+      if (executing) throw cause;
+    }
+    if (!executing) defer(reason);
+  }
+
+  return async operation => {
+    if (executing || pending.length >= 4 || performance.now() < retryAt) return { acquired: false };
     let result: { acquired: true; value: Awaited<ReturnType<typeof operation>> } | { acquired: false } = { acquired: false };
     let failure: { cause: unknown } | undefined;
-    try {
-      const drained = await withOtherGenerationsDrained(current, async () => {
-        await verifyLegacyQuiescence(data);
-        if (checkLegacy && !await checkLegacy(store, current)) return;
-        // Keep inventory errors conservative without concealing any error after mutation begins.
-        try { result = { acquired: true, value: await operation() }; }
-        catch (cause) { failure = { cause }; }
-      });
-      if (!drained) return { acquired: false };
-    } catch (cause) {
-      if (result.acquired) throw cause;
-      return { acquired: false };
-    }
+    pending.push(async () => {
+      try { result = { acquired: true, value: await operation() }; }
+      catch (cause) { failure = { cause }; }
+    });
+    await (checking ??= check().finally(() => {
+      pending.length = 0;
+      executing = false;
+      checking = undefined;
+    }));
     if (failure) throw failure.cause;
     return result;
   };
