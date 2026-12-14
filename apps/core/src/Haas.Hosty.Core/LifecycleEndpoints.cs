@@ -924,6 +924,19 @@ internal static class LifecycleEndpoints
         }
     }
 
+    private static int LifecycleStatus(string code) => code switch
+    {
+        "source_override_confirmation_required" or "source_override_path_forbidden" or "app_mount_confirmation_required" or "app_mount_path_is_source" => StatusCodes.Status403Forbidden,
+        "app_not_found" => StatusCodes.Status404NotFound,
+        // Conflict with current state, not a malformed request: the same install succeeds
+        // once the app is removed, and an update is the way to change it in place.
+        "already_installed" => StatusCodes.Status409Conflict,
+        // Same shape: the write is well-formed, but another surface owns the value right now.
+        "public_origin_managed" => StatusCodes.Status409Conflict,
+        "app_mount_bindings_changed" or "backup_source_busy" or "backup_delete_failed" => StatusCodes.Status409Conflict,
+        _ => StatusCodes.Status400BadRequest,
+    };
+
     private static async Task<IResult> HandleLifecycleError<T>(Func<Task<T>> action)
     {
         try
@@ -936,21 +949,20 @@ internal static class LifecycleEndpoints
                 new ManifestErrorResponse(ex.Code, ex.Message, ex.Errors),
                 statusCode: StatusCodes.Status400BadRequest);
         }
+        catch (ManualBackupRecoveryException ex)
+        {
+            var status = ex.RestartError switch
+            {
+                AppLifecycleException lifecycle => LifecycleStatus(lifecycle.Code),
+                SandboxException sandbox => sandbox.Status,
+                AppManifestException or InvalidOperationException => StatusCodes.Status400BadRequest,
+                _ => StatusCodes.Status500InternalServerError
+            };
+            return CoreJson.Json(ex.Response, statusCode: status);
+        }
         catch (AppLifecycleException ex)
         {
-            var statusCode = ex.Code switch
-            {
-                "source_override_confirmation_required" or "source_override_path_forbidden" or "app_mount_confirmation_required" or "app_mount_path_is_source" => StatusCodes.Status403Forbidden,
-                "app_not_found" => StatusCodes.Status404NotFound,
-                // Conflict with current state, not a malformed request: the same install succeeds
-                // once the app is removed, and an update is the way to change it in place.
-                "already_installed" => StatusCodes.Status409Conflict,
-                // Same shape: the write is well-formed, but another surface owns the value right now.
-                "public_origin_managed" => StatusCodes.Status409Conflict,
-                "app_mount_bindings_changed" or "backup_source_busy" or "backup_delete_failed" => StatusCodes.Status409Conflict,
-                _ => StatusCodes.Status400BadRequest,
-            };
-            return CoreJson.Json(new ErrorResponse(ex.Code, ex.Message), statusCode: statusCode);
+            return CoreJson.Json(new ErrorResponse(ex.Code, ex.Message), statusCode: LifecycleStatus(ex.Code));
         }
         catch (SandboxException ex)
         {
