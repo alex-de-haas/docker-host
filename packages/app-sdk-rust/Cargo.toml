@@ -1,0 +1,16 @@
+[package]
+name = "hosty-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Async backend client for Core app grants and the Agent v2 provider interface"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["parsing"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+wiremock = "0.6"

@@ -4,6 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+const rustWorkflow = readFileSync(new URL('../.github/workflows/rust-sdk.yml', import.meta.url), 'utf8');
 const jobs = Object.fromEntries([...workflow.split('\njobs:\n')[1].matchAll(/^  ([a-z][a-z0-9-]*):\n([\s\S]*?)(?=^  [a-z][a-z0-9-]*:\n|$(?![\s\S]))/gm)]
   .map(match => [match[1], match[2]]));
 
@@ -17,13 +18,27 @@ test('the PR-only workflow consumes the Nx plan and gates every runner group', (
   assert.match(jobs['ci-required'], /node scripts\/ci-pr.mjs gate/);
   const dependencyList = jobs['ci-required'].match(/needs: \[([^\]]+)\]/)[1].split(',').map(value => value.trim());
   assert.deepEqual(dependencyList.sort(), Object.keys(jobs).filter(name => name !== 'ci-required').sort());
-  for (const group of ['node', 'dotnet', 'native-aot', 'providers', 'swift', 'cardputer', 'workflow']) {
+  for (const group of ['node', 'dotnet', 'native-aot', 'providers', 'rust', 'swift', 'cardputer', 'workflow']) {
     assert.match(jobs[group], /if: .*needs\.changes\.outputs/);
   }
-  for (const [name, job] of Object.entries(jobs)) {
+  assert.match(jobs.rust, /^    uses: \.\/\.github\/workflows\/rust-sdk\.yml$/m);
+  for (const [name, job] of Object.entries({ ...jobs, rust: rustWorkflow })) {
     assert.match(job, /ref: \$\{\{ github.sha \}\}/, name + ' checks a different revision');
     assert.match(job, /persist-credentials: false/, name + ' retained checkout credentials');
   }
+});
+
+test('the Rust runner uses the same checks as the local SDK target and pushes to main', () => {
+  const project = JSON.parse(readFileSync(new URL('../packages/app-sdk-rust/project.json', import.meta.url), 'utf8'));
+  const { cwd, commands } = project.targets.pr.options;
+  assert.match(jobs.changes, /rust: \$\{\{ steps\.plan\.outputs\.rust \}\}/);
+  assert.match(jobs.rust, /needs\.changes\.outputs\.rust != '\[\]'/);
+  assert.match(rustWorkflow, /^  workflow_call:$/m);
+  assert.doesNotMatch(rustWorkflow, /^  pull_request:|continue-on-error/m);
+  assert.match(rustWorkflow, /^  push:\n    branches: \[main\]\n    paths:\n      - packages\/app-sdk-rust\/\*\*/m);
+  assert.ok(rustWorkflow.includes('working-directory: ' + cwd));
+  assert.deepEqual(commands, ['cargo +stable fmt --check', 'cargo +stable clippy --all-targets -- -D warnings', 'cargo +stable test']);
+  assert.deepEqual([...rustWorkflow.matchAll(/^      - run: (cargo .+)$/gm)].map(match => match[1]), commands);
 });
 
 const windowsStorageCommand = '        run: python scripts/check-workspace-activation.py . storage-layout';

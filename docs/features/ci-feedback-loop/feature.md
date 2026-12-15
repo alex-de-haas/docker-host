@@ -1,6 +1,6 @@
 ---
 created: 2026-10-20
-updated: 2026-12-09
+updated: 2026-12-15
 summary: Nx-selected pull request checks, local integration and daily publication from protected main.
 components: [.github, scripts]
 ---
@@ -35,9 +35,14 @@ source revisions selected by publication, rather than a separate hard-coded tool
 
 `scripts/ci-pr.mjs` reads the task graph from `nx affected --target=pr`. Each selected project
 declares one runner capability for its `pr` target. Node and managed .NET jobs execute the
-selected targets with Nx. NativeAOT, provider, Swift, Cardputer and workflow checks use their
+selected targets with Nx. NativeAOT, provider, Rust, Swift, Cardputer and workflow checks use their
 own runner and toolchain setup. A changed path without a known owner or an ambiguous runner
 capability fails planning.
+
+The [Rust SDK workflow](../../../.github/workflows/rust-sdk.yml) runs once as a required
+job when Nx selects `app-sdk-rust:pr`, including changes to the workflow itself. The same
+workflow checks affected pushes to `main`. Run `npx --no-install nx run app-sdk-rust:pr`
+locally with stable Rust, rustfmt and Clippy installed.
 
 The project graph records shared SDK code, linked managed sources, provider runtime, web
 assets and build prerequisites. For example, Harness tests depend on their web export.

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { affectedPlan, changedPaths, gateErrors, requiredGroups } from './ci-pr.mjs';
 
-const planned = { node: ['app'], dotnet: [], 'native-aot': [], providers: [], swift: [], cardputer: [], workflow: [] };
+const planned = { node: ['app'], dotnet: [], 'native-aot': [], providers: [], rust: [], swift: [], cardputer: [], workflow: [] };
 const results = Object.fromEntries(['changes', 'versions', 'docs', 'ci-policy', 'node'].map(job => [job, { result: 'success' }]));
 for (const job of Object.keys(planned).filter(key => key !== 'node')) results[job] = { result: 'skipped' };
 
@@ -19,6 +19,14 @@ test('only a complete planned result can pass the required check', () => {
   }
   assert.notDeepEqual(gateErrors(null, results), []);
   assert.notDeepEqual(gateErrors(planned, { ...results, swift: { result: 'cancelled' } }), []);
+});
+
+test('a planned Rust project requires a successful Rust job', () => {
+  const plan = { ...planned, rust: ['app-sdk-rust'] };
+  for (const result of ['skipped', 'failure', 'cancelled', undefined]) {
+    assert.match(gateErrors(plan, { ...results, rust: { result } }).join('\n'), /rust .*required/);
+  }
+  assert.deepEqual(gateErrors(plan, { ...results, rust: { result: 'success' } }), []);
 });
 
 test('grouped targets use exactly one capability and exclude task prerequisites', () => {
