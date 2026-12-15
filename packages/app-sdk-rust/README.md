@@ -45,6 +45,12 @@ For another turn on a resumable session, fetch `agent.session(session_id)` for f
 
 `agent.events(run_id, cursor)` returns a raw SSE response. Bound the frame size, verify the run and generation, and save the frame ID only after persisting the corresponding `agent` event. On gaps retrieve a current snapshot before continuing. A `renew` frame carries no agent event. Dropping the stream stops observation, leaving execution unchanged.
 
+A run snapshot can include up to 16 entries in `outputs`. For each `ready` entry call
+`agent.output(run_id, output_id, size_bytes, sha256).await?` using the entry's `id`, `sizeBytes` and `sha256`.
+The SDK checks the size (up to 32 MiB) and digest. Persist those bytes under an application-owned key
+before calling `agent.ack_output(run_id, output_id, sha256).await?`. The provider may then release its copy.
+Retry an uncertain acknowledgement with the same digest.
+
 ## Checks
 
 Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` from this folder. HTTP fixtures use loopback without Core credentials or a running provider.

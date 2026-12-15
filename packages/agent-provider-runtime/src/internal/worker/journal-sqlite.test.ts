@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it } from "vitest";
 import type { HarnessEvent } from "../harness/adapter.js";
+import { readyOutput } from "../harness/output.js";
 import { projectEvent, projectReceipt } from "../../projection.js";
 import { ProviderStore, type VerifiedOperation } from "../../store.js";
 import type { WorkerEvent, WorkerReceipt, WorkerRunRequest } from "./contracts.js";
@@ -83,6 +84,19 @@ it("upgrades older inline replay without changing sequence gaps, controls or acc
   const reopened = open(); await reopened.initialize();
   expect((await reopened.load("old")).events).toEqual(frames);
   expect(db.prepare("SELECT COUNT(*) AS n FROM native_frames").get()?.n).toBe(frames.length);
+});
+
+it("rolls back output bytes when metadata cannot commit, allowing a retry", async () => {
+  const { db, open } = await fixture();
+  const journal = open(); await journal.accept("run", request);
+  const bytes = Buffer.from("file bytes");
+  const output = readyOutput({ id: randomUUID(), kind: "file", name: "result.txt", mimeType: "text/plain" }, bytes);
+  db.exec("CREATE TRIGGER reject_output BEFORE INSERT ON native_frames BEGIN SELECT RAISE(ABORT, 'rejected'); END;");
+  await expect(journal.append("run", { type: "output", output })).rejects.toThrow();
+  expect(db.prepare("SELECT COUNT(*) AS n FROM output_payloads").get()?.n).toBe(0);
+  db.exec("DROP TRIGGER reject_output");
+  expect((await journal.append("run", { type: "output", output }))?.event).toEqual({ type: "output", output });
+  expect(db.prepare("SELECT payload FROM output_payloads").get()?.payload).toEqual(new Uint8Array(bytes));
 });
 
 it("retains the original receipt and sequence when an event insert fails", async () => {

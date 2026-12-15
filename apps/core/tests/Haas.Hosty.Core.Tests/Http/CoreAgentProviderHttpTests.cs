@@ -104,6 +104,11 @@ public sealed class CoreAgentProviderHttpTests
         await Assert.ThrowsAsync<AppIdentityException>(() => service.Introspect(provider, exactStop with { BodyHash = new string('d', 64) }, default));
         await Assert.ThrowsAsync<AppIdentityException>(() => service.AuthorizeCleanup(consumer, cleanup with { RunId = Guid.NewGuid().ToString() }, default));
         await Assert.ThrowsAsync<AppIdentityException>(() => service.AuthorizeCleanup(consumer, cleanup with { Operation = "runs.respond" }, default));
+        var outputPath = $"/runs/{run}/outputs/{Guid.NewGuid():D}";
+        await Assert.ThrowsAsync<AppIdentityException>(() => service.AuthorizeCleanup(consumer,
+            cleanup with { Operation = "runs.outputs.read", Method = "GET", Path = outputPath, BodyHash = Convert.ToHexStringLower(SHA256.HashData([])) }, default));
+        await Assert.ThrowsAsync<AppIdentityException>(() => service.AuthorizeCleanup(consumer,
+            cleanup with { Operation = "runs.outputs.ack", Path = outputPath + "/ack" }, default));
         await Assert.ThrowsAsync<AppIdentityException>(() => service.AuthorizeCleanup(provider, cleanup, default));
         await Assert.ThrowsAsync<AppIdentityException>(() => service.AuthorizeCleanup(consumer with { InstalledAt = now.AddDays(1) }, cleanup, default));
         await Assert.ThrowsAsync<CoreProviderException>(() => service.Authorize(consumer, credential.AccessToken, input with { BodyHash = new string('d', 64) }, default));
@@ -228,10 +233,15 @@ public sealed class CoreAgentProviderHttpTests
         var providerRoute = $"/api/internal/apps/{provider.Id}/agent";
         var reference = new HostyProviderRef(provider.Id, PanelIdentity.Installation(provider), "native");
         var bodyHash = Convert.ToHexStringLower(SHA256.HashData([]));
-        var reads = new CoreAgentAuthorizeRequest[]
+        var outputRun = Guid.NewGuid().ToString();
+        var outputPath = $"/runs/{outputRun}/outputs/{Guid.NewGuid():D}";
+        var output = new CoreAgentAuthorizeRequest(reference, "runs.outputs.read", "GET", outputPath, bodyHash, RunId: outputRun);
+        var ack = new CoreAgentAuthorizeRequest(reference, "runs.outputs.ack", "PUT", outputPath + "/ack", new string('b', 64), RunId: outputRun);
+        var operations = new CoreAgentAuthorizeRequest[]
         {
             new(reference, "capabilities", "GET", "/capabilities", bodyHash),
             new(reference, "connections.list", "GET", "/connections?limit=100", bodyHash),
+            output, ack,
         };
         async Task<CoreAgentBinding> Authorize(CoreAgentAuthorizeRequest request)
         {
@@ -245,14 +255,31 @@ public sealed class CoreAgentProviderHttpTests
         CoreAgentAuthorizeRequest StartRun(string run) => new(reference, "runs.start", "PUT", $"/sessions/{session}/runs/{run}",
             new string('b', 64), SessionId: session, RunId: run);
 
-        var originalReads = await Task.WhenAll(reads.Select(Authorize));
+        var originals = await Task.WhenAll(operations.Select(Authorize));
+        foreach (var invalid in new[]
+        {
+            output with { RunId = Guid.NewGuid().ToString() },
+            output with { Path = outputPath + "/ack" },
+            output with { Path = outputPath + "?" },
+            output with { Path = $"/runs/{outputRun}/outputs/AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA" },
+            ack with { Method = "POST" },
+            ack with { Path = outputPath },
+        })
+        {
+            using var rejected = await callerHttp.PostAsJsonAsync(callerRoute, invalid);
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        }
+        using var swapped = await Introspect(output with { Path = $"/runs/{outputRun}/outputs/{Guid.NewGuid():D}" }, await Authorize(output));
+        Assert.Equal(HttpStatusCode.Forbidden, swapped.StatusCode);
+        using var changedDigest = await Introspect(ack with { BodyHash = bodyHash }, await Authorize(ack));
+        Assert.Equal(HttpStatusCode.Forbidden, changedDigest.StatusCode);
         var originalRun = StartRun(Guid.NewGuid().ToString());
         var originalAdmission = await Authorize(originalRun);
         using var admit = await providerHttp.PostAsJsonAsync(providerRoute + "/admit", new CoreAgentReference(originalAdmission.AdmissionRef));
         Assert.Equal(HttpStatusCode.OK, admit.StatusCode);
 
         await apps.UpsertAppAsync(provider with { Version = "0.1.1", PermissionRevision = Guid.NewGuid().ToString("N") });
-        foreach (var (request, original) in reads.Zip(originalReads))
+        foreach (var (request, original) in operations.Zip(originals))
         {
             using var stale = await Introspect(request, original);
             Assert.Equal(HttpStatusCode.Forbidden, stale.StatusCode);

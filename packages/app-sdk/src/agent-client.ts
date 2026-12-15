@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  AGENT_OUTPUT_MAX_BYTES, type AgentOutput,
   AgentApiError, type AgentAttachment, type AgentAttachmentChunk, type AgentAttachmentChunkReceipt, type AgentAuthorizer, type AgentAuthorizationRequest, type AgentCancelInput, type AgentCapabilities,
   type AgentConfigurationCreate, type AgentConnectionPage, type AgentConnectionUsage, type AgentControlReceipt,
   type AgentEvent, type AgentHistoryObservation, type AgentHistorySessionState, type AgentModelCatalog, type AgentOperation, type AgentPreparedRequest, type AgentProviderRef,
@@ -57,7 +58,8 @@ export class AgentClient {
       if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash || !binding.token
         || !Number.isFinite(Date.parse(binding.expiresAt)) || Date.parse(binding.expiresAt) <= Date.now())
         throw new AgentApiError("authorization_invalid", "Core returned an invalid current provider binding.", 401);
-      const headers: Record<string, string> = { authorization: `Bearer ${binding.token}`, accept: stream ? "text/event-stream" : "application/json" };
+      const accept = stream ? "text/event-stream" : request.operation === "runs.outputs.read" ? "application/octet-stream" : "application/json";
+      const headers: Record<string, string> = { authorization: `Bearer ${binding.token}`, accept };
       if (body !== undefined) headers["content-type"] = "application/json";
       if (binding.admissionRef) headers["X-Hosty-Agent-Admission"] = binding.admissionRef;
       const response = await this.fetcher(base.href.replace(/\/$/, "") + request.path,
@@ -103,6 +105,26 @@ export class AgentClient {
   async run(runId: string, options?: AgentRequestOptions): Promise<AgentRunSnapshot> {
     const value = await this.get<AgentRunSnapshot>("runs.read", `/runs/${segment(runId)}`, options, { runId });
     this.checkSnapshot(value, runId); return value;
+  }
+  /** Verify the exact bytes from a ready snapshot. Acknowledge only after durable storage. */
+  async output(runId: string, { id, sizeBytes, sha256 }: Extract<AgentOutput, { state: "ready" }>, options: AgentRequestOptions = {}): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > AGENT_OUTPUT_MAX_BYTES || !/^[a-f0-9]{64}$/.test(sha256))
+      throw new AgentApiError("invalid_input", "Use a bounded output size and lowercase SHA-256 digest.", 400);
+    const path = `/runs/${segment(runId)}/outputs/${segment(id)}`;
+    validateAgentRequest("GET", path, "", "runs.outputs.read");
+    const response = await this.response({ operation: "runs.outputs.read", method: "GET", path, bodyHash: sha(""), runId }, undefined, options);
+    if (!response.ok) return this.json<never>(response);
+    if (response.status !== 200 || response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/octet-stream") {
+      await response.body?.cancel();
+      throw new AgentApiError("response_invalid", "The provider did not return a binary output.", 502);
+    }
+    const bytes = await boundedBytes(response, sizeBytes);
+    if (bytes.length !== sizeBytes || createHash("sha256").update(bytes).digest("hex") !== sha256)
+      throw new AgentApiError("response_invalid", "The output does not match the snapshot.", 502);
+    return bytes;
+  }
+  ackOutput(runId: string, outputId: string, sha256: string, options?: AgentRequestOptions): Promise<{ acknowledged: true }> {
+    return this.execute(prepareAgentRequest("runs.outputs.ack", "PUT", `/runs/${segment(runId)}/outputs/${segment(outputId)}/ack`, { sha256 }, { runId }), options);
   }
   async closure(runId: string, options?: AgentRequestOptions): Promise<import("./agent.js").AgentRunClosure> {
     const value = await this.get("runs.closure", `/runs/${segment(runId)}/closure`, options, { runId });
@@ -155,6 +177,8 @@ export class AgentClient {
       for (const session of items as unknown[]) { validateAgentSession(session); if (!sameProvider(this.options.provider, session.ref.provider)) invalid(); }
     } else if (request.operation === "runs.start" || request.operation === "runs.read") {
       this.checkSnapshot(value, request.runId!); if (request.sessionId && value.sessionId !== request.sessionId) invalid();
+    } else if (request.operation === "runs.outputs.ack") {
+      if (record?.acknowledged !== true) invalid();
     } else if (["runs.respond", "runs.cancel", "runs.control", "runs.controls.read"].includes(request.operation)) {
       validateAgentControlReceipt(value); if (value.run.id !== request.runId || !sameProvider(this.options.provider, value.run.provider)) invalid();
       if (request.operation === "runs.controls.read" && value.requestId !== request.path.split("/").at(-1)) invalid();
@@ -443,7 +467,10 @@ function queryString(value: Record<string, string | number | undefined>): string
   return query.size ? "?" + query.toString() : "";
 }
 async function boundedText(response: Response, max: number): Promise<string> {
-  const reader = response.body?.getReader(); if (!reader) return "";
+  return (await boundedBytes(response, max)).toString("utf8");
+}
+async function boundedBytes(response: Response, max: number): Promise<Buffer> {
+  const reader = response.body?.getReader(); if (!reader) return Buffer.alloc(0);
   const chunks: Uint8Array[] = []; let size = 0;
   try {
     while (true) { const item = await reader.read(); if (item.done) break; size += item.value.byteLength;
@@ -451,7 +478,7 @@ async function boundedText(response: Response, max: number): Promise<string> {
       chunks.push(item.value);
     }
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
 }
 async function readSseChunk(reader: ReadableStreamDefaultReader<Uint8Array>, idleMs?: number) {
   if (idleMs === undefined) return reader.read();

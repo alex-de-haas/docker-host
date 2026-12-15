@@ -10,6 +10,7 @@ export const AGENT_CAPABILITIES = {
   installationHistory: "installation-history",
   liveInstallationHistory: "installation-history.live",
   resume: "session.resume", configuration: "configuration.resume-compatible", images: "input.images",
+  outputImages: "output.images", outputFiles: "output.files", outputAudio: "output.audio", outputVideo: "output.video",
   noNativeTools: "native-tools.none", skills: "skills.catalog", exclusiveSkills: "skills.exclusive-selection",
   coreMcp: "mcp.core", externalMcp: "mcp.external", modelChange: "model.change-on-resume",
   nextTurnDecisions: "decisions.next-turn", nativeSubagents: "subagents.native", park: "runs.park",
@@ -94,6 +95,14 @@ export type AgentMessageBlock = { id: string; source?: AgentSource; role: "assis
 export type AgentToolBlock = { id: string; source?: AgentSource; name: string; input?: unknown; output?: string; state: "running" | "completed" | "failed" | "cancelled" | "unknown"; truncated?: boolean;
   command?: { status: "completed" | "failed" | "cancelled" | "unknown"; exitCode?: number; durationMs?: number; summary?: string } };
 export type AgentResult = { status: "succeeded" | "failed" | "cancelled"; messageId?: string; text?: string; value?: unknown; schemaValid?: boolean; error?: AgentErrorDetail };
+export const AGENT_OUTPUT_MAX_BYTES = 32 * 1024 * 1024;
+export const AGENT_OUTPUT_MAX_COUNT = 16;
+type AgentOutputMetadata = { name: string; mimeType: string; sizeBytes: number; sha256: string };
+/** Transfer metadata only. Persist bytes under consumer ownership before acknowledging them. */
+export type AgentOutput = { id: string; kind: "file" | "image" | "audio" | "video"; messageId?: string } & (
+  | ({ state: "ready" } & AgentOutputMetadata)
+  | ({ state: "generating" | "failed" | "cancelled" | "expired" } & Partial<AgentOutputMetadata>)
+);
 export type AgentRunSnapshot = {
   ref: AgentRunRef; sessionId: string; generation: string; revision: Revision; state: AgentRunState; phase: AgentRunPhase;
   /** The observed root agent has exited or was fenced before launch. */
@@ -103,7 +112,7 @@ export type AgentRunSnapshot = {
   freshness: "current" | "last_known" | "unavailable"; observedAt: string;
   configurationRevision: Revision; lastSequence: Revision; cursor: string; pending: AgentPendingDecision[];
   effects: { certainty: "known" | "unknown"; unresolvedCallIds: string[] };
-  result?: AgentResult; messages?: AgentMessageBlock[]; tools?: AgentToolBlock[];
+  result?: AgentResult; messages?: AgentMessageBlock[]; tools?: AgentToolBlock[]; outputs?: AgentOutput[];
   agents?: Array<AgentSource & {
     state: AgentRunState;
     stopConfirmed?: boolean;
@@ -174,7 +183,8 @@ export class AgentApiError extends Error {
 }
 export type AgentOperation = "capabilities" | "connections.list" | "connections.models" | "connections.usage" | "attachments.write"
   | "sessions.create" | "sessions.configure" | "sessions.read" | "sessions.list"
-  | "runs.start" | "runs.read" | "runs.closure" | "runs.discard" | "runs.events" | "runs.respond" | "runs.cancel" | "runs.control" | "runs.controls.read";
+  | "runs.start" | "runs.read" | "runs.closure" | "runs.discard" | "runs.events" | "runs.respond" | "runs.cancel" | "runs.control" | "runs.controls.read"
+  | "runs.outputs.read" | "runs.outputs.ack";
 /** Core transport names for the optional consumer-bound task workflow, without general Core tools. */
 export const AGENT_SESSION_WORKFLOW_TOOLS = [
   "task_executor_options", "task_options", "task_list", "task_get", "task_create", "task_edit", "task_action",

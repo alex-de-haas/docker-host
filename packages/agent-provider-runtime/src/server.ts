@@ -53,6 +53,26 @@ export function agentRoutes(controller: ProviderController, attachments: Attachm
       case "sessions.list": result = page(await controller.store.list(actor), parsed.query.cursor, parsed.query.limit, value => value.ref.id, "sessions"); break;
       case "runs.start": result = await controller.startRun(parsed.sessionId!, parsed.runId!, parsed.input, body, actor, () => { status = 202; }); break;
       case "runs.discard": result = await controller.discardDelivery(parsed.runId!, parsed.input.requestId, actor, parsed.input.deleteNativeContext); break;
+      case "runs.outputs.read":
+      case "runs.outputs.ack": {
+        if (actor.cleanupOnly) throw new AgentApiError("permission_denied", "Output delivery requires consumer authorization.", 403);
+        const { record } = await controller.store.run(parsed.runId, actor);
+        const output = record.snapshot.outputs?.find(item => item.id === parsed.outputId);
+        if (!output) throw new AgentApiError("output_not_found", "Output not found.", 404);
+        if (output.state !== "ready") throw new AgentApiError("output_unavailable", "Output is not available.", output.state === "generating" ? 409 : 410);
+        const history = controller.store.history;
+        if (parsed.operation === "runs.outputs.ack") {
+          if (parsed.input.sha256 !== output.sha256) throw new AgentApiError("output_mismatch", "The receipt does not match this output.", 409);
+          // Keep the run metadata as an idempotency receipt if the response is lost.
+          history.database(db => db.prepare("DELETE FROM output_payloads WHERE run=? AND output=? AND sha256=?").run(parsed.runId, output.id, output.sha256));
+          result = { acknowledged: true }; break;
+        }
+        const bytes = history.database(db => db.prepare("SELECT payload FROM output_payloads WHERE run=? AND output=? AND sha256=? AND expires>?")
+          .get(parsed.runId, output.id, output.sha256, Date.now())?.payload);
+        if (!(bytes instanceof Uint8Array)) throw new AgentApiError("output_expired", "The delivery window has closed.", 410);
+        response.writeHead(200, { "content-type": "application/octet-stream", "content-length": bytes.byteLength, "cache-control": "no-store", "x-content-type-options": "nosniff" });
+        response.end(bytes); return true;
+      }
       case "runs.closure": {
         const { record: { snapshot } } = await controller.store.run(parsed.runId!, actor);
         const { ref, sessionId, generation, revision, state, phase, stopConfirmed, writerScopeClosed, pendingContinuations } = snapshot;

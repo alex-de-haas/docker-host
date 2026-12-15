@@ -164,6 +164,14 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     private static string Encode(byte[] value) => Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     private static byte[] Decode(string value) { var s = value.Replace('-', '+').Replace('_', '/'); return Convert.FromBase64String(s.PadRight(s.Length + (4 - s.Length % 4) % 4, '=')); }
+    private static bool OutputPath(CoreAgentAuthorizeRequest input, bool acknowledge)
+    {
+        var parts = input.Path.Split('/');
+        return input.RunId is { Length: 36 } && Guid.TryParseExact(input.RunId, "D", out _)
+            && parts.Length == (acknowledge ? 6 : 5) && Guid.TryParseExact(parts[4], "D", out var output)
+            && input.Path == $"/runs/{input.RunId}/outputs/{output:D}" + (acknowledge ? "/ack" : "");
+    }
+
     private static void Validate(CoreAgentAuthorizeRequest input)
     {
         CoreProviderMediation.ValidateReference(input.Provider);
@@ -191,6 +199,8 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
             ("PUT", "sessions.configure") => Guid.TryParse(input.SessionId, out _) && Regex.IsMatch(path, "^/sessions/" + Regex.Escape(input.SessionId!) + "/configurations/[A-Za-z0-9-]+$"),
             ("PUT", "runs.start") => Guid.TryParse(input.SessionId, out _) && Guid.TryParse(input.RunId, out _) && path == $"/sessions/{input.SessionId}/runs/{input.RunId}",
             ("GET", "runs.read") => Guid.TryParse(input.RunId, out _) && path == "/runs/" + input.RunId,
+            ("GET", "runs.outputs.read") => OutputPath(input, acknowledge: false),
+            ("PUT", "runs.outputs.ack") => OutputPath(input, acknowledge: true),
             ("GET", "runs.closure") => Guid.TryParse(input.RunId, out _) && path == $"/runs/{input.RunId}/closure",
             ("GET", "runs.events") => Guid.TryParse(input.RunId, out _) && path == $"/runs/{input.RunId}/events",
             ("POST", "runs.respond") => Guid.TryParse(input.RunId, out _) && path == $"/runs/{input.RunId}/responses",

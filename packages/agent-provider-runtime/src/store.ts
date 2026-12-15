@@ -1,4 +1,5 @@
 import { WorkerJournal } from "./internal/worker/journal.js";
+import { installOutputSchema } from "./internal/harness/output.js";
 import { installNativeSchema } from "./internal/worker/native-journal-storage.js";
 import { sameProvider } from "./provider-ref.js";
 import { needsSupervisor } from "./attempt-supervisor.js";
@@ -97,6 +98,7 @@ export class ProviderStore {
       CREATE TABLE IF NOT EXISTS archived_runs (id TEXT PRIMARY KEY);
       `);
       this.replay.initialize(db, this.directory, existingLayout);
+      installOutputSchema(db);
       // Finished attempts may never start another supervisor after the upgrade.
       if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_attempts'").get()) installNativeSchema(db);
     });
@@ -107,6 +109,12 @@ export class ProviderStore {
       .all(Date.now()).map(row => String(row.run)));
   }
   private async reclaimExpiredReplay(): Promise<void> {
+    // Avoid acquiring a write lock on every supervisor poll when nothing expired.
+    this.history.database(db => {
+      const now = Date.now();
+      if (db.prepare("SELECT 1 FROM output_payloads WHERE expires<=? LIMIT 1").get(now))
+        db.prepare("DELETE FROM output_payloads WHERE rowid IN (SELECT rowid FROM output_payloads WHERE expires<=? ORDER BY expires LIMIT 4)").run(now);
+    });
     for (const id of this.expiredIds()) await this.pruneReplay(id);
   }
   private providerKey(provider = this.provider): string {
@@ -201,9 +209,13 @@ export class ProviderStore {
     const sessionBody = JSON.stringify(session);
     try {
       this.history.commitSession(record, db => {
-        if (record.deleted) db.prepare("DELETE FROM public_replay WHERE run IN (SELECT id FROM execution_runs WHERE session=?)").run(record.id);
+        if (record.deleted) {
+          db.prepare("DELETE FROM public_replay WHERE run IN (SELECT id FROM execution_runs WHERE session=?)").run(record.id);
+          db.prepare("DELETE FROM output_payloads WHERE run IN (SELECT id FROM execution_runs WHERE session=?)").run(record.id);
+        }
         for (const item of discarded ?? []) {
           db.prepare("DELETE FROM public_replay WHERE run=?").run(item.run);
+          db.prepare("DELETE FROM output_payloads WHERE run=?").run(item.run);
           this.history.discardDelivery(db, record.owner, record.id, item.run, item.admission, item.request);
           WorkerJournal.discardPayload(db, item.run);
         }
@@ -245,6 +257,7 @@ export class ProviderStore {
           db.prepare("INSERT OR IGNORE INTO archived_runs(id) VALUES(?)").run(id);
           db.prepare("DELETE FROM replay_expiry WHERE run=?").run(id);
           db.prepare("DELETE FROM public_replay WHERE run=?").run(id);
+          db.prepare("DELETE FROM output_payloads WHERE run=?").run(id);
           db.prepare("DELETE FROM execution_runs WHERE id=? AND session=?").run(id, record.id);
         }
         if (projected) {

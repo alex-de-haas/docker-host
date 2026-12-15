@@ -38,6 +38,22 @@ fn is_uuid(id: &str) -> bool {
         })
 }
 
+const OUTPUT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+fn output_path(run_id: &str, output_id: &str, sha256: &str) -> Result<String> {
+    if !is_uuid(run_id)
+        || !is_uuid(output_id)
+        || output_id.bytes().any(|b| b.is_ascii_uppercase())
+        || sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(Error::http(400, "invalid_output"));
+    }
+    Ok(format!("/runs/{run_id}/outputs/{output_id}"))
+}
+
 // A receipt uses the Agent v2 sequence format, which includes zero.
 fn is_sequence(value: &str) -> bool {
     (1..=40).contains(&value.len())
@@ -141,10 +157,10 @@ impl Agent {
                 .header(header::CACHE_CONTROL, "no-store")
                 .header(
                     header::ACCEPT,
-                    if stream {
-                        "text/event-stream"
-                    } else {
-                        "application/json"
+                    match op {
+                        "runs.events" => "text/event-stream",
+                        "runs.outputs.read" => "application/octet-stream",
+                        _ => "application/json",
                     },
                 );
             if !auth["admissionRef"].is_null() {
@@ -314,6 +330,71 @@ impl Agent {
             None,
         )
         .await
+    }
+
+    /// Fetch one ready output using its snapshot metadata. No acknowledgement is sent.
+    pub async fn output(
+        &self,
+        run_id: &str,
+        output_id: &str,
+        size_bytes: usize,
+        sha256: &str,
+    ) -> Result<Vec<u8>> {
+        if size_bytes > OUTPUT_MAX_BYTES {
+            return Err(Error::http(413, "payload_budget"));
+        }
+        let mut response = self
+            .request(
+                "runs.outputs.read",
+                Method::GET,
+                output_path(run_id, output_id, sha256)?,
+                json!({"runId":run_id}),
+                None,
+            )
+            .await?;
+        let mime = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .unwrap_or_default();
+        if response.status() != 200
+            || !mime.trim().eq_ignore_ascii_case("application/octet-stream")
+            || response
+                .content_length()
+                .is_some_and(|n| n != size_bytes as u64)
+        {
+            return Err(invalid_response());
+        }
+        let mut bytes = Vec::with_capacity(size_bytes);
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > size_bytes - bytes.len() {
+                return Err(invalid_response());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() != size_bytes || format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(invalid_response());
+        }
+        Ok(bytes)
+    }
+
+    /// Release the temporary provider copy only after committing the verified bytes locally.
+    pub async fn ack_output(&self, run_id: &str, output_id: &str, sha256: &str) -> Result<()> {
+        let path = output_path(run_id, output_id, sha256)?;
+        let receipt = self
+            .json(
+                "runs.outputs.ack",
+                Method::PUT,
+                format!("{path}/ack"),
+                json!({"runId":run_id}),
+                Some(&json!({"sha256":sha256})),
+            )
+            .await?;
+        if receipt["acknowledged"] != true {
+            return Err(invalid_response());
+        }
+        Ok(())
     }
 
     pub async fn cancel(&self, run_id: &str, body: &Value) -> Result<Value> {

@@ -296,6 +296,20 @@ function handle(msg) {
     }
     if (process.env.HOSTY_TEST_EXTERNAL_SANDBOX && policy.networkAccess !== "enabled") fail("missing external network policy");
     currentTurnText = String(msg.params?.input?.[0]?.text ?? "");
+    if (currentTurnText === "IMAGE_ONLY") {
+      const turnId = "image-turn", threadId = activeThreadId;
+      send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId } } });
+      send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+      const item = { type: "imageGeneration", id: "image-call", status: "in_progress", result: "" };
+      send({ method: "item/started", params: { threadId, turnId: "stale", item: { ...item, id: "other-turn" } } });
+      send({ method: "item/started", params: { threadId: "foreign", turnId, item: { ...item, id: "other-thread" } } });
+      send({ method: "item/started", params: { threadId, turnId, item } });
+      const completed = { ...item, status: "completed", result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        savedPath: "/private/path.png", revisedPrompt: "private-prompt" };
+      for (let i = 0; i < 2; i++) send({ method: "item/completed", params: { threadId, turnId, item: completed } });
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+      return;
+    }
     if (currentTurnText.includes("SPEECH_SECTION_ACCEPTANCE")) {
       send({ jsonrpc: "2.0", id: msg.id, result: {} });
       send({ method: "item/completed", params: { threadId: activeThreadId, item: { type: "agentMessage", id: "speech-section",

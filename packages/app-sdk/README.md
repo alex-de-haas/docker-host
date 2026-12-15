@@ -321,6 +321,15 @@ playback.
 The provider backend publishes with `publishImplementations` and resolves the exact implementation
 from `validate` on each request. See the [app manifest guide](../../skills/hosty-app-skill/references/app-manifest.md#named-provider-implementations).
 
+## Agent run outputs
+
+The backend `AgentClient` from `@hosty-sdk/app/agent/client` exposes optional snapshot `outputs`.
+Each run can return up to 16 files, images, audio clips or videos. An entry with state `generating`
+can be displayed while the run continues. For each `ready` entry call `await client.output(runId, entry)`.
+The SDK verifies the size (up to 32 MiB) and SHA-256 digest. Store the bytes under an application-owned
+key and commit the metadata before calling `await client.ackOutput(runId, entry.id, entry.sha256)`.
+The provider can then release its copy. Retry an uncertain acknowledgement with the same digest.
+
 ## Tasks And Execution Providers
 
 Core 0.159.0 and SDK 0.36.0 support independent `tasks` and `task-executor` categories. Request

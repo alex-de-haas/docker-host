@@ -77,6 +77,17 @@ describe("codex harness adapter", () => {
     return run;
   }
 
+  it("reports one image-only result, ignores stale native turns and keeps image bytes private", async () => {
+    start().send("IMAGE_ONLY");
+    const result = await waitFor(() => events.find(event => event.type === "result" || event.type === "error"), "native image result");
+    expect(result).toMatchObject({ type: "result", status: "success" });
+    const outputs = events.flatMap(event => event.type === "output" ? [event.output] : []);
+    expect(outputs).toMatchObject([{ kind: "image", state: "generating" }, { kind: "image", state: "ready", mimeType: "image/png", sizeBytes: 68 }]);
+    expect(outputs[0]?.id).toBe(outputs[1]?.id);
+    expect(outputs[1]?.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(events)).not.toMatch(/image-call|iVBORw0KGgo|private-prompt|private\/path/);
+  });
+
   it.each([undefined, "existing-native-thread"])("registers selected skill roots before opening native context (%s) and retains the connection home", async resumeHarnessSessionId => {
     const nativeHome = path.join(authDir, "native-session"), connectionHome = path.join(authDir, "connection");
     const nativeSkillRoot = path.join(authDir, "selected-snapshot");

@@ -14,6 +14,7 @@ import { toolResult } from "@hosty/agent-provider-runtime/harness/tool-result";
 import { randomUUID } from "node:crypto";
 import { codexPredictionSupport } from "./prediction-support.js";
 import { CodexChildren, CODEX_CHILD_METADATA_TIMEOUT_MS } from "./codex-children.js";
+import { CodexImages } from "./codex-images.js";
 import { suggestionText } from "@hosty/agent-provider-runtime/harness/prompt-suggestion";
 import { codexCommandResult, commandToolUseId } from "./command-result.js";
 import { ActivityTracker, activeTool } from "@hosty/agent-provider-runtime/harness/activity";
@@ -228,6 +229,7 @@ class CodexRun implements HarnessRun {
   private readonly commandRun: string;
   private commandTurn = 0;
   private readonly children: CodexChildren;
+  private readonly images = new CodexImages();
   private readonly commandCalls = new Map<string, { id: string; turnId: string }>();
   private readonly completedCommandCalls = new Set<string>();
   private readonly completedToolCalls = new Set<string>();
@@ -668,14 +670,18 @@ class CodexRun implements HarnessRun {
   }
 
   private onStdout(chunk: string): void {
-    this.buffer += chunk;
+    // Inline image data can span hundreds of chunks. Search each chunk once,
+    // instead of repeatedly flattening and scanning the growing JSON line.
+    let start = 0;
     for (;;) {
-      const newline = this.buffer.indexOf("\n");
+      const newline = chunk.indexOf("\n", start);
       if (newline < 0) {
+        this.buffer += chunk.slice(start);
         return;
       }
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
+      const line = (this.buffer + chunk.slice(start, newline)).trim();
+      this.buffer = "";
+      start = newline + 1;
       if (!line) {
         continue;
       }
@@ -776,6 +782,13 @@ class CodexRun implements HarnessRun {
       ? this.commandCalls.get(completedItem.id) : undefined;
     const knownCommand = lateCommand && params.threadId === this.threadId && params.turnId === lateCommand.turnId ? lateCommand : undefined;
     if (typeof params.turnId === "string" && this.activityTurnId && params.turnId !== this.activityTurnId && !knownCommand) return;
+    if ((message.method === "item/started" || message.method === "item/completed")
+      && (params.item as { type?: unknown } | undefined)?.type === "imageGeneration") {
+      if (!this.turnActive || !this.threadId || params.threadId !== this.threadId || !this.activityTurnId || params.turnId !== this.activityTurnId) return;
+      const output = this.images.observe(params.item as Record<string, unknown>, message.method === "item/completed", this.threadId, this.options.nativeConfigHome);
+      if (output) this.emit({ type: "output", output });
+      return;
+    }
     if (message.method === "thread/tokenUsage/updated") {
       this.context = codexContextUsage(params.tokenUsage);
       this.emitContext();

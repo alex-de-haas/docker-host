@@ -198,7 +198,8 @@ test("physically erases reviewed resume files under home custody and preserves o
   const provider = new CodexConnections(data, cache, { get: async () => null, set: async () => {}, delete: async () => {} });
   const target = { sessionId: "owned", nativeId: "thread", bindings: [] };
   const home = path.join(data, "native-sessions", "owned"), sibling = path.join(data, "native-sessions", "sibling");
-  const privateFiles = ["sessions/thread.jsonl", "archived_sessions/previous.jsonl", "state_5.sqlite", "state_5.sqlite-wal", "history.jsonl"];
+  const privateFiles = ["sessions/thread.jsonl", "archived_sessions/previous.jsonl", "generated_images/thread/image.png",
+    "generated_images/thread/animation.gif", "state_5.sqlite", "state_5.sqlite-wal", "history.jsonl"];
   const protectedFiles = ["plugins/cache/local/offline-plugin", "auth.json", "config.toml", "unrecognized-file"];
   for (const relative of [...privateFiles, ...protectedFiles]) {
     await mkdir(path.dirname(path.join(home, relative)), { recursive: true });
