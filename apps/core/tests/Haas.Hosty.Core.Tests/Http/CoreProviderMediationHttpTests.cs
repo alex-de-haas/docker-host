@@ -747,12 +747,18 @@ public sealed class CoreProviderMediationHttpTests
             fenceIfNotAdmitted = new { sessionId, startDigest = request.BodyHash } }));
         var stop = request with { Operation = "runs.cancel", Method = "PUT", Path = $"/runs/{pendingRun}/stop", RunId = pendingRun,
             BodyHash = CoreProviderMediation.Hash(cancelBytes), Ceiling = null };
+        var output = stop with { Operation = "runs.outputs.read", Method = "GET", Path = $"/runs/{pendingRun}/outputs/{Guid.NewGuid():D}",
+            SessionId = null, BodyHash = CoreProviderMediation.Hash([]) };
+        var receipt = output with { Operation = "runs.outputs.ack", Method = "PUT", Path = output.Path + "/ack",
+            BodyHash = CoreProviderMediation.Hash(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { sha256 = new string('a', 64) }))) };
         CoreAgentBinding? lastStop = null;
-        foreach (var current in new[] { cancelled, cancelled with { Status = "Cancelled", Attempts = [cancelled.Attempts[0] with {
+        foreach (var current in new[] { task with { Status = "Done" },
+            task with { Attempts = [task.Attempts[0] with { Receipt = new(executionId, 2, "succeeded", true, "now", "now") }] },
+            cancelled, cancelled with { Status = "Cancelled", Attempts = [cancelled.Attempts[0] with {
             Receipt = new(executionId, 2, "cancelled", true, "now", "now") }] } })
         {
             transport.Reply = JsonSerializer.SerializeToElement(current, JsonSerializerOptions.Web);
-            foreach (var operation in new[] { stop,
+            foreach (var operation in new[] { stop, output, receipt,
                 stop with { Operation = "runs.read", Method = "GET", Path = $"/runs/{pendingRun}", SessionId = null, BodyHash = CoreProviderMediation.Hash([]) },
                 stop with { Operation = "runs.events", Method = "GET", Path = $"/runs/{pendingRun}/events", SessionId = null, BodyHash = CoreProviderMediation.Hash([]) },
                 stop with { Operation = "runs.controls.read", Method = "GET", Path = $"/runs/{pendingRun}/controls/" + Guid.NewGuid(), SessionId = null, BodyHash = CoreProviderMediation.Hash([]) } })
@@ -788,6 +794,8 @@ public sealed class CoreProviderMediationHttpTests
         {
             transport.Reply = JsonSerializer.SerializeToElement(stale, JsonSerializerOptions.Web);
             Assert.Equal(HttpStatusCode.Forbidden, (await consumerClient.PostAsJsonAsync(authorizeRoute, stop)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await consumerClient.PostAsJsonAsync(authorizeRoute, output)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await consumerClient.PostAsJsonAsync(authorizeRoute, receipt)).StatusCode);
             await Assert.ThrowsAsync<AppIdentityException>(() => agent.Introspect(native,
                 new(lastStop!.Token, stop.Operation, stop.Method, stop.Path, stop.BodyHash), default));
         }

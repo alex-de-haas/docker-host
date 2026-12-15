@@ -34,6 +34,10 @@ on acknowledgement, expiry after 24 hours or earlier disposal of the source run.
 GET returns HTTP 410 for a released or expired payload while the ready metadata remains.
 Replay metadata is a record of what was produced. It does not extend the delivery window.
 
+The current task executor retains delivery authority after completion or cancellation.
+Core rechecks the owner, executor installation, attempt, root generation and original
+grant for each operation. A replacement attempt invalidates the previous executor's access.
+
 ## Codex
 
 The `output.images` capability describes the adapter. Actual generation depends on
