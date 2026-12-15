@@ -8,6 +8,10 @@ Use `Client::from_env()` in the trusted backend. Core supplies `HOSTY_CORE_ORIGI
 
 Check `client.protocol().await?["version"] == 2` before initiating a PKCE login. The app handles browser state, redirects and cookies. Call `client.exchange(code, verifier).await?` and keep the returned `accessToken` private. Revalidate it before granting access to the user's data. Bind that data to the returned `userId` and enforce your app's role policy using `hostRole`.
 
+## Receive an Assistant v1 request
+
+Pass the incoming bearer and the provider's registered key to `client.verify_assistant(token, key).await?` on every request. Core checks the caller and current authorization. Enforce your own role policy on the returned `hostRole` and isolate data by `userId`, `callerAppId` and `callerInstallation`. Never reuse this token as a browser grant. With the optional `apps.read` permission, `client.app_directory().await?` returns the installed applications. Keep the directory server-side.
+
 ## Start a turn
 
 Ask the user to select an available entry from `client.providers(grant).await?`. Pass this entry to `client.agent`. Use `agent.connections(None)` and follow each page's `nextCursor`. Offer ready connections and use `agent.models(connection_id)` to select an available model. The following example accepts that selection and starts a turn with stable, distinct session and run UUIDs.
