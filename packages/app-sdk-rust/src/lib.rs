@@ -173,6 +173,16 @@ impl Client {
     }
 
     async fn core(&self, route: &str, scope: Scope<'_>, body: Option<Value>) -> Result<Value> {
+        self.core_request(route, scope, body, &[]).await
+    }
+
+    async fn core_request(
+        &self,
+        route: &str,
+        scope: Scope<'_>,
+        body: Option<Value>,
+        query: &[(&str, &str)],
+    ) -> Result<Value> {
         let mut url = self.origin.clone();
         let mut segments = url
             .path_segments_mut()
@@ -184,9 +194,8 @@ impl Client {
         }
         segments.extend(route.split('/'));
         drop(segments);
-        // Core only includes individually addressable implementations on explicit opt-in.
-        if route == "providers/agent" {
-            url.query_pairs_mut().append_pair("named", "true");
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
         }
         let mut request = match body {
             Some(data) => self.http.post(url).json(&data),
@@ -265,6 +274,42 @@ impl Client {
         Ok(identity)
     }
 
+    /// Ask Core to identify the installed host for an embedded panel.
+    /// Compare userId to the local actor before returning metadata to the browser.
+    pub async fn ui_bootstrap(&self, grant: &str, parent_origin: &str) -> Result<Value> {
+        let valid = |s: &str| {
+            Url::parse(s).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == s
+            })
+        };
+        if !valid(parent_origin) {
+            return Err(Error::http(400, "invalid_parent_origin"));
+        }
+        let data = self
+            .core_request(
+                "ui/bootstrap",
+                Scope::User(grant),
+                None,
+                &[("parentOrigin", parent_origin)],
+            )
+            .await?;
+        if data["version"] != 1 || !valid(field(&data, "coreOrigin")?) {
+            return Err(invalid_response());
+        }
+        field(&data, "userId")?;
+        field(&data["app"], "installationId")?;
+        field(&data["peer"], "appId")?;
+        field(&data["peer"], "installationId")?;
+        if field(&data["app"], "appId")? != self.app
+            || !data["peer"]["origins"]
+                .as_array()
+                .is_some_and(|origins| origins.iter().any(|o| o == parent_origin))
+        {
+            return Err(Error::http(403, "untrusted_parent"));
+        }
+        Ok(data)
+    }
+
     /// Validate an incoming Assistant v1 request for this app's declared key.
     /// Enforce local role policy and bind records to both the user and calling installation.
     pub async fn verify_assistant(&self, token: &str, key: &str) -> Result<Value> {
@@ -303,7 +348,12 @@ impl Client {
     /// Revalidate the user before exposing selections and keep transport URLs server-side.
     pub async fn providers(&self, grant: &str) -> Result<Vec<Value>> {
         let response = self
-            .core("providers/agent", Scope::User(grant), None)
+            .core_request(
+                "providers/agent",
+                Scope::User(grant),
+                None,
+                &[("named", "true")],
+            )
             .await?;
         let entries = response["providers"]
             .as_array()

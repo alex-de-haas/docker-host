@@ -8,6 +8,10 @@ Use `Client::from_env()` in the trusted backend. Core supplies `HOSTY_CORE_ORIGI
 
 Check `client.protocol().await?["version"] == 2` before initiating a PKCE login. The app handles browser state, redirects and cookies. Call `client.exchange(code, verifier).await?` and keep the returned `accessToken` private. Revalidate it before granting access to the user's data. Bind that data to the returned `userId` and enforce your app's role policy using `hostRole`.
 
+## Verify the parent of an embedded panel
+
+Call `client.ui_bootstrap(grant, parent_origin).await?` using the browser's exact message origin. Match the returned user to the signed-in user before sending identity metadata to that window. The parent must still match the original frame and origin. Keep the grant and service credential on the backend.
+
 ## Receive an Assistant v1 request
 
 Pass the incoming bearer and the provider's registered key to `client.verify_assistant(token, key).await?` on every request. Core checks the caller and current authorization. Enforce your own role policy on the returned `hostRole` and isolate data by `userId`, `callerAppId` and `callerInstallation`. Never reuse this token as a browser grant. With the optional `apps.read` permission, `client.app_directory().await?` returns the installed applications. Keep the directory server-side.

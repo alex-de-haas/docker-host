@@ -39,6 +39,52 @@ fn op(verb: &str, route: &str) -> wiremock::MockBuilder {
 }
 
 #[tokio::test]
+async fn embedded_panel_binds_the_exact_origin_to_verified_identities() {
+    let core = MockServer::start().await;
+    let app = client(&core);
+    let parent = "https://shell.example:9000";
+    for bad in [
+        "null",
+        "file://host",
+        "http://user@host",
+        "https://shell.example/",
+        "http://test?x=y",
+    ] {
+        assert_eq!(
+            app.ui_bootstrap("actor", bad).await.unwrap_err().status(),
+            Some(400)
+        );
+    }
+    let data = json!({"version":1,"userId":"owner","coreOrigin":"http://core.example",
+        "app":{"appId":"consumer.sample","installationId":"self"},
+        "peer":{"appId":"shell","installationId":"parent","origins":[parent]}});
+    for token in ["actor", "different-parent", "different-app", "incomplete"] {
+        let mut reply = data.clone();
+        match token {
+            "different-parent" => reply["peer"]["origins"] = json!(["https://shell.example"]),
+            "different-app" => reply["app"]["appId"] = json!("other"),
+            "incomplete" => reply["peer"]["installationId"] = Value::Null,
+            _ => {}
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/internal/apps/consumer.sample/ui/bootstrap"))
+            .and(header("Authorization", "Bearer service"))
+            .and(header("X-Hosty-User-Token", token))
+            .and(query_param("parentOrigin", parent))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .expect(1)
+            .mount(&core)
+            .await;
+        let result = app.ui_bootstrap(token, parent).await;
+        if token == "actor" {
+            assert_eq!(result.unwrap(), data)
+        } else {
+            assert!(result.is_err())
+        }
+    }
+}
+
+#[tokio::test]
 async fn assistant_identity_and_directory_use_service_authority_only() {
     let core = MockServer::start().await;
     let app = client(&core);
