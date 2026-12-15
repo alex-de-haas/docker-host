@@ -190,7 +190,7 @@ async fn authorizes_exact_bytes_and_paths_for_sessions_runs_stream_and_cancel() 
         (
             "PUT",
             format!("/runs/{RUN}/stop"),
-            json!({"run":{"id":RUN,"provider":provider()},"requestId":REQUEST}),
+            json!({"run":{"id":RUN,"provider":provider()},"requestId":REQUEST,"state":"accepted","revision":"0"}),
         ),
     ] {
         op(verb, &route)
@@ -261,6 +261,56 @@ async fn authorizes_exact_bytes_and_paths_for_sessions_runs_stream_and_cancel() 
             );
             assert_eq!(p.body_json::<Value>().unwrap(), body);
         }
+    }
+}
+
+#[tokio::test]
+async fn requires_valid_control_ids_and_matching_receipts() {
+    let core = MockServer::start().await;
+    let backend = MockServer::start().await;
+    let agent = client(&core).agent("actor", &provider()).unwrap();
+    for input in [
+        json!({}),
+        json!({"requestId":null}),
+        json!({"requestId":"invalid"}),
+    ] {
+        let error = agent.cancel(RUN, &input).await.unwrap_err();
+        assert_eq!(error.status(), Some(400));
+        assert_eq!(error.code(), "invalid_input");
+    }
+    assert!(core.received_requests().await.unwrap().is_empty());
+
+    auth()
+        .respond_with(ResponseTemplate::new(200).set_body_json(grant(&backend.uri())))
+        .mount(&core)
+        .await;
+    let body = json!({"requestId":REQUEST});
+    for (key, value) in [
+        ("requestId", Value::Null),
+        ("requestId", json!(SESSION)),
+        ("state", Value::Null),
+        ("state", json!("cancelled")),
+        ("revision", Value::Null),
+        ("revision", json!(1)),
+        ("revision", json!("01")),
+        ("revision", json!("-1")),
+        ("revision", json!("9".repeat(41))),
+    ] {
+        let mut receipt = json!({
+            "run":{"id":RUN,"provider":provider()},"requestId":REQUEST,
+            "state":"applied","revision":"1"
+        });
+        receipt[key] = value;
+        let _response = op("PUT", &format!("/runs/{RUN}/stop"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+            .expect(1)
+            .mount_as_scoped(&backend)
+            .await;
+        assert_eq!(
+            agent.cancel(RUN, &body).await.unwrap_err().code(),
+            "response_invalid",
+            "{key}"
+        );
     }
 }
 

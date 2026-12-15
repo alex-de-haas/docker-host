@@ -30,6 +30,21 @@ fn segment(id: &str) -> Result<&str> {
     Ok(id)
 }
 
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+// A receipt uses the Agent v2 sequence format, which includes zero.
+fn is_sequence(value: &str) -> bool {
+    (1..=40).contains(&value.len())
+        && (value == "0" || !value.starts_with('0'))
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn query(key: &str, cursor: Option<&str>) -> Result<String> {
     let Some(value) = cursor else {
         return Ok(String::new());
@@ -156,10 +171,30 @@ impl Agent {
         metadata: Value,
         body: Option<&Value>,
     ) -> Result<Value> {
+        let control_id = match op {
+            "runs.cancel" | "runs.control" | "runs.respond" => Some(
+                body.and_then(|input| input["requestId"].as_str())
+                    .filter(|id| is_uuid(id))
+                    .ok_or_else(|| Error::http(400, "invalid_input"))?,
+            ),
+            _ => None,
+        };
         let response = self
             .request(op, method, path, metadata.clone(), body)
             .await?;
         let data = read_json(response).await?;
+        if let Some(request_id) = control_id {
+            self.check_ref(&data["run"], &metadata["runId"])?;
+            if field(&data, "requestId")? != request_id
+                || !is_sequence(field(&data, "revision")?)
+                || !matches!(
+                    field(&data, "state")?,
+                    "accepted" | "applied" | "rejected" | "superseded" | "unknown"
+                )
+            {
+                return Err(invalid_response());
+            }
+        }
         match op {
             "sessions.create" | "sessions.read" => {
                 self.check_ref(&data["ref"], &metadata["sessionId"])?
@@ -167,12 +202,6 @@ impl Agent {
             "runs.start" | "runs.read" => {
                 self.check_ref(&data["ref"], &metadata["runId"])?;
                 if op == "runs.start" && data["sessionId"] != metadata["sessionId"] {
-                    return Err(invalid_response());
-                }
-            }
-            "runs.cancel" | "runs.control" | "runs.respond" => {
-                self.check_ref(&data["run"], &metadata["runId"])?;
-                if data["requestId"] != body.ok_or_else(invalid_response)?["requestId"] {
                     return Err(invalid_response());
                 }
             }
