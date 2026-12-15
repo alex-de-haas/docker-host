@@ -21,6 +21,10 @@ Every operation requests a Core binding with the exact provider, method, relativ
 
 Session creation, revision-based turns, run lookup, decision responses, controls and cancellation use the Agent v2 routes. JSON commands and responses have a one MiB limit. Event observation returns the raw SSE response for the caller to validate, checkpoint and reconnect. Continuing a native session uses another run with fresh revisions and an explicit resume request.
 
+## Embedded panels
+
+The backend can verify a parent window's origin using the UI bootstrap endpoint. Core binds the current user, calling installation and parent installation to a single host. The SDK rejects malformed origins, mismatched app IDs and responses that omit the requested origin. The application must check the returned user against its session before allowing its embedded client to report readiness.
+
 ## Assistant providers
 
 The provider backend validates each incoming Assistant v1 bearer with Core using the registered interface key and its own service credential. The response identifies the current user, calling app and installation. The app applies its own role policy and scopes stored handoffs to that identity. The optional app directory lookup requires `apps.read` and allows providers to validate application references before delivering a draft.
