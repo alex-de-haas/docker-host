@@ -39,6 +39,73 @@ fn op(verb: &str, route: &str) -> wiremock::MockBuilder {
 }
 
 #[tokio::test]
+async fn assistant_identity_and_directory_use_service_authority_only() {
+    let core = MockServer::start().await;
+    let app = client(&core);
+    let identity = json!({"userId":"alice","hostRole":"host.admin","callerAppId":"shell",
+        "callerInstallation":"installation","kind":"assistant","key":"chat"});
+    let directory = json!({"apps":[{"id":"sample.app"}]});
+    for (verb, route, body) in [
+        ("POST", "provider/introspect", &identity),
+        ("GET", "app-directory", &directory),
+    ] {
+        let mut mock = Mock::given(method(verb))
+            .and(path(format!("/api/internal/apps/consumer.sample/{route}")))
+            .and(header("Authorization", "Bearer service"))
+            .and(header_missing("X-Hosty-User-Token"));
+        if verb == "POST" {
+            mock = mock.and(body_json(
+                json!({"token":"invocation","kind":"assistant","key":"chat"}),
+            ));
+        }
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&core)
+            .await;
+    }
+    assert_eq!(
+        app.verify_assistant("invocation", "chat").await.unwrap(),
+        identity
+    );
+    assert_eq!(app.app_directory().await.unwrap(), directory);
+}
+
+#[tokio::test]
+async fn refuses_mismatched_or_incomplete_assistant_identity() {
+    let core = MockServer::start().await;
+    let app = client(&core);
+    assert!(app.verify_assistant("", "chat").await.is_err());
+    assert!(app.verify_assistant("token", " ").await.is_err());
+    for (key, value) in [
+        ("kind", "tts"),
+        ("key", "another"),
+        ("userId", ""),
+        ("callerAppId", ""),
+        ("callerInstallation", " "),
+        ("hostRole", ""),
+    ] {
+        let mut identity = json!({"userId":"alice","hostRole":"host.admin","callerAppId":"shell",
+            "callerInstallation":"installation","kind":"assistant","key":"chat"});
+        identity[key] = json!(value);
+        Mock::given(method("POST"))
+            .and(body_json(
+                json!({"token":key,"kind":"assistant","key":"chat"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(identity))
+            .expect(1)
+            .mount(&core)
+            .await;
+        assert!(app.verify_assistant(key, "chat").await.is_err());
+    }
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apps":[{}]})))
+        .expect(1)
+        .mount(&core)
+        .await;
+    assert!(app.app_directory().await.is_err());
+}
+
+#[tokio::test]
 async fn verifies_pkce_and_current_identity_without_sending_credentials_to_discovery() {
     let core = MockServer::start().await;
     let app = client(&core);

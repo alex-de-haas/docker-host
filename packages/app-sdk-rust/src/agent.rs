@@ -125,7 +125,11 @@ impl Agent {
         for attempt in 0..=1 {
             let auth = self
                 .client
-                .core("agent/authorize", Some(&self.grant), Some(metadata.clone()))
+                .core(
+                    "agent/authorize",
+                    crate::Scope::User(&self.grant),
+                    Some(metadata.clone()),
+                )
                 .await?;
             let base = self.binding(&auth)?;
             let url = format!("{}{}", base.as_str().trim_end_matches('/'), path);

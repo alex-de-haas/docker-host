@@ -1,6 +1,6 @@
 [package]
 name = "hosty-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Async backend client for Core app grants and the Agent v2 provider interface"

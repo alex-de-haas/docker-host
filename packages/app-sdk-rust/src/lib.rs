@@ -128,6 +128,12 @@ pub struct Client {
     docker: bool,
 }
 
+enum Scope<'a> {
+    Auth,
+    Service,
+    User(&'a str),
+}
+
 impl Client {
     /// Read the runtime-injected configuration once. Reuse this client across users.
     pub fn from_env() -> Result<Self> {
@@ -166,12 +172,12 @@ impl Client {
         })
     }
 
-    async fn core(&self, route: &str, grant: Option<&str>, body: Option<Value>) -> Result<Value> {
+    async fn core(&self, route: &str, scope: Scope<'_>, body: Option<Value>) -> Result<Value> {
         let mut url = self.origin.clone();
         let mut segments = url
             .path_segments_mut()
             .map_err(|_| Error::new("invalid_endpoint"))?;
-        if grant.is_some() {
+        if !matches!(scope, Scope::Auth) {
             segments.extend(["api", "internal", "apps", &self.app]);
         } else {
             segments.extend(["api", "auth", "apps"]);
@@ -186,7 +192,7 @@ impl Client {
             Some(data) => self.http.post(url).json(&data),
             None => self.http.get(url),
         };
-        if let Some(token) = grant {
+        if let Scope::User(token) = scope {
             if token.trim().is_empty() {
                 return Err(Error::http(401, "actor_required"));
             }
@@ -228,7 +234,7 @@ impl Client {
         let value = self
             .core(
                 "token",
-                None,
+                Scope::Auth,
                 Some(json!({"code":code, "codeVerifier":code_verifier})),
             )
             .await?;
@@ -242,7 +248,11 @@ impl Client {
             return Err(Error::http(401, "actor_required"));
         }
         let identity = self
-            .core("revalidate", None, Some(json!({"accessToken": grant})))
+            .core(
+                "revalidate",
+                Scope::Auth,
+                Some(json!({"accessToken": grant})),
+            )
             .await?;
         if identity["active"] != true {
             return Err(Error::http(401, "inactive_grant"));
@@ -255,10 +265,46 @@ impl Client {
         Ok(identity)
     }
 
+    /// Validate an incoming Assistant v1 request for this app's declared key.
+    /// Enforce local role policy and bind records to both the user and calling installation.
+    pub async fn verify_assistant(&self, token: &str, key: &str) -> Result<Value> {
+        if token.trim().is_empty() || token.len() > 8192 {
+            return Err(Error::http(401, "token_invalid"));
+        }
+        if key.trim().is_empty() {
+            return Err(Error::http(400, "provider_key_required"));
+        }
+        let identity = self
+            .core(
+                "provider/introspect",
+                Scope::Service,
+                Some(json!({"token":token, "kind":"assistant", "key":key})),
+            )
+            .await?;
+        if identity["kind"] != "assistant" || identity["key"] != key {
+            return Err(Error::http(403, "provider_mismatch"));
+        }
+        for name in ["callerAppId", "callerInstallation", "userId", "hostRole"] {
+            field(&identity, name)?;
+        }
+        Ok(identity)
+    }
+
+    /// Read installed app metadata using the app's own apps.read permission.
+    pub async fn app_directory(&self) -> Result<Value> {
+        let directory = self.core("app-directory", Scope::Service, None).await?;
+        for entry in directory["apps"].as_array().ok_or_else(invalid_response)? {
+            field(entry, "id")?;
+        }
+        Ok(directory)
+    }
+
     /// Return installed v2 entries. Core checks the app's permission for this directory.
     /// Revalidate the user before exposing selections and keep transport URLs server-side.
     pub async fn providers(&self, grant: &str) -> Result<Vec<Value>> {
-        let response = self.core("providers/agent", Some(grant), None).await?;
+        let response = self
+            .core("providers/agent", Scope::User(grant), None)
+            .await?;
         let entries = response["providers"]
             .as_array()
             .ok_or_else(invalid_response)?;
