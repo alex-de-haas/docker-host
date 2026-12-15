@@ -30,6 +30,17 @@ test('the PR planner is covered by its own Nx workflow target', () => {
   assert.deepEqual(groups.workflow, ['repository-checks']);
 });
 
+test('Rust app SDK sources and its reusable workflow select the Rust runner', () => {
+  for (const path of ['Cargo.toml', 'src/agent.rs', 'tests/contract.rs', 'project.json']) {
+    const { groups, tasks } = select('packages/app-sdk-rust/' + path);
+    assert.deepEqual(groups.rust, ['app-sdk-rust'], path);
+    assert.deepEqual(Object.keys(tasks), ['app-sdk-rust:pr'], path);
+  }
+  const { groups } = select('.github/workflows/rust-sdk.yml');
+  assert.deepEqual(groups.rust, ['app-sdk-rust']);
+  assert.deepEqual(groups.workflow, ['repository-checks']);
+});
+
 test('Harness changes keep the web prerequisite and avoid unrelated platform checks', () => {
   const { groups, tasks, dependencies } = select('apps/harness/src/agent-providers/chat-delivery.ts',
     'apps/harness/manifest.json', 'apps/harness/web/src/lib/assistant-stream.test.ts',

@@ -26,6 +26,7 @@ jobs:
       dotnet: ${{ steps.plan.outputs.dotnet }}
       native-aot: ${{ steps.plan.outputs['native-aot'] }}
       providers: ${{ steps.plan.outputs.providers }}
+      rust: ${{ steps.plan.outputs.rust }}
       swift: ${{ steps.plan.outputs.swift }}
       cardputer: ${{ steps.plan.outputs.cardputer }}
       workflow: ${{ steps.plan.outputs.workflow }}
@@ -310,6 +311,11 @@ jobs:
             --working-directory="$PWD" --setenv=PATH="$PATH" "$(command -v node)" \
             packages/agent-provider-runtime/scripts/writer-scope-acceptance.mjs required
 
+  rust:
+    needs: changes
+    if: ${{ needs.changes.outputs.rust != '[]' }}
+    uses: ./.github/workflows/rust-sdk.yml
+
   swift:
     name: Swift Shell
     # Xcode is required on a macOS runner selected by the Nx task plan.
@@ -404,7 +410,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [changes, versions, docs, ci-policy, node, dotnet, native-aot, providers, swift, cardputer, workflow]
+    needs: [changes, versions, docs, ci-policy, node, dotnet, native-aot, providers, rust, swift, cardputer, workflow]
     steps:
       - uses: actions/checkout@v7
         with:

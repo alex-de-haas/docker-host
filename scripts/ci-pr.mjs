@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const mandatoryJobs = ['changes', 'versions', 'docs', 'ci-policy'];
-const runnerJobs = ['node', 'dotnet', 'native-aot', 'providers', 'swift', 'cardputer', 'workflow'];
+const runnerJobs = ['node', 'dotnet', 'native-aot', 'providers', 'rust', 'swift', 'cardputer', 'workflow'];
 const localRoots = new Set(['.claude', '.claude-plugin', '.codex', '.vscode', 'assets', 'channels',
   'distribution', 'docs', 'skills']);
 const repositoryFiles = new Set(['.dockerignore', '.editorconfig', '.gitattributes', '.gitignore',

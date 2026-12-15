@@ -1,11 +1,7 @@
 name: Rust SDK
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - packages/app-sdk-rust/**
-      - .github/workflows/rust-sdk.yml
+  workflow_call:
   push:
     branches: [main]
     paths:

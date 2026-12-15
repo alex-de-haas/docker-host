@@ -1,0 +1,25 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "app-sdk-rust",
+  "tags": ["pr:rust"],
+  "targets": {
+    "pr": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "inputs": [
+        "default",
+        "noNpm",
+        "{workspaceRoot}/.github/workflows/rust-sdk.yml"
+      ],
+      "options": {
+        "cwd": "packages/app-sdk-rust",
+        "parallel": false,
+        "commands": [
+          "cargo +stable fmt --check",
+          "cargo +stable clippy --all-targets -- -D warnings",
+          "cargo +stable test"
+        ]
+      }
+    }
+  }
+}
