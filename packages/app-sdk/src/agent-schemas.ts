@@ -4,6 +4,7 @@ const ref = (name: string): Schema => ({ $ref: `#/components/schemas/${name}` })
 const text = (maxLength = 256): Schema => ({ type: "string", minLength: 1, maxLength });
 const id: Schema = { type: "string", pattern: "^[A-Za-z0-9_-]{1,256}$" };
 const uuid: Schema = { type: "string", format: "uuid" };
+const outputId: Schema = { ...uuid, pattern: "^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$" };
 const revision: Schema = { type: "string", pattern: "^[1-9][0-9]{0,39}$" };
 const sequence: Schema = { type: "string", pattern: "^(0|[1-9][0-9]{0,39})$" };
 const digest: Schema = { type: "string", pattern: "^[a-f0-9]{64}$" };
@@ -73,11 +74,20 @@ export const AGENT_SCHEMAS: Record<string, Schema> = {
   Message: object({ id, source: ref("Source"), role: { enum: ["assistant", "user", "system"] }, text: { type: "string", maxLength: 1048576 }, state: { enum: ["streaming", "complete", "interrupted"] } }, ["id", "role", "text", "state"], true),
   Tool: object({ id, source: ref("Source"), name: text(), input: {}, output: { type: "string", maxLength: 1048576 }, state: { enum: ["running", "completed", "failed", "cancelled", "unknown"] }, truncated: boolean,
     command: object({ status: { enum: ["completed", "failed", "cancelled", "unknown"] }, exitCode: { type: "integer" }, durationMs: { type: "integer", minimum: 0 }, summary: text(65536) }, ["status"]) }, ["id", "name", "state"], true),
+  Output: {
+    ...object({ id: outputId, kind: { enum: ["file", "image", "audio", "video"] },
+      state: { enum: ["generating", "ready", "failed", "cancelled", "expired"] }, messageId: id,
+      name: { ...text(), pattern: "^[^\\\\/\\r\\n\\t]+$" }, mimeType: { ...text(128), pattern: "^[\\w.+-]+/[\\w.+-]+$" },
+      sizeBytes: { type: "integer", minimum: 0, maximum: 33554432 }, sha256: digest }, ["id", "kind", "state"]),
+    if: { properties: { state: { const: "ready" } } }, then: { required: ["name", "mimeType", "sizeBytes", "sha256"] },
+  },
+  OutputAck: object({ sha256: digest }),
+  OutputReceipt: object({ acknowledged: { const: true } }),
   RunSnapshot: object({ ref: ref("QualifiedRef"), sessionId: id, generation: uuid, revision: sequence,
     state: { enum: terminalStates }, phase: { enum: phases }, stopConfirmed: boolean, writerScopeClosed: boolean, freshness: { enum: ["current", "last_known", "unavailable"] }, observedAt: { type: "string", format: "date-time" },
     configurationRevision: revision, lastSequence: sequence, cursor: text(8192), pending: list(ref("PendingDecision"), 256),
     effects: object({ certainty: { enum: ["known", "unknown"] }, unresolvedCallIds: unique(id, 1024) }), result: ref("Result"), messages: list(ref("Message"), 4096), tools: list(ref("Tool"), 4096),
-    agents: list(ref("ChildAgent"), 1024),
+    agents: list(ref("ChildAgent"), 1024), outputs: list(ref("Output"), 16),
     selection: object({ requested: ref("Selection"), effective: ref("Selection") }), admissionRef: text(),
     coverage: object({ messages: { enum: ["complete", "truncated"] }, tools: { enum: ["complete", "truncated"] }, decisions: { enum: ["complete", "truncated"] } }, ["messages", "tools"]),
     executionUsage: object({ sequence, activeMs: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER }, unknown: boolean }),
@@ -134,7 +144,7 @@ const page = (key: string, item: string): Schema => object({ [key]: list(ref(ite
 AGENT_SCHEMAS.SessionPage = page("sessions", "Session");
 AGENT_SCHEMAS.ConnectionPage = page("connections", "Connection");
 AGENT_SCHEMAS.ConnectionUsage = object({ observedAt: { type: "string", format: "date-time" }, available: boolean, data: { type: "object", additionalProperties: true } }, ["observedAt", "available"], true);
-const parameter = (name: string): Schema => ({ name, in: "path", required: true, schema: id });
+const parameter = (name: string): Schema => ({ name, in: "path", required: true, schema: name === "outputId" ? outputId : id });
 const errors: Record<string, Schema> = Object.fromEntries([400, 401, 403, 404, 409, 410, 413, 422, 429, 503].map(status => [String(status), { description: "Structured agent error; retryable never authorizes another mutation UUID.", content: { "application/json": { schema: ref("Error") } } }]));
 function operation(operationId: string, response: string, input?: string, pathParameters: string[] = [], statuses = [200]): Schema {
   return { operationId, security: [{ coreOperation: [] }], parameters: pathParameters.map(parameter), ...(input ? { requestBody: { required: true, content: { "application/json": { schema: ref(input) } } } } : {}),
@@ -178,6 +188,11 @@ export const AGENT_OPENAPI: Schema = {
     "/sessions/{sessionId}/configurations/{configurationId}": { put: operation("sessions.configure", "Session", "ConfigurationCreate", ["sessionId", "configurationId"], [200, 201]) },
     "/sessions/{sessionId}/runs/{runId}": { put: operation("runs.start", "RunSnapshot", "RunInput", ["sessionId", "runId"], [200, 202]) },
     "/runs/{runId}": { get: operation("runs.read", "RunSnapshot", undefined, ["runId"]) },
+    "/runs/{runId}/outputs/{outputId}": { get: { operationId: "runs.outputs.read", security: [{ coreOperation: [] }], parameters: [parameter("runId"), parameter("outputId")],
+      responses: { ...errors, "200": { description: "Ready output. Verify the snapshot size and SHA-256 before storing.",
+        headers: { "Cache-Control": { schema: { const: "no-store" } } }, content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } } } } } },
+    "/runs/{runId}/outputs/{outputId}/ack": { put: { ...operation("runs.outputs.ack", "OutputReceipt", "OutputAck", ["runId", "outputId"]),
+      description: "Acknowledge durable consumer storage. Idempotent for this output and digest. The provider may now release the bytes." } },
     "/runs/{runId}/events": { get: { operationId: "runs.events", security: [{ coreOperation: [] }], parameters: [parameter("runId"), { name: "after", in: "query", schema: text(8192) }, { name: "Last-Event-ID", in: "header", schema: text(8192) }],
       description: "At-least-once SSE. after and Last-Event-ID must agree. Persisted Event envelopes use event: agent and an opaque id cursor. 410 replay_expired requires installing a fresh atomic snapshot before following its cursor. Disconnect never cancels execution.",
       responses: { ...errors, "200": { description: "Persisted agent event stream.", content: { "text/event-stream": { schema: { type: "string" }, "x-event-schema": ref("Event") } } } } } },

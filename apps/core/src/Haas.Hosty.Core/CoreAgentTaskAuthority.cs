@@ -8,8 +8,9 @@ internal sealed record CoreAgentTaskAuthority(string Kind, CoreTaskDispatchRef D
 internal sealed partial class CoreAgentExecution
 {
     // Cancellation revokes new execution effects while retaining the exact current attempt's
-    // observation and Stop authority. A pre-admission cancellation fence must not need admission.
-    private static bool TaskObservationOrStop(string operation) => operation is "runs.cancel" or "runs.closure" or "runs.read" or "runs.events" or "runs.controls.read";
+    // observation, output delivery and Stop authority. A pre-admission cancellation fence must not need admission.
+    private static bool TaskObservationOrStop(string operation) => operation is "runs.cancel" or "runs.closure" or "runs.read" or "runs.events"
+        or "runs.controls.read" or "runs.outputs.read" or "runs.outputs.ack";
 
     private async Task<(CoreCapabilityCaller Caller, CoreCallerAuthority Origin, DateTimeOffset Expires)> TaskAuthority(
         AppRecord consumer, CoreAgentTaskAuthority authority, string operation, CancellationToken ct)

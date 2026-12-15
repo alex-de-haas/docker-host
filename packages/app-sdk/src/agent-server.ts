@@ -1,11 +1,11 @@
-import { AgentApiError, AGENT_EVENT_VERSION, isAgentDisplayName, type AgentAttachmentChunk, type AgentCancelInput, type AgentCapabilities, type AgentConfiguration,
+import { AgentApiError, AGENT_EVENT_VERSION, AGENT_OUTPUT_MAX_BYTES, AGENT_OUTPUT_MAX_COUNT, isAgentDisplayName, type AgentAttachmentChunk, type AgentCancelInput, type AgentCapabilities, type AgentConfiguration,
   type AgentConfigurationCreate, type AgentControlReceipt, type AgentEvent, type AgentMcpSelection, type AgentOperation,
   type AgentPendingDecision, type AgentProviderRef, type AgentResponseInput, type AgentRunControlInput, type AgentRunInput,
   type AgentRunSnapshot, type AgentSession, type AgentSessionCreate } from "./agent.js";
 
 export const AGENT_COMMAND_MAX_BYTES = 1024 * 1024;
 type ObjectValue = Record<string, unknown>;
-type AgentParsedBase = { method: string; path: string; sessionId?: string; runId?: string; requestId?: string; connectionId?: string; attachmentId?: string; chunkIndex?: number; query: { cursor?: string; limit?: number; after?: string } };
+type AgentParsedBase = { method: string; path: string; sessionId?: string; runId?: string; requestId?: string; connectionId?: string; attachmentId?: string; chunkIndex?: number; outputId?: string; query: { cursor?: string; limit?: number; after?: string } };
 export type AgentParsedRequest = AgentParsedBase & (
   | { operation: "sessions.create"; input: AgentSessionCreate }
   | { operation: "sessions.configure"; input: AgentConfigurationCreate }
@@ -15,7 +15,9 @@ export type AgentParsedRequest = AgentParsedBase & (
   | { operation: "runs.cancel"; input: AgentCancelInput }
   | { operation: "runs.control"; input: AgentRunControlInput }
   | { operation: "attachments.write"; input: AgentAttachmentChunk }
-  | { operation: Exclude<AgentOperation, "sessions.create" | "sessions.configure" | "runs.start" | "runs.respond" | "runs.cancel" | "runs.discard" | "runs.control" | "attachments.write">; input: undefined }
+  | { operation: "runs.outputs.read"; runId: string; outputId: string; input: undefined }
+  | { operation: "runs.outputs.ack"; runId: string; outputId: string; input: { sha256: string } }
+  | { operation: Exclude<AgentOperation, "sessions.create" | "sessions.configure" | "runs.start" | "runs.respond" | "runs.cancel" | "runs.discard" | "runs.control" | "attachments.write" | "runs.outputs.read" | "runs.outputs.ack">; input: undefined }
 );
 function fail(message: string, status = 400, code = "invalid_input"): never { throw new AgentApiError(code, message, status); }
 const object = (value: unknown): value is ObjectValue => !!value && typeof value === "object" && !Array.isArray(value);
@@ -168,10 +170,15 @@ export function validateAgentRequest(method: string, path: string, body: string 
   const url = new URL(path, "http://agent.invalid"), route = url.pathname, query: AgentParsedBase["query"] = {};
   let operation: AgentOperation | undefined, sessionId: string | undefined, runId: string | undefined, requestId: string | undefined, connectionId: string | undefined, attachmentId: string | undefined, chunkIndex: number | undefined;
   const attachment = /^\/attachments\/([A-Za-z0-9_-]{1,256})\/chunks\/(0|[1-9][0-9]?)$/.exec(route);
+  const output = /^\/runs\/([a-fA-F0-9-]{36})\/outputs\/([a-f0-9-]{36})(\/ack)?$/.exec(route);
   const match = /^\/(sessions|runs|connections)(?:\/([A-Za-z0-9_-]{1,256}))?(?:\/(configurations|runs|events|closure|discard|responses|stop|controls|models|usage))?(?:\/([A-Za-z0-9_-]{1,256}))?$/.exec(route);
   if (route === "/capabilities" && method === "GET") operation = "capabilities";
   else if (attachment && method === "PUT") { operation = "attachments.write"; attachmentId = attachment[1]; chunkIndex = Number(attachment[2]); if (!uuid(attachmentId)) fail("An attachment upload UUID is required."); }
-  else if (match) {
+  else if (output && path === route && uuid(output[1]) && uuid(output[2])) {
+    runId = output[1];
+    if (!output[3] && method === "GET") operation = "runs.outputs.read";
+    else if (output[3] && method === "PUT") operation = "runs.outputs.ack";
+  } else if (match) {
     const [, root, id, sub, child] = match;
     if (root === "sessions") {
       sessionId = id;
@@ -213,6 +220,10 @@ export function validateAgentRequest(method: string, path: string, body: string 
     else if (operation === "sessions.configure") { validateAgentConfigurationCreate(input); if (input.requestId !== requestId) fail("Configuration request ID must equal its path ID."); }
     else if (operation === "runs.start") validateAgentRunInput(input);
     else if (operation === "runs.respond") validateAgentResponseInput(input);
+    else if (operation === "runs.outputs.ack") {
+      shape(input, ["sha256"], "output receipt");
+      if (!digest(input.sha256)) fail("A lowercase output SHA-256 digest is required.");
+    }
     else if (operation === "runs.discard") {
       shape(input, ["requestId", "deleteNativeContext"], "delivery discard");
       if (input.deleteNativeContext !== undefined && input.deleteNativeContext !== true) fail("Native context removal requires explicit confirmation.");
@@ -222,7 +233,7 @@ export function validateAgentRequest(method: string, path: string, body: string 
     else if (operation === "runs.control") validateAgentRunControlInput(input);
     else if (operation === "attachments.write") validateAgentAttachmentChunk(input, chunkIndex);
   }
-  return { operation, method, path, input, sessionId, runId, requestId, connectionId, attachmentId, chunkIndex, query } as AgentParsedRequest;
+  return { operation, method, path, input, sessionId, runId, requestId, connectionId, attachmentId, chunkIndex, outputId: output?.[2], query } as AgentParsedRequest;
 }
 export function agentReplayCursor(after?: string | null, lastEventId?: string | null): string | undefined {
   if (after && lastEventId && after !== lastEventId) fail("Conflicting replay cursors.");
@@ -269,8 +280,28 @@ export function validateAgentRunClosure(value: unknown): asserts value is import
     }
   }
 }
+function validateOutputs(outputs: unknown): void {
+  if (!Array.isArray(outputs) || outputs.length > AGENT_OUTPUT_MAX_COUNT) responseProblem("Invalid output count.");
+  const seen = new Set<string>();
+  for (const item of outputs) {
+    if (!object(item) || !uuid(item.id) || item.id !== item.id.toLowerCase() || seen.has(item.id)
+      || typeof item.kind !== "string" || !["file", "image", "audio", "video"].includes(item.kind)
+      || typeof item.state !== "string" || !["generating", "ready", "failed", "cancelled", "expired"].includes(item.state)
+      || item.messageId !== undefined && !opaque(item.messageId)
+      || Object.keys(item).some(key => !["id", "kind", "state", "messageId", "name", "mimeType", "sizeBytes", "sha256"].includes(key)))
+      responseProblem("Invalid run output.");
+    seen.add(item.id);
+    const ready = item.state === "ready";
+    if ((ready || item.name !== undefined) && (!bounded(item.name) || /[\\/\r\n\t]/.test(item.name))
+      || (ready || item.mimeType !== undefined) && (!bounded(item.mimeType, 128) || !/^[\w.+-]+\/[\w.+-]+$/.test(item.mimeType))
+      || (ready || item.sizeBytes !== undefined) && !integer(item.sizeBytes, 0, AGENT_OUTPUT_MAX_BYTES)
+      || (ready || item.sha256 !== undefined) && !digest(item.sha256))
+      responseProblem("Invalid output metadata.");
+  }
+}
 export function validateAgentRunSnapshot(value: unknown): asserts value is AgentRunSnapshot {
   if (!object(value)) responseProblem("A run snapshot is required.");
+  if (value.outputs !== undefined) validateOutputs(value.outputs);
   qualified(value.ref);
   if (!opaque(value.sessionId) || !uuid(value.generation) || !decimal(value.revision, true) || !decimal(value.configurationRevision) || !decimal(value.lastSequence, true)
     || !["queued", "running", "waiting_for_input", "succeeded", "failed", "cancelled", "unknown"].includes(String(value.state))

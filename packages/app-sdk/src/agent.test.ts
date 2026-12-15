@@ -25,6 +25,63 @@ const stream = (value: string, split = 19): Response => {
 };
 const collect = async <T>(items: AsyncIterable<T>): Promise<T[]> => { const result: T[] = []; for await (const item of items) result.push(item); return result; };
 
+describe("run outputs", () => {
+  const path = `/runs/${runId}/outputs/${requestId}`;
+  const bytes = new Uint8Array(1024 * 1024 + 1).fill(0xa5);
+  const ready = { id: requestId, state: "ready", kind: "image", name: "result.png", mimeType: "image/png", sizeBytes: bytes.length, sha256: hash(bytes) } as const;
+  const binary = () => new Response(bytes, { headers: { "content-type": "application/octet-stream" } });
+
+  it("supports image-only runs, pending and terminal metadata without allowing inline bytes or paths", () => {
+    const validate = (...outputs: unknown[]) => validateAgentRunSnapshot({ ...snapshot(), outputs });
+    for (const kind of ["image", "file", "audio", "video"]) {
+      for (const state of ["generating", "failed", "cancelled", "expired"]) validate({ id: requestId, kind, state });
+      validate({ ...ready, kind, messageId: "msg" });
+    }
+    validateAgentEvent(event("1", "run.updated", { snapshot: { ...snapshot("1", true), outputs: [ready] } }));
+    for (const change of [{ id: "x" }, { name: "../file" }, { state: "pending" }, { kind: "other" }, { sha256: undefined },
+      { mimeType: "invalid" }, { sizeBytes: 32 * 1024 * 1024 + 1 }, { data: "base64" }, { url: "file:///local" }])
+      expect(() => validate({ ...ready, ...change })).toThrow();
+    expect(() => validate(ready, ready)).toThrow();
+    expect(() => validate(...Array(17).fill(ready))).toThrow("count");
+  });
+
+  it("binds each operation to an exact path, verb and receipt", () => {
+    const receipt = JSON.stringify({ sha256: ready.sha256 });
+    expect(validateAgentRequest("GET", path, "")).toMatchObject({ operation: "runs.outputs.read", runId, outputId: requestId });
+    expect(validateAgentRequest("PUT", path + "/ack", receipt)).toMatchObject({ operation: "runs.outputs.ack", runId, outputId: requestId, input: { sha256: ready.sha256 } });
+    for (const route of [path + "?", path + "/ack", path + "/", path.replace(requestId, "A".repeat(36)), path.replace(runId, "x")])
+      expect(() => validateAgentRequest("GET", route, "")).toThrow();
+    for (const body of [{}, { sha256: "A".repeat(64) }, { sha256: ready.sha256, remove: true }])
+      expect(() => validateAgentRequest("PUT", path + "/ack", JSON.stringify(body))).toThrow();
+    expect(() => validateAgentRequest("POST", path + "/ack", receipt)).toThrow();
+  });
+
+  it("transfers large verified binary data and authorizes acknowledgement independently", async () => {
+    const authorize = vi.fn(async () => authorization());
+    const fetcher = vi.fn().mockResolvedValueOnce(binary()).mockResolvedValueOnce(Response.json({ acknowledged: true }));
+    const client = new AgentClient({ provider, authorize, fetch: fetcher });
+    expect(hash(await client.output(runId, ready))).toBe(ready.sha256);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0]![1].headers.accept).toBe("application/octet-stream");
+    expect(authorize).toHaveBeenCalledWith({ operation: "runs.outputs.read", method: "GET", path, runId, bodyHash: hash("") }, expect.any(AbortSignal));
+    await expect(client.ackOutput(runId, ready.id, ready.sha256)).resolves.toEqual({ acknowledged: true });
+    expect(authorize).toHaveBeenCalledWith({ operation: "runs.outputs.ack", method: "PUT", path: path + "/ack", runId, bodyHash: hash(JSON.stringify({ sha256: ready.sha256 })) }, expect.any(AbortSignal));
+  });
+
+  it("rejects oversized, truncated and changed outputs and invalid acknowledgements", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(binary()).mockResolvedValueOnce(binary()).mockResolvedValueOnce(binary())
+      .mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(Response.json({ acknowledged: false }));
+    const client = new AgentClient({ provider, authorize: async () => authorization(), fetch: fetcher });
+    await expect(client.output(runId, { ...ready, sizeBytes: 33 << 20 })).rejects.toMatchObject({ code: "invalid_input" });
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(client.output(runId, { ...ready, sizeBytes: 1 })).rejects.toMatchObject({ code: "response_budget" });
+    await expect(client.output(runId, { ...ready, sizeBytes: ready.sizeBytes + 1 })).rejects.toMatchObject({ code: "response_invalid" });
+    await expect(client.output(runId, { ...ready, sha256: hash("") })).rejects.toMatchObject({ code: "response_invalid" });
+    await expect(client.output(runId, ready)).rejects.toMatchObject({ code: "response_invalid" });
+    await expect(client.ackOutput(runId, ready.id, ready.sha256)).rejects.toMatchObject({ code: "response_invalid" });
+  });
+});
+
 describe("independent agent request boundary", () => {
   it("accepts optional child display names in snapshots and events and rejects malformed labels", () => {
     const source = { agentId: "child", parentAgentId: "root" };

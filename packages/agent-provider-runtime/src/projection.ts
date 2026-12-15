@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { AgentApiError, isAgentDisplayName } from "@hosty-sdk/app/agent";
 import type { AgentPendingDecision, AgentToolBlock, AgentSource, AgentRunState } from "@hosty-sdk/app/agent";
 import type { HarnessEventSource } from "./internal/harness/adapter.js";
+import { MAX_RUN_OUTPUTS } from "./internal/harness/output.js";
 import type { WorkerEvent, WorkerReceipt } from "./internal/worker/contracts.js";
 import { ProviderStore, increment, valueHash, type RunRecord, type SessionRecord } from "./store.js";
 
@@ -90,6 +91,17 @@ export function projectEvent(store: ProviderStore, session: SessionRecord, recor
     emit("agent.updated", { agent: structuredClone(entry) });
   };
   switch (event.type) {
+    case "output": {
+      const outputs = snapshot.outputs ??= [];
+      const index = outputs.findIndex(item => item.id === event.output.id);
+      if (index >= 0) {
+        if (outputs[index]!.state !== "generating" || event.output.state === "generating") break;
+        outputs[index] = event.output;
+      } else if (outputs.length < MAX_RUN_OUTPUTS) outputs.push(event.output);
+      else break;
+      store.lifecycle(record);
+      break;
+    }
     case "agent_status": {
       const statusSource = publicSource({ agentId: event.agentId, parentAgentId: event.parentAgentId, parentToolCallId: event.parentToolCallId });
       const agents = snapshot.agents ??= [], existing = agents.find(item => item.agentId === statusSource.agentId);
@@ -216,6 +228,9 @@ export function projectReceipt(store: ProviderStore, session: SessionRecord, rec
     if (!snapshot.stopConfirmed) snapshot.phase = "cancelling";
   }
   if (snapshot.stopConfirmed) {
+    for (const output of snapshot.outputs ?? []) {
+      if (output.state === "generating") output.state = snapshot.state === "cancelled" ? "cancelled" : "failed";
+    }
     for (const agent of snapshot.agents ?? []) {
       const state = ["queued", "running", "waiting_for_input"].includes(agent.state) && receipt.state !== "parked"
         ? "unknown" : agent.state;

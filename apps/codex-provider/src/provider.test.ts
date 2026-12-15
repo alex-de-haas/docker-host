@@ -23,5 +23,7 @@ it("declares its agent, named speech and storage maintenance interfaces", async 
   expect(choices.map(auth => auth.id)).toEqual(["api-key"]);
   expect(choices[0]?.interfaceChoices?.map(choice => choice.label)).toEqual(["Provide speech to text", "Provide text to speech"]);
   expect(codexEngine.capabilities.version).toBe(2);
+  expect(codexEngine.capabilities.capabilities).toContain("output.images");
+  expect(manifest.interfaces.agent[0].capabilities).toContain("output.images");
   expect(codexEngine.settings.authentication.length).toBeGreaterThan(0);
 });

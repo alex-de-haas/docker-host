@@ -7,6 +7,7 @@ import { MAX_EVENT_BYTES, REPLAY_MS, WorkerApiError, safeIdentity, terminal, typ
 import { readHarnessEventSource, nativeEventIdentity } from "../harness/adapter.js";
 import type { HarnessEvent } from "../harness/adapter.js";
 import { sanitizeToolResult } from "../harness/tool-result.js";
+import { installOutputSchema, stageOutput } from "../harness/output.js";
 import { sanitizeCommandResult } from "../harness/command-result.js";
 import { compactProjected, digest, installNativeSchema, legacyRun, readFrames, readHead, transaction, writeHead, type NativeHead, type StoredRun } from "./native-journal-storage.js";
 export { digest } from "./native-journal-storage.js";
@@ -61,6 +62,7 @@ export class WorkerJournal {
       try {
         database.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON");
         installNativeSchema(database);
+        installOutputSchema(database);
       } catch (error) { database.close(); throw error; }
       this.database = database;
     }
@@ -321,6 +323,7 @@ export class WorkerJournal {
   }
   private applyEvent(record: NativeHead, event: HarnessEvent): WorkerEvent {
     const id = record.receipt.runId;
+    if (event.type === "output") event = { ...event, output: stageOutput(this.database, id, event.output) };
     const source = readHarnessEventSource(event.source), child = source && source.agentId !== "root";
     const frame: WorkerEvent = { runId: id, generation: record.receipt.generation, sequence: record.receipt.revision + 1, event };
     const bytes = Buffer.byteLength(JSON.stringify(frame));

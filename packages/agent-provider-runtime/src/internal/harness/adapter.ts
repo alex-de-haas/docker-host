@@ -67,6 +67,7 @@ export function readHarnessEventSource(value: unknown): HarnessEventSource | und
 }
 export const nativeEventIdentity = (source: HarnessEventSource | undefined, id: string): string => source && source.agentId !== "root" ? JSON.stringify(["agent", source.agentId, id]) : id;
 export type HarnessEvent = (
+  | { type: "output"; output: import("@hosty-sdk/app/agent").AgentOutput }
   | import("./prompt-suggestion.js").PromptSuggestion
   | { type: "answer_complete" }
   /** Private execution evidence used only for task barriers, never transcript display. */

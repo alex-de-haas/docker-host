@@ -280,6 +280,66 @@ async fn lists_only_qualified_agent_v2_entries_and_routes_catalogs() {
 }
 
 #[tokio::test]
+async fn output_verifies_bytes_before_separate_durable_ack() {
+    let core = MockServer::start().await;
+    let backend = MockServer::start().await;
+    let agent = client(&core).agent("actor", &provider()).unwrap();
+    let bytes = vec![0xA5; 1_048_577];
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let route = format!("/runs/{RUN}/outputs/{REQUEST}");
+    let receipt = json!({"sha256":digest});
+
+    auth()
+        .respond_with(ResponseTemplate::new(200).set_body_json(grant(&backend.uri())))
+        .expect(4)
+        .mount(&core)
+        .await;
+    op("GET", &route)
+        .and(header("accept", "application/octet-stream"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(bytes.clone(), "application/octet-stream"),
+        )
+        .expect(3)
+        .mount(&backend)
+        .await;
+    op("PUT", &format!("{route}/ack"))
+        .and(body_json(receipt.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"acknowledged":true})))
+        .expect(1)
+        .mount(&backend)
+        .await;
+
+    assert!(agent.output(RUN, "../file", 1, &digest).await.is_err());
+    assert!(agent.output(RUN, REQUEST, 33 << 20, &digest).await.is_err());
+    assert!(agent.ack_output(RUN, REQUEST, "bad").await.is_err());
+    assert!(agent.output(RUN, REQUEST, 2, &digest).await.is_err());
+    assert!(agent
+        .output(RUN, REQUEST, bytes.len(), &"a".repeat(64))
+        .await
+        .is_err());
+    assert_eq!(
+        agent
+            .output(RUN, REQUEST, bytes.len(), &digest)
+            .await
+            .unwrap(),
+        bytes
+    );
+    agent.ack_output(RUN, REQUEST, &digest).await.unwrap();
+    let approvals = core.received_requests().await.unwrap();
+    let read: Value = approvals[2].body_json().unwrap();
+    assert_eq!(read["runId"], RUN);
+    assert_eq!(read["operation"], "runs.outputs.read");
+    assert_eq!(read["path"], route);
+    let ack: Value = approvals[3].body_json().unwrap();
+    assert_eq!(ack["operation"], "runs.outputs.ack");
+    assert_eq!(ack["path"], format!("{route}/ack"));
+    assert_eq!(
+        ack["bodyHash"],
+        format!("{:x}", Sha256::digest(receipt.to_string()))
+    );
+}
+
+#[tokio::test]
 async fn authorizes_exact_bytes_and_paths_for_sessions_runs_stream_and_cancel() {
     let core = MockServer::start().await;
     let backend = MockServer::start().await;

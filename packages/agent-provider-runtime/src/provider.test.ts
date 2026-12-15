@@ -13,7 +13,9 @@ import { ProviderController, type ExecutionDriver } from "./controller.js";
 import { ProviderStore, bytesHash, type VerifiedOperation } from "./store.js";
 import { AttachmentStore } from "./attachments.js";
 import { agentRoutes, json } from "./server.js";
-import { projectEvent } from "./projection.js";
+import { projectEvent, projectReceipt } from "./projection.js";
+import { readyOutput } from "./internal/harness/output.js";
+import { WorkerJournal } from "./internal/worker/journal.js";
 
 
 const directories: string[] = [];
@@ -308,6 +310,59 @@ async function httpClient(f: Awaited<ReturnType<typeof fixture>>) {
   return { client, baseUrl, close: async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); } };
 }
 describe("provider-owned assets and transport", () => {
+  it("replays metadata only, transfers owner-scoped output bytes after restart and collects acknowledged, expired and discarded payloads", async () => {
+    const f = await fixture(), runId = randomUUID(), command = input("1");
+    const snapshot = await f.controller.startRun(f.sessionId, runId, command, JSON.stringify(command), actor);
+    expect(snapshot.outputs).toBeUndefined();
+    const bytes = Buffer.from("private sample bytes"), images = Array.from({ length: 3 }, () =>
+      readyOutput({ id: randomUUID(), name: "sample.png", kind: "image", mimeType: "image/png" }, bytes));
+    const first = images[0]!;
+    if (first.state !== "ready") throw new Error("Missing test payload");
+    const journal = new WorkerJournal(f.dir, undefined, undefined, "local", f.store.databasePath);
+    try {
+      await journal.accept(runId, { conversationId: "chat", binding: { connectionId: "account", connectionRevision: 1, harnessKind: "codex" },
+        selection: { model: null, reasoningEffort: null }, resource: { kind: "conversation", id: "chat" },
+        input: "test", options: {}, autoAllowedPrefixes: [] });
+      await journal.append(runId, { type: "output", output: { id: first.id, kind: "image", state: "generating" } });
+      for (const output of images) await journal.append(runId, { type: "output", output });
+      await journal.append(runId, { type: "result", status: "success" });
+      await journal.update(runId, "completed");
+      const native = await journal.load(runId), { session, record } = await f.store.run(runId);
+      for (const frame of native.events) projectEvent(f.store, session, record, frame);
+      projectReceipt(f.store, session, record, native.receipt);
+      expect(record.snapshot).toMatchObject({ outputs: images, state: "succeeded", result: { status: "succeeded" } });
+      expect(JSON.stringify(native.events)).not.toContain(bytes.toString("base64"));
+      expect(JSON.stringify(record.events)).not.toContain(bytes.toString("base64"));
+      expect(JSON.stringify(native.events)).not.toContain(JSON.stringify(Array.from(bytes)));
+      delete record.input; delete record.startIntent;
+      await f.store.save(session);
+    } finally { journal.close(); f.store.history.close(); }
+    const store = new ProviderStore(f.store.directory, provider);
+    await store.initialize();
+    const controller = new ProviderController(store, f.authority, f.connections, fixtureCapabilities, 4);
+    const http = await httpClient({ ...f, store, controller });
+    const count = () => store.history.database(db => db.prepare("SELECT COUNT(*) AS n FROM output_payloads").get()?.n);
+    try {
+      expect((await store.run(runId, actor)).record.snapshot.outputs).toEqual(images);
+      expect(count()).toBe(3);
+      vi.mocked(f.authority.introspect).mockResolvedValueOnce({ ...actor, operation: "runs.outputs.read", runId, callerInstallation: "another" });
+      await expect(http.client.output(runId, first)).rejects.toMatchObject({ status: 404 });
+      vi.mocked(f.authority.introspect).mockResolvedValueOnce({ ...actor, operation: "runs.outputs.ack", runId, cleanupOnly: true });
+      await expect(http.client.ackOutput(runId, first.id, first.sha256)).rejects.toMatchObject({ status: 403 });
+      await expect(http.client.ackOutput(runId, first.id, "0".repeat(64))).rejects.toMatchObject({ status: 409 });
+      expect(Buffer.from(await http.client.output(runId, first))).toEqual(bytes);
+      for (let i = 0; i < 2; i++) expect(await http.client.ackOutput(runId, first.id, first.sha256)).toEqual({ acknowledged: true });
+      expect(count()).toBe(2);
+      await expect(http.client.output(runId, first)).rejects.toMatchObject({ status: 410 });
+      store.history.database(db => db.prepare("UPDATE output_payloads SET expires=0 WHERE output=?").run(images[1]!.id));
+      await expect(http.client.output(runId, { ...first, id: images[1]!.id })).rejects.toMatchObject({ status: 410 });
+      await store.recordsDue();
+      expect(count()).toBe(1);
+      await controller.discardDelivery(runId, randomUUID(), { ...actor, operation: "runs.discard", sessionId: f.sessionId, runId, cleanupOnly: true });
+      expect(count()).toBe(0);
+    } finally { await http.close(); store.history.close(); }
+  });
+
   it("publishes immutable exact attachment bytes and hides another consumer's assets", async () => {
     const f = await fixture(), store = new AttachmentStore(path.join(f.dir, "assets"), provider), id = randomUUID(), bytes = Buffer.from("A user-owned document");
     const chunk = { digest: bytesHash(bytes), sizeBytes: bytes.length, mediaType: "text/plain", count: 1, data: bytes.toString("base64") };

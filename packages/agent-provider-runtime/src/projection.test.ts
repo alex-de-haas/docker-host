@@ -27,6 +27,17 @@ async function fixture() {
   return { store, session, record, append: (event: HarnessEvent) => projectEvent(store, session, record, { runId: record.snapshot.ref.id, generation: "native-generation", sequence: ++sequence, event }) };
 }
 describe("bounded public native projection", () => {
+  it.each(["cancelled", "failed", "completed"] as const)("closes pending output cards on native exit (%s)", async state => {
+    const f = await fixture(), id = randomUUID();
+    f.append({ type: "output", output: { id, kind: "image", state: "generating" } });
+    const receipt: WorkerReceipt = { runId: f.record.snapshot.ref.id, conversationId: f.session.id, generation: "native", state, revision: 2,
+      selection: { model: null, reasoningEffort: null }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), exitConfirmed: true, effects: {} };
+    projectReceipt(f.store, f.session, f.record, receipt);
+    expect(f.record.snapshot.outputs).toEqual([{ id, kind: "image", state: state === "cancelled" ? "cancelled" : "failed" }]);
+    expect(f.record.events[0]?.data.snapshot).toMatchObject({ outputs: [{ id, state: "generating" }] });
+    for (const event of f.record.events) validateAgentEvent(event);
+  });
+
   it("retains a child's assignment and response across status-only updates, bounding snapshot and journal independently", async () => {
     const f = await fixture();
     const status = { type: "agent_status", ...child, source: child } as const;
