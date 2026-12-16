@@ -1,0 +1,74 @@
+{
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "name": "@haas/hosty-harness-web",
+  "tags": [
+    "pr:node"
+  ],
+  "implicitDependencies": [
+    "shared-web"
+  ],
+  "namedInputs": {
+    "harnessWeb": [
+      "nodeTask",
+      "{workspaceRoot}/apps/harness/shared/**/*",
+      "{workspaceRoot}/apps/harness/src/agent-providers/{decision-identity,history-content,transcript-source}.ts",
+      "{workspaceRoot}/apps/harness/src/feedback/{presentation,workspace}.ts",
+      "{workspaceRoot}/apps/harness/src/harness/{activity,context-mcp,context-sources,context-usage,provider-usage}.ts",
+      "{workspaceRoot}/apps/harness/src/profiles/types.ts",
+      "{workspaceRoot}/apps/harness/src/prompt-templates/types.ts",
+      "{workspaceRoot}/apps/harness/src/sessions/transcript-edit-types.ts",
+      "{workspaceRoot}/apps/harness/src/subagents/types.ts"
+    ]
+  },
+  "targets": {
+    "lint": {
+      "executor": "nx:run-script",
+      "options": {
+        "script": "lint"
+      },
+      "cache": true,
+      "inputs": [
+        "harnessWeb",
+        "^default"
+      ],
+      "outputs": []
+    },
+    "ci-build": {
+      "command": "npm run build",
+      "cache": true,
+      "inputs": [
+        "harnessWeb",
+        "nextBuild",
+        {
+          "env": "HOSTY_HARNESS_BOUNDED_BUILD"
+        },
+        "^default"
+      ],
+      "outputs": [
+        "{projectRoot}/out-build",
+        "!{projectRoot}/out-build/cache/**"
+      ],
+      "options": {
+        "cwd": "apps/harness/web",
+        "env": {
+          "HOSTY_HARNESS_WEB_OUTPUT": "out-build",
+          "NEXT_TELEMETRY_DISABLED": "1"
+        }
+      },
+      "dependsOn": [
+        "lint"
+      ]
+    },
+    "pr": {
+      "executor": "nx:noop",
+      "cache": false,
+      "inputs": [
+        "harnessWeb",
+        "^default"
+      ],
+      "dependsOn": [
+        "ci-build"
+      ]
+    }
+  }
+}

@@ -111,7 +111,7 @@ internal sealed partial class CoreLifecycleService(
     // NOT reentrant: verbs that internally start an app (ApplyUpdate,
     // ApplyRuntimeSwitch, CreateManualBackup) call StartCoreAsync — the unlocked body — never StartAsync.
 
-    internal async Task<T> WithAppLockAsync<T>(string appId, Func<Task<T>> operation, CancellationToken cancellationToken, bool allowDevelopment = false, bool developmentOperation = false, bool startsDevelopmentRuntime = false, bool resumeWaitingDevelopment = false)
+    internal async Task<T> WithAppLockAsync<T>(string appId, Func<Task<T>> operation, CancellationToken cancellationToken, bool allowDevelopment = false, bool developmentOperation = false, bool startsDevelopmentRuntime = false, bool resumeWaitingDevelopment = false, bool resetOperation = false)
     {
         var capturedAuthority = dependencyAuthority.Value ?? (dependencyAuthorization is null ? null
             : await dependencyAuthorization.CaptureAsync(cancellationToken));
@@ -121,6 +121,7 @@ internal sealed partial class CoreLifecycleService(
         dependencyAuthority.Value = capturedAuthority;
         try
         {
+            if (!resetOperation && SingleAppReset.IsActive(paths, appId)) throw SingleAppReset.Pending();
             if (!developmentOperation && await apps.GetAppAsync(appId, cancellationToken) is { } installed &&
                 await AppDevStore.ReadAsync(paths, installed, cancellationToken) is { Active: true } development)
             {
@@ -216,8 +217,8 @@ internal sealed partial class CoreLifecycleService(
     }
 
     // Reviewed install plans awaiting apply, keyed by the random single-use plan id (an install has no
-    // app record yet, so unlike update plans the app id cannot key this). Same TTL rationale as
-    // ReviewedUpdatePlanTtl: a stale plan means the operator wandered off and should re-review.
+    // app record yet, so unlike update plans the app id cannot key this). Like update plans,
+    // a stale install plan must be reviewed again.
     private readonly ConcurrentDictionary<string, CachedInstallPlan> reviewedInstallPlans = new(StringComparer.Ordinal);
 
     private static readonly TimeSpan ReviewedInstallPlanTtl = TimeSpan.FromHours(1);
@@ -297,8 +298,9 @@ internal sealed partial class CoreLifecycleService(
             }
         }
 
-        var defaultAutostart = request.Autostart ?? existing?.Autostart
-            ?? (await TryReadRetainedConfigAsync(selection.Manifest.Id!, cancellationToken))?.Autostart ?? true;
+        var retained = await TryReadRetainedConfigAsync(selection.Manifest.Id!, cancellationToken);
+        var defaultAutostart = request.Autostart ?? existing?.Autostart ?? retained?.Autostart ?? true;
+        var storageTransitions = existing is null ? RetainedInstallStorageTransitions(selection, retained) : [];
 
         return new AppInstallPlan(
             AppId: selection.Manifest.Id!,
@@ -328,7 +330,10 @@ internal sealed partial class CoreLifecycleService(
             OptionalCorePermissions: selection.Manifest.OptionalCorePermissions.ToArray())
         {
             RuntimeChoices = BuildInstallRuntimeChoices(selection),
+            BackupCoverage = AppBackupScope.For(selection.Manifest.Backup, selection.Manifest.StorageGroups),
             ConfigurationReadiness = await GetCandidateConfigurationReadinessAsync(selection, existing, null, cancellationToken),
+            StorageMigration = storageTransitions.Length == 0 ? null
+                : PreviewRetainedStorage(selection.Manifest.Id!, storageTransitions, retained?.RuntimeRemoved == true, cancellationToken),
         };
     }
 
@@ -480,7 +485,8 @@ internal sealed partial class CoreLifecycleService(
                     StartOnInstall: request.StartOnInstall,
                     FeedsUrl: reviewed.Plan.FeedsUrl,
                     FeedId: reviewed.Plan.FeedId);
-                return await InstallCoreAsync(install, reviewed.Selection, cancellationToken);
+                return await InstallCoreAsync(install, reviewed.Selection, cancellationToken,
+                    storageReviewed: StorageMigrationReviewed(reviewed.Plan.Install.StorageMigration));
             },
             cancellationToken);
     }
@@ -502,7 +508,8 @@ internal sealed partial class CoreLifecycleService(
             };
             return await WithAppLockAsync(
                 reviewed.Selection.Manifest.Id!,
-                () => InstallCoreAsync(bound, reviewed.Selection, cancellationToken, reviewed.Probes),
+                () => InstallCoreAsync(bound, reviewed.Selection, cancellationToken, reviewed.Probes,
+                    storageReviewed: StorageMigrationReviewed(reviewed.Plan.StorageMigration)),
                 cancellationToken);
         }
 
@@ -513,7 +520,9 @@ internal sealed partial class CoreLifecycleService(
         return await WithAppLockAsync(selection.Manifest.Id!, () => InstallCoreAsync(request, selection, cancellationToken), cancellationToken);
     }
 
-    private async Task<AppLifecycleResponse> InstallCoreAsync(AppInstallRequest request, RuntimeAppManifestSelection selection, CancellationToken cancellationToken, IReadOnlyList<AppServiceArtifactProbe>? reviewedArtifacts = null, AppSourceState? authoredSource = null)
+    private async Task<AppLifecycleResponse> InstallCoreAsync(AppInstallRequest request, RuntimeAppManifestSelection selection,
+        CancellationToken cancellationToken, IReadOnlyList<AppServiceArtifactProbe>? reviewedArtifacts = null,
+        AppSourceState? authoredSource = null, bool storageReviewed = false)
     {
         // Planning reports an existing record as "already-installed"; this is the enforcement. Without
         // it, apply rebuilt the record with existing: null — resetting settings, mounts, source state,
@@ -529,8 +538,13 @@ internal sealed partial class CoreLifecycleService(
                 $"App '{selection.Manifest.Id}' is already installed (version {alreadyInstalled.Version}). Apply an update to change it, or remove it first.");
         }
 
-        var retainedSource = (await TryReadRetainedConfigAsync(selection.Manifest.Id!, cancellationToken))?.LocalSource;
-        if (retainedSource is { Type: "local-git" })
+        await RequireStorageLayoutSettledAsync(selection.Manifest.Id!, cancellationToken);
+        var retained = await TryReadRetainedConfigAsync(selection.Manifest.Id!, cancellationToken);
+        var storageTransitions = RetainedInstallStorageTransitions(selection, retained);
+        if (storageTransitions.Length != 0 && (!storageReviewed
+            || !StorageMigrationReviewed(PreviewRetainedStorage(selection.Manifest.Id!, storageTransitions, retained?.RuntimeRemoved == true, cancellationToken))))
+            throw new AppLifecycleException("storage_migration_conflict", "The retained storage migration is blocked or was not reviewed. Refresh the installation plan.");
+        if (retained?.LocalSource is { Type: "local-git" } retainedSource)
         {
             var canonical = paths.ResolveManagedCheckoutPath(selection.Manifest.Id!);
             var selectedPath = selection.ManifestPath;
@@ -549,8 +563,6 @@ internal sealed partial class CoreLifecycleService(
         var appRoot = GetAppRoot(selection.Manifest.Id!);
         var manifestCopyPath = Path.Combine(appRoot, "manifest.json");
 
-        await manifests.SaveManifestCopyAsync(selection, appRoot, cancellationToken);
-        await manifests.VendorDisplayAssetsAsync(selection, appRoot, cancellationToken);
         if (selection.Manifest.Data?.Enabled == true)
         {
             Directory.CreateDirectory(GetAppDataPath(selection.Manifest.Id!));
@@ -590,7 +602,6 @@ internal sealed partial class CoreLifecycleService(
         // Restore operator config retained from a prior uninstall-that-kept-data, before applying
         // any settings supplied in this install request (which take precedence). Only keys the new
         // manifest still declares survive; mounts are filtered to still-declared slots.
-        var retained = await TryReadRetainedConfigAsync(selection.Manifest.Id!, cancellationToken);
         if (retained is not null)
         {
             record = record with
@@ -609,27 +620,42 @@ internal sealed partial class CoreLifecycleService(
 
         record = record with { BrowserOriginScope = runtimeConfig?.InstanceId ?? "" };
         AppStateDocument document;
-        await apps.BrowserOriginGate.WaitAsync(cancellationToken);
         try
         {
-            async Task<AppStateDocument> Persist(AppRecord candidate, CancellationToken ct)
+            if (storageTransitions.Length != 0)
             {
-                await LocalBrowserOrigins.ValidateAppAsync(candidate,
-                    coreOrigins?.Effective ?? runtimeConfig?.EffectiveCorePublicOrigin ?? "http://core.hosty.localhost:7070", apps, ct);
-                return preparedSkills is null ? await apps.UpsertAppAsync(candidate, ct)
-                    : await appSkills!.CommitAsync(selection, appRoot, preparedSkills,
-                        () => apps.UpsertAppAsync(candidate, ct), ct);
+                record = record with { InstalledAt = DateTimeOffset.UtcNow };
+                await BeginAppStorageMigrationAsync(record, selection, storageTransitions, null, null, false, cancellationToken);
             }
-            // Reserve ports before validating local names; new installs may not yet have endpoint URLs.
-            document = portAllocator is not null && string.Equals(record.Kind, "runtime", StringComparison.Ordinal)
-                ? await portAllocator.AssignAndPersistAsync(record, selection, apps.ListAppRecordsAsync, Persist, cancellationToken)
-                : await Persist(record, cancellationToken);
+            await manifests.SaveManifestCopyAsync(selection, appRoot, cancellationToken);
+            await manifests.VendorDisplayAssetsAsync(selection, appRoot, cancellationToken);
+            await apps.BrowserOriginGate.WaitAsync(cancellationToken);
+            try
+            {
+                async Task<AppStateDocument> Persist(AppRecord candidate, CancellationToken ct)
+                {
+                    await LocalBrowserOrigins.ValidateAppAsync(candidate,
+                        coreOrigins?.Effective ?? runtimeConfig?.EffectiveCorePublicOrigin ?? "http://core.hosty.localhost:7070", apps, ct);
+                    return preparedSkills is null ? await apps.UpsertAppAsync(candidate, ct)
+                        : await appSkills!.CommitAsync(selection, appRoot, preparedSkills,
+                            () => apps.UpsertAppAsync(candidate, ct), ct);
+                }
+                // Reserve ports before validating local names; new installs may not yet have endpoint URLs.
+                document = portAllocator is not null && string.Equals(record.Kind, "runtime", StringComparison.Ordinal)
+                    ? await portAllocator.AssignAndPersistAsync(record, selection, apps.ListAppRecordsAsync, Persist, cancellationToken)
+                    : await Persist(record, cancellationToken);
+            }
+            finally { apps.BrowserOriginGate.Release(); }
         }
-        finally { apps.BrowserOriginGate.Release(); }
+        catch (Exception error) when (storageTransitions.Length != 0 && IsRecordableLifecycleFailure(error))
+        {
+            await TryRollbackAppStorageMigrationAsync(selection.Manifest.Id!, error, restart: false);
+            throw;
+        }
         // Consume the snapshot only once it has been applied. A null `retained` may mean a transient
         // read failure (IO/permissions), so leaving the file lets a later reinstall recover the
         // config instead of permanently discarding it over a hiccup.
-        if (retained is not null)
+        if (retained is not null && storageTransitions.Length == 0)
         {
             TryDelete(GetRetainedConfigPath(selection.Manifest.Id!));
         }
@@ -989,7 +1015,8 @@ internal sealed partial class CoreLifecycleService(
     // `afterOwnStop` marks the start half of a stop->start pair this same operation performed (update
     // apply, runtime switch, dev-mode toggle, operator backup) — as opposed to a cold start, where the app
     // was already down when we were called. It only governs the port preflight below.
-    private async Task<AppLifecycleResponse> StartCoreAsync(string appId, bool afterOwnStop, CancellationToken cancellationToken, bool preserveOperationStatus = false)
+    private async Task<AppLifecycleResponse> StartRuntimeCoreAsync(string appId, bool afterOwnStop, CancellationToken cancellationToken,
+        bool preserveOperationStatus = false, string? requiredStorageManifestDigest = null)
     {
         var app = await RequireAppAsync(appId, cancellationToken);
         // Legacy source behavior remains valid for ordinary starts. Requiring a profile migration
@@ -997,7 +1024,11 @@ internal sealed partial class CoreLifecycleService(
         // Captured BEFORE the stamp below, because the stamp destroys the evidence: an app whose runtime
         // is already up (a Core restart that kept its containers, a repeated start) legitimately holds
         // its own reserved ports, and the port preflight must keep exempting them.
+        var beforeStart = app;
         var wasUp = AppRuntimeStates.IsUp(app.RuntimeState);
+        var survivingServices = app.DevModeId is not null && app.RuntimeState == AppRuntimeStates.Unknown
+            ? app.Health?.Services.Where(s => s.Status == "running").Select(s => s.Service).ToHashSet(StringComparer.Ordinal)
+            : null;
         IAppRuntimeAdapter? adapter = null;
         RuntimeLifecycleContext? context = null;
         var runtimeStarted = false;
@@ -1019,6 +1050,8 @@ internal sealed partial class CoreLifecycleService(
 
             var load = await LoadSelectionWithStatusAsync(app, cancellationToken, validateDevelopmentContract: true);
             var selection = load.Selection;
+            if (requiredStorageManifestDigest is not null && requiredStorageManifestDigest != selection.ManifestDigest)
+                throw StorageMigrationRecoveryRequired();
             if (selection.Manifest.AgentWorker is not null)
                 throw new AppLifecycleException("app_manifest_agent_worker_retired", "Update this installed application to ordinary services before starting it. Stop legacy worker resources with the previous Core before upgrading.");
             // Adopt a live source folder edit before the gates below so they see the live contract
@@ -1030,7 +1063,8 @@ internal sealed partial class CoreLifecycleService(
 
             await EnsureRequiredSettingsConfiguredAsync(app, cancellationToken);
             // A repeated start/adoption must not turn an existing runtime into a fictitious wait.
-            if (!wasUp && await DeferDependencyStartAsync(app, cancellationToken, preserveOperationStatus) is { } waiting)
+            if (!wasUp && survivingServices is not { Count: > 0 } &&
+                await DeferDependencyStartAsync(app, cancellationToken, preserveOperationStatus) is { } waiting)
                 return waiting;
             // A reserved port that is still busy means two different things, and treating them alike was
             // the defect. On a cold start nothing of ours holds it, so it is a genuine conflict and the
@@ -1058,7 +1092,12 @@ internal sealed partial class CoreLifecycleService(
             }
             else
             {
-                await WaitForLoopbackAssignmentsReleasedAsync(app, LoopbackReleaseTimeout, cancellationToken, wasUp);
+                // A partial workspace can still own its surviving services' ports. Keep checking
+                // the reservations of the services that actually need to come back up.
+                var portProbe = survivingServices is { Count: > 0 }
+                    ? app with { PortAssignments = app.PortAssignments?.Where(p => !survivingServices.Contains(p.Service)).ToArray() }
+                    : app;
+                await WaitForLoopbackAssignmentsReleasedAsync(portProbe, LoopbackReleaseTimeout, cancellationToken, wasUp);
             }
             app = await EnsureLocalCommandSourceReadyAsync(app, selection, cancellationToken);
             app = await EnsureIngressPublicOriginsAsync(app, selection, cancellationToken);
@@ -1144,12 +1183,7 @@ internal sealed partial class CoreLifecycleService(
         }
         catch (Exception ex) when (IsRecordableLifecycleFailure(ex))
         {
-            if (runtimeStarted && adapter is not null && context is not null)
-            {
-                await TryStopRuntimeAsync(adapter, context);
-            }
-
-            await RecordForegroundLifecycleFailureAsync(appId, "start", AppRuntimeStates.Stopped, ex.Message, cancellationToken);
+            await RecordFailedStartAsync(beforeStart, "start", ex.Message, adapter, context, runtimeStarted, cancellationToken);
             throw;
         }
     }
@@ -1157,7 +1191,12 @@ internal sealed partial class CoreLifecycleService(
     public Task<AppLifecycleResponse> StopAsync(string appId, CancellationToken cancellationToken = default)
         => WithAppLockAsync(appId, async () =>
         {
-            await RequireAppAsync(appId, cancellationToken);
+            var installed = await RequireAppAsync(appId, cancellationToken);
+            // An explicit Stop replaces any running intent carried from the package through
+            // failed workspace launches. Internal switch stops do not change that intent.
+            if (await AppDevStore.ReadAsync(paths, installed, cancellationToken) is
+                { WorkspaceStartAfterBinding: true, Active: true, WasRunning: true } operation)
+                await AppDevStore.SaveAsync(paths, operation with { WasRunning = false }, cancellationToken);
             await apps.UpdateAppAsync(appId, app => app with
             {
                 DependencyStart = null,
@@ -1481,6 +1520,18 @@ internal sealed partial class CoreLifecycleService(
 
     private async Task<AppLifecycleResponse> RestartCoreAsync(string appId, CancellationToken cancellationToken, bool preserveOperationStatus = false)
     {
+        await backups.RecoverGroupedRestoreAsync(appId, cancellationToken);
+        if (await ReconcileAppStorageMigrationAsync(appId, cancellationToken) is { } receipt)
+        {
+            var target = await RequireAppAsync(appId, cancellationToken);
+            var selection = await LoadStorageMigrationTargetAsync(target, receipt, cancellationToken);
+            await ConfirmStorageRuntimeStoppedAsync(target, selection, cancellationToken);
+            await apps.UpdateAppAsync(appId, current => current with
+            {
+                RuntimeState = AppRuntimeStates.Stopped, Health = null, ActiveMountPaths = null, ActiveSourcePaths = null,
+            }, cancellationToken);
+            return await StartCoreAsync(appId, afterOwnStop: true, cancellationToken, preserveOperationStatus);
+        }
         var app = await RequireAppAsync(appId, cancellationToken);
         IAppRuntimeAdapter? adapter = null;
         RuntimeLifecycleContext? context = null;
@@ -1531,6 +1582,8 @@ internal sealed partial class CoreLifecycleService(
                 RuntimeState = AppRuntimeStates.Stopping,
             }, cancellationToken);
             stopAttempted = true;
+            adapter = stopAdapter;
+            context = stopContext;
             _ = await stopAdapter.StopAsync(stopContext, cancellationToken);
             if (await DeferDependencyStartAsync(app, cancellationToken, preserveOperationStatus) is { } waiting)
                 return waiting;
@@ -1544,6 +1597,7 @@ internal sealed partial class CoreLifecycleService(
             // failed update may have saved a new pin while the checkout still contains the old code.
             app = await EnsureLocalCommandSourceReadyAsync(app, selection, cancellationToken);
             context = await CreateRuntimeContextAsync(app, selection, cancellationToken);
+            adapter = ResolveAdapter(selection.RuntimeProfile.Type);
             await new HostPathAuthority(paths, apps).AppAsync(context.App, cancellationToken);
             context = await ReserveRuntimePathsAsync(EnsureMountsReadyForStart(context), cancellationToken);
             context = context with { ReportLaunchProgress = (stage, service) => SetLaunchProgressAsync(appId, stage, service, cancellationToken) };
@@ -1601,13 +1655,8 @@ internal sealed partial class CoreLifecycleService(
         }
         catch (Exception ex) when (IsRecordableLifecycleFailure(ex))
         {
-            if (runtimeStarted && adapter is not null && context is not null)
-            {
-                await TryStopRuntimeAsync(adapter, context);
-            }
-
             if (stopAttempted)
-                await RecordForegroundLifecycleFailureAsync(appId, "restart", AppRuntimeStates.Stopped, ex.Message, cancellationToken);
+                await RecordFailedStartAsync(app, "restart", ex.Message, adapter, context, runtimeStarted, cancellationToken);
             else
                 await RecordBackgroundLifecycleFailureAsync(appId, "restart", ex.Message, cancellationToken);
             throw;
@@ -1810,10 +1859,21 @@ internal sealed partial class CoreLifecycleService(
             throw new AppLifecycleException("manifest_app_mismatch", $"Update manifest app id '{selection.Manifest.Id}' does not match installed app '{app.Id}'.");
         }
 
-        var willCreateBackup = Directory.Exists(GetAppDataPath(appId));
+        var willCreateBackup = app.StorageGroups?.Version == 2 || Directory.Exists(GetAppDataPath(appId));
         // A followed feed is an external source in its own right, whatever its manifestRef looks like.
         var sourceConfigured = feedResolution is not null || HasExternalUpdateSource(app, request.ManifestPath);
         var changes = BuildUpdateChanges(app, currentSelection, selection).ToList();
+        var transitions = ResolveStorageTransitions(app.StorageGroups, selection.Manifest.StorageGroups);
+        var storagePreview = transitions.Length == 0 ? null : storageMigration.Preview(appId, transitions, cancellationToken);
+        if (app.StorageGroups?.Reset != selection.Manifest.StorageGroups?.Reset)
+            changes.Add(selection.Manifest.StorageGroups?.Reset is null ? "First-run reset support removed." : "First-run reset of private application state available.");
+        if (StorageLayoutRevisionChanged(app.StorageGroups, selection.Manifest.StorageGroups))
+            changes.Add($"Storage layout revision changed to {selection.Manifest.StorageGroups?.Revision ?? 0}.");
+        foreach (var transition in transitions)
+            changes.Add($"Storage migration {transition.Id}: {transition.From} → {transition.To}.");
+        if (!AppBackupScope.Same(AppBackupScope.For(app.Backup, app.StorageGroups),
+                AppBackupScope.For(selection.Manifest.Backup, selection.Manifest.StorageGroups)))
+            changes.Add("Backup coverage changed to " + DescribeBackupCoverage(AppBackupScope.For(selection.Manifest.Backup, selection.Manifest.StorageGroups)) + ".");
         var settingChanges = BuildReviewSettingChanges(currentSelection.Manifest.Settings, selection.Manifest.Settings);
         foreach (var change in settingChanges)
         {
@@ -1836,6 +1896,8 @@ internal sealed partial class CoreLifecycleService(
             changes.Add($"Provider role added: {role} — {PlatformCapabilities.DescribeRole(role)}");
         foreach (var role in (app.ConfirmedRoles ?? []).Except(PlatformCapabilities.RequestedRoles(selection.Manifest.Provides), StringComparer.Ordinal))
             changes.Add($"Provider role removed: {role} — {PlatformCapabilities.DescribeRole(role)}");
+        if (AppStorageCleanupContract.Changed(currentSelection.Manifest, selection.Manifest))
+            changes.Add("Storage cleanup group or interface binding changed");
         // Surface a compiled-artifact change even when the manifest JSON is byte-identical (a
         // re-pushed tag): resolve the target tag's digest with a light remote lookup and compare it
         // to the current lock. This closes the invisible-update gap and folds the artifact delta into
@@ -1876,7 +1938,7 @@ internal sealed partial class CoreLifecycleService(
             willCreateBackup,
             changes,
             app.RequiredCorePermissions, app.OptionalCorePermissions, app.GrantedCorePermissions,
-            app.ConfirmedRoles, settingChanges, readiness);
+            app.ConfirmedRoles, settingChanges, readiness, AppBackupScope.For(app.Backup, app.StorageGroups));
         var digest = HashPlanSeed(seed);
         var plan = new AppUpdatePlan(
             AppId: appId,
@@ -1905,7 +1967,10 @@ internal sealed partial class CoreLifecycleService(
             FeedId = feedResolution?.Feed.Id ?? app.FollowedFeedId,
             TargetRuntimeType = selection.RuntimeProfile.Type,
             SettingChanges = settingChanges,
+            BackupCoverage = willCreateBackup ? AppBackupScope.For(app.Backup, app.StorageGroups) : null,
+            TargetBackupCoverage = AppBackupScope.For(selection.Manifest.Backup, selection.Manifest.StorageGroups),
             ConfigurationReadiness = readiness,
+            StorageMigration = storagePreview,
         };
 
         // Retain the fully-resolved plan so apply can use exactly what the operator confirmed instead of
@@ -2054,19 +2119,10 @@ internal sealed partial class CoreLifecycleService(
         var confirmed = await ResolveConfirmedUpdatePlan(appId, request.PlanDigest);
         var app = await RequireAppAsync(appId, cancellationToken);
         var currentSelection = await LoadSelectionForAppAsync(app, cancellationToken);
+        await RequireReviewedBaseAsync(confirmed, app, currentSelection.ManifestDigest);
         ValidateUnapprovedUpdate(app, confirmed.Selection.Manifest, request, currentSelection.Manifest);
         if (requireRoutine && confirmed.Plan.RequiresReview)
             throw new AppLifecycleException("approval_required", "This update changes the app configuration or authority. Review it in Core.");
-        if (app.PermissionRevision != confirmed.PreviousPermissionRevision ||
-            !string.Equals(app.Version, confirmed.Plan.CurrentVersion, StringComparison.Ordinal) ||
-            !string.Equals(app.SelectedRuntime, confirmed.Plan.CurrentRuntime, StringComparison.Ordinal) ||
-            !string.Equals(currentSelection.ManifestDigest, confirmed.CurrentManifestDigest, StringComparison.Ordinal))
-        {
-            await EvictReviewedPlan(appId, confirmed);
-            throw new AppLifecycleException(
-                "update_plan_stale",
-                "The app changed since this update was reviewed. Reopen the update to review the current plan, then apply.");
-        }
 
         // Atomic single-flight per app: the in-memory slot is the authority (the persisted
         // `"updating"` marker is display state — it can be stale across a restart until the boot
@@ -2114,6 +2170,12 @@ internal sealed partial class CoreLifecycleService(
         // hint cannot authorize changing access to an existing operator-bound host folder.
         if (BuildExternalMountChanges(previousManifest.ExternalMounts, manifest.ExternalMounts).Count > 0)
             throw new AppLifecycleException("approval_required", "External mount declaration changes require confirmation in Core.");
+        if (!SettingsBackupPolicy.Same(app.Backup, manifest.Backup))
+            throw new AppLifecycleException("approval_required", "Backup coverage changes require confirmation in Core.");
+        if (AppStorageCleanupContract.Changed(previousManifest, manifest))
+            throw new AppLifecycleException("approval_required", "Storage cleanup group or interface binding changes require confirmation in Core.");
+        if (StorageLayoutRequiresReview(app.StorageGroups, manifest.StorageGroups))
+            throw new AppLifecycleException("approval_required", "Storage layout changes require confirmation in Core.");
         if (request.OptionalPermissions is not null || manifest.OptionalCorePermissions.Except(app.OptionalCorePermissions ?? [], StringComparer.Ordinal).Any()
             || manifest.CorePermissions.Except(app.RequiredCorePermissions ?? app.GrantedCorePermissions ?? [], StringComparer.Ordinal).Any()
             || PlatformCapabilities.RequestedRoles(manifest.Provides).Except(app.ConfirmedRoles ?? [], StringComparer.Ordinal).Any())
@@ -2164,8 +2226,13 @@ internal sealed partial class CoreLifecycleService(
         catch (Exception ex)
         {
             logger.LogError(ex, "Background update for app {AppId} failed.", appId);
-            await SetUpdateProgressAsync(appId, "failed", null, CancellationToken.None);
-            await RecordBackgroundLifecycleFailureAsync(appId, "update", ex.Message, CancellationToken.None);
+            // A busy checkpoint already settled the update under the app lock, including any
+            // restart failure. Do not publish a second outcome after releasing that lock.
+            if (ex is not AppLifecycleException { Code: "backup_source_busy" })
+            {
+                await SetUpdateProgressAsync(appId, "failed", null, CancellationToken.None);
+                await RecordBackgroundLifecycleFailureAsync(appId, "update", ex.Message, CancellationToken.None);
+            }
         }
         finally
         {
@@ -2359,12 +2426,10 @@ internal sealed partial class CoreLifecycleService(
             await ClearUpdateAvailability(appId);
     }
 
-    private static readonly TimeSpan ReviewedUpdatePlanTtl = TimeSpan.FromHours(1);
-
     private async Task<CachedUpdatePlan?> TryGetFreshReviewedPlan(string appId)
     {
         var cached = (await ReadUpdateSnapshotAsync(await RequireAppAsync(appId, CancellationToken.None), CancellationToken.None))?.Plan;
-        if (cached is not null && clock.UtcNow - cached.CreatedAt > ReviewedUpdatePlanTtl)
+        if (cached is not null && UpdatePlanValidator.IsExpired(cached, clock.UtcNow))
         {
             await EvictReviewedPlan(appId, cached);
             return null;
@@ -2387,30 +2452,25 @@ internal sealed partial class CoreLifecycleService(
     // Never rebuilds: the point is to apply exactly what was reviewed.
     private async Task<CachedUpdatePlan> ResolveConfirmedUpdatePlan(string appId, string planDigest)
     {
-        var cached = (await ReadUpdateSnapshotAsync(await RequireAppAsync(appId, CancellationToken.None), CancellationToken.None, rejectStale: true))?.Plan;
-        if (cached is null)
+        var app = await RequireAppAsync(appId, CancellationToken.None);
+        var cached = (await ReadUpdateSnapshotAsync(app, CancellationToken.None, rejectStale: true))?.Plan;
+        try
         {
-            throw new AppLifecycleException(
-                "update_plan_expired",
-                "No reviewed update plan is pending for this app. Reopen the update to review it, then apply.");
+            return UpdatePlanValidator.RequireConfirmed(cached, planDigest, clock.UtcNow);
         }
-
-        if (clock.UtcNow - cached.CreatedAt > ReviewedUpdatePlanTtl)
+        catch (AppLifecycleException error) when (cached is not null && error.Code == "update_plan_expired")
         {
             await EvictReviewedPlan(appId, cached);
-            throw new AppLifecycleException(
-                "update_plan_expired",
-                "The reviewed update plan has expired. Reopen the update to review the current plan, then apply.");
+            throw;
         }
+    }
 
-        if (!string.Equals(cached.Plan.PlanDigest, planDigest, StringComparison.Ordinal))
-        {
-            throw new AppLifecycleException(
-                "update_plan_digest_mismatch",
-                "Update plan digest does not match the current update plan. Reopen the update to review it, then apply.");
-        }
-
-        return cached;
+    private async Task RequireReviewedBaseAsync(CachedUpdatePlan reviewed, AppRecord app, string manifestDigest)
+    {
+        if (UpdatePlanValidator.MatchesBase(reviewed, app, manifestDigest)) return;
+        await EvictReviewedPlan(app.Id, reviewed);
+        throw new AppLifecycleException("update_plan_stale",
+            "The app changed since this update was reviewed. Reopen the update to review the current plan, then apply.");
     }
 
     private async Task<AppLifecycleResponse> ApplyUpdateCoreAsync(string appId, AppUpdateApplyRequest request, CancellationToken cancellationToken, bool preserveGrants, bool requireRoutine)
@@ -2423,29 +2483,29 @@ internal sealed partial class CoreLifecycleService(
         var plan = confirmed.Plan;
         if (plan.Error is not null) throw new AppLifecycleException("update_not_ready", plan.Error);
 
+        await RequireStorageLayoutSettledAsync(appId, cancellationToken);
         var app = await RequireAppAsync(appId, cancellationToken);
         var currentSelection = await LoadSelectionForAppAsync(app, cancellationToken);
 
-        // Base-state guard, under the app lock: the plan was reviewed against a specific installed
-        // version/runtime/manifest. If the app moved since (a concurrent update landed before this apply
-        // took the lock, or the plan sat open across one), applying the stale plan could move it somewhere
-        // the operator never saw — including a silent downgrade. Cheap and local; no network, no rebuild.
-        if (app.PermissionRevision != confirmed.PreviousPermissionRevision || app.PrivateSources != confirmed.PreviousPrivateSources ||
-            !string.Equals(app.Version, plan.CurrentVersion, StringComparison.Ordinal) ||
-            !string.Equals(app.SelectedRuntime, plan.CurrentRuntime, StringComparison.Ordinal) ||
-            !string.Equals(currentSelection.ManifestDigest, confirmed.CurrentManifestDigest, StringComparison.Ordinal))
-        {
-            await EvictReviewedPlan(appId, confirmed);
-            throw new AppLifecycleException(
-                "update_plan_stale",
-                "The app changed since this update was reviewed. Reopen the update to review the current plan, then apply.");
-        }
+        // Recheck under the app lock even when admission already validated this plan.
+        await RequireReviewedBaseAsync(confirmed, app, currentSelection.ManifestDigest);
 
         await SetUpdateProgressAsync(appId, "preparing", null, cancellationToken);
         var selection = confirmed.Selection;
+        var storageTransitions = ResolveStorageTransitions(app.StorageGroups, selection.Manifest.StorageGroups);
+        if (storageTransitions.Length != 0 && (!StorageMigrationReviewed(plan.StorageMigration)
+            || storageMigration.Preview(appId, storageTransitions, cancellationToken).Any(item => item.State == "blocked")))
+            throw new AppLifecycleException("storage_migration_conflict", "The storage migration is blocked or was not included in the reviewed update. Refresh the plan before updating.");
+        var previousStorageManifest = storageTransitions.Length == 0 ? null : await manifests.LoadAsync(
+            app.ManifestPath!, app.SelectedRuntime, cancellationToken, forceRead: true, allowRetiredContracts: true);
+        if (previousStorageManifest is not null && StorageGroupLayout.PhysicalSignature(previousStorageManifest.Manifest.StorageGroups)
+            != StorageGroupLayout.PhysicalSignature(app.StorageGroups))
+            throw StorageMigrationRecoveryRequired();
         if (preserveGrants) ValidateUnapprovedUpdate(app, selection.Manifest, request, currentSelection.Manifest);
         if (requireRoutine && plan.RequiresReview)
             throw new AppLifecycleException("approval_required", "This update requires Core review.");
+        var rollbackLocks = previousStorageManifest is null ? null
+            : await PrepareStorageRollbackArtifactsAsync(app, previousStorageManifest, selection, cancellationToken);
         var grantedPermissions = preserveGrants
             ? (app.GrantedCorePermissions ?? []).Intersect(selection.Manifest.CorePermissions.Concat(selection.Manifest.OptionalCorePermissions), StringComparer.Ordinal).ToArray()
             : CoreAppPermissions.ResolveGrants(selection.Manifest.CorePermissions, selection.Manifest.OptionalCorePermissions, request.OptionalPermissions, app.GrantedCorePermissions);
@@ -2471,6 +2531,13 @@ internal sealed partial class CoreLifecycleService(
             sourcePinCommit = confirmed.ResolvedSourceCommit
                 ?? await sources.ResolveManifestCommitAsync(selection.Manifest.Source!, cancellationToken, selection.PrivateSources?.Git);
         }
+        else if (previousStorageManifest is not null && UsesManagedStorageCheckout(app, previousStorageManifest)
+            && selection.Services.Any(service => service.Artifact is "source" or "prebuilt")
+            && selection.Manifest.Source?.Commit is { } localTarget
+            && localTarget != app.SourceState?.Commit)
+        {
+            sourcePinCommit = localTarget;
+        }
 
         if (sourcePinCommit is not null)
             await sources.PrefetchUpdateAsync(app, selection.Manifest.Source!.Repository!, sourcePinCommit,
@@ -2487,50 +2554,32 @@ internal sealed partial class CoreLifecycleService(
 
         var adapter = ResolveAdapter(currentSelection.RuntimeProfile.Type);
         var wasRunning = AppRuntimeStates.IsUp(app.RuntimeState);
-        if (wasRunning)
+        async Task ConfirmStopped(AppRecord current, CancellationToken ct)
         {
-            try
+            if (previousStorageManifest is not null)
             {
-                // Publish the lifecycle and update phase together before teardown, as an ordinary
-                // stop does. Every client sees Stopping while the runtime may still hold its ports.
-                app = (await apps.UpdateAppAsync(appId, current => current with
-                {
-                    RuntimeState = AppRuntimeStates.Stopping,
-                    OperationStatus = "updating",
-                    LastOperation = "update",
-                    UpdateProgress = new AppUpdateProgress("stopping", clock.UtcNow),
-                }, cancellationToken)).App;
-                var stopped = await adapter.StopAsync(await CreateRuntimeContextAsync(app, currentSelection, cancellationToken), cancellationToken);
-                if (stopped.RuntimeState != AppRuntimeStates.Stopped)
-                    throw new AppLifecycleException("runtime_stop_failed", "Runtime did not confirm that the app stopped. Update was not applied.");
-                // The old process no longer owns these paths. Carry this stopped snapshot into the target
-                // record as well, including when incomplete configuration intentionally prevents restart.
-                app = (await apps.UpdateAppAsync(appId, current => current with
-                {
-                    RuntimeState = AppRuntimeStates.Stopped,
-                    Health = null,
-                    ActiveMountPaths = null,
-                    ActiveSourcePaths = null,
-                }, cancellationToken)).App;
+                await ConfirmStorageRuntimeStoppedAsync(current, previousStorageManifest, ct);
+                return;
             }
-            catch
-            {
-                // A failed or cancelled stop cannot leave a permanent transition. Retain path
-                // authority while its result is unknown; the outer update flow settles its outcome.
-                await SettleTransitionalStateAsync(appId, CancellationToken.None);
-                throw;
-            }
+            var stopped = await adapter.StopAsync(await CreateRuntimeContextAsync(current, currentSelection, ct), ct);
+            if (stopped.RuntimeState != AppRuntimeStates.Stopped)
+                throw new AppLifecycleException("runtime_stop_failed", "Runtime did not confirm that the app stopped. Update was not applied.");
         }
 
-        if (plan.WillCreatePreUpdateBackup) await SetUpdateProgressAsync(appId, "backing-up", null, cancellationToken);
-        var backup = plan.WillCreatePreUpdateBackup
-            ? await backups.CreateBackupAsync(appId, "pre-update", cancellationToken: cancellationToken)
-            : null;
+        if (previousStorageManifest is not null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            cancellationToken = hostLifetime?.ApplicationStopping ?? CancellationToken.None;
+        }
+        var operation = new ApplyUpdateOperation(apps, backups, clock, SettleTransitionalStateAsync,
+            SettleBusyUpdateBackupAsync, SetUpdateProgressAsync);
+        var checkpoint = await operation.CheckpointAsync(app, plan, previousStorageManifest is not null, ConfirmStopped, cancellationToken);
+        app = checkpoint.App;
+        var backup = checkpoint.Backup;
 
         await SetUpdateProgressAsync(appId, "installing", null, cancellationToken);
-        await manifests.SaveManifestCopyAsync(selection, GetAppRoot(appId), cancellationToken);
-        await manifests.VendorDisplayAssetsAsync(selection, GetAppRoot(appId), cancellationToken);
-        var manifestCopyPath = Path.Combine(GetAppRoot(appId), "manifest.json");
+        var appRoot = GetAppRoot(appId);
+        var manifestCopyPath = Path.Combine(appRoot, "manifest.json");
         var next = BuildAppRecord(
             selection,
             manifestCopyPath,
@@ -2565,12 +2614,27 @@ internal sealed partial class CoreLifecycleService(
             next = next with { ArtifactLocks = reviewedLocks };
         }
 
-        Task<AppStateDocument> PersistUpdate() => PersistRuntimePortsAsync(next, selection, cancellationToken, allowIncompleteConfiguration: true);
-        var document = preparedSkills is null ? await PersistUpdate()
-            : await appSkills!.CommitAsync(selection, GetAppRoot(appId), preparedSkills, PersistUpdate, cancellationToken);
+        AppStateDocument document;
+        try
+        {
+            if (previousStorageManifest is not null)
+                await BeginAppStorageMigrationAsync(next, selection, storageTransitions, app with { ArtifactLocks = rollbackLocks },
+                    previousStorageManifest, wasRunning, cancellationToken);
+            await manifests.SaveManifestCopyAsync(selection, appRoot, cancellationToken);
+            await manifests.VendorDisplayAssetsAsync(selection, appRoot, cancellationToken);
+            Task<AppStateDocument> PersistUpdate() => PersistRuntimePortsAsync(next, selection, cancellationToken, allowIncompleteConfiguration: true);
+            document = preparedSkills is null ? await PersistUpdate()
+                : await appSkills!.CommitAsync(selection, appRoot, preparedSkills, PersistUpdate, cancellationToken);
+        }
+        catch (Exception error) when (previousStorageManifest is not null && IsRecordableLifecycleFailure(error))
+        {
+            await TryRollbackAppStorageMigrationAsync(appId, error, restart: true);
+            throw;
+        }
         // An endpoint the new manifest dropped (or made private) can never serve its hostname again, so the
         // route and DNS record go with it. Best-effort, and only for endpoints that are actually gone.
-        await CleanUpOrphanedPublicationsAsync(appId, next, cancellationToken);
+        if (previousStorageManifest is null)
+            await CleanUpOrphanedPublicationsAsync(appId, next, cancellationToken);
         // Consume the plan and verdict together without deleting a concurrent replacement. A plan
         // for the old base is rejected on the next read; one reviewed against the new base survives.
         await updateSnapshots.ChangeAsync(appId, current => current?.Plan is null || current.Plan.CacheId == confirmed.CacheId
@@ -2596,34 +2660,78 @@ internal sealed partial class CoreLifecycleService(
         return new AppLifecycleResponse(await BuildAppSummaryAsync(finished.App, cancellationToken), backup, "updated");
     }
 
+    internal static string DescribeBackupCoverage(AppBackupScope? coverage)
+        => coverage?.Mode switch
+        {
+            AppBackupScope.Grouped => "unclassified primary data and included groups (" + string.Join(", ", coverage.Groups!.Where(g => g.Backup == "include").Select(g => g.Id)) + ")",
+            SettingsBackupPolicy.SettingsOnly => "settings only (" + string.Join(", ", coverage.Files) + ")",
+            _ => "primary data"
+        };
+
+    private async Task<string> SettleBusyUpdateBackupAsync(string appId, bool wasRunning, string message)
+    {
+        // No target state was installed. Restart the old selection while still holding the app
+        // lock, even if stopping the app disconnected the original caller.
+        if (wasRunning)
+        {
+            try
+            {
+                var recovery = await StartCoreAsync(appId, afterOwnStop: true,
+                    hostLifetime?.ApplicationStopping ?? CancellationToken.None);
+                if (!AppRuntimeStates.IsUp(recovery.App?.RuntimeState))
+                    message += $" The previous runtime did not return to running (state: {recovery.App?.RuntimeState ?? AppRuntimeStates.Unknown}).";
+            }
+            catch (Exception error)
+            {
+                logger.LogWarning(error, "Could not restart app {AppId} after its update checkpoint was blocked.", appId);
+                message += $" The previous runtime could not be restarted. {error.Message}";
+            }
+        }
+
+        await apps.UpdateAppAsync(appId, current => current with
+        {
+            LastOperation = "update",
+            LastError = message,
+            OperationStatus = "failed",
+            UpdateProgress = new AppUpdateProgress("failed", clock.UtcNow),
+        }, CancellationToken.None);
+        return message;
+    }
+
     private async Task<AppStateDocument> PersistRuntimePortsAsync(AppRecord record, RuntimeAppManifestSelection selection,
         CancellationToken cancellationToken, bool allowIncompleteConfiguration = false)
     {
         await apps.HostPathMutationLock.WaitAsync(cancellationToken);
         try
         {
-            var authorityRecord = record;
-            if (allowIncompleteConfiguration && record.RuntimeState == AppRuntimeStates.Stopped)
-            {
-                var readiness = await GetConfigurationReadinessAsync(record, cancellationToken);
-                if (readiness.Required)
-                {
-                    // Preserve the operator's bindings on the stopped target, but do not reserve or
-                    // use unready mounts while applying its metadata. Source authority and every
-                    // remaining valid mount still validate; actual Start validates the full record.
-                    authorityRecord = record with
-                    {
-                        Mounts = readiness.Error is not null ? [] : (record.Mounts ?? []).Where(binding =>
-                            !readiness.Mounts.Any(issue => issue.Key == binding.Key &&
-                                (issue.Label is null || issue.Label == binding.Label || issue.Label == binding.GlobalMountName))).ToArray(),
-                    };
-                }
-            }
-            await new HostPathAuthority(paths, apps).AppAsync(authorityRecord, cancellationToken);
-            return portAllocator is null ? await apps.UpsertAppAsync(record, cancellationToken)
-                : await portAllocator.AssignAndPersistAsync(record, selection, apps.ListAppRecordsAsync, apps.UpsertAppAsync, cancellationToken);
+            return await PersistRuntimePortsUnderHostPathLockAsync(record, selection, cancellationToken, allowIncompleteConfiguration);
         }
         finally { apps.HostPathMutationLock.Release(); }
+    }
+
+    private async Task<AppStateDocument> PersistRuntimePortsUnderHostPathLockAsync(AppRecord record,
+        RuntimeAppManifestSelection selection, CancellationToken cancellationToken, bool allowIncompleteConfiguration = false)
+    {
+        var authorityRecord = record;
+        if (allowIncompleteConfiguration && record.RuntimeState == AppRuntimeStates.Stopped)
+        {
+            var readiness = await GetConfigurationReadinessAsync(record, cancellationToken);
+            if (readiness.Required)
+            {
+                // Preserve the operator's bindings on the stopped target, but do not reserve or
+                // use unready mounts while applying its metadata. Source authority and every
+                // remaining valid mount still validate; actual Start validates the full record.
+                authorityRecord = record with
+                {
+                    Mounts = readiness.Error is not null ? [] : (record.Mounts ?? []).Where(binding =>
+                        !readiness.Mounts.Any(issue => issue.Key == binding.Key &&
+                            (issue.Label is null || issue.Label == binding.Label || issue.Label == binding.GlobalMountName))).ToArray(),
+                };
+            }
+        }
+        await new HostPathAuthority(paths, apps).AppAsync(authorityRecord, cancellationToken);
+        return portAllocator is null ? await apps.UpsertAppAsync(record, cancellationToken)
+            : await portAllocator.AssignAndPersistAsync(record, selection, apps.ListAppRecordsAsync, apps.UpsertAppAsync, cancellationToken);
     }
 
     public async Task<AppRuntimeSwitchPlan> CreateRuntimeSwitchPlanAsync(
@@ -2644,7 +2752,7 @@ internal sealed partial class CoreLifecycleService(
 
         var currentSelection = await LoadSelectionForAppAsync(app, cancellationToken);
         var selection = await manifests.LoadAsync(app.ManifestPath, request.TargetRuntime, cancellationToken);
-        var willCreateBackup = Directory.Exists(GetAppDataPath(appId));
+        var willCreateBackup = app.StorageGroups?.Version == 2 || Directory.Exists(GetAppDataPath(appId));
         if (willCreateBackup &&
             app.StorageMappings.Any(mapping => string.Equals(mapping.Key, "data", StringComparison.Ordinal)) &&
             selection.DataTarget is null)
@@ -2662,7 +2770,7 @@ internal sealed partial class CoreLifecycleService(
             app.Version,
             selection.ManifestDigest,
             willCreateBackup,
-            changes);
+            changes, AppBackupScope.For(app.Backup, app.StorageGroups));
         return new AppRuntimeSwitchPlan(
             AppId: appId,
             CurrentRuntime: app.SelectedRuntime,
@@ -2670,7 +2778,7 @@ internal sealed partial class CoreLifecycleService(
             TargetRuntimeType: selection.RuntimeProfile.Type,
             PlanDigest: HashPlanSeed(seed),
             AutomaticBackup: willCreateBackup,
-            Changes: changes);
+            Changes: changes, BackupCoverage: willCreateBackup ? AppBackupScope.For(app.Backup, app.StorageGroups) : null);
     }
 
     public Task<AppLifecycleResponse> ApplyRuntimeSwitchAsync(
@@ -2685,6 +2793,7 @@ internal sealed partial class CoreLifecycleService(
         CancellationToken cancellationToken,
         string? executionRequestId = null)
     {
+        await RequireStorageLayoutSettledAsync(appId, cancellationToken);
         var plan = await CreateRuntimeSwitchPlanAsync(appId, new AppRuntimeSwitchPlanRequest(request.TargetRuntime), cancellationToken);
         if (!string.Equals(plan.PlanDigest, request.PlanDigest, StringComparison.Ordinal))
         {
@@ -2861,14 +2970,18 @@ internal sealed partial class CoreLifecycleService(
 
     private async Task<AppLifecycleResponse> RemoveCoreAsync(string appId, AppRemoveRequest request, CancellationToken cancellationToken, AppSourceReview sourceReview)
     {
+        await RequireStorageLayoutSettledAsync(appId, cancellationToken);
         await ClearUpdateAvailability(appId);
         var app = await apps.GetAppAsync(appId, cancellationToken);
+        var runtimeRemoved = false;
         if (app is not null && !string.IsNullOrWhiteSpace(app.ManifestPath))
         {
             try
             {
                 var selection = await LoadSelectionForAppAsync(app, cancellationToken);
-                await ResolveAdapter(selection.RuntimeProfile.Type).RemoveAsync(await CreateRuntimeContextAsync(app, selection, cancellationToken), cancellationToken);
+                var removed = await ResolveAdapter(selection.RuntimeProfile.Type).RemoveAsync(
+                    await CreateRuntimeContextAsync(app, selection, cancellationToken), cancellationToken);
+                runtimeRemoved = removed.RuntimeState == "removed" && !HasUnsettledLocalStorageWriter(app, selection);
             }
             catch (Exception ex) when (ex is AppLifecycleException or AppManifestException)
             {
@@ -2907,7 +3020,7 @@ internal sealed partial class CoreLifecycleService(
             // stop uninstall before the installation record is removed.
             try
             {
-                await WriteRetainedConfigAsync(app, request, cancellationToken);
+                await WriteRetainedConfigAsync(app, request, runtimeRemoved, cancellationToken);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {
@@ -2926,6 +3039,7 @@ internal sealed partial class CoreLifecycleService(
                 await JsonStorage.WriteAsync(GetRetainedConfigPath(appId), retained with
                 {
                     Settings = new Dictionary<string, AppSettingValue>(), Mounts = [], Autostart = null,
+                    StorageLayout = null, RuntimeRemoved = false,
                 }, restrictToOwner: true, cancellationToken);
             else TryDelete(GetRetainedConfigPath(appId));
         }
@@ -2993,8 +3107,8 @@ internal sealed partial class CoreLifecycleService(
 
     public async Task<AppBackupsResponse> ListBackupsAsync(string appId, CancellationToken cancellationToken = default)
     {
-        _ = await RequireAppAsync(appId, cancellationToken);
-        return new AppBackupsResponse(await backups.ListBackupsAsync(appId, cancellationToken));
+        var app = await RequireAppAsync(appId, cancellationToken);
+        return new AppBackupsResponse(await backups.ListBackupsAsync(appId, cancellationToken, app.InstalledAt));
     }
 
     public Task<AppBackupResponse> CreateManualBackupAsync(string appId, AppManualBackupRequest request, CancellationToken cancellationToken = default)
@@ -3014,37 +3128,19 @@ internal sealed partial class CoreLifecycleService(
             throw new AppLifecycleException("backup_reason_reserved", $"{reason} backup reason is reserved for Core lifecycle and app-initiated operations.");
         }
 
-        // Stop the app while its data directory is copied so the snapshot is consistent.
-        // Core zips the live data directory with no app-side coordination, so a running app
-        // could be mid-write (e.g. an open SQLite transaction) and produce a torn archive.
-        // The other Core-initiated backups (pre-update/-runtime-switch/-restore) already copy
-        // stopped data; this mirrors that stop->operate->restart pattern for operator backups.
-        var wasRunning = AppRuntimeStates.IsUp(app.RuntimeState);
-        try
-        {
-            // Stop inside the try so the finally restart still runs if the stop sequence itself
-            // throws partway (e.g. UpdateAppAsync fails after the runtime is already stopped).
-            if (wasRunning)
+        // Already under the non-reentrant application lock. Only use unlocked lifecycle methods here.
+        return await ManualBackupOperation.RunAsync(
+            AppRuntimeStates.IsUp(app.RuntimeState),
+            async ct =>
             {
-                var selection = await LoadSelectionForAppAsync(app, cancellationToken);
+                var selection = await LoadSelectionForAppAsync(app, ct);
                 _ = await ResolveAdapter(selection.RuntimeProfile.Type)
-                    .StopAsync(await CreateRuntimeContextAsync(app, selection, cancellationToken), cancellationToken);
-                _ = await apps.UpdateAppAsync(appId, current => current with { RuntimeState = "stopped" }, cancellationToken);
-            }
-
-            return new AppBackupResponse(await backups.CreateBackupAsync(appId, reason, cancellationToken: cancellationToken));
-        }
-        finally
-        {
-            // Always attempt to restore the prior running state, even if the backup failed or was
-            // cancelled, so an operator-triggered backup never silently leaves a running app stopped.
-            // Use CancellationToken.None so a cancelled backup still restarts; a restart failure
-            // surfaces through StartAsync (recorded + thrown), which is the right signal.
-            if (wasRunning)
-            {
-                _ = await StartCoreAsync(appId, afterOwnStop: true, CancellationToken.None);
-            }
-        }
+                    .StopAsync(await CreateRuntimeContextAsync(app, selection, ct), ct);
+                _ = await apps.UpdateAppAsync(appId, current => current with { RuntimeState = "stopped" }, ct);
+            },
+            ct => backups.CreateBackupAsync(appId, reason, cancellationToken: ct),
+            ct => StartCoreAsync(appId, afterOwnStop: true, ct),
+            cancellationToken);
     }
 
     public Task<AppBackupResponse> RestoreBackupAsync(string appId, string backupId, AppRestoreBackupRequest request, CancellationToken cancellationToken = default)
@@ -3052,6 +3148,7 @@ internal sealed partial class CoreLifecycleService(
 
     private async Task<AppBackupResponse> RestoreBackupCoreAsync(string appId, string backupId, AppRestoreBackupRequest request, CancellationToken cancellationToken)
     {
+        await RequireStorageLayoutSettledAsync(appId, cancellationToken);
         var app = await RequireAppAsync(appId, cancellationToken);
         // Valid stopped trials may restore data, but a missing/corrupt referenced journal still
         // blocks mutation: its binding cannot be recovered or verified.
@@ -3642,7 +3739,8 @@ internal sealed partial class CoreLifecycleService(
                     }
 
                     applied = true;
-                    return ApplyManifestProjections(current, manifest);
+                    var projected = ApplyManifestProjections(current, manifest);
+                    return development is { Active: true } ? projected with { Backup = current.Backup } : projected;
                 }, cancellationToken);
                 if (applied)
                 {
@@ -3979,6 +4077,8 @@ internal sealed partial class CoreLifecycleService(
         => record with
         {
             Capabilities = ResolveCapabilities(manifest),
+            StorageGroups = manifest.StorageGroups,
+            Backup = manifest.Backup,
             Provides = manifest.Provides.Count == 0 ? null : manifest.Provides,
             Dependencies = manifest.Dependencies.Select(ToDependencyContract).ToArray(),
             Ui = AppUiContract.FromManifest(manifest.Ui),
@@ -4266,7 +4366,8 @@ internal sealed partial class CoreLifecycleService(
         string operation,
         string runtimeState,
         string message,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        AppHealthSummary? health = null)
     {
         try
         {
@@ -4275,7 +4376,7 @@ internal sealed partial class CoreLifecycleService(
                 RuntimeState = runtimeState,
                 DependencyStart = null,
                 DependencyBorrowedStart = false,
-                Health = null,
+                Health = health,
                 OperationStatus = "failed",
                 LastOperation = operation,
                 LastError = message,
@@ -4287,24 +4388,70 @@ internal sealed partial class CoreLifecycleService(
         }
     }
 
-    private static async Task TryStopRuntimeAsync(IAppRuntimeAdapter adapter, RuntimeLifecycleContext context)
+    private async Task RecordFailedStartAsync(AppRecord previous, string operation, string error,
+        IAppRuntimeAdapter? adapter, RuntimeLifecycleContext? context, bool runtimeStarted, CancellationToken ct)
+    {
+        var state = AppRuntimeStates.Stopped;
+        AppHealthSummary? health = null;
+        if (adapter is null || context is null)
+        {
+            // A preflight failure has not stopped the selected workspace or its surviving services.
+            if (previous.DevModeId is not null && previous.RuntimeState is AppRuntimeStates.Unknown or AppRuntimeStates.Running)
+                (state, health) = (previous.RuntimeState, previous.Health);
+        }
+        else
+        {
+            var stopped = false;
+            if (runtimeStarted)
+            {
+                // Readiness failed after the runtime launched. Attempt ordinary cleanup and
+                // preserve the original launch error if Stop cannot confirm termination.
+                try { stopped = (await adapter.StopAsync(context, CancellationToken.None)).RuntimeState == AppRuntimeStates.Stopped; }
+                catch (Exception ex) { logger.LogWarning(ex, "Could not stop {AppId} after a failed {Operation}.", previous.Id, operation); }
+            }
+            if (!stopped && context.BoundWorktreeId is not null)
+                (state, health) = await ObserveFailedRuntimeAsync(adapter, context, AppRuntimeStates.Unknown, ct);
+        }
+        await RecordForegroundLifecycleFailureAsync(previous.Id, operation, state, error, ct, health);
+    }
+
+    private async Task<(string State, AppHealthSummary? Health)> ObserveFailedRuntimeAsync(IAppRuntimeAdapter adapter,
+        RuntimeLifecycleContext context, string unobservedState, CancellationToken ct)
     {
         try
         {
-            _ = await adapter.StopAsync(context, CancellationToken.None);
+            var observed = await adapter.GetHealthAsync(context with { ConfirmServiceAbsence = true }, ct);
+            var services = observed.Services;
+            if (services.Count == 0) return (unobservedState, null);
+
+            // A failed start or stop can leave only some services alive. Only a complete
+            // observation can authorize a further operation that requires a stopped app.
+            var state = AppRuntimeStates.Unknown;
+            if (context.Manifest.Services.All(service => services.Any(reading => reading.Service == service.Key)))
+            {
+                if (services.All(service => service.Status is "stopped" or "exited")) state = AppRuntimeStates.Stopped;
+                else if (services.All(service => service.Status == "running")) state = AppRuntimeStates.Running;
+            }
+            return (state, AppReadinessProbes.Summarize(services, clock.UtcNow));
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            logger.LogWarning(ex, "Could not observe {AppId} after a lifecycle failure.", context.App.Id);
+            return (unobservedState, null);
         }
     }
 
     private static bool IsRecordableLifecycleFailure(Exception ex)
-        => ex is AppLifecycleException or AppManifestException or SandboxException or IOException or UnauthorizedAccessException or JsonException;
+        => ex is AppLifecycleException or AppManifestException or SandboxException or DockerUnavailableException or
+            System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException or JsonException ||
+            ex is AggregateException aggregate && aggregate.InnerExceptions.All(IsRecordableLifecycleFailure);
 
     private AppSourceState? BuildSourceState(RuntimeAppManifestSelection selection, AppRecord? existing)
     {
+        // The canonical local Git store retains its independent ownership and accepted-main baseline.
         if (existing?.SourceState?.Type == "local-git") return existing.SourceState;
         var source = selection.Manifest.Source;
+        if (selection.Manifest.Sources is not null && source is null) return null;
         var localOverridePath = ResolveInstallLocalSourcePath(selection, source);
         if (source?.Repository is null)
         {
@@ -4775,6 +4922,10 @@ internal sealed partial class CoreLifecycleService(
         var activationId = development is { PreparedRuntime: not null, Phase: "starting" or "active" or "restarting" }
             ? development.ActivationId : null;
 
+        var boundWorktreeId = development is { WorkspaceStartAfterBinding: true, Active: true } &&
+            app.SourceState?.LocalOverridePath == development.SourcePath && app.SelectedRuntime == development.TargetRuntime &&
+            selection.RuntimeProfile.Key == development.TargetRuntime ? development.WorktreeId : null;
+
         return new(
             app,
             selection,
@@ -4784,7 +4935,7 @@ internal sealed partial class CoreLifecycleService(
             mounts,
             await ResolveTelemetryEndpointAsync(app, cancellationToken),
             ResolveLockedSourceRoot(app, await ResolveRuntimeProfilesAsync(app, cancellationToken)),
-            AppCachePath: GetAppCachePath(app.Id), WorkspaceActivationId: activationId);
+            AppCachePath: GetAppCachePath(app.Id), WorkspaceActivationId: activationId, BoundWorktreeId: boundWorktreeId);
     }
 
     // The source root a locked (development: false) source runtime executes from: the managed checkout
@@ -5227,6 +5378,26 @@ internal sealed partial class CoreLifecycleService(
                     ManifestError: $"Live source manifest declares app id '{live.Manifest.Id}', expected '{app.Id}'.");
             }
 
+            if ((lastGood.Manifest.StorageGroups?.Version == 2 || live.Manifest.StorageGroups?.Version == 2)
+                && (CoreJson.Text(lastGood.Manifest.StorageGroups) != CoreJson.Text(live.Manifest.StorageGroups)
+                    || CoreJson.Text(lastGood.Manifest.Data) != CoreJson.Text(live.Manifest.Data)
+                    || CoreJson.Text(lastGood.Manifest.Cache) != CoreJson.Text(live.Manifest.Cache)))
+                return new AppSelectionLoad(lastGood, LiveReconciled: false, ManifestError:
+                    "Storage layout or binding changed. Review and apply the storage update before restarting.");
+            if (!SettingsBackupPolicy.Same(lastGood.Manifest.Backup, live.Manifest.Backup))
+            {
+                return new AppSelectionLoad(lastGood, LiveReconciled: false, ManifestError:
+                    "Backup coverage changed. Review and apply an update from the source manifest before restarting.");
+            }
+
+            if (StorageLayoutRequiresReview(lastGood.Manifest.StorageGroups, live.Manifest.StorageGroups))
+                return new AppSelectionLoad(lastGood, LiveReconciled: false, ManifestError:
+                    "Storage layout changed. Review and apply its update before restarting.");
+
+            if (AppManifestService.WorkspaceSourcesChanged(lastGood.Manifest, live.Manifest))
+                return new AppSelectionLoad(lastGood, LiveReconciled: false, ManifestError:
+                    "Workspace source declarations changed. Review and apply an update from the source manifest before restarting.");
+
             if (lastGood.Services.Any(service => service.Runtime.Type == "docker") || live.Services.Any(service => service.Runtime.Type == "docker"))
             {
                 if (DockerSourceRuntime.RequiresReview(lastGood, live))
@@ -5262,6 +5433,10 @@ internal sealed partial class CoreLifecycleService(
         {
             var selection = load.Selection;
             var currentApp = await RequireAppAsync(app.Id, cancellationToken);
+            if (!SettingsBackupPolicy.Same(currentApp.Backup, selection.Manifest.Backup))
+                throw new AppLifecycleException("approval_required", "Backup coverage changes require confirmation in Core.");
+            if (StorageLayoutRequiresReview(currentApp.StorageGroups, selection.Manifest.StorageGroups))
+                throw new AppLifecycleException("approval_required", "Storage layout changes require confirmation in Core.");
             await new HostPathAuthority(paths, apps).AppAsync(BuildAppRecord(selection, currentApp.ManifestPath!, manifestUrl: currentApp.ManifestUrl, system: currentApp.System, existing: currentApp), cancellationToken);
             IReadOnlyList<string> changes = load.Baseline is null
                 ? []
@@ -5477,12 +5652,13 @@ internal sealed partial class CoreLifecycleService(
     private string GetRetainedConfigPath(string appId)
         => Path.Combine(GetAppRoot(appId), "retained-config.json");
 
-    private async Task WriteRetainedConfigAsync(AppRecord app, AppRemoveRequest options, CancellationToken cancellationToken)
+    private async Task WriteRetainedConfigAsync(AppRecord app, AppRemoveRequest options, bool runtimeRemoved, CancellationToken cancellationToken)
         => await JsonStorage.WriteAsync(
             GetRetainedConfigPath(app.Id),
             new RetainedAppConfig(1, options.DeleteData ? new Dictionary<string, AppSettingValue>() : app.Settings,
                 options.DeleteData ? [] : app.Mounts ?? [], options.DeleteData ? null : app.Autostart,
-                !options.DeleteSource && app.SourceState?.Type == "local-git" ? app.SourceState : null),
+                !options.DeleteSource && app.SourceState?.Type == "local-git" ? app.SourceState : null,
+                options.DeleteData ? null : app.StorageGroups, !options.DeleteData && runtimeRemoved),
             // Holds secret setting values, so keep it owner-only on Unix like other secret stores.
             restrictToOwner: true,
             cancellationToken);
@@ -5570,6 +5746,9 @@ internal sealed partial class CoreLifecycleService(
         {
             changes.Add("role:runtime->system");
         }
+
+        if (AppManifestService.WorkspaceSourcesChanged(currentSelection.Manifest, targetSelection.Manifest))
+            changes.Add("workspace-sources");
 
         AddUpdateServiceChanges(changes, currentSelection, targetSelection);
         AddSettingChanges(changes, app, currentSelection.Manifest.Settings, BuildSettingDefinitions(targetSelection));
@@ -6902,7 +7081,9 @@ internal sealed record AppUpdatePlanDigestSeed(
     IReadOnlyList<string>? CurrentCorePermissions = null,
     IReadOnlyList<string>? CurrentConfirmedRoles = null,
     IReadOnlyList<AppUpdateSettingChange>? SettingChanges = null,
-    AppConfigurationReadiness? ConfigurationReadiness = null);
+    AppConfigurationReadiness? ConfigurationReadiness = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    AppBackupScope? BackupCoverage = null);
 
 internal sealed record AppRuntimeSwitchDigestSeed(
     string AppId,
@@ -6911,7 +7092,9 @@ internal sealed record AppRuntimeSwitchDigestSeed(
     string Version,
     string ManifestDigest,
     bool AutomaticBackup,
-    IReadOnlyList<string> Changes);
+    IReadOnlyList<string> Changes,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    AppBackupScope? BackupCoverage = null);
 
 internal sealed record AppInstallPlanRequest(
     string ManifestPath,
@@ -7159,6 +7342,9 @@ internal sealed record AppInstallPlan(
     IReadOnlyList<string>? OptionalCorePermissions = null)
 {
     public IReadOnlyList<AppInstallRuntimeChoice> RuntimeChoices { get; init; } = [];
+    [global::System.Text.Json.Serialization.JsonIgnore(Condition = global::System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public StorageMigrationPreview[]? StorageMigration { get; init; }
+    public AppBackupScope? BackupCoverage { get; init; }
     public AppConfigurationReadiness? ConfigurationReadiness { get; init; }
     public IReadOnlyDictionary<string, string> PermissionDescriptions => (CorePermissions ?? []).Concat(OptionalCorePermissions ?? []).ToDictionary(value => value, CoreAppPermissions.Describe, StringComparer.Ordinal);
     public IReadOnlyDictionary<string, string> RoleDescriptions => (RequestedRoles ?? []).ToDictionary(value => value, PlatformCapabilities.DescribeRole, StringComparer.Ordinal);
@@ -7230,7 +7416,11 @@ internal sealed record AppUpdatePlan(
     public string? FeedId { get; init; }
     public string? TargetRuntimeType { get; init; }
     public IReadOnlyList<AppUpdateSettingChange> SettingChanges { get; init; } = [];
+    public AppBackupScope? BackupCoverage { get; init; }
+    public AppBackupScope? TargetBackupCoverage { get; init; }
     public AppConfigurationReadiness? ConfigurationReadiness { get; init; }
+    [global::System.Text.Json.Serialization.JsonIgnore(Condition = global::System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public StorageMigrationPreview[]? StorageMigration { get; init; }
 }
 
 // Pending reviewed-update plan read (see GetPendingUpdatePlanAsync). A null plan means nothing is
@@ -7244,11 +7434,14 @@ internal sealed record AppRuntimeSwitchPlan(
     string TargetRuntimeType,
     string PlanDigest,
     bool AutomaticBackup,
-    IReadOnlyList<string> Changes);
+    IReadOnlyList<string> Changes,
+    AppBackupScope? BackupCoverage = null);
 
 internal sealed record AppBackupsResponse(IReadOnlyList<AppBackupRecord> Backups);
 
-internal sealed record AppBackupResponse(AppBackupRecord? Backup);
+internal sealed record AppBackupResponse(AppBackupRecord? Backup,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? RuntimeRecovery = null);
 
 internal sealed record AppBackupDeleteResponse(bool Deleted);
 

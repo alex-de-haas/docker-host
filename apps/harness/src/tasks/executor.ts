@@ -28,7 +28,7 @@ export class HarnessTaskExecutor {
   private queue: Promise<unknown> = Promise.resolve();
   private authorities = new Map<string, ExecutionAuthority>();
   constructor(private readonly manager: SessionManager, aggregate?: TaskStore) {
-    this.aggregate = aggregate ?? new TaskStore(manager.store.dataDir, { appId: process.env.HOSTY_APP_ID ?? "hosty.harness", installationId: process.env.HOSTY_APP_INSTALLATION_ID ?? "standalone", key: "default" });
+    this.aggregate = aggregate ?? new TaskStore(manager.store.preferencesDir, { appId: process.env.HOSTY_APP_ID ?? "hosty.harness", installationId: process.env.HOSTY_APP_INSTALLATION_ID ?? "standalone", key: "default" });
     this.configurations = new TaskConfigurations(this.aggregate, manager.profiles ?? undefined);
   }
   private serial<T>(fn: () => Promise<T>): Promise<T> { const p = this.queue.then(fn); this.queue = p.catch(() => {}); return p; }
@@ -54,8 +54,8 @@ export class HarnessTaskExecutor {
     } catch { return null; }
   }
   private touch(record: Execution) { record.receipt.revision++; record.receipt.updatedAt = new Date().toISOString(); }
-  async options(): Promise<TaskExecutorOptions> {
-    const directory = await this.manager.profiles?.read();
+  async options(agentOrigin = false): Promise<TaskExecutorOptions> {
+    const directory = agentOrigin ? await this.manager.launchAccess.profileDirectory() : await this.manager.profiles?.read();
     return { version: 1, revision: directory?.revision ?? 0,
       options: await Promise.all((directory?.profiles ?? []).map(async p => ({
         id: p.id, revision: p.revision, name: p.name, description: p.description,
@@ -91,8 +91,8 @@ export class HarnessTaskExecutor {
       // a crash between this write and the acceptance journal, including later profile deletion.
       try {
         let configuration = value.selection?.kind === "configuration" ? await this.configurations.resolve(value.selection, authority.actor.userId, checked) : undefined;
-        if (configuration?.launchMode === "adopt" && (!configuration.adoption?.approved || !configuration.sessionId))
-          return taskError("consent_required", "The conversation owner must approve this adoption.", 403);
+        if (configuration?.launchMode === "adopt" && (!configuration.adoption || configuration.adoption.approved === false || !configuration.sessionId))
+          return taskError("adoption_unavailable", "The original task adoption is unavailable.", 403);
         if (configuration?.launchMode === "adopt") {
           const original = await this.manager.getSession(configuration.sessionId!);
           if (original?.taskExecutionId && original.taskExecutionId !== id) {

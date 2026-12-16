@@ -1,3 +1,4 @@
+import { fixtureCapabilities } from "../../../packages/agent-provider-runtime/src/test-support/provider.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { once } from "node:events";
@@ -31,10 +32,10 @@ async function fixture({ staleProviderCode = "provider_unavailable" } = {}) {
     if (!request || request.operation !== operation || request.method !== method || request.path !== route || request.bodyHash !== hash) throw new AgentApiError("operation_mismatch", "Wrong exact operation", 403);
     return { ...request, provider, userId: "operator", principalId: "principal", callerAppId: consumer, callerInstallation: "consumer-installation", admissionRef: token } as VerifiedOperation;
   } } as ProviderAuthority;
-  const connections = { binding: async () => ({ harnessKind: "ollama", connectionRevision: 1 }) } as unknown as AgentConnections;
+  const connections = { binding: async () => ({ harnessKind: "fixture-engine", connectionRevision: 1 }) } as unknown as AgentConnections;
   const store = new ProviderStore(path.join(root, "sessions"), provider); await store.initialize();
-  const controller = new ProviderController(store, authority, connections, "ollama"); cleanup.push(() => controller.close());
-  controller.connections.list = vi.fn(async () => ({ defaultId: "account", connections: [{ id: "account", name: "Test account", kind: "ollama", auth: "none", available: true, revision: 1 }] })) as never;
+  const controller = new ProviderController(store, authority, connections, fixtureCapabilities); cleanup.push(() => controller.close());
+  controller.connections.list = vi.fn(async () => ({ defaultId: "account", connections: [{ id: "account", name: "Test account", kind: "fixture-engine", auth: "none", available: true, revision: 1 }] })) as never;
   const starts: string[] = [];
   controller.driver = { start: async (sessionId, runId) => {
     starts.push(runId);
@@ -55,12 +56,12 @@ async function fixture({ staleProviderCode = "provider_unavailable" } = {}) {
     expect(headers.get("authorization")).toBe("Bearer own-service");
     if (parsed.pathname === "/api/auth/apps/token") return Response.json({ accessToken: "hostyg_own-user", expiresInSeconds: 120 });
     if (parsed.pathname === "/api/auth/apps/revalidate") return Response.json({ active: input.accessToken === "hostyg_own-user", appId: consumer, userId: "operator" });
-    if (parsed.pathname.endsWith("/providers/agent")) return Response.json({ providers: [{ ...provider, available: true, version: 1 }] });
+    if (parsed.pathname.endsWith("/providers/agent")) return Response.json({ providers: [{ ...provider, available: true, version: 2 }] });
     if (parsed.pathname.endsWith("/agent/authorize")) {
       if (headers.get("X-Hosty-User-Token") !== "hostyg_own-user") return Response.json({ code: "actor_required" }, { status: 401 });
       if (input.provider.installationId !== provider.installationId) return Response.json({ code: staleProviderCode }, { status: 503 });
       const { provider: _ref, ...request } = input, token = randomUUID(); grants.set(token, request);
-      return Response.json({ provider, token, baseUrl: providerOrigin + "/api/agent/v1", expiresAt: new Date(Date.now() + 60000).toISOString() });
+      return Response.json({ provider, token, baseUrl: providerOrigin + "/api/agent/v2", expiresAt: new Date(Date.now() + 60000).toISOString() });
     }
     throw new Error("Unexpected Core route");
   };

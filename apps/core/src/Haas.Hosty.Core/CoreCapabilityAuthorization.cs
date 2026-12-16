@@ -1,5 +1,7 @@
 namespace Haas.Hosty.Core;
 
+internal sealed record CoreAppPermissionSource(string AppId, DateTimeOffset Installation);
+
 // A current caller, never a caller-supplied user ID or a synthetic application. This value is only
 // request-local. Persist PrincipalId for attribution, not its grants as reusable authority.
 internal sealed record CoreCapabilityCaller(HostUserRecord User, string PrincipalId, AppRecord? App,
@@ -8,6 +10,7 @@ internal sealed record CoreCapabilityCaller(HostUserRecord User, string Principa
     internal CoreCallerAuthority? Authority { get; init; }
     internal string? AgentExecution { get; init; }
     internal bool RetainedAgentObservation { get; init; }
+    internal CoreAppPermissionSource? PermissionSource { get; init; }
     internal IReadOnlyList<string>? EffectivePermissions { get; init; }
 
     internal void Require(string scope, string permission)
@@ -25,7 +28,7 @@ internal sealed record CoreCapabilityCaller(HostUserRecord User, string Principa
 }
 
 internal sealed partial class CoreCapabilityAuthorization(UserDirectoryStore users, OAuthStore oauth,
-    CoreSettingsService settings, IClock clock, AssistantMcpAccess assistants, AppRegistryStore registry, AppIdentityService identity, CoreHistoryExportStore historyExports, CoreProviderOperationStore providerOperations)
+    CoreSettingsService settings, IClock clock, AssistantMcpAccess assistants, AppRegistryStore registry, AppIdentityService identity, CoreHistoryExportStore historyExports, CoreProviderOperationStore providerOperations, StorageMaintenanceStore storagePolicies)
 {
     internal async Task<CoreCapabilityCaller> RequireAsync(HttpRequest request, IReadOnlyList<string> scopes,
         IReadOnlyList<string> permissions, CancellationToken ct, bool administrator = true)
@@ -56,7 +59,7 @@ internal sealed partial class CoreCapabilityAuthorization(UserDirectoryStore use
                 var user = (await users.ReadAsync(ct)).Users.SingleOrDefault(u => u.Id == actor.UserId && !u.Disabled)
                     ?? throw new AppIdentityException("user_disabled", "The acting user is unavailable.");
                 caller = new(user, AppPrincipal(actor.Caller), actor.Caller, null)
-                { Authority = new("assistant", AppId: actor.Caller.Id, Installation: actor.Caller.InstalledAt, PermissionRevision: actor.Caller.PermissionRevision, Mcp: assistants.ReadVerifiedClaims(bearer), InvokedTool: CoreMcpCatalog.InvokedTool), EffectivePermissions = actor.EffectivePermissions, AgentExecution = actor.AgentExecution };
+                { Authority = new("assistant", AppId: actor.Caller.Id, Installation: actor.Caller.InstalledAt, PermissionRevision: actor.Caller.PermissionRevision, Mcp: assistants.ReadVerifiedClaims(bearer), InvokedTool: CoreMcpCatalog.InvokedTool), EffectivePermissions = actor.EffectivePermissions, PermissionSource = actor.PermissionSource, AgentExecution = actor.AgentExecution };
             }
             else if (bearer is not null && ScopedCredentials.Resolve(await users.ReadAsync(ct), bearer,
                          clock.UtcNow, settings.AuthLifetimes, AccessTokenScopes.CoreAudience) is { } credential)
@@ -68,12 +71,11 @@ internal sealed partial class CoreCapabilityAuthorization(UserDirectoryStore use
                 string principal;
                 if (record.Kind == AccessTokenKinds.OAuth && record.GrantId is { } grantId)
                 {
-                    var authority = await oauth.ReadAsync(ct);
-                    var grant = authority.Grants.SingleOrDefault(g => g.Id == grantId && g.UserId == credential.User.Id
-                        && g.Audience == AccessTokenScopes.CoreAudience && OAuthStore.IsGrantLive(g, clock.UtcNow));
-                    if (grant is null || !authority.Clients.Any(c => c.ClientId == grant.ClientId && c.DeletedAt is null)
-                        || record.Scopes is null || record.Scopes.Except(grant.Scopes, StringComparer.Ordinal).Any())
+                    if (await oauth.ReadLiveCoreGrantAsync(grantId, credential.User.Id, ct) is not { } current ||
+                        !AccessTokenScopes.IsSubset(record.Scopes, current.Grant.Scopes))
                         throw new AppIdentityException("scope_required", "The current Core grant is unavailable.");
+                    if (AccessTokenScopes.HasFull(current.Grant.Scopes) && !AppAccessPolicy.IsAdmin(credential.User))
+                        throw new AppIdentityException("admin_required", "Full Core grants require a current administrator.");
                     principal = "oauth:" + grantId;
                 }
                 else if (record.Kind == AccessTokenKinds.Manual && record.GrantId is null)

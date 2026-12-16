@@ -6,10 +6,24 @@ using Microsoft.Extensions.Logging;
 
 namespace Haas.Hosty.Core;
 
-internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogger<AppBackupService>? logger = null)
+internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock, ILogger<AppBackupService>? logger = null, AppRegistryStore? apps = null)
 {
     private const int AutomaticRetentionCount = 5;
     private const string ManualReason = "manual";
+    // Separate suffixes keep older Core builds from discovering this archive or treating it as
+    // a whole-data replacement. The payload is still a ZIP.
+    private const string GroupArchiveExtension = ".groups-zip";
+    private const string GroupMetadataExtension = ".groups-meta";
+    private const string SettingsArchiveExtension = ".settings-zip";
+    private const string SettingsMetadataExtension = ".settings-meta";
+    private readonly AppRegistryStore registry = apps ?? new(paths);
+
+    private static string ArchiveExtension(AppBackupScope? coverage) => coverage is null ? ".zip" : coverage.Mode == AppBackupScope.Grouped ? GroupArchiveExtension : SettingsArchiveExtension;
+    private static string MetadataExtension(AppBackupScope? coverage) => coverage is null ? ".json" : coverage.Mode == AppBackupScope.Grouped ? GroupMetadataExtension : SettingsMetadataExtension;
+    private static string ArchivePath(string root, string id, AppBackupScope? coverage) => Path.Combine(root, id + ArchiveExtension(coverage));
+    private static string MetadataPath(string root, string id, AppBackupScope? coverage) => Path.Combine(root, id + MetadataExtension(coverage));
+    private static bool BackupArchiveExists(string root, string id) =>
+        File.Exists(Path.Combine(root, id + GroupArchiveExtension)) || File.Exists(Path.Combine(root, id + ".zip")) || File.Exists(Path.Combine(root, id + SettingsArchiveExtension));
 
     // Reason recorded for backups an app triggers through its service token (e.g. before
     // applying its own migrations). Unlike "manual", these are kept-last-N retention-managed:
@@ -33,14 +47,69 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
     // alone: an archive that changed is re-hashed, so the guard keeps its meaning exactly.
     private readonly ConcurrentDictionary<string, (FileStamp Stamp, string Sha256)> orphanArchiveDigests = new(StringComparer.Ordinal);
 
+    // Cleanup can run independently of app lifecycle. Serialize pin changes with the final
+    // deletion decision so a previously computed plan cannot remove a newly protected archive.
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> retentionGates = new(StringComparer.Ordinal);
+
+    private string WorkspaceReturnFile(string appId) => Path.Combine(GetBackupRoot(appId), "workspace-return");
+    private Task<WorkspaceReturnBackup?> ReadWorkspaceReturnBackupAsync(string appId, CancellationToken ct)
+        => JsonStorage.ReadAsync<WorkspaceReturnBackup>(WorkspaceReturnFile(appId), ct);
+
+    private async Task<AppBackupRecord?> ReadWorkspaceBackupAsync(string appId, string backupId, bool verifyDigest, CancellationToken ct, string reason = "pre-development-mode")
+    {
+        var suffix = "_" + reason;
+        if (!backupId.EndsWith(suffix, StringComparison.Ordinal) || !Guid.TryParseExact(backupId[..^suffix.Length], "D", out _))
+            throw new AppLifecycleException("backup_request_invalid", "A package recovery point requires a development backup.");
+
+        var root = GetBackupRoot(appId);
+        var saved = await JsonStorage.ReadAsync<AppBackupRecord>(Path.Combine(root, backupId + ".json"), ct)
+            ?? await JsonStorage.ReadAsync<AppBackupRecord>(Path.Combine(root, backupId + SettingsMetadataExtension), ct)
+            ?? await JsonStorage.ReadAsync<AppBackupRecord>(Path.Combine(root, backupId + GroupMetadataExtension), ct);
+        if (saved is null) return null;
+        var archive = ArchivePath(root, backupId, saved.Coverage);
+        if (saved.AppId != appId || saved.BackupId != backupId || saved.ArchivePath != archive ||
+            saved.Reason != reason || saved.Coverage is { } coverage && !coverage.IsValid() || !File.Exists(archive) ||
+            verifyDigest && await ComputeSha256Async(archive, ct) != saved.ArchiveSha256)
+            throw new AppLifecycleException("backup_changed", "The development backup is missing or changed. Restore it before recovery.");
+        return saved;
+    }
+
+    internal async Task VerifyWorkspaceBackupAsync(string appId, string backupId, CancellationToken ct)
+    {
+        _ = await ReadWorkspaceBackupAsync(appId, backupId, verifyDigest: true, ct)
+            ?? throw new AppLifecycleException("backup_changed", "The development backup is unavailable.");
+    }
+
+    internal async Task SetWorkspaceReturnBackupAsync(string appId, string backupId, DateTimeOffset installation, CancellationToken ct)
+    {
+        var gate = retentionGates.GetOrAdd(appId, _ => new(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var point = new WorkspaceReturnBackup(backupId, installation);
+            if (point == await ReadWorkspaceReturnBackupAsync(appId, ct)) return;
+            _ = await ReadWorkspaceBackupAsync(appId, backupId, verifyDigest: false, ct)
+                ?? throw new AppLifecycleException("backup_changed", "The package recovery backup is unavailable.");
+            await JsonStorage.WriteAsync(WorkspaceReturnFile(appId), point, restrictToOwner: true, ct);
+        }
+        finally { gate.Release(); }
+    }
+
     public async Task<AppBackupRecord?> CreateBackupAsync(
         string appId,
         string reason,
         string? note = null,
-        CancellationToken cancellationToken = default, string? operationId = null)
+        CancellationToken cancellationToken = default, string? operationId = null, string? preserveBackupId = null)
     {
+        var installed = await registry.GetAppAsync(appId, cancellationToken);
+        var policy = installed?.Backup;
+        if (policy is not null && !policy.IsValid())
+            throw new AppLifecycleException("backup_settings_policy_invalid", "The installed settings backup policy is invalid.");
+        var coverage = AppBackupScope.For(policy, installed?.StorageGroups);
+        var durableCheckpoint = reason is "pre-reset" or "pre-update";
+        GroupedRestore.RequireSettled(paths, appId);
         var dataPath = GetAppDataPath(appId);
-        if (!Directory.Exists(dataPath))
+        if (coverage?.Mode != AppBackupScope.Grouped && !Directory.Exists(dataPath))
         {
             return null;
         }
@@ -52,62 +121,91 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
         // A short random suffix keeps the id unique even when two backups are requested in the
         // same millisecond (more likely now that apps can trigger backups programmatically),
         // so the CreateNew-based archive creation below never collides.
-        if (operationId is not null && (reason != "pre-development-mode" || !Guid.TryParseExact(operationId, "D", out _)))
-            throw new AppLifecycleException("backup_request_invalid", "Stable backup IDs are reserved for development operations.");
+        if (operationId is not null && (reason is not ("pre-development-mode" or "pre-reset") || !Guid.TryParseExact(operationId, "D", out _)))
+            throw new AppLifecycleException("backup_request_invalid", "Stable backup IDs require a reviewed lifecycle operation.");
         var backupId = operationId is null ? $"{clock.UtcNow:yyyyMMddHHmmssfff}_{reason}_{Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant()}" : operationId + "_" + reason;
-        var archivePath = Path.Combine(backupRoot, $"{backupId}.zip");
-        var metadataPath = Path.Combine(backupRoot, $"{backupId}.json");
+        var archivePath = ArchivePath(backupRoot, backupId, coverage);
+        var metadataPath = MetadataPath(backupRoot, backupId, coverage);
 
         if (operationId is not null)
         {
-            var saved = await JsonStorage.ReadAsync<AppBackupRecord>(metadataPath, cancellationToken);
+            var saved = await ReadWorkspaceBackupAsync(appId, backupId, verifyDigest: true, cancellationToken, reason);
             if (saved is not null)
             {
-                if (saved.AppId != appId || saved.BackupId != backupId || saved.ArchivePath != archivePath ||
-                    !File.Exists(archivePath) || await ComputeSha256Async(archivePath, cancellationToken) != saved.ArchiveSha256)
-                    throw new AppLifecycleException("backup_changed", "The development backup is missing or changed. Restore it before recovery.");
+                if (!AppBackupScope.Same(saved.Coverage, coverage))
+                    throw new AppLifecycleException("backup_changed", "The existing development backup has different backup coverage.");
+                // The archive was flushed before metadata was published. Reestablish the
+                // metadata checkpoint if a previous attempt stopped during directory sync.
+                if (durableCheckpoint) await PublishCheckpointMetadataAsync(metadataPath, saved, cancellationToken);
                 return saved;
             }
             // The caller holds the app lifecycle lock and has verified Stop. An incomplete archive
             // has never authorized a runtime start and can be rebuilt under the same operation ID.
+            if ((await ReadWorkspaceReturnBackupAsync(appId, cancellationToken))?.BackupId == backupId)
+                throw new AppLifecycleException("backup_changed", "The package recovery backup was removed.");
             File.Delete(archivePath);
         }
 
-        // Synchronous writer, so the stream is opened synchronously too.
-        using (var archiveStream = SecureFileSystem.CreatePrivateFile(archivePath, FileMode.CreateNew, FileShare.None, FileOptions.None))
+        AppBackupRecord record;
+        var archiveStream = SecureFileSystem.CreatePrivateFile(archivePath, FileMode.CreateNew, FileShare.None, FileOptions.None);
+        try
         {
-            ZipFile.CreateFromDirectory(dataPath, archiveStream, CompressionLevel.Optimal, includeBaseDirectory: false);
-        }
+            int fileCount;
+            long? logicalBytes = null;
+            using (archiveStream)
+            {
+                if (coverage?.Mode == AppBackupScope.Grouped)
+                {
+                    var result = await GroupedBackup.WriteAsync(paths, appId, installed!.InstalledAt, coverage, archiveStream, cancellationToken);
+                    fileCount = result.Files;
+                    logicalBytes = result.Bytes;
+                }
+                else fileCount = coverage is null
+                    ? await new AppBackupCoverage(dataPath).WriteArchiveAsync(dataPath, archiveStream, cancellationToken)
+                    : await SettingsBackup.WriteAsync(paths.AppsRoot, appId, coverage, archiveStream, cancellationToken);
+                if (durableCheckpoint) archiveStream.Flush(flushToDisk: true);
+            }
 
-        var archiveInfo = new FileInfo(archivePath);
-        var record = new AppBackupRecord(
-            AppId: appId,
-            BackupId: backupId,
-            Reason: reason,
-            CreatedAt: clock.UtcNow,
-            DataPath: dataPath,
-            ArchivePath: archivePath,
-            ArchiveSha256: await ComputeSha256Async(archivePath, cancellationToken),
-            ArchiveSize: archiveInfo.Length,
-            FileCount: Directory.EnumerateFiles(dataPath, "*", SearchOption.AllDirectories).Count(),
-            Note: note,
-            Retention: null);
-        await JsonStorage.WriteAsync(metadataPath, record, restrictToOwner: true, cancellationToken);
+            var archiveInfo = new FileInfo(archivePath);
+            record = new AppBackupRecord(
+                AppId: appId,
+                BackupId: backupId,
+                Reason: reason,
+                CreatedAt: clock.UtcNow,
+                DataPath: dataPath,
+                ArchivePath: archivePath,
+                ArchiveSha256: await ComputeSha256Async(archivePath, cancellationToken),
+                ArchiveSize: archiveInfo.Length,
+                FileCount: fileCount,
+                Note: note,
+                Retention: null,
+                Coverage: coverage, LogicalBytes: logicalBytes);
+            if (durableCheckpoint) await PublishCheckpointMetadataAsync(metadataPath, record, cancellationToken);
+            else await JsonStorage.WriteAsync(metadataPath, record, restrictToOwner: true, cancellationToken);
+        }
+        catch
+        {
+            // CreateNew established ownership of this attempt's ZIP. Preserve any published
+            // metadata/archive pair if an error occurred after its atomic metadata rename.
+            if (!File.Exists(metadataPath)) File.Delete(archivePath);
+            throw;
+        }
 
         if (IsRetentionManagedReason(reason))
         {
-            await ApplyAutomaticRetentionAsync(appId, cancellationToken);
+            await ApplyAutomaticRetentionAsync(appId, operationId is null ? preserveBackupId : backupId, cancellationToken);
         }
 
         return record;
     }
 
-    public async Task<IReadOnlyList<AppBackupRecord>> ListBackupsAsync(string appId, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<AppBackupRecord>> ListBackupsAsync(string appId, CancellationToken cancellationToken = default, DateTimeOffset? installation = null)
     {
         // The records are handed to the plan builder rather than letting it re-read them: every
         // metadata file in the app's backup folder was otherwise opened and deserialized twice per
         // request, once here and once inside the plan.
-        var records = await ReadBackupRecordsAsync(appId, cancellationToken);
+        var recoveryPoint = await ReadWorkspaceReturnBackupAsync(appId, cancellationToken);
+        var records = await ReadBackupRecordsAsync(appId, cancellationToken, recoveryPoint);
         var plan = await CreateCleanupPlanCoreAsync(appId, records, cancellationToken);
         // One lookup keyed by app + backup id, so annotating N records costs N rather than N × plan
         // candidates.
@@ -118,6 +216,7 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
             .Select(record => record with
             {
                 Retention = BuildRetentionStatus(record, candidatesByBackup),
+                IsWorkspaceReturnBackup = record.IsWorkspaceReturnBackup && (installation is null || installation == recoveryPoint?.Installation),
             })
             .OrderByDescending(record => record.CreatedAt)
             .ToArray();
@@ -125,26 +224,47 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
 
     public async Task<bool> DeleteBackupAsync(string appId, string backupId, CancellationToken cancellationToken = default)
     {
-        var record = (await ReadBackupRecordsAsync(appId, cancellationToken))
-            .FirstOrDefault(candidate => string.Equals(candidate.BackupId, backupId, StringComparison.Ordinal));
-        if (record is null)
+        var gate = retentionGates.GetOrAdd(appId, _ => new(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
         {
-            return false;
-        }
+            var record = (await ReadBackupRecordsAsync(appId, cancellationToken, deletingId: backupId))
+                .FirstOrDefault(candidate => string.Equals(candidate.BackupId, backupId, StringComparison.Ordinal));
+            if (record is null) return false;
 
-        var backupRoot = GetBackupRoot(appId);
-        if (IsSafeBackupPath(record.ArchivePath, backupRoot, ".zip"))
-        {
-            TryDelete(record.ArchivePath);
+            // Keep the recovery ID for exact entry replay. The metadata is also the retry
+            // handle, so never discard it on a failed archive delete. File.Delete tolerates ENOENT.
+            var root = GetBackupRoot(appId);
+            var metadata = MetadataPath(root, backupId, record.Coverage);
+            var archive = ArchivePath(root, backupId, record.Coverage);
+            if (!IsSafeBackupPath(metadata, root, MetadataExtension(record.Coverage)) ||
+                !IsSafeBackupPath(archive, root, ArchiveExtension(record.Coverage)) ||
+                (!string.IsNullOrEmpty(record.ArchivePath) && !string.Equals(record.ArchivePath, archive,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+                throw new AppLifecycleException("backup_delete_failed", "The backup paths do not match the selected backup.");
+            try
+            {
+                if (!string.IsNullOrEmpty(record.ArchivePath)) File.Delete(archive);
+                else
+                {
+                    // A legacy record can omit the path. Only an absent archive makes
+                    // that record safe to discard without deleting a file it never named.
+                    try
+                    {
+                        _ = File.GetAttributes(archive);
+                        throw new AppLifecycleException("backup_delete_failed", "The backup metadata does not identify its archive.");
+                    }
+                    catch (FileNotFoundException) { }
+                }
+                File.Delete(metadata);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new AppLifecycleException("backup_delete_failed", "Could not delete all backup files. Check file access and retry.");
+            }
+            return true;
         }
-
-        var metadataPath = Path.Combine(backupRoot, $"{backupId}.json");
-        if (IsSafeBackupPath(metadataPath, backupRoot, ".json"))
-        {
-            TryDelete(metadataPath);
-        }
-
-        return true;
+        finally { gate.Release(); }
     }
 
     public Task DeleteAllBackupsAsync(string appId, CancellationToken cancellationToken = default)
@@ -157,6 +277,13 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
         }
 
         return Task.CompletedTask;
+    }
+
+    private async Task PublishCheckpointMetadataAsync(string metadataPath, AppBackupRecord record, CancellationToken ct)
+    {
+        await JsonStorage.WriteDurablePrivateAsync(metadataPath, record, ct);
+        StorageFileSystem.FlushMigrationDirectory(paths.BackupsRoot);
+        StorageFileSystem.FlushMigrationDirectory(paths.DataRoot);
     }
 
     public async Task<AppBackupRecord?> RestoreBackupAsync(
@@ -172,13 +299,18 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
         // extract an arbitrary host file into the app's data directory. Deletion already enforces the
         // same containment rule; restore is the read side of it.
         if (record is null ||
-            !IsSafeBackupPath(record.ArchivePath, GetBackupRoot(appId), ".zip") ||
+            !IsSafeBackupPath(record.ArchivePath, GetBackupRoot(appId), ArchiveExtension(record.Coverage)) ||
             !File.Exists(record.ArchivePath))
         {
             return null;
         }
 
-        var currentSha256 = await ComputeSha256Async(record.ArchivePath, cancellationToken);
+        var relative = appId + "/" + Path.GetFileName(record.ArchivePath);
+        if (StorageFileSystem.ReadManagedEntry(paths.BackupsRoot, relative) is not { Directory: false, Version.Links: 1 } witness)
+            throw new AppLifecycleException("backup_archive_corrupt", "The archive is not a private regular file.");
+        await using var payload = StorageFileSystem.OpenManagedFile(paths.BackupsRoot, relative, witness) ?? throw GroupedBackup.Changed();
+        var currentSha256 = Convert.ToHexString(await SHA256.HashDataAsync(payload, cancellationToken));
+        payload.Position = 0;
         if (!string.Equals(currentSha256, record.ArchiveSha256, StringComparison.OrdinalIgnoreCase))
         {
             throw new AppLifecycleException(
@@ -186,46 +318,37 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
                 $"Backup archive for '{backupId}' does not match its recorded SHA-256 checksum; restore was aborted before touching app data.");
         }
 
+        var installed = await registry.GetAppAsync(appId, cancellationToken);
+        await RecoverGroupedRestoreAsync(appId, cancellationToken);
+        var target = AppBackupScope.For(installed?.Backup, installed?.StorageGroups);
+        var settings = record.Coverage?.Mode == SettingsBackupPolicy.SettingsOnly
+            ? await SettingsBackup.ReadArchiveAsync(record, payload, cancellationToken) : null;
         if (createPreRestoreBackup)
         {
-            _ = await CreateBackupAsync(appId, "pre-restore", cancellationToken: cancellationToken);
+            _ = await CreateBackupAsync(appId, "pre-restore", cancellationToken: cancellationToken, preserveBackupId: backupId);
         }
-
-        var dataPath = GetAppDataPath(appId);
-        Directory.CreateDirectory(Path.GetDirectoryName(dataPath)!);
-        var stagingPath = $"{dataPath}.restore-{Guid.NewGuid():N}.tmp";
-        var replacedPath = $"{dataPath}.replaced-{Guid.NewGuid():N}.tmp";
-        try
+        if (record.Coverage?.Mode == AppBackupScope.Grouped || record.Coverage is null && target?.Mode == AppBackupScope.Grouped)
         {
-            Directory.CreateDirectory(stagingPath);
-            ZipFile.ExtractToDirectory(record.ArchivePath, stagingPath, overwriteFiles: true);
-
-            if (Directory.Exists(dataPath))
-            {
-                Directory.Move(dataPath, replacedPath);
-            }
-
-            try
-            {
-                Directory.Move(stagingPath, dataPath);
-            }
-            catch
-            {
-                if (!Directory.Exists(dataPath) && Directory.Exists(replacedPath))
-                {
-                    Directory.Move(replacedPath, dataPath);
-                }
-
-                throw;
-            }
+            if (target?.Mode != AppBackupScope.Grouped || installed is null)
+                throw new AppLifecycleException("backup_layout_incompatible", "Install a compatible reviewed storage layout before restoring this grouped archive.");
+            await GroupedRestore.RestoreAsync(paths, installed, target, record, payload, cancellationToken);
+            return record;
         }
-        finally
+        if (record.Coverage is { } coverage)
         {
-            TryDeleteDirectory(stagingPath);
+            await SettingsBackup.RestoreAsync(paths.AppsRoot, appId, coverage, settings, cancellationToken);
+            return record;
         }
 
-        TryDeleteDirectory(replacedPath);
+        await GroupedRestore.RestorePrimaryAsync(paths, appId, installed?.InstalledAt ?? default, payload, cancellationToken);
         return record;
+    }
+
+    internal async Task RecoverGroupedRestoreAsync(string appId, CancellationToken ct)
+    {
+        if (!GroupedRestore.IsPending(paths, appId)) return;
+        var installed = await registry.GetAppAsync(appId, ct) ?? throw new AppLifecycleException("backup_layout_incompatible", "The installation that owns the pending restore is unavailable.");
+        await GroupedRestore.RecoverAsync(paths, installed, ct);
     }
 
     public static bool IsAutomaticReason(string reason)
@@ -234,7 +357,7 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
     // Reasons the operator/app may not pass explicitly: Core owns these lifecycle reasons
     // and the app-initiated reason has retention semantics callers must not impersonate.
     public static bool IsReservedReason(string reason)
-        => IsAutomaticReason(reason) || string.Equals(reason, AppInitiatedReason, StringComparison.Ordinal);
+        => reason == "pre-reset" || IsAutomaticReason(reason) || string.Equals(reason, AppInitiatedReason, StringComparison.Ordinal);
 
     private static bool IsRetentionManagedReason(string reason)
         => DefaultRetentionPolicy.Rules.ContainsKey(reason);
@@ -302,16 +425,19 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
         return await ApplyCleanupPlanAsync(plan, automaticOnly: true, cancellationToken);
     }
 
-    private async Task ApplyAutomaticRetentionAsync(string appId, CancellationToken cancellationToken)
+    private async Task ApplyAutomaticRetentionAsync(string appId, string? inProgressBackupId, CancellationToken cancellationToken)
     {
         var plan = await CreateCleanupPlanAsync(appId, cancellationToken);
-        _ = await ApplyCleanupPlanAsync(plan, automaticOnly: true, cancellationToken);
+        // Stable development IDs are UUIDs. Equal timestamps or a backwards clock can sort
+        // the archive just created into the cleanup plan before the switch can use it.
+        _ = await ApplyCleanupPlanAsync(plan, automaticOnly: true, cancellationToken, inProgressBackupId);
     }
 
     private async Task<AppBackupCleanupApplyResponse> ApplyCleanupPlanAsync(
         AppBackupCleanupPlan plan,
         bool automaticOnly,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? inProgressBackupId = null)
     {
         var deleted = new List<AppBackupCleanupCandidate>();
         var skipped = new List<AppBackupCleanupCandidate>();
@@ -322,7 +448,7 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
         foreach (var candidate in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (await TryDeleteCleanupCandidateAsync(candidate, cancellationToken))
+            if (candidate.BackupId != inProgressBackupId && await TryDeleteCleanupCandidateAsync(candidate, cancellationToken))
             {
                 deleted.Add(candidate);
             }
@@ -348,7 +474,8 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
     // returning so the sweep can collect it as a missing-archive candidate, and an operator who moves
     // HOSTY_DATA_ROOT leaves every stored path stale without their backups deserving to vanish from the
     // listing. Every path that reads, extracts or deletes an archive runs IsSafeBackupPath first.
-    private async Task<IReadOnlyList<AppBackupRecord>> ReadBackupRecordsAsync(string appId, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<AppBackupRecord>> ReadBackupRecordsAsync(string appId, CancellationToken cancellationToken,
+        WorkspaceReturnBackup? recoveryPoint = null, string? deletingId = null)
     {
         var backupRoot = GetBackupRoot(appId);
         if (!Directory.Exists(backupRoot))
@@ -358,7 +485,8 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
 
         var records = new List<AppBackupRecord>();
         var claimedBackupIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var metadataPath in Directory.EnumerateFiles(backupRoot, "*.json").Order(StringComparer.Ordinal))
+        foreach (var metadataPath in Directory.EnumerateFiles(backupRoot, "*.json")
+            .Concat(Directory.EnumerateFiles(backupRoot, "*" + SettingsMetadataExtension)).Concat(Directory.EnumerateFiles(backupRoot, "*" + GroupMetadataExtension)).Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -373,7 +501,8 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
                 continue;
             }
 
-            if (record is null)
+            if (record is null || record.Coverage is { } coverage && !coverage.IsValid()
+                || !string.Equals(Path.GetExtension(metadataPath), MetadataExtension(record.Coverage), StringComparison.Ordinal))
             {
                 continue;
             }
@@ -401,6 +530,10 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
                 continue;
             }
 
+            if (record.BackupId == deletingId && (claimedBackupIds.Contains(record.BackupId) ||
+                !string.Equals(metadataPath, MetadataPath(backupRoot, record.BackupId, record.Coverage), StringComparison.Ordinal)))
+                throw new AppLifecycleException("backup_delete_failed", "The backup metadata does not uniquely match the selected backup.");
+
             // Ordinal enumeration makes "first file wins" deterministic across runs.
             if (!claimedBackupIds.Add(record.BackupId))
             {
@@ -411,7 +544,12 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
                 continue;
             }
 
-            records.Add(record with { Retention = null });
+            records.Add(record with
+            {
+                Retention = null,
+                IsWorkspaceReturnBackup = record.BackupId == recoveryPoint?.BackupId && record.Reason == "pre-development-mode" &&
+                    record.ArchivePath == ArchivePath(backupRoot, record.BackupId, record.Coverage) && File.Exists(record.ArchivePath),
+            });
         }
 
         return records;
@@ -429,12 +567,13 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
         }
 
         var candidates = new Dictionary<string, AppBackupCleanupCandidate>(StringComparer.Ordinal);
-        var records = knownRecords ?? await ReadBackupRecordsAsync(appId, cancellationToken);
+        var records = knownRecords ?? await ReadBackupRecordsAsync(appId, cancellationToken, await ReadWorkspaceReturnBackupAsync(appId, cancellationToken));
         // Safe to key on: ReadBackupRecordsAsync drops records with a missing or duplicate BackupId.
         var recordsById = records.ToDictionary(record => record.BackupId, StringComparer.Ordinal);
         var backupIds = new HashSet<string>(recordsById.Keys, StringComparer.Ordinal);
 
-        foreach (var archivePath in Directory.EnumerateFiles(backupRoot, "*.zip").Order(StringComparer.Ordinal))
+        foreach (var archivePath in Directory.EnumerateFiles(backupRoot, "*.zip")
+            .Concat(Directory.EnumerateFiles(backupRoot, "*" + SettingsArchiveExtension)).Concat(Directory.EnumerateFiles(backupRoot, "*" + GroupArchiveExtension)).Order(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var backupId = Path.GetFileNameWithoutExtension(archivePath);
@@ -448,7 +587,7 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
 
         foreach (var record in records)
         {
-            var metadataPath = Path.Combine(backupRoot, $"{record.BackupId}.json");
+            var metadataPath = MetadataPath(backupRoot, record.BackupId, record.Coverage);
             if (!File.Exists(record.ArchivePath))
             {
                 AddCandidate(candidates, CreateCandidate(
@@ -463,7 +602,7 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
         {
             var eligibleRecords = records
                 .Where(record =>
-                    string.Equals(record.Reason, ruleEntry.Key, StringComparison.Ordinal) &&
+                    !record.IsWorkspaceReturnBackup && string.Equals(record.Reason, ruleEntry.Key, StringComparison.Ordinal) &&
                     File.Exists(record.ArchivePath))
                 .OrderByDescending(record => record.CreatedAt)
                 .ThenByDescending(record => record.BackupId, StringComparer.Ordinal)
@@ -471,11 +610,13 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
 
             if (ruleEntry.Value.KeepLast is int keepLast)
             {
-                foreach (var record in eligibleRecords.Skip(keepLast))
+                // Settings-only checkpoints cannot displace whole-data recovery points.
+                foreach (var record in eligibleRecords.GroupBy(record => CoreJson.Text(record.Coverage), StringComparer.Ordinal)
+                    .SelectMany(group => group.Skip(keepLast)))
                 {
                     AddCandidate(candidates, CreateCandidate(
                         record,
-                        Path.Combine(backupRoot, $"{record.BackupId}.json"),
+                        MetadataPath(backupRoot, record.BackupId, record.Coverage),
                         cleanupReason: $"retention-keep-last-{keepLast}",
                         automatic: true));
                 }
@@ -488,7 +629,7 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
                 {
                     AddCandidate(candidates, CreateCandidate(
                         record,
-                        Path.Combine(backupRoot, $"{record.BackupId}.json"),
+                        MetadataPath(backupRoot, record.BackupId, record.Coverage),
                         cleanupReason: $"retention-max-age-{maxAgeDays}-days",
                         automatic: true));
                 }
@@ -523,7 +664,8 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
             CleanupReason: "missing-metadata",
             CreatedAt: fileInfo.Exists ? fileInfo.LastWriteTimeUtc : clock.UtcNow,
             ArchivePath: archivePath,
-            MetadataPath: Path.Combine(GetBackupRoot(appId), $"{backupId}.json"),
+            MetadataPath: Path.Combine(GetBackupRoot(appId), backupId +
+                (Path.GetExtension(archivePath) switch { GroupArchiveExtension => GroupMetadataExtension, SettingsArchiveExtension => SettingsMetadataExtension, _ => ".json" })),
             ArchiveSha256: fileInfo.Exists ? await ResolveOrphanArchiveDigestAsync(archivePath, cancellationToken) : null,
             ArchiveSize: fileInfo.Exists ? fileInfo.Length : null,
             Automatic: false);
@@ -578,6 +720,9 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
                 WouldDeleteInCurrentPlan: true);
         }
 
+        if (record.IsWorkspaceReturnBackup)
+            return new AppBackupRetentionStatus(Eligible: false, Reason: "workspace-return-backup", WouldDeleteInCurrentPlan: false);
+
         if (string.Equals(record.Reason, ManualReason, StringComparison.Ordinal))
         {
             return new AppBackupRetentionStatus(
@@ -606,39 +751,43 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
     {
         var backupRoot = GetBackupRoot(candidate.AppId);
         if (candidate.ArchivePath is not null &&
-            !IsSafeBackupPath(candidate.ArchivePath, backupRoot, ".zip"))
+            !IsSafeBackupPath(candidate.ArchivePath, backupRoot, ".zip") &&
+            !IsSafeBackupPath(candidate.ArchivePath, backupRoot, SettingsArchiveExtension) &&
+            !IsSafeBackupPath(candidate.ArchivePath, backupRoot, GroupArchiveExtension))
         {
             return false;
         }
 
         if (candidate.MetadataPath is not null &&
-            !IsSafeBackupPath(candidate.MetadataPath, backupRoot, ".json"))
+            !IsSafeBackupPath(candidate.MetadataPath, backupRoot, ".json") &&
+            !IsSafeBackupPath(candidate.MetadataPath, backupRoot, SettingsMetadataExtension) &&
+            !IsSafeBackupPath(candidate.MetadataPath, backupRoot, GroupMetadataExtension))
         {
             return false;
         }
 
-        var archiveDeleted = false;
-        if (candidate.ArchivePath is not null && File.Exists(candidate.ArchivePath))
+        var gate = retentionGates.GetOrAdd(candidate.AppId, _ => new(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
         {
-            if (candidate.ArchiveSha256 is not null)
-            {
-                var currentSha256 = await ComputeSha256Async(candidate.ArchivePath, cancellationToken);
-                if (!string.Equals(currentSha256, candidate.ArchiveSha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-            }
-
-            if (!TryDeleteExisting(candidate.ArchivePath))
-            {
+            var recoveryPoint = await ReadWorkspaceReturnBackupAsync(candidate.AppId, cancellationToken);
+            if (recoveryPoint?.BackupId == candidate.BackupId && BackupArchiveExists(backupRoot, candidate.BackupId))
                 return false;
+
+            var archiveDeleted = false;
+            if (candidate.ArchivePath is not null && File.Exists(candidate.ArchivePath))
+            {
+                if (candidate.ArchiveSha256 is not null &&
+                    !string.Equals(await ComputeSha256Async(candidate.ArchivePath, cancellationToken), candidate.ArchiveSha256, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (!TryDeleteExisting(candidate.ArchivePath)) return false;
+                archiveDeleted = true;
             }
 
-            archiveDeleted = true;
+            var metadataDeleted = candidate.MetadataPath is not null && TryDeleteExisting(candidate.MetadataPath);
+            return archiveDeleted || metadataDeleted;
         }
-
-        var metadataDeleted = candidate.MetadataPath is not null && TryDeleteExisting(candidate.MetadataPath);
-        return archiveDeleted || metadataDeleted;
+        finally { gate.Release(); }
     }
 
     private IEnumerable<string> EnumerateBackupAppIds()
@@ -707,36 +856,6 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
             ? path
             : path + Path.DirectorySeparatorChar;
 
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best-effort cleanup; explicit delete can be retried by the operator.
-        }
-    }
-
-    private static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path))
-            {
-                Directory.Delete(path, recursive: true);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best-effort cleanup; explicit delete can be retried by the operator.
-        }
-    }
-
     private static bool TryDeleteExisting(string path)
     {
         try
@@ -756,6 +875,8 @@ internal sealed class AppBackupService(CoreDataPaths paths, IClock clock, ILogge
     }
 }
 
+internal sealed record WorkspaceReturnBackup(string BackupId, DateTimeOffset Installation);
+
 internal sealed record AppBackupRecord(
     string AppId,
     string BackupId,
@@ -767,7 +888,9 @@ internal sealed record AppBackupRecord(
     long ArchiveSize,
     int FileCount,
     string? Note = null,
-    AppBackupRetentionStatus? Retention = null);
+    AppBackupRetentionStatus? Retention = null,
+    bool IsWorkspaceReturnBackup = false,
+    AppBackupScope? Coverage = null, long? LogicalBytes = null);
 
 internal sealed record AppBackupRetentionStatus(
     bool Eligible,

@@ -320,12 +320,19 @@ internal static class OAuthEndpoints
             }
 
             var form = await request.ReadFormAsync(cancellationToken);
-            return form["grant_type"].ToString() switch
+            try
             {
-                "authorization_code" => await RedeemCodeAsync(form, oauth, pending, users, clock, settings, events, audit, cancellationToken),
-                "refresh_token" => await RefreshAsync(form, oauth, users, clock, settings, events, audit, cancellationToken),
-                _ => TokenError("unsupported_grant_type", "Supported: authorization_code, refresh_token."),
-            };
+                return form["grant_type"].ToString() switch
+                {
+                    "authorization_code" => await RedeemCodeAsync(form, oauth, pending, users, clock, settings, events, audit, cancellationToken),
+                    "refresh_token" => await RefreshAsync(form, oauth, users, clock, settings, events, audit, cancellationToken),
+                    _ => TokenError("unsupported_grant_type", "Supported: authorization_code, refresh_token."),
+                };
+            }
+            catch (AppIdentityException exception) when (exception.Code == "admin_required")
+            {
+                return TokenError("invalid_grant", exception.Message);
+            }
         });
     }
 
@@ -378,6 +385,10 @@ internal static class OAuthEndpoints
         {
             return TokenError("invalid_target", "resource differs from the one that was authorized.");
         }
+
+        if (AccessTokenScopes.HasFull(redeemed.Scopes) &&
+            !CanUseFull(await users.ReadAsync(cancellationToken), redeemed.Audience, redeemed.ApprovedUserId))
+            return TokenError("invalid_grant", "Full Core MCP access requires a current Host administrator.");
 
         // The grant first, the access token second: a grant without an access token self-heals on
         // the client's first refresh, while the reverse would be an access token no page can revoke
@@ -445,6 +456,7 @@ internal static class OAuthEndpoints
         var hash = OAuthStore.HashRefreshToken(presented);
         var now = clock.UtcNow;
         var replacement = NewSecret("hosty_oauth_refresh");
+        var userDirectory = await users.ReadAsync(cancellationToken);
 
         // Rotation inside the store's lock: the presented token is spent and replaced atomically,
         // so two racing refreshes redeem one rotation between them. The same pass detects a
@@ -467,8 +479,11 @@ internal static class OAuthEndpoints
                 OAuthStore.IsGrantLive(candidate, now));
             if (grant is not null)
             {
+                if (AccessTokenScopes.HasFull(grant.Scopes) && !CanUseFull(userDirectory, grant.Audience, grant.UserId))
+                    return (state, ((OAuthGrantRecord?)null, (OAuthGrantRecord?)null));
+
                 accessScopes = form.ContainsKey("scope") ? ParseScopes(form["scope"].ToString(), allowDefault: false) : grant.Scopes;
-                if (accessScopes is null || accessScopes.Except(grant.Scopes, StringComparer.Ordinal).Any())
+                if (!AccessTokenScopes.IsSubset(accessScopes, grant.Scopes))
                 {
                     invalidScope = true;
                     return (state, ((OAuthGrantRecord?)null, (OAuthGrantRecord?)null));
@@ -529,12 +544,12 @@ internal static class OAuthEndpoints
             return TokenError("invalid_grant", "The refresh token is unknown, expired, or revoked.");
         }
 
-        // The acting user is re-read at issue (IssueAsync stores the id; introspection re-checks
-        // access per call), so a demoted or removed user's refresh yields a token that answers
-        // inactive everywhere — the same catch-up every scoped credential gets.
+        // Recheck the administrator within the session write, including for a narrowed token from
+        // a Full grant. The OAuth rotation and user directory have separate stores.
         var access = await AccessTokenEndpoints.IssueAsync(
             rotated.UserId, AccessTokenKinds.OAuth, LabelFor(await oauth.ReadAsync(cancellationToken), rotated), users, clock,
-            settings.AuthLifetimes, cancellationToken, rotated.Audience, accessScopes!, AccessTokenLifetime, rotated.Id);
+            settings.AuthLifetimes, cancellationToken, rotated.Audience, accessScopes!, AccessTokenLifetime, rotated.Id,
+            fromFullCoreOAuthGrant: AccessTokenScopes.HasFull(rotated.Scopes));
 
         // Re-checked *after* the session was appended, which closes the race with a concurrent
         // revocation: a revoke that landed before this read is caught here and the fresh token is
@@ -797,6 +812,10 @@ internal static class OAuthEndpoints
             string.IsNullOrEmpty(target.Query) && string.IsNullOrEmpty(target.Fragment);
 
     // --- Helpers -------------------------------------------------------------------------------
+
+    private static bool CanUseFull(UserDirectoryState state, string audience, string userId)
+        => audience == AccessTokenScopes.CoreAudience &&
+            state.Users.Any(user => user.Id == userId && !user.Disabled && AppAccessPolicy.IsAdmin(user));
 
     private static IReadOnlyList<string>? ParseScopes(string raw, bool allowDefault = true)
     {

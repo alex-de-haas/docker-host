@@ -10,7 +10,7 @@ const cli = 'apps/cli/src/Haas.Hosty.Cli/Haas.Hosty.Cli.csproj';
 const coreTests = 'apps/core/tests/Haas.Hosty.Core.Tests/Haas.Hosty.Core.Tests.csproj';
 const cliTests = 'apps/cli/tests/Haas.Hosty.Cli.Tests/Haas.Hosty.Cli.Tests.csproj';
 const windowsFilter = 'FullyQualifiedName~CorePlatformFeedServiceTests|FullyQualifiedName~WindowsProcessControlTests|FullyQualifiedName~StopAsync_OnWindowsKillsAdoptedJobDescendantAfterShellExited|FullyQualifiedName~CoreDevelopmentTests|FullyQualifiedName~ExplicitStop|FullyQualifiedName~SourceDocuments_ReferenceMetadataSupportsLfAndCrLf|FullyQualifiedName~WorkspaceGit_|FullyQualifiedName~WorkspaceDelete_|FullyQualifiedName~JsonStorageTests|FullyQualifiedName~NativeProcessEnvironmentTests|FullyQualifiedName~CoreEnvironmentLaunchTests|FullyQualifiedName~LocalCommandRuntimeAdapterTests.InjectEnvironment_';
-export const suites = Object.freeze(['activation', 'dependencies', 'sessions', 'tasks', 'windows', 'transport', 'agent-providers', 'opus', 'documents', 'desktop', 'harness-local', 'feedback', 'shell', 'observability', 'skills', 'pull-requests']);
+export const suites = Object.freeze(['activation', 'dependencies', 'sessions', 'tasks', 'windows', 'storage-layout', 'transport', 'agent-providers', 'opus', 'documents', 'desktop', 'harness-local', 'feedback', 'shell', 'observability', 'skills', 'pull-requests']);
 const usage = 'Usage: npm run test:integration -- <' + suites.join('|') + '> [--dry-run]\n'
   + 'Runs one explicitly selected local suite. Builds its fixtures first; no automatic retries.\n'
   + 'activation: .NET, Git, Python, Docker; isolated managed Core Return and recovery\n'
@@ -18,6 +18,7 @@ const usage = 'Usage: npm run test:integration -- <' + suites.join('|') + '> [--
   + 'sessions: .NET, Git, Python, Docker; shared workspaces with isolated users and Harness\n'
   + 'pull-requests: .NET, Git, Python, Docker; installed PR reads and scoped streams in a managed Core\n'
   + 'tasks: .NET, Git, Python, Docker; task API, UI and scripted executor in a managed Core\n'
+  + 'storage-layout: .NET, Git, Python, Docker; migrate an old app, check multi-group archives, cold restore and cleanup measurements\n'
   + 'windows: Windows and .NET; focused process, path and shared receipt tests\n'
   + 'transport: .NET, Python, Docker; isolated Core/container network checks\n'
   + 'observability: .NET, Git, Python, Docker; Core API counters, trace/log delivery and isolated Telemetry\n'
@@ -27,11 +28,11 @@ const usage = 'Usage: npm run test:integration -- <' + suites.join('|') + '> [--
   + 'feedback: .NET, Git, Python, Node/npm, Docker; feedback intake, SDK browser capture and exact-prompt processing in a managed Core\n'
   + 'skills: .NET, Git, Python, Docker; selected Git imports and CLI exports in a managed Core\n'
   + 'harness-local: .NET, Git, Python, Node/npm, Docker; managed Core cached Local development startup and recovery\n'
-  + 'agent-providers: .NET, Git, Python, Node/npm, Docker; production Docker consumer, independent Local providers and public session recovery in a managed Core\n'
+  + 'agent-providers: .NET, Git, Python, Node/npm, Docker and OpenSSL on macOS/Linux; production Docker consumer, independent Local providers and public session recovery in a managed Core\n'
   + 'opus: Node 24 and uv; builds the app and runs pinned native OPUS-MT Big inference\n'
   + '--dry-run prints prerequisites and commands without running them.';
 
-export function suitePlan(suite, { platform = process.platform, node = process.execPath } = {}) {
+export function suitePlan(suite, { platform = process.platform, node = process.execPath, env = process.env } = {}) {
   if (!suites.includes(suite)) throw new Error('Unknown integration suite: ' + suite);
   if (suite === 'windows' && platform !== 'win32') throw new Error('The windows suite requires Windows; it cannot be verified on ' + platform + '.');
   const python = platform === 'win32' ? 'python' : 'python3';
@@ -63,14 +64,25 @@ export function suitePlan(suite, { platform = process.platform, node = process.e
       ] };
     case 'feedback':
     case 'harness-local':
-    case 'agent-providers':
+    case 'agent-providers': {
+      const image = suite === 'agent-providers' ? `hosty-harness-api-acceptance:${randomUUID()}` : null;
+      const namedSpeech = suite === 'harness-local' && env.HOSTY_NAMED_SPEECH_ACCEPTANCE === '1';
       return { prerequisites: [dotnet, command('git', ['--version']), pythonCheck, docker,
+        ...(image && ['linux', 'darwin'].includes(platform) ? [command('openssl', ['version'])] : []),
         command(node, ['--version']), command(node, ['-e', "require('node:child_process').execSync('npm --version', {stdio:'inherit'})"])], steps: [
         build(core), build(cli),
-        ...(suite === 'agent-providers' ? [command(node, ['scripts/check-agent-provider-native.mjs'])] : []),
-        ...(suite === 'agent-providers' ? [command('docker', ['build', '-f', 'apps/harness/Dockerfile', '-t', 'hosty-harness-api-acceptance:local', '.'])] : []),
-        command(python, ['scripts/check-workspace-activation.py', '.', suite, '--managed']),
+        ...(image ? [
+          command(node, ['scripts/check-agent-provider-native.mjs']),
+          command('docker', ['build', '-f', 'apps/harness/Dockerfile', '-t', image, '.']),
+        ] : []),
+        ...(namedSpeech ? [command('docker', ['build', '-f', 'apps/shell/Dockerfile', '-t', 'hosty-shell-acceptance:local', '.'])] : []),
+        command(python, ['scripts/check-workspace-activation.py', '.', suite, '--managed'], image ? { HOSTY_AGENT_PROVIDERS_API_IMAGE: image } : {}),
+        ...(image ? [
+          command(python, ['scripts/check-workspace-activation.py', '.', 'agent-cutover', '--managed'], { HOSTY_AGENT_PROVIDERS_API_IMAGE: image }),
+          command(python, ['scripts/check-workspace-activation.py', '.', 'codex-storage', '--managed']),
+        ] : []),
       ] };
+    }
     case 'activation':
       return { prerequisites: [dotnet, command('git', ['--version']), pythonCheck, docker], steps: [
         build(core), build(cli),
@@ -95,6 +107,11 @@ export function suitePlan(suite, { platform = process.platform, node = process.e
         command(python, ['scripts/check-workspace-activation.py', '.', suite, '--managed', ...(holdUi ? ['--hold-ui'] : [])], imageEnvironment),
       ] };
     }
+    case 'storage-layout':
+      return { prerequisites: [dotnet, command('git', ['--version']), pythonCheck, docker], steps: [
+        build(core), build(cli),
+        command(python, ['scripts/check-workspace-activation.py', '.', 'storage-layout', '--managed']),
+      ] };
     case 'windows':
       return { prerequisites: [dotnet, command('git', ['--version'])], steps: [
         command('dotnet', ['test', coreTests, '--filter', windowsFilter]),
@@ -123,7 +140,7 @@ export function suitePlan(suite, { platform = process.platform, node = process.e
     }
     case 'transport':
       return { prerequisites: [dotnet, pythonCheck, docker], steps: [build(core),
-        command(python, ['scripts/check-docker-core-transport.py', 'apps/core/src/Haas.Hosty.Core/bin/Debug/net10.0/hosty-core.dll']),
+        command(python, ['scripts/check-docker-core-transport.py', 'apps/core/src/Haas.Hosty.Core/bin/Debug/net11.0/hosty-core.dll']),
       ] };
     case 'opus':
       return { prerequisites: [command(node, ['--version']), command('uv', ['--version'])], steps: [
@@ -143,7 +160,7 @@ export function main(args, { platform = process.platform, env = process.env, cwd
   if (!args.length || (args.length === 1 && ['--help', '-h'].includes(args[0]))) { log(usage); return 0; }
   if (args.length > 2 || (args[1] && args[1] !== '--dry-run')) { log(usage); return 2; }
   let plan;
-  try { plan = suitePlan(args[0], { platform }); }
+  try { plan = suitePlan(args[0], { platform, env }); }
   catch (error) { log(error.message); return 2; }
   const dryRun = args[1] === '--dry-run';
   if (!dryRun && env.GITHUB_ACTIONS === 'true') { log('Integration suites run locally, outside GitHub Actions.'); return 2; }

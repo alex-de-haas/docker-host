@@ -104,7 +104,7 @@ describe("per-session MCP proxy", () => {
     let offered: string | null = upstreamUrl + "/api/mcp", identity = "core-installation", denied: string[] = [];
     proxy = new McpProxy(async () => ({ token: "fixture-only", expiresAtMs: Date.now() + 60_000 }), undefined, async () => offered);
     proxy.identity = async () => identity; proxy.deniedTools = async () => denied;
-    const policy = new McpToolPolicy(null, async () => {}, async () => {}, 200, () => true);
+    const policy = new McpToolPolicy(null, async () => {}, async () => {}, 200);
     proxy.policy = policy;
     vi.spyOn(policy, "discover").mockImplementation(async (provider, observedIdentity) => policy.catalog(provider, observedIdentity,
       [{ name: "workspace_activation", inputSchema: { type: "object" } }]));
@@ -170,6 +170,41 @@ describe("per-session MCP proxy", () => {
     expect(second.status).toBe(200);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.authorization).toBe("Bearer recovered");
+  });
+
+  it.each([undefined, "upstream-session"])("scopes native request counters and forwards the negotiated upstream session (%s)", async upstreamSession => {
+    register();
+    const path = `/internal/mcp/${SESSION}/${APP}`;
+    const observed: Array<string | string[] | undefined> = [];
+    respond = (request, response, body) => {
+      observed.push(request.headers["mcp-session-id"]);
+      if (upstreamSession) response.setHeader("mcp-session-id", upstreamSession);
+      response.end(body);
+    };
+    const policy = new McpToolPolicy(null, async () => {}, async () => {});
+    proxy.policy = policy;
+    vi.spyOn(policy, "discover").mockImplementation(async (app, identity) =>
+      policy.catalog(app, identity, [{ name: "read" }]));
+    const open = async () => {
+      const response = await call(path, { body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize" }) });
+      await response.text();
+      return response.headers.get("mcp-session-id")!;
+    };
+    const read = async (session: string) => (await call(path, {
+      headers: { authorization: `Bearer ${sessionKey}`, "content-type": "application/json", "mcp-session-id": session },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read" } }),
+    })).json();
+    const first = await open();
+    expect(first).toBeTruthy();
+    if (upstreamSession) expect(first).toBe(upstreamSession);
+    expect(await read(first)).toHaveProperty("result");
+    expect(observed.at(-1)).toBe(upstreamSession);
+    expect(await read(first)).toHaveProperty("error.code", -32001);
+    if (!upstreamSession) {
+      const second = await open();
+      expect(second).not.toBe(first);
+      expect(await read(second)).toHaveProperty("result");
+    }
   });
 
   it("rechecks offers for every request, resolves changed URLs, and refuses Core outages", async () => {

@@ -605,9 +605,17 @@ internal sealed partial class AppsCommand(CommandContext context)
             .Field("App", Markup.Escape(plan.AppId))
             .Field("Version", Markup.Escape($"{plan.CurrentVersion} -> {plan.TargetVersion}"))
             .Field("Runtime", Markup.Escape($"{plan.CurrentRuntime ?? "none"} -> {plan.TargetRuntime}"))
-            .Field("Pre-update backup", ConsoleUi.Enabled(plan.WillCreatePreUpdateBackup))
+            .Field("Pre-update backup", plan.WillCreatePreUpdateBackup ? Markup.Escape(BackupCoverageLabel(plan.BackupCoverage)) : ConsoleUi.Enabled(false))
             .Field("Manifest digest", Markup.Escape(plan.ManifestDigest))
             .Field("Plan digest", Markup.Escape(plan.PlanDigest));
+        foreach (var move in plan.StorageMigration ?? [])
+        {
+            var size = move.LogicalBytes is null ? "" : $", {move.LogicalBytes:N0} bytes";
+            var staging = move.TemporaryBytes is null ? "" : $", {move.TemporaryBytes:N0} temporary bytes";
+            table.Field("Storage migration", Markup.Escape($"{move.From} -> {move.To} ({move.State}{size}{staging}) {move.Reason}".TrimEnd()));
+        }
+        if (BackupCoverageLabel(plan.BackupCoverage) != BackupCoverageLabel(plan.TargetBackupCoverage))
+            table.Field("Backup coverage after update", Markup.Escape(BackupCoverageLabel(plan.TargetBackupCoverage)));
         context.Console.Write(table);
         if (plan.SourceConfigured == false)
         {
@@ -631,7 +639,7 @@ internal sealed partial class AppsCommand(CommandContext context)
             .Field("App", Markup.Escape(plan.AppId))
             .Field("Runtime", Markup.Escape($"{plan.CurrentRuntime ?? "none"} -> {plan.TargetRuntime}"))
             .Field("Runtime type", Markup.Escape(plan.TargetRuntimeType))
-            .Field("Automatic backup", ConsoleUi.Enabled(plan.AutomaticBackup));
+            .Field("Automatic backup", plan.AutomaticBackup ? Markup.Escape(BackupCoverageLabel(plan.BackupCoverage)) : ConsoleUi.Enabled(false));
         if (plan.Changes.Count > 0)
         {
             table.Field("Changes", Markup.Escape(string.Join(Environment.NewLine, plan.Changes)));
@@ -640,6 +648,10 @@ internal sealed partial class AppsCommand(CommandContext context)
         table.Field("Plan digest", Markup.Escape(plan.PlanDigest));
         context.Console.Write(table);
     }
+
+    private static string BackupCoverageLabel(BackupCoverage? coverage)
+        => coverage?.Mode == "groups" ? string.Join(", ", new[] { "Unclassified primary data" }.Concat((coverage.Groups ?? []).Where(g => g.Backup == "include").Select(g => g.Id)))
+            : coverage is { Mode: "settings-only" } ? $"Settings only ({string.Join(", ", coverage.Files)})" : "Primary data";
 
     private void RenderBackup(AppBackupRecord? backup)
     {
@@ -652,6 +664,7 @@ internal sealed partial class AppsCommand(CommandContext context)
         context.Console.MarkupLine($"[green]Backup:[/] {Markup.Escape(backup.BackupId)}");
         context.Console.MarkupLine($"[grey]Reason:[/] {Markup.Escape(backup.Reason)}");
         context.Console.MarkupLine($"[grey]Archive:[/] {Markup.Escape(backup.ArchivePath)}");
+        context.Console.MarkupLine($"[grey]Coverage:[/] {Markup.Escape(BackupCoverageLabel(backup.Coverage))}");
     }
 
     private void RenderBackups(IReadOnlyList<AppBackupRecord> backups)
@@ -662,12 +675,13 @@ internal sealed partial class AppsCommand(CommandContext context)
             return;
         }
 
-        var table = ConsoleUi.CreateTable("Backup", "Reason", "Created", "Size", "Retention");
+        var table = ConsoleUi.CreateTable("Backup", "Reason", "Coverage", "Created", "Size", "Retention");
         foreach (var backup in backups)
         {
             table.AddRow(
                 Markup.Escape(backup.BackupId),
                 Markup.Escape(backup.Reason),
+                Markup.Escape(BackupCoverageLabel(backup.Coverage)),
                 Markup.Escape(backup.CreatedAt.ToString("u")),
                 ConsoleUi.Bytes(backup.ArchiveSize),
                 Markup.Escape(backup.Retention?.Reason ?? ""));
@@ -1658,7 +1672,10 @@ internal sealed partial class AppsCommand(CommandContext context)
         // Nullable so a response from an older Core that omits the property deserializes to null
         // (treated as "configured"/no warning) rather than false. STJ does not apply the C# default
         // value of a constructor parameter for a missing JSON property.
-        bool? SourceConfigured = null, string? Error = null, string? ErrorCode = null, string? Readiness = null);
+        bool? SourceConfigured = null, string? Error = null, string? ErrorCode = null, string? Readiness = null,
+        BackupCoverage? BackupCoverage = null, BackupCoverage? TargetBackupCoverage = null, StorageMove[]? StorageMigration = null);
+
+    internal sealed record StorageMove(string From, string To, string State, long? LogicalBytes, long? TemporaryBytes, string? Reason);
 
     internal sealed record AppRuntimeSwitchPlan(
         string AppId,
@@ -1667,7 +1684,8 @@ internal sealed partial class AppsCommand(CommandContext context)
         string TargetRuntimeType,
         string PlanDigest,
         bool AutomaticBackup,
-        IReadOnlyList<string> Changes);
+        IReadOnlyList<string> Changes,
+        BackupCoverage? BackupCoverage = null);
 
     internal sealed record AppBackupsResponse(IReadOnlyList<AppBackupRecord> Backups);
 
@@ -1685,7 +1703,11 @@ internal sealed partial class AppsCommand(CommandContext context)
         string ArchiveSha256,
         long ArchiveSize,
         int FileCount,
-        AppBackupRetentionStatus? Retention = null);
+        AppBackupRetentionStatus? Retention = null,
+        BackupCoverage? Coverage = null);
+
+    internal sealed record BackupGroup(string Id, string Backup);
+    internal sealed record BackupCoverage(int Version, string Mode, string[] Files, BackupGroup[]? Groups = null);
 
     internal sealed record AppBackupRetentionStatus(
         bool Eligible,

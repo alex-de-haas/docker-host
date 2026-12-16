@@ -3,7 +3,7 @@ import type { AgentConfigurationCreate, AgentControlReceipt, AgentPreparedReques
 import { AgentApiError } from "@hosty-sdk/app/agent";
 import type { AgentClient } from "@hosty-sdk/app/agent/client";
 import { prepareAgentCancel, prepareAgentControl } from "@hosty-sdk/app/agent/client";
-import { ProviderExecution, type ProviderExecutionPersistence, type ProviderExecutionState } from "./execution.js";
+import { ProviderExecution, providerWaitingForCapacity, type ProviderExecutionPersistence, type ProviderExecutionState } from "./execution.js";
 
 const generation = "00000000-0000-4000-8000-000000000001";
 const responseId = "00000000-0000-4000-8000-000000000002";
@@ -39,6 +39,7 @@ function fixture(initial: Partial<ProviderExecutionState> = {}) {
   } satisfies ProviderExecutionPersistence;
   const watch: AgentWatchItem[] = [];
   const client = {
+    capabilities: vi.fn(async (): Promise<{ capabilities: string[] }> => ({ capabilities: [] })),
     execute: vi.fn(async (_request: AgentPreparedRequest): Promise<unknown> => snapshot()),
     run: vi.fn(async () => snapshot()),
     control: vi.fn(async (_runId: string, requestId: string) => receipt(requestId, "unknown")),
@@ -50,6 +51,21 @@ function fixture(initial: Partial<ProviderExecutionState> = {}) {
 const pending = (state: ProviderExecutionState) => Object.values(state.mutations ?? {});
 
 describe("public provider execution durability", () => {
+  it("drops the capacity explanation if retrying the same start gets an uncertain writer response", async () => {
+    const f = fixture();
+    f.client.execute.mockRejectedValueOnce(new AgentApiError("provider_busy", "Execution slots occupied", 409));
+    await expect(f.execution.start(runId, input())).rejects.toMatchObject({ status: 409 });
+    const original = pending(f.durable())[0]!;
+    expect(providerWaitingForCapacity(f.durable())).toBe(true);
+    f.client.execute.mockImplementationOnce(async () => {
+      expect(providerWaitingForCapacity(f.state)).toBe(true);
+      expect(providerWaitingForCapacity(f.durable())).toBe(false);
+      throw new AgentApiError("provider_busy", "Execution writer is busy", 503, true);
+    });
+    await expect(f.execution.reconcileMutation(original)).rejects.toMatchObject({ status: 503 });
+    expect(providerWaitingForCapacity(f.state)).toBe(false);
+    expect(pending(f.durable())).toEqual([original]);
+  });
   it.each(["00000000-0000-4000-8000-000000000099", undefined])("does not clear a control from a missing or different execution generation: %s", observedGeneration => {
     const prepared = prepareAgentControl(runId, { requestId: responseId, expectedGeneration: generation, expectedRevision: "3", command: "predictions", enabled: false });
     const f = fixture({ runId, run: snapshot(), mutations: { retained: prepared } });
@@ -149,6 +165,20 @@ describe("public provider execution durability", () => {
     expect(f.durable().run?.ref.id).toBe(runId);
     expect(pending(f.state)).toEqual([]);
     expect(f.client.execute).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [["workspace.edit"], "workspace.edit"],
+    [["workspace.edit", "scope.workspace-writers"], "workspace.edit"],
+    [["scope.workspace-writers"], "scope.workspace-writers"],
+  ] as const)("selects an advertised worktree capability from %j", async (capabilities, selected) => {
+    const f = fixture();
+    f.client.capabilities.mockResolvedValue({ capabilities: [...capabilities] });
+    const original = { ...input(), resources: [{ kind: "worktree", id: "tree", revision: "1" }] };
+    await f.execution.start(runId, original);
+    expect(JSON.parse(f.client.execute.mock.calls[0]![0].body)).toMatchObject({
+      resources: original.resources, requiredCapabilities: [selected],
+    });
   });
 
   it("refuses to bind a new turn to an unconfirmed configuration revision", async () => {
@@ -389,6 +419,14 @@ describe("public provider execution durability", () => {
     expect(f.persistence.observe).not.toHaveBeenCalled();
   });
 
+  it("retries a native Node timeout from the same committed run", async () => {
+    const f = fixture({ runId, run: snapshot(), cursor: "cursor-3" });
+    f.watch.push({ kind: "snapshot", snapshot: snapshot() });
+    f.persistence.observe.mockRejectedValueOnce(new DOMException("Deadline reached", "TimeoutError"));
+    await f.execution.observe();
+    expect(f.client.watchRun).toHaveBeenCalledTimes(2);
+    expect(f.client.execute).not.toHaveBeenCalled();
+  });
   it("reopens observation from the committed cursor after a temporary projection failure without a new execution", async () => {
     const before = snapshot({ revision: "2", lastSequence: "2", cursor: "committed-2" });
     const f = fixture({ runId, run: before, cursor: before.cursor });

@@ -40,11 +40,27 @@ test('agent providers check scripted native transports and a production Docker c
   const plan = suitePlan('agent-providers', { platform: 'darwin', node: '/path with space/node' });
   assert.deepEqual(plan.steps.slice(0, 2).map(step => step.args[0]), ['build', 'build']);
   assert.deepEqual(plan.steps[2], { file: '/path with space/node', args: ['scripts/check-agent-provider-native.mjs'], env: {} });
-  assert.deepEqual(plan.steps[3].args, ['build', '-f', 'apps/harness/Dockerfile', '-t', 'hosty-harness-api-acceptance:local', '.']);
+  const image = plan.steps[3].args[4];
+  assert.match(image, /^hosty-harness-api-acceptance:[a-f0-9-]{36}$/);
+  assert.deepEqual(plan.steps[3].args, ['build', '-f', 'apps/harness/Dockerfile', '-t', image, '.']);
+  assert.deepEqual(plan.steps[4].env, { HOSTY_AGENT_PROVIDERS_API_IMAGE: image });
+  assert.deepEqual(plan.steps[5].args, ['scripts/check-workspace-activation.py', '.', 'agent-cutover', '--managed']);
+  assert.deepEqual(plan.steps[5].env, plan.steps[4].env);
+  assert.deepEqual(plan.steps[6].args, ['scripts/check-workspace-activation.py', '.', 'codex-storage', '--managed']);
+  assert.notEqual(suitePlan('agent-providers').steps[3].args[4], image);
   assert.deepEqual(plan.steps[4].args, ['scripts/check-workspace-activation.py', '.', 'agent-providers', '--managed']);
   assert.ok(plan.prerequisites.some(step => step.file === 'docker'));
   assert.equal(plan.steps.filter(step => step.file === 'docker').length, 1);
   assert.throws(() => suitePlan('worker'), /Unknown integration suite/);
+});
+
+test('storage layout runs the same managed update and cold restore scenario on Unix and Windows', () => {
+  for (const [platform, python] of [['darwin', 'python3'], ['linux', 'python3'], ['win32', 'python']]) {
+    const plan = suitePlan('storage-layout', { platform });
+    assert.ok(plan.prerequisites.some(step => step.file === 'docker'));
+    assert.deepEqual(plan.steps.slice(0, 2).map(step => step.args[0]), ['build', 'build']);
+    assert.deepEqual(plan.steps[2], { file: python, args: ['scripts/check-workspace-activation.py', '.', 'storage-layout', '--managed'], env: {} });
+  }
 });
 
 test('skills builds Core and CLI before running selected imports in a managed child', () => {
@@ -119,6 +135,13 @@ test('Harness local acceptance uses managed Core and the native runtime without 
   assert.deepEqual(plan.steps[2].args, ['scripts/check-workspace-activation.py', '.', 'harness-local', '--managed']);
   assert.ok(plan.prerequisites.some(step => step.args.some(arg => arg.includes('npm --version'))));
   assert.ok(!plan.steps.some(step => step.file === 'docker'));
+});
+
+test('named speech runs against the built Shell image in the managed child', () => {
+  const plan = suitePlan('harness-local', { env: { HOSTY_NAMED_SPEECH_ACCEPTANCE: '1' } });
+  assert.deepEqual(plan.steps.filter(step => step.file === 'docker').map(step => step.args),
+    [['build', '-f', 'apps/shell/Dockerfile', '-t', 'hosty-shell-acceptance:local', '.']]);
+  assert.deepEqual(plan.steps.at(-1).args, ['scripts/check-workspace-activation.py', '.', 'harness-local', '--managed']);
 });
 
 test('tasks builds one isolated Harness consumer image and runs inside a managed child Core', () => {

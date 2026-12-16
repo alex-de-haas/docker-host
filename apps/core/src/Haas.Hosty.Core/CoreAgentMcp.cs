@@ -14,6 +14,8 @@ internal sealed partial class CoreAgentExecution
         string targetId, string? installation, string key, string[]? requested, CancellationToken ct)
     {
         var (record, origin) = await ValidateRecord(provider, await store.Get(reference, ct), ct);
+        if (record.ExternalSessionProvider is not null)
+            throw new AppIdentityException("permission_denied", "An external chat launch grants no additional MCP targets.");
         if (record.Authority is not null && (origin.App?.Id != record.CallerAppId || origin.App.InstalledAt != record.CallerInstallation))
             throw new CoreProviderException("mcp_origin_unsupported", "Configured MCP connections require the retained task's originating consumer grant.", 422);
         JsonElement selected = default;
@@ -78,8 +80,14 @@ internal sealed partial class CoreAgentExecution
             target is null ? null : PanelIdentity.Installation(target), claims.AgentTargetKey ?? "default", claims.AgentAllowedTools, ct);
         if (claims.UserId != record.UserId || claims.TargetInstallation != target?.InstalledAt || claims.GrantRevision != grant.Revision
             || claims.SessionId != record.Request.SessionId) return null;
+        // Keep the same provenance as the permissions, including when the originating task
+        // was itself admitted through a provider. Never substitute an intermediate provider.
+        var permissionSource = origin.EffectivePermissions is null && origin.App is { } app
+            ? new CoreAppPermissionSource(app.Id, app.InstalledAt) : origin.PermissionSource;
+        if (permissionSource is null) return null;
         var permissions = (origin.EffectivePermissions ?? origin.App?.GrantedCorePermissions ?? []).ToArray();
         return new(record.UserId, origin.User.Role, provider, AllowedTools: allowed, DeniedTools: grant.DeniedTools,
-            EffectivePermissions: permissions, AgentExecution: record.Id);
+            EffectivePermissions: permissions, AgentExecution: record.Id,
+            PermissionSource: permissionSource);
     }
 }

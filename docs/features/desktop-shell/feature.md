@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-11-02
+updated: 2026-12-14
 summary: Hosty Desktop provides movable application windows, a glass dock, personal appearance and role-aware app access beside the management Shell.
 components: [apps/desktop]
 ---
@@ -76,6 +76,8 @@ Restored routes determine the selected page and endpoint even when manifest navi
 Container queries keep a narrow tiled window's own controls usable.
 
 Administrators share one Core event stream for app changes and refresh on reconnect.
+After the initial session check, the [shared event client](../core-event-bus/feature.md) owns
+administrator synchronization on session renewal and visibility changes.
 Ordinary users refresh every 20 seconds while visible because the current Core domain stream
 is administrator-only. Both refresh on visibility, focus and restored sessions. Refresh failures
 retain the visible desktop and expose retry feedback; identity gating belongs to the SDK.
@@ -145,7 +147,8 @@ Run `npm run desktop:dev` through Core's local runtime profile. Development outp
 `.next-dev`; production builds use `.next`. Both development and production use webpack.
 The manifest, npm package and first-party Docker image tag are checked together by
 `scripts/check-versions.mjs`. CI selects the Desktop lint/test/build job for its source and
-SDK changes. The image publication workflow uses the existing successful-main-CI gate.
+SDK changes. The Ready releases workflow checks Desktop's image inputs on each protected
+`main` push and publishes or reuses the verified image for the daily release.
 
 The authorized local preview is configured to use the registered development worktree and the current Core.
 The app is installed with autostart disabled. Its active workspace lease is retained while
@@ -180,6 +183,8 @@ in-app browser connection is unavailable; the managed runtime integration suite 
 for this presentation-only change.
 
 ## Testing Expectations
+
+- Verify that session renewal refreshes regular users directly and administrators through the shared stream.
 
 - Run `npm run desktop:test`, `npm run desktop:lint` and `npm run desktop:build`.
 - Verify role-based visibility, per-service readiness using Core's nullable string health readings (including unrelated starting/unhealthy services), URL validation, corrupted storage,

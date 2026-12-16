@@ -7,6 +7,8 @@ export type UiPeer = { appId: string; installationId: string; origins: string[];
 export type UiBootstrap = {
   version: 1; coreOrigin: string; userId: string; app: UiPeer; canHost: boolean;
   pinnedOpen: boolean; peer?: UiPeer | null;
+  /** Core's installation-bound link to the current app's settings, when available to this user. */
+  settingsHref?: string | null;
 };
 export type UiPanel = {
   panel: PanelRef; label: string; appName: string; icon: string | null;

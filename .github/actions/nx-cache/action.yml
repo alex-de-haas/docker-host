@@ -1,0 +1,7 @@
+name: Nx task cache on GitHub Actions
+description: Serve the Nx remote cache protocol on a job-local loopback port using the runner's scoped cache service.
+runs:
+  using: node24
+  main: start.mjs
+  post: stop.mjs
+  post-if: always()

@@ -216,7 +216,7 @@ internal sealed partial class CoreLifecycleService
     private AppRecord BuildDevelopmentRecord(AppRecord app, RuntimeAppManifestSelection selection, AppDevOperation operation)
     {
         var next = BuildAppRecord(selection, app.ManifestPath!, app.ManifestUrl, app.System, app);
-        return next with { Version = app.Version, InstallManifestPath = app.InstallManifestPath, SourceState = app.SourceState,
+        return next with { Version = app.Version, InstallManifestPath = app.InstallManifestPath, SourceState = app.SourceState, Backup = app.Backup,
             RequiredCorePermissions = selection.Manifest.CorePermissions.ToArray(),
             OptionalCorePermissions = selection.Manifest.OptionalCorePermissions.ToArray(),
             GrantedCorePermissions = (operation.BaseGrantedPermissions ?? DevelopmentBaseGrants(app, operation)).Concat(operation.ExecutionGrantedPermissions ?? [])
@@ -274,6 +274,7 @@ internal sealed partial class CoreLifecycleService
         if (operation is { Active: true, ExecutionManifest: not null } &&
             app.SelectedRuntime == operation.TargetRuntime && !operation.Phase.StartsWith("return-", StringComparison.Ordinal))
             await AppDevStore.SaveAsync(paths, operation with { RunningManifest = operation.ExecutionManifest,
+                Error = operation.WorkspaceStartAfterBinding ? null : operation.Error,
                 PriorExecutionConfigurationHash = null, ExecutionProjectionPending = false }, ct);
     }
 }

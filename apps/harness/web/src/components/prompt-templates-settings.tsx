@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { ActionButton, useActionToast } from "@/components/action-feedback";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -18,8 +19,9 @@ export function PromptTemplatesSettings() {
   const [removing, setRemoving] = useState<PromptTemplate | null>(null);
   const [errors, setErrors] = useState<PromptTemplateErrors>({});
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState(false);
+  const notify = useActionToast();
+  const [activeAction, setActiveAction] = useState<"reload" | "save" | "delete" | null>(null);
+  const busy = activeAction !== null;
   const [loading, setLoading] = useState(true);
   const [conflict, setConflict] = useState(false);
   const [pending, setPending] = useState<PendingSave | null>(null);
@@ -42,30 +44,34 @@ export function PromptTemplatesSettings() {
 
   async function reload() {
     if (acting.current || pending) return;
-    acting.current = true; setBusy(true); setError("");
+    acting.current = true; setActiveAction("reload");
     try {
       const latest = await loadPromptTemplates();
-      setCollection(latest); setConflict(false); setErrors({});
-      setNotice(editing ? "Saved templates reloaded. Your draft is unchanged; review it before saving." : "Prompt templates reloaded.");
-    } catch (reason) { setError(message(reason, "Could not reload prompt templates.")); }
-    finally { acting.current = false; setBusy(false); setLoading(false); }
+      setCollection(latest); setConflict(false); setErrors({}); setError("");
+      notify(editing ? "Saved templates reloaded. Review your draft before saving." : "Prompt templates reloaded.");
+    } catch (reason) {
+      const detail = message(reason, "Could not reload prompt templates.");
+      setError(detail); notify(`Reloading prompt templates failed. ${detail}`, "error");
+    } finally { acting.current = false; setActiveAction(null); setLoading(false); }
   }
 
   async function execute(operation: PendingSave) {
     if (acting.current) return;
-    acting.current = true; setBusy(true); setError(""); setNotice("");
+    acting.current = true; setActiveAction(operation.action); setError("");
     try {
       const saved = await savePromptTemplates(operation.input);
       setCollection(saved); setPending(null); setConflict(false); setEditing(null); setRemoving(null);
-      setNotice(operation.action === "save" ? "Prompt template saved." : "Prompt template deleted.");
+      notify(operation.action === "save" ? "Prompt template saved." : "Prompt template deleted.");
     } catch (reason) {
       // A transport or server failure may follow a committed write. Only an exact replay can
       // resolve it safely; keep the request and freeze further mutations until it is resolved.
       const knownFailure = reason instanceof ApiError && reason.status < 500 && reason.status !== 408;
       setPending(knownFailure ? null : operation);
       setConflict(reason instanceof ApiError && reason.status === 409);
-      setError(message(reason, "Could not save prompt templates."));
-    } finally { acting.current = false; setBusy(false); }
+      const detail = message(reason, "Could not confirm the change.");
+      setError(detail);
+      notify(`Prompt template ${operation.action} ${knownFailure ? "failed" : "could not be confirmed"}. ${detail}`, "error");
+    } finally { acting.current = false; setActiveAction(null); }
   }
 
   function save() {
@@ -83,7 +89,7 @@ export function PromptTemplatesSettings() {
   function beginEdit(template?: PromptTemplate) {
     opener.current = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
     setEditing(template ? { ...template } : { id: crypto.randomUUID(), name: "", shortcut: "", text: "" });
-    setRemoving(null); setErrors({}); setError(""); setNotice(""); setConflict(false);
+    setRemoving(null); setErrors({}); setError(""); setConflict(false);
   }
 
   const locked = busy || pending !== null;
@@ -91,17 +97,16 @@ export function PromptTemplatesSettings() {
     <p role="alert" className="text-sm text-destructive-foreground">{error}</p>
     {pending && <p className="text-sm text-muted-foreground">The save result is unknown. Your draft is preserved. Retry the same save to resolve it before making more changes.</p>}
     {conflict && <><p className="text-sm text-muted-foreground">Templates changed in another client. Reload saved templates to update the list while keeping your draft.</p>
-      <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void reload()}>Reload saved templates</Button></>}
+      <ActionButton type="button" size="sm" variant="outline" busy={activeAction === "reload"} busyLabel="Reloading…" disabled={busy} onClick={() => void reload()}>Reload saved templates</ActionButton></>}
   </div>;
 
   return <section className="space-y-5" aria-label="Prompt templates">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div className="space-y-1"><h2 className="text-lg font-semibold">Prompt templates</h2>
         <p className="max-w-2xl text-sm text-muted-foreground">Save prompts for your own account. Type a shortcut such as <code>!pr</code> in a message, or choose Prompt template from the + menu. Edit the inserted text before sending.</p></div>
-      <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={locked || loading} onClick={() => void reload()}>Refresh</Button>
+      <div className="flex flex-wrap gap-2"><ActionButton variant="outline" busy={activeAction === "reload" && !editing && !removing} busyLabel="Refreshing…" disabled={locked || loading} onClick={() => void reload()}>Refresh</ActionButton>
         <Button ref={createButton} disabled={locked || !collection || collection.templates.length >= 100} onClick={() => beginEdit()}>Create template</Button></div>
     </div>
-    {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
     {!editing && !removing && errorContent}
     {loading && <p role="status" className="text-sm text-muted-foreground">Loading prompt templates…</p>}
     {collection && collection.templates.length === 0 && <p className="rounded-md border border-dashed p-6 text-sm text-muted-foreground">No prompt templates yet. Create one for a prompt you use often, such as preparing a pull request.</p>}
@@ -111,7 +116,7 @@ export function PromptTemplatesSettings() {
         <code className="text-xs text-muted-foreground">!{template.shortcut}</code>
         <p className="line-clamp-3 whitespace-pre-wrap break-words text-sm text-muted-foreground">{template.text.slice(0, 240)}{template.text.length > 240 ? "…" : ""}</p></div>
       <div className="flex gap-2"><Button size="sm" variant="outline" disabled={locked} onClick={() => beginEdit(template)}>Edit<span className="sr-only"> {template.name}</span></Button>
-        <Button size="sm" variant="ghost" disabled={locked} onClick={event => { opener.current = event.currentTarget; setRemoving(template); setError(""); setNotice(""); setConflict(false); }}>Delete<span className="sr-only"> {template.name}</span></Button></div>
+        <Button size="sm" variant="ghost" disabled={locked} onClick={event => { opener.current = event.currentTarget; setRemoving(template); setError(""); setConflict(false); }}>Delete<span className="sr-only"> {template.name}</span></Button></div>
     </article>)}</div>}
 
     <Dialog open={editing !== null} onOpenChange={open => { if (!open && !locked) setEditing(null); }}>
@@ -132,7 +137,7 @@ export function PromptTemplatesSettings() {
               <FieldError id="template-text-error">{errors.text}</FieldError></Field>
           </FieldGroup>{errorContent}</DialogBody>
           <DialogFooter><Button type="button" variant="outline" disabled={locked} onClick={() => setEditing(null)}>Cancel</Button>
-            <Button type="submit" disabled={busy || conflict}>{busy ? "Saving…" : pending ? "Retry save" : "Save template"}</Button></DialogFooter>
+            <ActionButton type="submit" busy={activeAction === "save"} busyLabel="Saving…" disabled={busy || conflict}>{pending ? "Retry save" : "Save template"}</ActionButton></DialogFooter>
         </form>}
       </DialogContent>
     </Dialog>
@@ -141,10 +146,10 @@ export function PromptTemplatesSettings() {
         <DialogDescription>This removes the template from your account. Text already inserted into messages stays in place.</DialogDescription></DialogHeader>
         <DialogBody>{errorContent}</DialogBody><DialogFooter>
           <Button variant="outline" disabled={locked} onClick={() => setRemoving(null)}>Cancel</Button>
-          <Button variant="destructive" disabled={busy || conflict} onClick={() => {
+          <ActionButton variant="destructive" busy={activeAction === "delete"} busyLabel="Deleting…" disabled={busy || conflict} onClick={() => {
             if (pending) void execute(pending);
             else if (collection && removing) void execute({ action: "delete", input: { revision: collection.revision, requestId: crypto.randomUUID(), templates: collection.templates.filter(template => template.id !== removing.id) } });
-          }}>{busy ? "Deleting…" : pending ? "Retry delete" : "Delete template"}</Button>
+          }}>{pending ? "Retry delete" : "Delete template"}</ActionButton>
         </DialogFooter></DialogContent>
     </Dialog>
   </section>;

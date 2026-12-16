@@ -59,20 +59,22 @@ public sealed class HostyProviderClientTests
         Assert.Contains("action-id", handler.Body); Assert.Contains("lease-id", handler.Body); Assert.DoesNotContain("executor-service", handler.Body);
     }
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SessionWorkflowRequiresAnExactNativeExecution(bool includeExecution)
+    [InlineData("task-executor", false)]
+    [InlineData("task-executor", true)]
+    [InlineData("agent-sessions", false)]
+    [InlineData("agent-sessions", true)]
+    public async Task SessionWorkflowRequiresAnExactNativeExecution(string kind, bool includeExecution)
     {
-        using var handler = new WorkflowHandler(includeExecution); using var http = new HttpClient(handler);
+        using var handler = new WorkflowHandler(kind, includeExecution); using var http = new HttpClient(handler);
         var client = new HostyProviderClient(http, new() { AppId = "coordinator", CoreOrigin = "http://core.test", ServiceToken = "private-service" });
         var input = new HostyMediatedProviderRequest("session.workflow", "POST", "/sessions/" + Guid.NewGuid() + "/workflow", Encoding.UTF8.GetBytes("{\"action\":\"task-result\"}"));
         if (includeExecution)
         {
-            var result = await client.ValidateMediatedAsync("hosty_provider.2.test", "task-executor", input);
+            var result = await client.ValidateMediatedAsync("hosty_provider.2.test", kind, input);
             Assert.Equal("native", result.AgentExecution!.Provider.AppId);
         }
         else Assert.Equal("token_invalid", (await Assert.ThrowsAsync<HostyProviderException>(() =>
-            client.ValidateMediatedAsync("hosty_provider.2.test", "task-executor", input))).Code);
+            client.ValidateMediatedAsync("hosty_provider.2.test", kind, input))).Code);
     }
     [Fact]
     public async Task AgentTaskBusinessCommandUsesOnlyProviderServiceAndAdmittedReference()
@@ -97,13 +99,13 @@ public sealed class HostyProviderClientTests
         }
     }
 
-    private sealed class WorkflowHandler(bool includeExecution) : HttpMessageHandler
+    private sealed class WorkflowHandler(string kind, bool includeExecution) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var agent = includeExecution ? ",\"agentExecution\":{\"provider\":{\"appId\":\"native\",\"installationId\":\"install\",\"key\":\"default\"},\"sessionId\":\"" + Guid.NewGuid() + "\",\"runId\":\"" + Guid.NewGuid() + "\"}" : "";
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
-                "{\"version\":2,\"userId\":\"owner\",\"hostRole\":\"host.admin\",\"principalId\":\"original\",\"kind\":\"task-executor\",\"key\":\"default\",\"operation\":\"session.workflow\",\"resourceIds\":[]" + agent + "}", Encoding.UTF8, "application/json") });
+                "{\"version\":2,\"userId\":\"owner\",\"hostRole\":\"host.admin\",\"principalId\":\"original\",\"kind\":\"" + kind + "\",\"key\":\"default\",\"operation\":\"session.workflow\",\"resourceIds\":[]" + agent + "}", Encoding.UTF8, "application/json") });
         }
     }
 
@@ -134,6 +136,59 @@ public sealed class HostyProviderClientTests
             return new(HttpStatusCode.OK) { Content = new StringContent(value, Encoding.UTF8, "application/json") };
         }
     }
+    [Theory]
+    [InlineData("work", true, null, null)]
+    [InlineData("personal", false, null, null)]
+    [InlineData("work", true, "nl-nl", "nl-NL")]
+    public async Task StreamsOnlyFromTheSelectedImplementation(string issuedId, bool matches, string? targetLanguage, string? expectedLanguage)
+    {
+        using var handler = new SynthesisHandler(issuedId, expectedLanguage);
+        using var http = new HttpClient(handler);
+        var client = new HostyProviderClient(http, new() { AppId = "reader", CoreOrigin = "http://core.test", ServiceToken = "private-service" });
+        var provider = new HostyProvider("voice", "Voice · Work", "text-to-speech", "default", 1, [], null, true, "install") { ImplementationId = "work" };
+        if (matches)
+        {
+            using var response = targetLanguage is null
+                ? await client.SynthesizeAsync(provider, "Москва")
+                : await client.SynthesizeAsync(provider, "Москва", targetLanguage, default);
+            Assert.Equal(new byte[] { 1, 2 }, await response.Content.ReadAsByteArrayAsync());
+            Assert.Equal(2, handler.Calls);
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<HostyProviderException>(() => client.SynthesizeAsync(provider, "Москва"));
+            Assert.Equal("provider_changed", error.Code);
+            Assert.Equal(1, handler.Calls);
+        }
+    }
+
+    private sealed class SynthesisHandler(string issuedId, string? expectedLanguage) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            using var json = System.Text.Json.JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            if (request.RequestUri!.Host == "core.test")
+            {
+                Assert.Equal("install", json.RootElement.GetProperty("installationId").GetString());
+                Assert.Equal("work", json.RootElement.GetProperty("implementationId").GetString());
+                var reply = $$$"""{"token":"scoped","provider":{"appId":"voice","key":"default","kind":"text-to-speech","version":1,"url":"http://voice.test/v1","installationId":"install","implementationId":"{{{issuedId}}}"}}""";
+                return new(HttpStatusCode.OK) { Content = new StringContent(reply, Encoding.UTF8, "application/json") };
+            }
+            Assert.Equal("http://voice.test/v1/speech", request.RequestUri.AbsoluteUri);
+            Assert.Equal("Bearer scoped", request.Headers.Authorization!.ToString());
+            Assert.Equal("Москва", json.RootElement.GetProperty("text").GetString());
+            if (expectedLanguage is null)
+                Assert.False(json.RootElement.TryGetProperty("targetLanguage", out _));
+            else
+                Assert.Equal(expectedLanguage, json.RootElement.GetProperty("targetLanguage").GetString());
+            var audio = new ByteArrayContent([1, 2]);
+            audio.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("audio/pcm;rate=24000");
+            return new(HttpStatusCode.OK) { Content = audio };
+        }
+    }
+
     private sealed class Handler : HttpMessageHandler
     {
         public bool Denied { get; init; }

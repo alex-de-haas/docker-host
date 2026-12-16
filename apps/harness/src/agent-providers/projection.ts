@@ -1,5 +1,6 @@
+import { sameProviderRef } from "../../shared/provider-reference.js";
 import type {
-  AgentEvent, AgentMessageBlock, AgentPendingDecision, AgentResult, AgentRunSnapshot,
+  AgentEvent, AgentHistoryObservation, AgentProviderRef, AgentMessageBlock, AgentPendingDecision, AgentResult, AgentRunSnapshot,
   AgentSource, AgentToolBlock, AgentWatchItem,
 } from "@hosty-sdk/app/agent";
 import { validateAgentEvent, validateAgentRunSnapshot } from "@hosty-sdk/app/agent/server";
@@ -13,6 +14,14 @@ export type AgentRunProjection = {
   result?: AgentResult;
   childResults: Array<{ source: AgentSource; result: AgentResult }>;
 };
+
+/** Retained results can contain the final reply after its source message falls outside a bounded snapshot. */
+export function historyMessages(projection: AgentRunProjection): AgentMessageBlock[] {
+  const final = projection.result;
+  if (!final?.text || projection.messages.some(message => message.role === "assistant" && !message.source?.parentAgentId
+    && message.state === "complete" && (final.messageId ? message.id === final.messageId : message.text === final.text))) return projection.messages;
+  return [...projection.messages, { id: final.messageId ?? "retained-result", role: "assistant", state: "complete", text: final.text }];
+}
 
 /** The caller must obtain an authoritative snapshot; this reducer never repairs missing events. */
 export class AgentProjectionResyncError extends Error {
@@ -42,11 +51,11 @@ function validateSnapshot(snapshot: AgentRunSnapshot): void {
   try { validateAgentRunSnapshot(snapshot); } catch { invalid("invalid snapshot"); }
   cursor(snapshot.cursor);
   assertDistinct(snapshot.messages ?? []); assertDistinct(snapshot.tools ?? []); assertDistinct(snapshot.pending);
+  const agents = snapshot.agents ?? [];
+  if (new Set(agents.map(agent => agent.agentId)).size !== agents.length) invalid("duplicate snapshot agent identity");
 }
 function sameRun(left: AgentRunSnapshot, right: AgentRunSnapshot): void {
-  const a = left.ref.provider, b = right.ref.provider;
-  if (left.ref.id !== right.ref.id || left.sessionId !== right.sessionId || a.appId !== b.appId
-    || a.installationId !== b.installationId || a.key !== b.key) invalid("run or installation identity changed");
+  if (left.ref.id !== right.ref.id || left.sessionId !== right.sessionId || !sameProviderRef(left.ref.provider, right.ref.provider)) invalid("run or installation identity changed");
   if (left.generation !== right.generation) invalid("execution generation changed");
 }
 
@@ -54,9 +63,25 @@ function sameRun(left: AgentRunSnapshot, right: AgentRunSnapshot): void {
 export function createAgentRunProjection(value: AgentRunSnapshot): AgentRunProjection {
   validateSnapshot(value);
   const snapshot = structuredClone(value);
+  // Older providers include cumulative active time. Keep their stream position without retaining the counter.
+  delete snapshot.executionUsage;
   return { snapshot, cursor: snapshot.cursor, messages: snapshot.messages ?? [], tools: snapshot.tools ?? [],
     pending: snapshot.pending, ...(snapshot.result ? { result: snapshot.result } : {}), childResults: [] };
 }
+/** Reduce one archived fact for display without borrowing the current run's state or watermark. */
+export function projectHistoryFact(provider: AgentProviderRef, fact: AgentHistoryObservation): AgentRunProjection {
+  const { item } = fact;
+  if (item.kind === "snapshot") return createAgentRunProjection(item.snapshot);
+  if (item.event.type === "run.updated") return createAgentRunProjection(item.event.data.snapshot as AgentRunSnapshot);
+  const base = createAgentRunProjection({
+    ref: { provider, id: fact.runId }, sessionId: fact.sessionId, generation: fact.generation,
+    state: "unknown", phase: "interrupted", stopConfirmed: false, freshness: "unavailable",
+    revision: "0", lastSequence: "0", configurationRevision: "1", observedAt: item.event.occurredAt,
+    cursor: item.cursor, pending: [], effects: { certainty: "unknown", unresolvedCallIds: [] },
+  });
+  return reduceAgentRunProjection(base, item, true);
+}
+
 function replace(current: AgentRunProjection, snapshot: AgentRunSnapshot): AgentRunProjection {
   validateSnapshot(snapshot); sameRun(current.snapshot, snapshot);
   if (BigInt(snapshot.lastSequence) < BigInt(current.snapshot.lastSequence)
@@ -129,16 +154,16 @@ function selection(value: Record<string, unknown>): NonNullable<AgentRunSnapshot
 }
 
 /** Pure reduction: callers persist this whole value, including its cursor, in one transaction. */
-export function reduceAgentRunProjection(current: AgentRunProjection, item: AgentWatchItem): AgentRunProjection {
+export function reduceAgentRunProjection(current: AgentRunProjection, item: AgentWatchItem, sparseHistory = false): AgentRunProjection {
   if (item.kind === "snapshot") return replace(current, item.snapshot);
   const { event } = item;
-  try { validateAgentEvent(event); } catch { invalid("invalid event"); }
+  try { validateAgentEvent(event); } catch { invalid(event.type === "agent.updated" ? "invalid agent status" : "invalid event"); }
   cursor(item.cursor);
   if (event.runId !== current.snapshot.ref.id) invalid("event belongs to another run");
   if (event.generation !== current.snapshot.generation) invalid("execution generation changed");
   const sequence = BigInt(event.sequence), previous = BigInt(current.snapshot.lastSequence);
   if (sequence <= previous) return current;
-  if (sequence !== previous + 1n) invalid("event sequence gap");
+  if (!sparseHistory && sequence !== previous + 1n) invalid("event sequence gap");
   if (BigInt(event.revision) < BigInt(current.snapshot.revision)) invalid("event revision regressed");
   if (event.type === "run.updated") {
     const snapshot = event.data.snapshot as AgentRunSnapshot;
@@ -164,9 +189,21 @@ export function reduceAgentRunProjection(current: AgentRunProjection, item: Agen
       snapshot.decisions = history;
     }
   }
+  else if (event.type === "agent.updated") {
+    const supplied = event.data.agent as NonNullable<AgentRunSnapshot["agents"]>[number];
+    if (!object(supplied) || !["queued", "running", "waiting_for_input", "succeeded", "failed", "cancelled", "unknown"].includes(String(supplied.state))
+      || supplied.stopConfirmed !== undefined && typeof supplied.stopConfirmed !== "boolean") invalid("invalid agent status");
+    if (!sameSource(supplied, event.source)) invalid("agent status source changed");
+    const agents = structuredClone(snapshot.agents ?? []), index = agents.findIndex(agent => agent.agentId === supplied.agentId);
+    if (index >= 0 && !sameSource(agents[index], supplied)) invalid("agent parent changed");
+    // The transcript retains each prompt and response at its original native position. Accumulating
+    // those event payloads again in the lifecycle snapshot can exceed its one-MiB wire allowance.
+    const status = { ...structuredClone(event.source), state: supplied.state,
+      ...(supplied.stopConfirmed !== undefined ? { stopConfirmed: supplied.stopConfirmed } : {}) };
+    if (index < 0) agents.push(status); else agents[index] = status;
+    snapshot.agents = agents;
+  }
   else if (event.type === "selection.updated" && event.source.parentAgentId === undefined) snapshot.selection = selection(event.data);
-  else if (event.type === "usage.updated" && event.data.execution !== undefined)
-    snapshot.executionUsage = structuredClone(event.data.execution) as AgentRunSnapshot["executionUsage"];
   else if (event.type === "context.updated" && event.source.parentAgentId === undefined)
     snapshot.latestContext = { sequence: event.sequence, usage: structuredClone(event.data.usage) as Record<string, unknown> | null };
   else if (event.type === "control.updated") {
@@ -188,7 +225,7 @@ export function reduceAgentRunProjection(current: AgentRunProjection, item: Agen
       childResults = index < 0 ? [...childResults, next] : childResults.map((child, position) => position === index ? next : child);
     }
   }
-  Object.assign(snapshot, { revision: event.revision, lastSequence: event.sequence, cursor: item.cursor, messages, tools, pending });
+  Object.assign(snapshot, { revision: event.revision, lastSequence: event.sequence, cursor: item.cursor, observedAt: event.occurredAt, messages, tools, pending });
   if (finalResult) snapshot.result = finalResult; else delete snapshot.result;
   return { snapshot, cursor: item.cursor, messages, tools, pending, ...(finalResult ? { result: finalResult } : {}), childResults };
 }

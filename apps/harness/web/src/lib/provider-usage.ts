@@ -41,7 +41,17 @@ function start(id: string, entry: Entry) {
   const connect = async () => {
     if (stopped || document.visibilityState === "hidden") return;
     entry.abort?.abort(); const abort = new AbortController(); entry.abort = abort;
-    void refresh(id, entry);
+    // The stream immediately samples the connection. Fall back once when the
+    // first sample is delayed or the stream cannot open.
+    const serial = entry.serial;
+    let fallbackPending = true;
+    const fallback = () => {
+      if (!fallbackPending || stopped || abort.signal.aborted || serial !== entry.serial) return;
+      fallbackPending = false;
+      void refresh(id, entry);
+    };
+    const timer = setTimeout(fallback, 5_000);
+    abort.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
     try {
       const response = await openEventStream("/api/connections/" + encodeURIComponent(id) + "/usage/events", { signal: abort.signal });
       if (!response.ok || !response.body) throw new Error("Unavailable");
@@ -54,12 +64,14 @@ function start(id: string, entry: Entry) {
           while ((end = buffer.indexOf("\n\n")) >= 0) {
             const frame = buffer.slice(0, end); buffer = buffer.slice(end + 2);
             const data = frame.split("\n").filter(line => line.startsWith("data: ")).map(line => line.slice(6)).join("\n");
-            if (data) { const usage = JSON.parse(data) as ProviderUsage; if (Array.isArray(usage.rows)) { entry.serial++; emit(entry, { usage, refreshing: entry.view.refreshing }); } }
+            if (data) { const usage = JSON.parse(data) as ProviderUsage; if (Array.isArray(usage.rows)) { clearTimeout(timer); entry.serial++; emit(entry, { usage, refreshing: entry.view.refreshing }); } }
           }
         }
       } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
-    } catch { /* Reconnect also reloads the retained snapshot. */ }
+    } catch { /* Retry after the fallback below. */ }
+    finally { clearTimeout(timer); }
     if (abort.signal.aborted || stopped) return;
+    fallback();
     if (entry.view.usage) emit(entry, { ...entry.view, usage: { ...entry.view.usage, stale: true } });
     entry.retry = setTimeout(() => { void connect(); }, 5000);
   };

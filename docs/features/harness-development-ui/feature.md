@@ -1,6 +1,6 @@
 ---
 created: 2026-10-16
-updated: 2026-11-13
+updated: 2026-12-10
 summary: Harness combines conversations and workspace groups in Sessions, with shared navigation, multi-repository details, environment previews and verified lifecycle actions.
 components: [apps/harness, apps/core, apps/shell, packages/app-sdk]
 ---
@@ -119,18 +119,31 @@ remain available through Harness's development tools; its former operator creati
 Sessions places one mixed list on the left: authorized non-deleted workspaces and accessible conversations
 not represented by those workspace rows. Each workspace occupies one row, including external and
 sessionless workspaces. Its attached accessible conversations appear in Sessions in the right-hand
-workspace details instead of separate list rows. The center shows the selected conversation;
+workspace details. The center shows the selected conversation;
 workspaces without an accessible chat leave the center empty. Conversations whose workspace is
 absent, deleted or inaccessible remain individually reachable. Workspace membership is resolved
 before search/activity filtering, so filtering a workspace does not ungroup its chats.
+The list shows a loading indicator during its initial read. The empty message appears only after
+a successful read finds no entries. Existing rows stay visible during background refreshes.
 Other users' disclosed activity contributes to independent Working, Needs
 attention and Failed counts without exposing private conversation links. Unknown/stopping metadata
 has a separate indication.
 
+The pin button moves a conversation or workspace to **Pinned** at the top of the list.
+When a pinned conversation creates a workspace, the workspace takes its place in **Pinned**.
+Opening that row opens the workspace with its chat and details. The transfer also applies
+when the browser first sees the workspace after a reload.
+An attached chat has a **Pin session** action in its workspace menu. Its pinned row opens that
+chat within the workspace. The compact history picker also shows pinned chats first.
+Each group keeps its usual order and follows the active search and filters. Pins persist for
+the signed-in user in this browser, including across renames and reloads. Pinned rows offer
+the usual delete action.
+
 Create app and New session are available together in Sessions. Create app is available before selecting
 a workspace or conversation; it creates an empty conversation and opens the existing form without
-sending a provider message. New session creates an unattached chat; the plus in Sessions
-creates a chat in that workspace. One search and the All, Needs attention, Working and
+sending a provider message. New session creates an unattached chat. The plus in the workspace
+controls creates a chat in that workspace. New session actions show progress immediately and
+prevent repeated submissions while creation is pending. One search and the All, Needs attention, Working and
 Failed filters apply to the mixed rows. Workspace search also matches disclosed session titles and
 app context; a matching accessible chat title selects that chat. Both full-page paths share saved
 conversation/workspace selection, with explicit URL selection taking precedence and legacy path
@@ -152,29 +165,19 @@ control toggles the retained details column; on narrow surfaces it opens the dia
 chat/workspace list controls live in their existing headers, without an additional page-wide
 title row when an embedded page becomes narrower. The manifest declares distinct navigation
 image assets for Sessions, Tasks, Feedback and Pull requests so Shell and Desktop use
-the same page icons. Codex file-change approval input correlates the proposed patch from the exact active native thread,
-turn and item before persistence. Retention is bounded and proposals are consumed once; stale,
-completed, oversized or unavailable proposals cannot become another approval's patch. No patch is
-truncated and approval decisions and authority are unchanged. A real Codex proposal-only check shows the
-exact path and patch before denial; denying it stops the request without executing a file change,
-leaves the worktree clean and releases the owned activity lease after confirmed Worker exit.
+the same page icons. Transcripts retain earlier native approval records and their recorded outcomes.
+New native file changes run within the provider's available tools without an approval card.
 
-Pending approvals/questions have a pinned Review action that scrolls and focuses their card;
-active work shows its live activity at the end of the transcript and Stop in the composer,
-without an additional activity bar below the conversation header. When the composer is blocked,
-Stop remains available in the header. Repository summaries use bordered cards. Search and activity chips change navigation without
-changing conversation identity. The mixed list is ordered by most recent activity, with
-stable ID ordering for equal or unavailable dates. Waiting sessions keep their indicators without
-being pinned above newer work. Sessions fall back to their creation date on older records; Core
-aggregates workspace activity across its repositories and workflow; participant state/title changes
-also affect ordering, while heartbeat observation times do not. Status polling, reconnects and
-opening details do not count as new activity. Autonomy, provider and app-context changes update
-the list immediately and persist across reloads, using the same activity timestamp in the record
-and its change event; replayed events and late responses cannot regress its activity timestamp. Reordering keeps the selected conversation/workspace.
-Core records managed operations, lease/consumer changes, workflow changes and observed Git-visible
-source metadata changes; ignored build output does not affect order. Legacy workspace records use
-their last saved observation as a baseline until new activity is recorded. A Core predating this
-field leaves activity unknown, sorted deterministically after dated records.
+Pending approvals appear in the transcript. Pending questions have a pinned Review action that
+scrolls to and focuses their card. During active work, the live activity row appears at the end of
+the transcript and Stop appears in the composer. When the composer is blocked, Stop is available
+in the header. Repository summaries use bordered cards. Search and activity chips change navigation without
+changing conversation identity. Chats are ordered by the time the operator last submitted a prompt.
+A workspace uses the newest prompt among its visible chats, including when the list is filtered.
+Rows without a saved prompt follow dated rows, with stable ID ordering for ties. Existing chats use
+their retained prompt history. Queued prompts count when Harness saves them to the queue.
+Agent replies, execution status, settings, and workspace changes update the displayed details while
+keeping the order based on prompts. Reordering keeps the selected conversation or workspace.
 Opening a chat shows a loading state until its existing event stream finishes the initial historical
 replay and reports the current session status. The message scroller then mounts with the complete
 history and positions at the end before showing it, without animating through earlier messages.
@@ -194,8 +197,8 @@ session settings. The existing persisted event sequence also rejects older full 
 events whose millisecond timestamps tie. Status transitions persist their own event sequence, including automatic MCP recovery without
 an approval decision. Historical statuses in replay retain cancellation-card semantics but cannot
 change current controls or signal stream readiness before the authoritative snapshot. Create app
-persists its context-change time before emitting the corresponding event. Provider/autonomy events apply their settings immediately, even if reconciliation
-fails; a fetch superseded by a later settings event cannot replace that event.
+persists its context-change time before emitting the corresponding event. Provider changes update the displayed settings immediately. If a newer event arrives before the
+settings fetch completes, its values take precedence.
 Ordinary conversation rows use the same two-line layout, spacing, selection and hover states as
 workspace rows, with a chat icon, one activity indicator and a muted status/activity-time line.
 Workspace rows retain their activity counts, source and pull request facts.
@@ -203,18 +206,26 @@ Each standalone conversation row offers Delete session with confirmation. It reu
 including verified execution stop, independent workspace detachment and resource protection, and keeps failures visible for retry without navigating
 away from the current conversation. Deleting the selected session clears its draft and route selection;
 deleting another session preserves the selected conversation. A terminal deletion event detaches
-the session immediately, including when a locally initiated DELETE loses its HTTP response.
-A failed deletion request also reconciles against a fresh authenticated session inventory, including
-rows that have no active event stream. Confirmed absence removes only that session and its draft;
-an unavailable inventory or a retained session preserves local state and the error for retry.
+the session immediately, whether another window deleted it or a local DELETE lost its HTTP response.
+The full page displays the standard empty selection with a **New session** button. If a surviving
+workspace remains selected, it displays that workspace's empty chat view.
+Confirmation closes immediately. During deletion, the session row shows a progress indicator
+and disallows selection and further actions. Harness emits the terminal event after deleting
+the stored conversation. It waits up to 45 seconds for the DELETE response and, after a lost
+response, up to eight seconds to check the session through its authenticated API. A confirmed
+missing session clears its row and draft. A refusal or unconfirmed outcome restores row actions
+and displays a dismissible toast so the user can retry.
 
 Manageable workspace rows offer a trailing trash shortcut with the same hover, keyboard-focus and
 touch reachability as conversation deletion. It opens the existing workspace deletion dialog for
 that row without selecting it or switching conversations. The dialog retains source/unmerged-commit
-details, temporary resources, activity warnings, confirmation, progress and same-request recovery.
-The shortcut does not bind deletion to an unrelated current conversation. The dialog remains mounted
-after its row disappears so the result stays visible. Cancel restores focus to the shortcut;
-removal falls back to a surviving list control. Completed/merged state is not a prerequisite.
+details, temporary resources and activity warnings. Confirmation closes the dialog and shows
+deletion progress in the workspace row, which cannot be selected or deleted again while the request
+runs. Cancel restores focus to the shortcut. Confirmation moves focus to a surviving list control.
+A failed or unconfirmed workspace deletion keeps the same request ID available for retry. The error
+and any retry control appear in the visible page or workspace details sheet. Both the shortcut and
+the workspace details action offer an unchecked option to also delete all of the
+viewer's attached Harness sessions after Core confirms source removal.
 Removing a session removes its single navigation row; search and activity-chip selection remain
 unchanged. Delete controls and confirmations use the displayed label while deleting only the
 selected session by ID. History belongs only to the compact assistant.
@@ -248,7 +259,7 @@ red Denied/Cancelled badge; a refusal replaces any reported outcome, omits the m
 and shows its recorded reason when expanded. The collapsed section header counts denied and
 cancelled calls. Only a unique call and approval with the same identity in one recorded turn are
 paired. Other decided approvals collapse to a one-line disclosure that keeps a deny reason visible.
-The composer retains attachments, mentions, dictation and autonomy controls. Its
+The composer retains attachment, mention and dictation controls. Its
 [compact action row](../harness-composer-controls/feature.md) groups profile, provider, model and
 reasoning in one Agent settings panel and collapses its label according to composer width.
 A Core workspace closure or completed, deferred, deleting or deleted workflow hides the composer
@@ -257,23 +268,22 @@ workspace inventory. Initial inventory loading keeps the composer hidden; succes
 reads do not toggle it. A failed read or disconnect cannot reopen known fenced source. A verified
 Resume restores the composer and its retained draft and attachments. Ordinary chats remain writable
 regardless of an idle or completed agent-turn status. History and change inspection remain available.
-The autonomy menu contains each mode's explanation without repeating it below the composer.
 The right side of the conversation header hides idle status and places other session activity
 badges before the read-only Local or Docker execution icon. Its accessible label and tooltip name
 the execution mode; the tooltip explains native Harness process
 access for Local and the worker's container limits for
 Docker, without claiming OS administrator privileges or container confinement for enabled MCP tools.
 The compact [Context indicator](../harness-context-usage/feature.md) shares the action row with
-Agent settings, autonomy and provider limits in full-page and embedded chat. Its circular meter has a keyboard-accessible
+Agent settings and provider limits in full-page and embedded chat. Its circular meter has a keyboard-accessible
 shared tooltip with used/maximum tokens, percentage and observation details. Empty sessions use
 the Harness cell mark; loading uses the shared motion-aware Hosty grid mark. Working presence
 remains Info blue.
 
 ## Workspace Context
 
-On phones the sessions list fills the page, while a conversation keeps its composer and pinned
-decision in view. Workspace opens a bottom sheet with no tabs. The conversation behind the sheet is
-inert; focus enters the sheet, Tab stays within it, and Escape or Back returns to the conversation.
+On phones the sessions list fills the page, while a conversation keeps its composer and any pinned
+question alert in view. Workspace opens a bottom sheet with no tabs. The conversation behind the
+sheet is inert. Focus enters the sheet, Tab stays within it, and Escape or Back returns to the conversation.
 Its workspace tree remains mounted across desktop/sheet transitions. CI checks expand in place
 on phones and retain their click-open popover on larger screens.
 
@@ -508,7 +518,8 @@ source-path name fallback and the full path retained in the title. Selection and
 provenance do not establish process state; missing observations remain Unknown or Target unavailable.
 The accessible per-app Use this workspace icon targets the exact bound worktree in multi-app
 workspaces and is omitted for a single app, which already has the group action. Unavailable rights,
-targets and other app transitions disable switching with an explanation.
+targets and other app transitions disable that app's switch. A missing binding or an invalid
+inventory row leaves independently observed applications selectable from their own rows.
 
 Used by has one primary transition. Fresh observations show Use workspace when any bound app is
 outside the exact target, including an observed legacy development runtime, and Return to packages
@@ -518,14 +529,23 @@ using this workspace. Missing or disconnected observations offer refresh rather 
 target. Background reads preserve the last verified rows and focus. An operation receipt never
 establishes the current target or process readiness.
 
-Submitting a switch replaces actions with one progress line. A failure replaces the primary
-transition with Try again and a concise error; technical details stay collapsed. Retained request
-IDs do not create extra Use workspace, Return or Retry runtime switch buttons. A package recovery
-alternative remains available when an app is actually observed in this workspace. Paused workspaces
-block entry and its retry while retaining observed package return.
+Selecting a new workspace or package action opens a short confirmation with the workspace name
+and observed applications. A row selects one worktree and runtime. The group action covers the
+apps bound when Core accepts the request. The dialog explains that these versions use the app's current data and that a
+migration can make the data incompatible with the installed package. Cancel leaves the selection
+untouched. Confirm submits the existing execution request. Reconnecting or retrying an already
+submitted request keeps its original identity.
+
+Submitting a switch replaces actions with one progress line. Harness shows the first failure
+with its app name and keeps full multi-app diagnostics in Details. A settled workspace startup
+failure leaves the selected source visible and restores normal selection controls. When Core
+reports a failed start, the app row shows its error and authorized operators can open recent
+logs. The operator can fix the worktree and use ordinary app Start or Restart. Retry remains
+available for an uncertain request or a group with another retryable participant. Paused
+workspaces retain an observed package return.
 
 Core access confirmation is prepared and opened automatically only when the exact candidate needs
-additional authority. Ordinary code/metadata changes with no authority delta need no popup. Explicit
+additional authority. For ordinary code or metadata changes, the workspace dialog is the only confirmation. Explicit
 approval stays in Core; matching branches, user permissions and selecting a workspace do not grant
 app access. Approval automatically resumes the original execution request. Group selections handle
 each required app review before resuming; Core skips completed children. A direct confirmation link
@@ -661,6 +681,10 @@ empty workflow disables that process text; restoring the default edits the draft
 repository instructions, Core permissions and worktree/resource checks remain independent of this
 text. A newly started provider client receives the current instructions; an already running client
 is not silently reconfigured in the middle of its session.
+
+The default workflow uses `pr_status` to check a published head and its reviews. It directs agents
+to individual jobs and comments when the summary warrants investigation. For PowerShell, the host
+guidance shows ripgrep file filters and recommends running independent checks in separate commands.
 
 The same settings page provides separate ordinary-chat and completed-workspace expiry, each with
 Off. The completed-workspace value is a legacy compatibility policy and defaults to Off; it never
@@ -1040,6 +1064,11 @@ records the startup/recovery measurements; Linux and Windows lifecycle checks ar
 
 ## Testing Expectations
 
+- Exercise a stalled Delete request, a failed status check and a provider refusal. Verify draft retention,
+  retry, and terminal event delivery after durable removal. In a signed-in child Core browser, hold
+  the first DELETE for a synthetic failed chat and return a provider refusal on retry. Check that
+  the dialog restores both actions, shows the refusal and keeps the chat when the owner closes it.
+
 - Verify first-message and inventory-only title propagation without a reload, newer manual and
   cross-window renames against delayed metadata/rename replies, session-switch isolation and draft
   preservation. Embedded settings align with Shell without a duplicate heading or tab overflow;
@@ -1064,12 +1093,16 @@ records the startup/recovery measurements; Linux and Windows lifecycle checks ar
   not flash before empty results. Verify populated results, visible read errors/retries, retained
   content during refresh, rejected late results and the full Feedback page's loading state.
 
-- Verify the single Sessions navigation entry, mixed activity ordering, shared selection memory and
-  counts, workspace grouping without duplicate or lost accessible chats, all creation actions and
+- Verify the single Sessions navigation entry, prompt ordering for chats and workspace groups,
+  stable order during parallel agent replies and workspace updates, enqueue time across dispatch
+  and reload, shared selection memory and counts, workspace grouping without duplicate or lost accessible chats, all creation actions and
   empty-page app creation. Keep existing workspace deep links, per-session drafts and assistant promotion.
 - Verify workspace-row trash opens the existing target-specific dialog without switching the
   selected chat or deleting anything before confirmation. Cover manage permission, Cancel/focus,
   pending-request recovery, retained results and accessible chats after workspace removal.
+- Verify that a new workspace inherits its originating chat's pin once, including after reload.
+  Cover pinning and unpinning ordinary chats, workspaces and explicitly pinned attached chats,
+  opening the selected chat, per-user persistence and normal deletion of pinned items.
 - Run browser acceptance with `HOSTY_WORK_BROWSER=1 HOSTY_WORK_SHELL_BROWSER=1 npm run test:integration -- harness-local`.
   Supply an installed Playwright module through `HOSTY_WORK_PLAYWRIGHT_MODULE` and an available
   Chrome browser. The fixture uses normal child-Core password authentication, synthetic chats and
@@ -1186,6 +1219,7 @@ records the startup/recovery measurements; Linux and Windows lifecycle checks ar
   selection; package version/runtime, workspace name and source branch/path labels must not use
   installation provenance as a substitute. Verify exact workspace/worktree matching, current-target
   icon hiding, unavailable/permission/transition refusal, observation-driven primary actions, mixed-selection package alternatives and Core exclusion.
+- Check manual entry and Return, cancellation before submission, and a healthy single-app action when another binding is missing.
 - Exercise workspace-scoped BFF binding checks and minimal projections, automatic access confirmation, explicit Core approval, blocked/isolated popup, explicit cancellation and denial, retained review identity across reload and
   retained per-app arguments/UUID through approval, uncertain dispatch, retry and reload. Verify
   shared visible-consumer SSE, failed/disconnected snapshot clearing, scope changes and action

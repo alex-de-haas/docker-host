@@ -32,6 +32,34 @@ it("loads only the current profile and saves only the display name", async () =>
   expect(send).toHaveBeenCalledWith("https://core.test/api/profile", { displayName: "New name"}, "PUT");
   expect(saved).toHaveBeenCalledOnce();
 });
+it("saves and clears read-aloud preferences with an unset display name", async () => {
+  const initial = { ...profile, displayName: null, preferredLanguage: null, autoTranslateReadAloud: false };
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(initial));
+  await render();
+
+  expect(button("Save profile").disabled).toBe(true);
+  const toggle = () => container.querySelector<HTMLButtonElement>("#profile-auto-translate")!;
+  expect(toggle().getAttribute("aria-checked")).toBe("false");
+  await fill("profile-language", "nl-nl");
+  await act(async () => toggle().click());
+  const configured = { ...initial, preferredLanguage: "nl-NL", autoTranslateReadAloud: true };
+  send.mockResolvedValueOnce(Response.json(configured));
+  await act(async () => button("Save profile").click());
+  expect(send).toHaveBeenLastCalledWith("https://core.test/api/profile", {
+    preferredLanguage: "nl-nl", autoTranslateReadAloud: true,
+  }, "PUT");
+  expect(container.querySelector<HTMLInputElement>("#profile-language")!.value).toBe("nl-NL");
+  expect(toggle().getAttribute("aria-checked")).toBe("true");
+
+  await fill("profile-language", "");
+  send.mockResolvedValueOnce(Response.json({ ...configured, preferredLanguage: null }));
+  await act(async () => button("Save profile").click());
+  expect(send).toHaveBeenLastCalledWith("https://core.test/api/profile", {
+    preferredLanguage: null,
+  }, "PUT");
+  expect(toggle().getAttribute("aria-checked")).toBe("true");
+});
+
 it("reports a failed profile save", async () => {
   await render(); send.mockRejectedValueOnce(new Error("Save unavailable"));
   await act(async () => button("Save profile").click());

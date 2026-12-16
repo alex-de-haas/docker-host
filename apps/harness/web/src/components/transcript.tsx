@@ -3,11 +3,13 @@
 import { DecisionQuestion } from "./decision-question";
 import { transcriptDecisionId, type QuestionAnswers } from "../../../src/agent-providers/decision-identity";
 export { transcriptDecisionId };
+import { ReadableReply } from "./readable-reply";
 import { UserMessage } from "./user-message";
+import { MessageFooter } from "./message-footer";
 import { PromptSuggestionCard } from "./prompt-suggestion";
 import { parseSuggestion, type PromptSuggestion } from "@/lib/prompt-suggestions";
 import { Fragment, useId, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Clock3, HelpCircle, Info, ShieldCheck, Wrench, X, FileCode2 } from "lucide-react";
+import { Bot, Check, ChevronDown, ChevronRight, Clock3, HelpCircle, Info, ShieldCheck, Wrench, X, FileCode2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { HostyLoader } from "../../../../../shared/web/hosty-states";
 import { Button } from "@/components/ui/button";
@@ -46,8 +48,7 @@ export type SuggestionTranscriptContext = {
   onSelect: (suggestionId: string) => void; onDismiss: (suggestionId: string) => void;
 };
 
-// The transcript, moved out of Shell with the rest of the panel. The gateway's event log is the
-// source: every proposed write pauses as an inline approval card until the operator decides.
+// Transcript events include MCP approval requests and their recorded decisions.
 //
 // User prompts and assistant prose share Markdown presentation. The event log retains the original
 // source text; rendering does not rewrite the submitted prompt or its attachment metadata.
@@ -66,6 +67,7 @@ export function approvalDecisions(events: readonly AssistantEvent[]): Map<string
       if (!decisions.has(id)) pending.add(id);
     } else if (event.type === "approval_decision") {
       pending.delete(id);
+      if (event.decision === "cancelled" && decisions.has(id) && decisions.get(id)?.decision !== "cancelled") continue;
       decisions.set(id, {
         decision: String(event.decision),
         message: typeof event.message === "string" && event.message ? event.message : null,
@@ -83,18 +85,27 @@ export function approvalDecisions(events: readonly AssistantEvent[]): Map<string
 /** Pending questions expire on cancellation, including when the transcript is replayed. */
 export function cancelledQuestions(events: readonly AssistantEvent[]): Set<string> {
   const cancelled = new Set<string>();
+  const superseded = new Set<string>();
   const pending = new Set<string>();
+  const answered = new Set<string>();
   for (const event of events) {
+    const id = transcriptDecisionId(event);
     if (event.type === "question_request") {
-      pending.add(transcriptDecisionId(event));
+      if (!cancelled.has(id) && !answered.has(id)) pending.add(id);
     } else if (event.type === "question_answered") {
-      pending.delete(transcriptDecisionId(event));
-      cancelled.delete(transcriptDecisionId(event));
+      pending.delete(id);
+      cancelled.delete(id);
+      answered.add(id);
+    } else if (event.type === "question_cancelled") {
+      pending.delete(id);
+      if (event.continuationState === "superseded") superseded.add(id);
+      if (!answered.has(id)) cancelled.add(id);
     } else if (event.type === "session_status" && event.status === "cancelled") {
       for (const id of pending) cancelled.add(id);
       pending.clear();
     }
   }
+  for (const id of superseded) cancelled.add(id);
   return cancelled;
 }
 
@@ -149,6 +160,14 @@ export function TranscriptEvent({
       const ids = Array.isArray(event.appIds) ? event.appIds.map(String) : [];
       return <div className="px-3 py-1 text-xs text-muted-foreground">{event.origin === "agent" ? "Assistant updated app context" : "App context"}: {ids.length ? ids.join(", ") : "General context"}</div>;
     }
+    case "subagent_assignment": {
+      const text = String(event.text ?? "");
+      return <section aria-label="Assignment from parent chat" className="group/message flex min-w-0 flex-col gap-1">
+        <h2 className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><Bot className="size-3.5" aria-hidden />Assignment from parent chat</h2>
+        <div className="min-w-0 wrap-anywhere rounded-lg bg-muted/60 px-3 py-2"><Markdown text={text} /></div>
+        <MessageFooter text={text} ts={event.ts} />
+      </section>;
+    }
     case "user_message": {
       // The files this turn carried are named here, under the message that carried them, because
       // this event is the only one that knows which message they belong to. Their upload rows draw
@@ -157,13 +176,15 @@ export function TranscriptEvent({
       const displayNames = event.attachmentDisplayNames && typeof event.attachmentDisplayNames === "object" && !Array.isArray(event.attachmentDisplayNames)
         ? event.attachmentDisplayNames as Record<string, unknown> : {};
       const card = feedbackCardForEvent(event, feedbackCard ? [feedbackCard] : []);
+      const text = String(event.text ?? "");
       return (
-        <div className="space-y-1">
-          {card || feedbackReferenceForEvent(event) ? <FeedbackMessageCard card={card} originalText={String(event.text ?? "")} loading={feedbackLoading} />
-            : String(event.text ?? "").trim() && <UserMessage text={String(event.text ?? "")} />}
+        <div className="group/message flex flex-col gap-1">
+          {card || feedbackReferenceForEvent(event) ? <FeedbackMessageCard card={card} originalText={text} loading={feedbackLoading} />
+            : text.trim() && <UserMessage text={text} />}
           {names.length > 0 && (
             <AttachmentRow files={names.map((name) => ({ name, displayName: attachmentLabel(name, displayNames[name]), size: attachments?.sizes.get(name) ?? null }))} />
           )}
+          <MessageFooter className="ml-3 sm:ml-8" text={text} ts={event.ts} />
         </div>
       );
     }
@@ -177,11 +198,9 @@ export function TranscriptEvent({
       );
     }
     case "assistant_text":
-      return (
-        <div className="rounded-lg bg-muted/60 px-3 py-2">
-          <Markdown text={String(event.text ?? "")} />
-        </div>
-      );
+      return <ReadableReply key={`${reviewContext?.sessionId}:${event.seq}`} text={String(event.text ?? "")}
+        sessionId={reviewContext?.sessionId} ts={event.ts} recovered={event.providerHistoryEarlier === true}
+        incomplete={event.incomplete === true} />;
     case "tool_use": {
       const toolName = String(event.toolName ?? "tool");
       return isListedToolUse(toolName) ? <><ToolRow toolName={toolName} input={event.input} appNames={appNames} mcp={event.mcp} /><TranscriptChanges events={[event]} reviewContext={reviewContext} /></> : null;
@@ -191,6 +210,7 @@ export function TranscriptEvent({
     case "command_result":
       return <div className="space-y-1 rounded-md border border-muted-foreground/25 p-2 text-xs"><p className="text-muted-foreground">Command result has no unique matching call in this turn.</p><InvocationResult outcome={commandOutcome(event)} /></div>;
     case "approval_request":
+      if (event.providerHistoryEarlier === true && !decision) return <p className="p-2 text-xs text-muted-foreground">Earlier run requested approval for {String(event.toolName ?? "an action")}. The decision outcome is unconfirmed.</p>;
       return (
         <ApprovalCard
           approvalId={transcriptDecisionId(event)}
@@ -205,22 +225,25 @@ export function TranscriptEvent({
         />
       );
     case "question_request":
-      if (typeof event.decisionWaitId === "string") return <DecisionQuestion waitId={event.decisionWaitId} />;
+      if (event.providerHistoryEarlier === true && !answers && !questionCancelled) return <p className="p-2 text-xs text-muted-foreground">An earlier run requested an answer. The response is unconfirmed.</p>;
+      if (typeof event.decisionWaitId === "string" && event.providerHistoryEarlier !== true && !questionCancelled) return <DecisionQuestion waitId={event.decisionWaitId} />;
       return (
         <QuestionCard
           questionId={transcriptDecisionId(event)}
           questions={(event.questions ?? []) as AssistantQuestion[]}
           answers={answers}
+          nextTurn={event.delivery === "message"}
           cancelled={questionCancelled}
           onAnswer={onAnswer}
         />
       );
+    case "model_selection_changed":
     case "notice":
       // Something degraded while the session stayed usable, so it reads as information rather than
       // as the failure styling — which would say the run is over when it is not.
       return <TranscriptNotice message={String(event.message ?? "")} />;
     case "error":
-      return <InlineError message={String(event.message ?? "Assistant error")} />;
+      return <InlineError role="none" message={String(event.message ?? "Assistant error")} />;
     default:
       return null;
   }
@@ -229,7 +252,11 @@ export function TranscriptEvent({
 function TranscriptNotice({ message }: { message: string }) {
   const [open, setOpen] = useState(false);
   const summary = message.trim().replace(/\s+/g, " ");
-  const preview = summary.length > 160 ? `${summary.slice(0, 160)}…` : summary || "Assistant notice";
+  if (summary.length <= 160 && !message.trim().includes("\n"))
+    return <p className="flex items-start gap-1.5 px-1 py-1 text-xs text-muted-foreground" data-slot="transcript-notice">
+      <Info className="mt-0.5 size-3 shrink-0" aria-hidden /><span className="min-w-0 wrap-anywhere">{summary || "Assistant notice"}</span>
+    </p>;
+  const preview = open ? "Assistant notice" : summary.length > 160 ? `${summary.slice(0, 160)}…` : summary;
   const Chevron = open ? ChevronDown : ChevronRight;
   return <Collapsible open={open} onOpenChange={setOpen} className="min-w-0 text-xs text-muted-foreground" data-slot="transcript-notice">
     <CollapsibleTrigger asChild><Button type="button" variant="ghost" size="sm"
@@ -370,7 +397,7 @@ function TranscriptEditFiles({ edits, reviewContext }: { edits: RecordedFileEdit
 // thirty rows, so the row carries the model's own description (or the path, the pattern, the query)
 // and the raw input waits behind a click — a transcript that showed every input would be a wall of
 // JSON with the conversation somewhere inside it.
-function ToolRow({ toolName, input, appNames, mcp, output, command, approval }: {
+export function ToolRow({ toolName, input, appNames, mcp, output, command, approval }: {
   toolName: string; input: unknown; appNames?: Record<string, string>; mcp?: unknown; output?: ToolOutput; command?: { outcome?: CommandOutcome; legacy: boolean }; approval?: ApprovalDecision;
 }) {
   const [open, setOpen] = useState(false);
@@ -500,7 +527,7 @@ export function ApprovalCard({
             }} />
           <FieldDescription id={`${approvalId}-reason-hint`} className="text-xs">Sent to the assistant with your denial.</FieldDescription>
         </Field></FieldGroup>}
-        {error && <div role="alert"><InlineError message={error} /></div>}
+        {error && <InlineError message={error} />}
       </CardContent>
       <CardFooter className="flex-wrap justify-end gap-2 border-t px-3 py-3">
         {submitted ? <span role="status" className="mr-auto text-xs text-muted-foreground">Waiting for confirmation…</span> : <>
@@ -620,10 +647,11 @@ function clip(content: string): string {
 }
 
 /** Questions choose an answer; they never authorize an operation. */
-function QuestionCard({ questionId, questions, answers, cancelled, onAnswer }: {
+function QuestionCard({ questionId, questions, answers, nextTurn, cancelled, onAnswer }: {
   questionId: string;
   questions: AssistantQuestion[];
   cancelled: boolean;
+  nextTurn: boolean;
   answers: QuestionAnswers | null;
   onAnswer: (questionId: string, answers: QuestionAnswers) => Promise<void>;
 }) {
@@ -658,7 +686,7 @@ function QuestionCard({ questionId, questions, answers, cancelled, onAnswer }: {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally { setSubmitting(false); }
   };
-  if (answers || cancelled) return <ClosedQuestion questions={questions} answers={answers} />;
+  if (answers || cancelled) return <ClosedQuestion questions={questions} answers={answers} nextTurn={nextTurn} cancelled={cancelled} />;
 
   return <Card className="min-w-0 gap-3 py-3" data-slot="question-card" aria-busy={submitting}>
     <CardHeader className="px-3">
@@ -705,7 +733,7 @@ function QuestionCard({ questionId, questions, answers, cancelled, onAnswer }: {
           </Field>}
         </FieldSet>;
       })}</FieldGroup>
-      {error && <div className="mt-3" role="alert"><InlineError message={error} /></div>}
+      {error && <InlineError className="mt-3" message={error} />}
     </CardContent>
     <CardFooter className="justify-end border-t px-3 pt-3">
       {submitted ? <span role="status" className="mr-auto text-xs text-muted-foreground">Waiting for confirmation…</span>
@@ -717,7 +745,7 @@ function QuestionCard({ questionId, questions, answers, cancelled, onAnswer }: {
 }
 
 /** A closed question folds to one line like a tool call: the answer first, the question on expansion. */
-function ClosedQuestion({ questions, answers }: { questions: AssistantQuestion[]; answers: QuestionAnswers | null }) {
+function ClosedQuestion({ questions, answers, nextTurn, cancelled }: { questions: AssistantQuestion[]; answers: QuestionAnswers | null; nextTurn: boolean; cancelled: boolean }) {
   const [open, setOpen] = useState(false);
   const Chevron = open ? ChevronDown : ChevronRight;
   const display = (question: AssistantQuestion) => {
@@ -729,13 +757,14 @@ function ClosedQuestion({ questions, answers }: { questions: AssistantQuestion[]
     }).join(", ");
   };
   const summary = answers ? questions.map(display).filter(Boolean).join("; ") : "";
+  const status = cancelled ? (answers ? "Continuation cancelled" : "Cancelled") : (nextTurn ? "Answer saved" : "Answered");
   return <div className="min-w-0 text-xs text-muted-foreground" data-slot="question-card">
     <Button type="button" variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(current => !current)}
       className="h-auto min-h-8 w-full min-w-0 justify-start gap-1.5 px-1 py-1 text-left text-xs text-muted-foreground hover:text-foreground">
       <HelpCircle className="size-3 shrink-0" aria-hidden />
       <span className="min-w-0 flex-1 truncate"><span className="font-medium">{summary || "Not answered"}</span>
         {questions[0] && <span className="ml-1 font-normal">{questions[0].question}</span>}</span>
-      <Badge variant="outline" className={cn("ml-auto shrink-0 px-1.5 py-0 font-normal", answers ? "text-muted-foreground" : "text-destructive-foreground")}>{answers ? "Answered" : "Cancelled"}</Badge>
+      <Badge variant="outline" className={cn("ml-auto shrink-0 px-1.5 py-0 font-normal", cancelled ? "text-destructive-foreground" : "text-muted-foreground")}>{status}</Badge>
       <Chevron className="size-3 shrink-0" aria-hidden />
     </Button>
     {open && <dl className="flex min-w-0 flex-col gap-3 px-1 pt-1">{questions.map(question => <div key={question.id ?? question.question} className="min-w-0">

@@ -48,11 +48,29 @@ internal sealed record PublicationOperation(string Id, string Kind, string Finge
     PublicationCommand Input, string? Error = null, PublicationIdentity? Author = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkspaceOwner? Actor = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ErrorCode = null);
-internal sealed record PublicationRecord
+[JsonDerivedType(typeof(PublicationRecord))]
+[JsonDerivedType(typeof(UnconfiguredPublication))]
+internal abstract record CorePublicationStatus;
+internal sealed record UnconfiguredPublication(string WorktreeId) : CorePublicationStatus
 {
+    public string State => "unconfigured";
+    public string NextStep => "Select a connection with pr_connections. When authorized, call pr_configure with input.worktreeId, input.input.connectionId and a fresh UUID in input.input.requestId.";
+    public string CommitAuthor => "pr_commit requires the user's configured Git identity or the selected account's accessible, verified primary email.";
+}
+internal sealed record PublicationRecord : CorePublicationStatus
+{
+    // Core verifies that the worktree id binds its allocation owner and repository on read.
+    // A delegated publisher may belong to another session while using this same user's connection.
+    internal bool MatchesWorktree(DevelopmentWorkspace tree, string userId) =>
+        WorkspaceId == tree.Id && Owner.UserId == userId && tree.Owner.UserId == userId &&
+        (Owner.SameIdentity(tree.Owner) || PermissionSource is not null && !Owner.IsExternal);
+
     public string Provider { get; init; } = "github";
     public required string WorkspaceId { get; init; }
     public required WorkspaceOwner Owner { get; init; }
+    // The native provider owns the session. Its consumer granted the source access used to configure publication.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CoreAppPermissionSource? PermissionSource { get; init; }
     public required string Repository { get; init; }
     public required string ConnectionId { get; init; }
     public required string HeadRepository { get; init; }

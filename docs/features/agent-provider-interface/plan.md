@@ -1,7 +1,7 @@
 ---
 status: In Progress
 created: 2026-10-10
-updated: 2026-11-16
+updated: 2026-11-25
 summary: Extract independent local agent-provider apps consumed by Docker-hosted Harness, with explicit discovery, authority, recovery and host-tool readiness.
 components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -33,6 +33,48 @@ Harness Docker-only in production with Local development retained. The owner sep
 local runtime tests and necessary application restarts while absent. Disposable environments keep
 their own users/data; existing provider credentials are not copied. Publication and commits remain
 separate actions.
+
+Owner approval, 2026-11-16: restore the application/code boundaries below by moving native
+engine adapters, account integration, settings policy and build metadata into the three provider
+applications. The shared runtime accepts explicit implementation contracts and retains only
+engine-neutral execution infrastructure. Preserve the public API and existing provider-owned
+data formats; verify neutral infrastructure with an unrelated injected engine. This approval
+covers implementation and isolated checks, not commits, publication or ordinary-data activation.
+
+Owner approval, 2026-11-16: finish provider release publication, stable-feed promotion and
+Marketplace registration, then verify fresh installation through the normal reviewed Core flow.
+This continuation includes retiring obsolete embedded-worker dependency-update targets. D11 stays
+open until the actual releases, default feeds, catalog deployment and installation checks are verified.
+
+Owner approval, 2026-11-17: repair native background-subagent lifecycle and complete its
+status/attribution delivery through Harness, including compact child progress and message timestamps.
+Reproduce the root-answer/prediction-disable incident, verify late tool settlement and parent
+continuation, and run isolated Core-managed checks. Preserve the interrupted conversation and
+its source; recovery follows verified reconciliation rather than clearing an uncertain state.
+This approval covers the scoped D23-D26 work below, not the unrelated remaining D5 acceptance,
+commits, publication or ordinary-data runtime activation.
+
+Owner approval, 2026-11-17: fix the premature Claude completion reproduced after the D23-D26
+live deployment, add a deterministic real-SDK regression for queued child notifications, publish
+a corrective PR through CI and review, merge it, update the installed provider and repeat the
+ordinary-host final-answer delivery check. This approval covers D27 and those publication and
+activation steps; it does not expand the unrelated D5 acceptance scope.
+
+D28 scopes an additional completion defect found during the same owner-authorized November 17
+acceptance: native idle can precede completion of background Bash tasks owned by already-completed
+subagents. The correction retains exact native ancestry and rejects that early completion evidence;
+it follows the existing instruction to fix completion, test it, publish through CI/review and verify
+the installed provider. Ordinary session history remains intact.
+
+Owner approval, 2026-11-17: repair provider access after ordinary updates first, then settle Claude
+background Bash cards from native command outcomes. Add regressions, publish both corrections
+through CI and review, merge, update the ordinary host and verify both behaviors live.
+
+Owner approval, 2026-11-18: let the conversation owner delete a session with one confirmation
+when provider-owned evidence establishes native exit, even if historical tool outcomes remain
+unknown. This applies to runs retained before the change, including the stopped Plan Review run
+from November 17. Keep the existing workspace and unknown outcome evidence. Actual live or
+unverified execution continues through the normal Stop path.
 
 ## Accepted Delivery Scope
 
@@ -288,7 +330,7 @@ The owner has accepted this protocol and approved implementation of the focused 
 
 Owner acceptance, 2026-11-12: the execution v1 contract below is accepted. D2 design is complete;
 this acceptance is design evidence, not runtime evidence. The owner subsequently approves the
-focused extraction implementation and transfers the second-app product scope to its own plan. The declared interface base is illustrated as `/api/agent/v1`; consumers use the
+focused extraction implementation and transfers the second-app product scope to its own plan. The [v2 execution contract](../agent-execution-reliability/feature.md) supersedes the v1 lifecycle and recovery entry points described here. D5 retains its independent provider and consumer qualification matrix. The original interface base was `/api/agent/v1`. Consumers use the
 current Core descriptor rather than construct another app's URL. JSON requests use UTF-8 and
 `application/json`; streams use `text/event-stream`. Publish OpenAPI plus versioned event schemas
 and the server-side SDK client. Provider app release versions are independent of API major version.
@@ -631,6 +673,89 @@ principal or grant. Root cancel/finalization accounts for native child work and 
 all descendants stopped. Client-driven child creation/messaging/control is a separate later API;
 v1 does not add `/spawn-agent` or promise cross-provider native session transfer.
 
+### Background Child Completion Repair
+
+The accepted repair distinguishes a root turn yielding from the end of its owned native work.
+A successful root result while background children are active retains their identities, output,
+authority and execution ownership. Prediction controls affect only predictions. Child terminals
+remain observable after a root result, and native completion can wake the root for its final answer.
+Explicit Stop still interrupts the entire owned execution and reconciles known child outcomes.
+Provider-independent infrastructure consumes lifecycle observations rather than vendor names.
+
+Harness preserves source attribution and applies `agent.updated` during live delivery and replay.
+A child status panel uses provider-qualified run/agent identity and exposes partial observation
+honestly. Existing messages without source or timestamps remain readable. Operator prompt times
+and full message timestamps use the viewer's locale and timezone; tool rows remain compact.
+
+Required evidence for D23-D26 includes a deterministic failing baseline for root yield followed by
+prediction disable; late child tool success/error settlement; three children completing before a
+final parent response; cancellation with confirmed process-tree exit; reconnect without duplicated
+children or output; provider/Harness builds and affected tests; and separate-data child Core
+verification. The heavyweight tasks suite is optional and unselected. Ordinary provider credentials
+are not copied into the child; an unavailable authorized test connection is reported explicitly.
+The historical incident is recovered only through verified provider-owned evidence and supported
+controls; manual edits to retained execution state are not a recovery mechanism.
+
+Verification for the November 17 repair on macOS arm64:
+
+- `npm run agent-providers:lint` and `npm run agent-providers:test` pass: runtime 363,
+  Codex 179, Claude 210 and Ollama 52 tests. Four Windows-native cases are skipped on macOS.
+- `HOSTY_TEST_PROVIDER_INSTALLED_CLI=1 node --import tsx --test apps/claude-code-provider/test/native-background.mjs`
+  passes both actual pinned SDK/CLI scenarios: three background children complete with parent
+  synthesis, and explicit cancellation stops all children. A local deterministic model fixture,
+  temporary home and placeholder credentials isolate this evidence from paid-provider inference.
+- `npm run harness:test` passes 2,906 tests; the final reconnect/parent-link/terminal-status
+  refinements pass 43 focused tests. Harness backend/web lint, web production export and all three
+  provider production builds pass. Documentation, version consistency and diff checks pass.
+- Installed Docker Harness browser verification uses normal child Core password/app-code login,
+  separate test data, standalone and embedded/mobile surfaces. It covers child/root text isolation,
+  visible child approval, replay, run identity, unknown/terminal status and accessible local time.
+  Browser event fixtures establish presentation separately from native execution.
+
+- `HOSTY_NATIVE_SUBAGENTS_BROWSER=1 npm run test:integration -- agent-providers` passes on
+  the final candidate, including the unrelated SDK consumer, three installed Local providers,
+  Docker Harness, independent restart/recovery, persisted queue/attachments and browser assertions.
+  Docker cold start is 7.589 seconds and warm restart 6.740 seconds. The integration owner confirms
+  Finish removed the child, helper, Git server, credentials, snapshots and occupied port.
+- The separately registered UI sandbox also reaches `finished`, with no retained process/data root
+  and its browser consumer released. The incident's source and native transcripts remain untouched;
+  no ordinary-host activation or manual historical receipt repair is part of this change.
+- Versions: Harness 0.99.0 → 0.100.0; each provider 0.1.2 → 0.1.3; shared private runtime
+  0.1.1 → 0.1.2. Platform and SDK contracts do not change. Core/CLI fixture builds pass with
+  existing analyzer/NuGet warnings. Hosted inference and Windows-native execution are not claimed;
+  the optional heavyweight tasks suite is unselected. D5/D6 retain their broader acceptance scope.
+
+Verification for the queued-notification correction (D27), November 17, macOS arm64:
+
+- The pinned SDK fixture reproduces the deployed failure with predictions enabled and disabled:
+  all children finish while a parent progress request is in flight; the actual final synthesis
+  is absent from the worker journal before the correction and retained exactly once afterwards.
+- Claude lint, production build and all 223 provider tests pass. The ordinary provider test command
+  includes four genuine SDK queued-completion/cancellation cases and rejects skipped native coverage.
+- The separate native fixture passes all six cases, including ordinary three-child completion,
+  whole-run cancellation and cancellation between the intermediate and final parent responses.
+  No personal account or hosted inference is used by these fixtures.
+- Shared runtime lint and 363 tests pass; four Windows-only cases are skipped on macOS.
+  Stream tests cover exact session/result matching, raw stdout preceding the SDK iterator,
+  bounded framing, unchanged bytes, backpressure, incomplete EOF and cancellation fencing.
+- Version outcome: Claude Code Provider 0.1.3 → 0.1.4. The shared runtime, Harness, other
+  providers and platform/SDK contracts are unchanged by this correction.
+
+Verification for the nested-command correction (D28), November 17, macOS arm64:
+
+- The real pinned SDK reproduces native idle while three completed agents still own active
+  nonambient Bash commands. Before the correction, both prediction modes lose final synthesis.
+- The regression holds actual command responses until that early idle, checks that the provider
+  remains running, then separately holds the final parent response after all command outputs and
+  verified child summaries arrive. Neither checkpoint permits completion or native process closure.
+- All ten standalone SDK cases pass, including four nested completion/cancellation variants.
+  Ordinary provider CI now requires eight queued/nested native cases with zero skips. Explicit
+  cancellation verifies all six native agent/command tasks stop and their command connections close.
+- Claude typecheck, production build and all 239 provider tests pass. Focused lifecycle coverage
+  verifies retained ended-parent ownership, omitted parent metadata, stale task runs, resumed flags,
+  malformed/cyclic ancestry, bounded retention and unrelated parentless/ambient work.
+- Version outcome: Claude Code Provider 0.1.4 → 0.1.5; no other runtime artifact or contract changes.
+
 ### Pending Responses And Cancellation
 
 ```json
@@ -845,6 +970,21 @@ Measure the release path again after extraction. Removing the worker's Docker/to
 is an extraction result, not an Nx cache speedup. Nx remains a separately tracked next initiative;
 neither caching nor a universal inference API is a prerequisite to this provider design.
 
+## Follow-Ups During An Active Run (2026-11-18)
+
+The [Active Run Input Draft](../active-run-input/plan.md) tracks the optional public capability,
+exact-run operation, native adapter evidence and ordinary Harness composer behavior requested by
+the owner. The existing extraction deliverables retain their approved scope.
+
+## Separately Planned Invocation Admission (2026-11-16)
+
+[Agent Invocation Admission And Limits](../agent-invocation-admission/plan.md) is a separate Draft
+for interactive/background capacity, capability-checked restrictions and shared consumer plumbing,
+motivated by [Personal Assistant](../personal-assistant/plan.md). It extends the public interface and
+existing provider runtime rather than returning native execution to Harness. Its unapproved work
+does not expand or reopen the extraction deliverables below. Current unsupported restrictions and
+unknown-stop capacity accounting remain authoritative until that extension is approved and verified.
+
 ## Deliverables
 
 - [x] D1. Confirm the focused extraction scope in the approved monorepo, record the accepted HTTP/SSE execution profile and transfer general generation/second-product integration to its linked Draft plan.
@@ -856,7 +996,7 @@ neither caching nor a universal inference API is a prerequisite to this provider
 - [x] D7. Deliver read-only host prerequisite diagnostics and platform-specific installation recommendations, separating startup requirements from optional project tools.
 - [x] D8. Extract the three independently installable Local provider apps and their shared mechanism library, with provider-owned connections, settings, secrets, native sessions, decisions, journals, process containment and supported update behavior.
 - [x] D9. Convert Harness to the public provider client, preserving conversation/task/profile functionality for fresh data, scoped resources and current native/development use without mandatory execution callbacks to Harness.
-- [ ] D11. Retire embedded worker packaging/dependencies/publication only after acceptance, register independent manifests/feed entries, versions/source releases, shared-library input closures and lock projections; remove worker-specific assertions, document and verify operator-prepared fresh-provider/no-active-work/session-history cleanup cutover, and record the new CI/release baseline.
+- [x] D11. Retire embedded worker packaging/dependencies/publication only after acceptance, register independent manifests/feed entries, versions/source releases, shared-library input closures and lock projections; remove worker-specific assertions and obsolete Dependabot worker targets while retaining root-workspace provider updates and coordinator Docker pins; verify stable feeds, Marketplace deployment and fresh installation; document and verify operator-prepared fresh-provider/no-active-work/session-history cleanup cutover, and record the new CI/release baseline.
   Keep Docker as the only production Harness release profile and Local source as development-only.
   Audit provider selection and release fingerprints for shared theme/font inputs, isolate provider
   dependency installation in CI and run the shared runtime suite once per selected source candidate.
@@ -870,6 +1010,24 @@ neither caching nor a universal inference API is a prerequisite to this provider
 - [x] D19. Preserve the latest context observation in the provider snapshot and restore it after consumer disconnect/restart, with a sequence-bound nullable value and compatible SDK validation; verify the latest measurement against its actual model request without claiming an offline per-request telemetry ledger.
 - [x] D20. Fence direct and agent-origin MCP workspace lease acquisition against concurrent cleanup and replay, persist admission closure, preserve idempotent cleanup after expiry/revocation/restart, and verify real claims with deterministic interleavings.
 - [x] D21. Persist pending workspace cleanup after native stop and retry the same release identity during maintenance after transient Core failure, including provider reconstruction and executions without pending decisions.
+- [x] D22. Restore engine-neutral shared infrastructure: move concrete adapters, account/auth/history/skill integration, settings policy and build metadata into their provider applications; inject explicit runtime contracts, preserve persisted state/public behavior and verify neutral-engine, provider, packaging and affected integration checks.
+
+- [x] D23. Preserve native background children across root turn results and prediction controls, retain child/tool identities until authoritative settlement, and verify final parent continuation plus explicit cancellation with deterministic regressions and an isolated real provider run.
+- [x] D24. Reduce native agent status events and retain run-qualified child attribution in Harness messages, tools and decisions; render compact child progress and expandable attributed output with reconnect/replay coverage.
+- [x] D25. Display local message times for operator prompts and accessible full timestamps for transcript messages without adding time labels to every tool event; verify transcript grouping and history compatibility.
+- [x] D26. Verify the combined lifecycle and UI path in an owned Core sandbox, record accurate stop-versus-outcome diagnostics and reconciliation limits, update current behavior documentation, and preserve the interrupted session's source and partial research for supported recovery.
+
+- [x] D27. Replace Claude's next-result completion heuristic with an authoritative native idle boundary correlated to the SDK-delivered root result; reproduce queued child-notification progress followed by final synthesis using the pinned SDK with predictions enabled and disabled, and cover cancellation and stream ordering.
+
+- [x] D28. Preserve nonambient background commands owned by native subagents after their parent agent yields; retain exact ancestry, reject idle/result evidence captured before descendant completion, and verify nested final synthesis and cancellation through the real pinned SDK and ordinary provider CI.
+
+- [x] D29. Authorize current agent requests after a provider permission revision changes, while retaining the original run admission and refusing stale credentials. Verify repeated operations with the same consumer authority and a separate provider installation.
+
+- [x] D30. Settle Claude background Bash cards with the outcome of the exact native command, including commands owned by children that have already yielded. Verify attribution, late completion and preservation of final answer delivery.
+
+- [x] D31. Show native subagents in a collapsed chat disclosure with individual status, parent, delegated prompt and final reply where observed. Preserve attribution through live updates and replay, including older conversations with partial evidence.
+
+- [x] D32. Let explicit owner-confirmed session deletion retire an exact provider run with proved native exit and unresolved tool outcomes, including retained terminal journals. Retain unknown outcomes and source, fence continuation, release only the original execution claims, and verify retry and refusal behavior.
 
 ### Implementation Order
 
@@ -1714,3 +1872,116 @@ checks/builds pass. All 348 source hashes remain unchanged and temporary staging
 This uses an existing npm cache and is not a cold GitHub benchmark. The preceding Core-lease
 head passes all 26 hosted checks in 16 minutes 29 seconds; this additional provider correction
 requires fresh exact-head CI. D5, D6 and D11 retain their remaining accepted scope.
+
+### Engine-Neutral Runtime Boundary (2026-11-16)
+
+D22 restores the approved code boundary. Each provider owns its adapter, native event parsers,
+account authentication/refresh, history and skill policy, capabilities, input preparation,
+settings descriptors and build assets. Shared startup receives structural application contracts;
+its connection bookkeeping, HTTP/SSE, execution journal and process containment contain no engine
+catalogue or vendor SDK dependency. An unrelated engine exercises startup, settings, account
+revisions/reservations and actual worker admission with an opaque engine identity. Source/dependency
+checks enforce the production boundary. Existing storage formats, account/history paths and public
+HTTP/SSE versions remain unchanged. The initial refactor candidate moves the three provider artifacts and private runtime from
+0.1.0 to 0.1.1; Core, Harness and public SDK versions do not change for this refactor.
+
+The frozen source passes the actual isolated all-provider CI helper on macOS arm64: 750 tests pass,
+three Windows-only cases skip, shared/runtime and all three app type checks pass, and each provider
+production build passes. Its 344 recorded source inputs remain unchanged and temporary staging is
+removed. The commands are `CI=true CI_PLAN='{"version":1,"components":["codex-provider","claude-code-provider","ollama-provider"]}' node scripts/ci-agent-providers.mjs`,
+`npm run test --workspace @haas/hosty-harness -- src/agent-providers/provider-admission.test.ts test/independent-agent-consumer.test.ts`
+(10 passing tests), packaging fixtures (40 passing tests), and Node CI/policy/integration-routing
+fixtures (58 passing tests). Version, documentation/link and whitespace checks pass.
+
+`npm run test:integration -- agent-providers` passes the Core/CLI builds, scripted native probes,
+production Harness Docker build and managed acceptance. After the final bounded engine-identity
+and revoked-key usage regressions, the frozen candidate repeats
+`python3 scripts/check-workspace-activation.py . agent-providers --managed` successfully. Normal
+password/app-code login, all three provider readiness/settings, an independent SDK-only consumer
+without Harness, restart/resume, pending approvals, unknown-stop fencing, confirmed cancellation,
+queue/attachment durability and corruption isolation pass. Docker cold/warm startup measures
+7.708/6.857 seconds locally; this is not a cross-machine performance claim. Both parent owners
+Finish their child environments; independent checks confirm fixture roots and child-labelled
+containers, networks and volumes are absent. No ordinary-data runtime is changed.
+
+The optional installed-only Claude SDK probe is not enabled, and no personal provider credential
+is copied or paid inference claimed. Linux/Windows end-to-end acceptance and final reconciliation
+remain in D5 and D6. D11 is completed independently on main before this refactor is integrated.
+
+### Public Stable Feeds And Marketplace Installation (2026-11-16)
+
+The owner explicitly requests completion of provider publication and a fresh installation through
+Marketplace. All three independent source releases are retained at version 0.1.0 from merged commit
+`f1acc57c108eee0b6ec9f8bdafdf4c2f5b3d17c4`. Exact main CI passes all 26 checks in 17 minutes
+26 seconds. The final PR CI passes all 26 checks in 26 minutes 55 seconds, including a five-minute
+macOS runner queue; these are observed timings, not a controlled speedup.
+
+The [Ready release run](https://github.com/alex-de-haas/docker-host/actions/runs/43879287198)
+builds the production Harness coordinator image in 18 minutes 42 seconds and retains all three
+complete provider candidates. Its overall result fails only because an unrelated Demo App
+development-image lookup returns registry HTTP 401. Provider descriptor, release-ID, source,
+manifest and icon hashes are independently recomputed before exact per-app stable promotion.
+The [Codex](https://github.com/alex-de-haas/docker-host/actions/runs/43884264273),
+[Claude Code](https://github.com/alex-de-haas/docker-host/actions/runs/43884268733) and
+[Ollama](https://github.com/alex-de-haas/docker-host/actions/runs/43884273750) promotions pass;
+anonymous public readback verifies unique stable defaults, immutable manifests and source pins.
+No platform or unrelated application stable pointer changes.
+
+[Catalog PR 26](https://github.com/alex-de-haas/hosty-catalog/pull/26) adds all three entries together.
+Sixteen entry validations, sixteen tooling tests, offline generation and full network vendoring pass.
+The exact merged catalog [Pages publication](https://github.com/alex-de-haas/hosty-catalog/actions/runs/43885883055)
+passes and serves sixteen cards with matching provider icons and stable feed URLs.
+
+A fresh Core-managed macOS child runs source Core 0.180.0 with public stable Shell 0.121.0 and
+Marketplace 0.13.0. Normal password login, Marketplace Install buttons and Core confirmation pages
+install each provider from its public stable feed with the production Local runtime. Core readback
+verifies version 0.1.0, exact release/manifests/source paths, source commit, expected agent role,
+three Decision permissions and healthy services without Harness. Each provider's embedded settings
+complete normal Hosty sign-in and show the empty authenticated connection list. All nine anonymous
+probes pass: health is ready and protected agent/settings APIs return 401. No provider account,
+model download or inference is needed for this fresh-install check.
+
+A duplicate Codex confirmation page invalidates its older form; the same original approval is
+reopened and accepted normally after confirming no installation occurred. No duplicate install
+request or approval bypass is used. Owned browser/helper consumers stop and release their claims.
+Sandbox Finish succeeds, with no retained process or data root.
+
+The catalog states Core 0.180.0 and local tool prerequisites. Public platform stable remains
+0.172.0; daily supplies 0.180.0. This provider publication does not upgrade ordinary installations.
+The remaining Linux/Windows end-to-end provider acceptance stays in D5; final reconciliation stays
+in D6. D11 is complete without declaring those remaining deliverables passed.
+
+### Refactor Integration With Current Main (2026-11-16)
+
+The PR integrates the completed D11 release/updater cleanup and Codex sign-in diagnostics from
+current main with a regular merge. The diagnostics and confirmed login cleanup follow the moved
+Codex connection implementation; the shared runtime keeps its engine-neutral boundary. The already
+released provider versions require the refactor artifacts to advance from 0.1.1 to 0.1.2, while
+the private runtime remains 0.1.1 (main has 0.1.0). Final verification is repeated on this integrated
+candidate before publication of the resolved merge. The owner separately authorizes committing
+the refactor and opening its pull request.
+
+The integrated candidate passes the isolated all-provider helper with 779 tests, three Windows-only
+skips, four type checks and three production builds. All 345 source inputs retain their recorded
+hashes and temporary staging is removed. Scripted native probes pass; the installed-only Claude
+probe remains unselected. The final managed agent-provider acceptance repeats successfully against
+this source, including normal login, independent consumer/provider readiness, restart/resume,
+pending approvals, unknown-stop fencing and confirmed cancellation. Docker cold/warm startup is
+7.589/6.656 seconds locally. Parent Finish confirms child resource removal, and the test process,
+ports, fixture data, credentials and build/snapshot directories are removed. Documentation, version
+and whitespace checks pass; D22 is verified on the integrated source. D5 and D6 remain open.
+
+### Harness Context Recovery CI Checkpoint (2026-11-16)
+
+The hosted candidate passes every check except Harness, where one offline-context recovery case
+exceeds the polling helper's one-second persistence deadline. A controlled 1.2-second delay of only
+the context transcript append reproduces the same assertion failure in both parameterized cases;
+the hosted runner's exact scheduling cause is not established. The test subscribes before emission
+and awaits the exact committed context notification before asserting its stored event count. The
+original usage, identity, reopen and no-resubmission assertions remain, with the existing overall
+test timeout and no production change.
+
+Both cases pass under the same controlled delay, and that diagnostic probe is removed. The full
+public-provider consumer suite passes 154 tests across 13 files; Harness type checking and diff
+checks pass. This test-only correction changes no runtime artifact version. The existing Codex
+review has no findings; exact-head CI remains the publication gate.

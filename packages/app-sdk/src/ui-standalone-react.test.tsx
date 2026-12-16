@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HostyUiRoot, useHostyUiHost } from "./ui-react";
+import { LAUNCH_MODE_ATTRIBUTE, LAUNCH_MODE_STORAGE_KEY, launchModeBootstrapScript } from "./index";
 import type { UiHost } from "./ui-host";
 import type { UiBootstrap, UiPanel } from "./ui-types";
 vi.mock("./browser-auth", () => ({ APP_SESSION_RESTORED: "hosty:app-session-restored", appFetch: (...args: Parameters<typeof fetch>) => fetch(...args) }));
@@ -35,6 +36,51 @@ afterEach(async () => { await act(async () => root.unmount()); element.remove();
 const button = (label: string) => element.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
 const render = async () => { await act(async () => root.render(<HostyUiRoot><Document /></HostyUiRoot>)); await act(async () => host!.refresh()); };
 const click = async (label: string) => { expect(button(label)).not.toBeNull(); await act(async () => button(label).click()); };
+const settings = () => element.querySelector<HTMLAnchorElement>('.hosty-standalone-header a[aria-label="Settings"]');
+const settingsHref = "https://core.test/api/apps/editor/open?installationId=editor-1&endpoint=admin&route=%2Fpreferences&surface=settings";
+
+it("links to the settings destination advertised for the current actor, independently of the tool catalog", async () => {
+  await render();
+  expect(settings()).toBeNull();
+  bootstrap = { ...bootstrap, canHost: false, settingsHref };
+  await act(async () => host!.refresh());
+  expect(settings()?.href).toBe(settingsHref);
+  expect(settings()?.target).toBe("");
+  expect(settings()?.querySelector("svg")).not.toBeNull();
+  expect(button("Tools").compareDocumentPosition(settings()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await act(async () => host!.setViewChrome("root", { navigation: "hide", tools: { launcher: "hide" } }));
+  expect(button("Tools")).toBeNull();
+  expect(settings()?.href).toBe(settingsHref);
+
+  bootstrap = { ...bootstrap, userId: "bob", settingsHref: null };
+  await act(async () => host!.refresh());
+  expect(settings()).toBeNull();
+});
+
+it.each(["embedded", "native"] as const)("resolves settings on a direct visit after a previous %s launch", async previous => {
+  sessionStorage.setItem(LAUNCH_MODE_STORAGE_KEY, previous);
+  try {
+    window.eval(launchModeBootstrapScript);
+    bootstrap = { ...bootstrap, settingsHref };
+    await render();
+    expect(settings()?.href ?? null).toBe(previous === "native" ? null : settingsHref);
+  } finally {
+    sessionStorage.removeItem(LAUNCH_MODE_STORAGE_KEY);
+    document.documentElement.removeAttribute(LAUNCH_MODE_ATTRIBUTE);
+  }
+});
+
+it.each(["native", "embedded"])("omits app settings in a %s launch even with a top-level window", async mode => {
+  window.history.replaceState(null, "", "/?hosty_launch=" + mode);
+  try {
+    bootstrap = { ...bootstrap, settingsHref };
+    await render();
+    expect(settings()).toBeNull();
+  } finally {
+    window.history.replaceState(null, "", "/");
+  }
+});
+
 it("renders manifest Lucide icons for each pin and keeps legacy or unknown icons usable", async () => {
   catalog = [
     { ...panel, label: "Assistant", icon: "bot", panel: { ...panel.panel, panelId: "assistant" } },

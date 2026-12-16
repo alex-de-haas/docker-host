@@ -240,12 +240,17 @@ describe("durable queue commands and immutable attachments", () => {
 describe("background dispatch and receipt recovery", () => {
   it("continues ordered messages without a browser subscription and rejects legacy overtaking", async () => {
     await liveCommand(enqueue("first")); await vi.waitFor(() => expect(sent).toEqual(["first"]));
-    await liveCommand(enqueue("second")); await liveCommand(enqueue("third"));
+    await liveCommand(enqueue("second"));
+    const third = await liveCommand(enqueue("third"));
+    const submittedAt = third.queue.entries.find(entry => entry.text === "third")!.createdAt;
+    expect((await manager.getSession(record.id))?.lastUserPromptAt).toBe(submittedAt);
     await expect(manager.postMessage(record.id, "overtake")).rejects.toMatchObject({ code: "queue_pending" });
     await finish(); await vi.waitFor(() => expect(sent).toEqual(["first", "second"]));
     await finish(); await vi.waitFor(() => expect(sent).toEqual(["first", "second", "third"]));
     await finish(); await vi.waitFor(async () => expect((await manager.messageQueue(record.id, "owner")).entries).toEqual([]));
-    expect((await store.readEvents(record.id)).filter(e => e.type === "user_message")).toHaveLength(3);
+    const prompts = (await store.readEvents(record.id)).filter(e => e.type === "user_message");
+    expect(prompts.map(event => event.lastUserPromptAt)).toEqual([null, null, null]);
+    expect((await new SessionStore(dir).readRecord(record.id))?.lastUserPromptAt).toBe(submittedAt);
   });
   it("requires current owner authority before dispatch and refreshes queued chats after restart", async () => {
     await liveCommand(enqueue("saved"), "");
@@ -272,6 +277,53 @@ describe("background dispatch and receipt recovery", () => {
     await vi.waitFor(() => expect(sent).toEqual(["first"]));
     starts[0]!.onEvent({ type: "question_request", questionId: "question", questions: [{ header: "Choice", question: "Choose?", multiSelect: false, options: [] }] });
     await vi.waitFor(async () => expect((await manager.getSession(record.id))!.status).toBe("awaiting_question")); expect(sent).toHaveLength(1);
+  });
+  it("keeps the session available during admission and coalesces retry and recovery wakes", async () => {
+    const original = manager.postMessage.bind(manager);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const post = vi.spyOn(manager, "postMessage").mockImplementationOnce(async (...args) => {
+      await pending;
+      return original(...args);
+    });
+    const first = enqueue("first");
+    try {
+      await liveCommand(first);
+      await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+      const claim = (await store.readRecord(record.id))!.messageQueue!.entries[0]!;
+      expect(claim.state).toBe("sending");
+      expect(claim.attempt!.clientRequestId).toBe(post.mock.calls[0]![4]!.clientRequestId);
+      await liveCommand(enqueue("second"));
+      await liveCommand({ type: "retry", entryId: first.entryId });
+      await Promise.all([manager.recoverMessageQueues(), manager.recoverMessageQueues()]);
+      const snapshot = await manager.messageQueue(record.id, "owner");
+      expect(snapshot.entries.map(entry => entry.text)).toEqual(["first", "second"]);
+      expect(snapshot.entries[0]!.attempt).toEqual(claim.attempt);
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(sent).toEqual([]);
+    } finally { release(); }
+    await vi.waitFor(() => expect(sent).toEqual(["first"]));
+    await finish();
+    await vi.waitFor(() => expect(sent).toEqual(["first", "second"]));
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+  it("settles a lost admission response from the durable acceptance without another send", async () => {
+    const original = manager.postMessage.bind(manager);
+    const post = vi.spyOn(manager, "postMessage").mockImplementationOnce(async (...args) => {
+      await original(...args);
+      throw new Error("Response lost after acceptance");
+    });
+    const value = enqueue("accepted once");
+    await liveCommand(value);
+    await vi.waitFor(async () => expect((await manager.messageQueue(record.id, "owner")).entries).toEqual([]));
+    expect(post).toHaveBeenCalledTimes(1);
+    const clientRequestId = post.mock.calls[0]![4]!.clientRequestId;
+    expect(await manager.messageReceipt(record.id, clientRequestId, "owner")).toMatchObject({ state: "accepted" });
+    await manager.shutdown();
+    manager = build();
+    await manager.recoverMessageQueues();
+    await expect(liveCommand({ type: "retry", entryId: value.entryId })).rejects.toMatchObject({ code: "queue_retry_invalid" });
+    expect(sent).toEqual(["accepted once"]);
   });
   it("retains unknown admission after a lost provider acknowledgement and never sends it twice", async () => {
     vi.spyOn(adapter, "start").mockImplementationOnce(options => { starts.push(options); return {
@@ -325,7 +377,7 @@ describe("background dispatch and receipt recovery", () => {
   it("fences settings changes between a durable claim and actual admission", async () => {
     const original = manager.postMessage.bind(manager);
     vi.spyOn(manager, "postMessage").mockImplementationOnce(async (...args) => {
-      (await manager.getSession(record.id))!.autonomyRevision = 1;
+      (await manager.getSession(record.id))!.connectionRevision = "changed";
       return original(...args);
     });
     const value = enqueue("review settings"); await liveCommand(value);

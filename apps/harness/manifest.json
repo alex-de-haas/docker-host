@@ -3,7 +3,7 @@
   "id": "hosty.harness",
   "name": "Hosty Harness",
   "description": "Hosty conversation and task coordination with independently installed local agent providers.",
-  "version": "0.99.0",
+  "version": "0.123.9",
   "role": "system",
   "source": {
     "type": "git",
@@ -66,7 +66,7 @@
         },
         "docker": {
           "type": "docker",
-          "image": "ghcr.io/alex-de-haas/hosty-harness:0.99.0",
+          "image": "ghcr.io/alex-de-haas/hosty-harness:0.123.9",
           "environment": {
             "HOSTY_HARNESS_RUNTIME": "docker",
             "PORT": "3400"
@@ -136,6 +136,29 @@
       }
     }
   ],
+  "storageGroups": {
+    "version": 1,
+    "groups": [{
+      "id": "history-query-pages",
+      "label": "History query pages",
+      "kind": "cache",
+      "description": "Temporary pagination for conversation history and search.",
+      "paths": ["cache/history-query-pages", "cache/execution-v2/history-query-pages"],
+      "recovery": "An expired continuation requires a fresh query."
+    }, {
+      "id": "legacy-worker-state",
+      "label": "Legacy worker state",
+      "kind": "essential",
+      "description": "Retired Harness workers used these locations for native sessions, execution recovery and service credentials. Historical records lack a complete retirement proof.",
+      "paths": ["data/worker-service", "data/service-auth"]
+    }, {
+      "id": "legacy-worker-files",
+      "label": "Legacy worker files and sign-ins",
+      "kind": "essential",
+      "description": "Older workers stored working files and native sign-in state here. These locations may hold original files or credentials and have no safe automatic cleanup rule.",
+      "paths": ["cache/worker-service", "cache/worker-files"]
+    }]
+  },
   "data": {
     "enabled": true,
     "targets": [
@@ -260,8 +283,13 @@
         "capabilities": [
           "session.read",
           "session.list",
+          "session.profiles",
+          "session.launch-options",
+          "session.start",
           "run.cancel",
-          "run.events"
+          "run.events",
+          "session.subagents",
+          "session.profile-management"
         ]
       }
     ]
@@ -287,6 +315,7 @@
         "label": "Sessions",
         "endpoint": "http",
         "path": "/chats",
+        "workspaceReview": true,
         "iconAsset": "assets/nav/message-square.svg"
       },
       {
@@ -364,6 +393,7 @@
   "optionalCorePermissions": [
     "apps.workspaces.cleanup",
     "providers.speech-to-text",
+    "providers.text-to-speech",
     "core.read",
     "core.logs",
     "apps.logs",

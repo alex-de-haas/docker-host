@@ -1,6 +1,6 @@
 ---
 created: 2026-10-28
-updated: 2026-11-13
+updated: 2026-12-14
 summary: Optional connection-level quota and credit observations for Codex and Claude, with bounded diagnostics, retained snapshots and shared Limits controls.
 components: [apps/harness, packages/agent-provider-runtime, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider]
 ---
@@ -71,7 +71,7 @@ to SIGKILL for an unresponsive owned helper. Diagnostic failures never emit a co
 
 ## Delivery And Interface
 
-The public agent operation `GET /api/agent/v1/connections/{id}/usage` requests a bounded fresh
+The public agent operation `GET /api/agent/v2/connections/{id}/usage` requests a bounded fresh
 snapshot through the existing account diagnostic, with a fresh exact Core operation credential.
 It can initialize a metadata-only native helper without creating a conversation or sending a model
 prompt. Concurrent consumers share the provider's cache and minimum one-minute refresh interval;
@@ -86,9 +86,18 @@ updates preserve account editor fields.
 Harness `GET /api/connections/{id}/usage` reads the public provider operation; its existing
 `?refresh=true` remains accepted. The shared event transport admits
 `/api/connections/{id}/usage/events` using actor-bound, expiring one-use tickets. One server
-subscription samples provider snapshots every two seconds per observed connection. These reads
-share the provider's one-minute refresh guard instead of launching a diagnostic every two seconds.
-The browser shares subscriptions, closes hidden-page streams, and reloads on reconnect/visibility.
+subscription reads an initial snapshot and samples every 30 seconds for the same credential and
+connection. A new listener joins an in-flight read or starts a fresh one. Each sample checks
+the current actor, connection access and exact provider operation.
+A failed check delivers an unavailable snapshot. Native updates become visible on the next sample,
+and manual refresh reads the current snapshot with the same provider-side one-minute refresh guard.
+The browser shares subscriptions and closes hidden-page streams. On open and reconnect
+the first stream sample supplies the snapshot. If the stream fails before that sample
+or the sample takes over five seconds, the browser requests one HTTP fallback.
+Harness remembers which provider supplied each logical connection ID. Each lookup
+checks the current Core inventory and reads the selected provider's current accounts
+under the caller's authority. A missing route or replaced installation triggers full
+discovery. The route stores no quota or account data.
 Sequence ordering and request guards prevent a late HTTP response from replacing newer stream data.
 
 The Limits popover lists quota windows, credits, provider status, localized amounts and absolute
@@ -110,12 +119,14 @@ reset time; clicking opens all reported windows and credits.
 A provider-designated headline row is authoritative. Otherwise, the indicator takes the smallest
 remaining percentage across windows in a single applicable bucket, or the known generic Claude
 five-hour and seven-day windows. Codex model scopes use exact selected-model identifiers; ambiguous
-buckets and model/surface display names do not establish applicability. Credits and monetary balances
-are excluded from the ring. Missing amounts, partial or stale observations, elapsed resets and
-ambiguous applicability produce a dashed ring with `?`, rather than a fabricated balance. Each
-selected window's amount must be fresh, including retained rows from partial updates. Detailed
-last-known values remain in the popover. A local display clock expires the meter without making
-provider requests.
+buckets and model/surface display names do not establish applicability. A partial Codex update can
+supply the percentage from a single applicable bucket before the full account snapshot arrives.
+The tooltip and accessible label identify the partial report, and the popover lists every reported
+window and credit balance. Credits and monetary balances are excluded from the ring. Missing
+amounts, other partial reports, stale observations, elapsed resets and ambiguous applicability
+produce a dashed ring with `?`. Each selected window's amount must be fresh, including retained rows
+from partial updates. Detailed last-known values remain in the popover. A local display clock
+expires the meter without making provider requests.
 Refresh affects only usage state, preserving settings edits and message drafts and leaving Send
 independent of diagnostic availability.
 
@@ -183,13 +194,18 @@ live model turn. No new child Core is created for this existing authorized live 
 
 ## Testing Expectations
 
+- Check initial stream delivery without a parallel HTTP read, delayed fallback, hide and
+  manual refresh. A known connection skips unrelated providers while still checking
+  permission changes, account revision and installation replacement.
+
 - Normalization covers missing/invalid values, zero, exceeded limits, multiple buckets, partial
   updates, scope, currencies/credit units, unknown/unlimited distinction and elapsed resets.
 - Adapter tests cover no-prompt snapshots, live events, removed Claude getters, missing profile
   scope, nonfatal errors, timeouts, cleanup and account invalidation.
 - Connection tests cover coalescing, exclusive credential claims, rename/replacement/revocation,
   stale persistence and late results; subscriptions stop at the last consumer.
-- HTTP/stream tests verify administrator authentication and ticket admission. UI tests cover
+- HTTP/stream tests verify administrator authentication at admission and after role revocation.
+  Cover sampling frequency, listeners joining after a permission change and different ticket lifetimes. UI tests cover
   unsupported/local control visibility, unavailable recovery, countdown rollover, bounded bars, absolute
   times and HTTP/stream ordering.
 - Cold public usage reads return quota rows without a model turn or persisted session. Repeated

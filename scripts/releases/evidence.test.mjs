@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
 import { verifyProvenance, artifactPredicate, predicateType } from './evidence.mjs';
+import { evidenceFixture } from './source-fixtures.mjs';
 
 const source = 'a'.repeat(40), fingerprint = 'b'.repeat(64);
 const receipt = { artifactId: 'cli', buildSourceCommit: source, inputFingerprint: fingerprint, rid: 'win-x64' };
-const result = JSON.stringify([{ verificationResult: { statement: { predicate: artifactPredicate({ sourceCommit: source,
-  inputFingerprint: fingerprint, repository: 'example/repo', validationRunId: 42, artifactId: 'cli', platforms: ['win-x64'] }) } } }]);
+const historical = { schemaVersion: 'hosty-artifact-provenance.0.1', sourceCommit: source, inputFingerprint: fingerprint,
+  repository: 'example/repo', artifactId: 'cli', platforms: ['win-x64'], validation: { workflow: '.github/workflows/ci.yml', runId: '42' } };
+const result = JSON.stringify([{ verificationResult: { statement: { predicate: historical } } }]);
 
 for (const separator of [':', '-']) test(`native provenance downloads unfiltered bundles and verifies policy (${separator})`, () => {
   let directory, verified = false;
@@ -54,4 +56,29 @@ test('OCI proof reads registry bundles with the same signing policy', () => {
     return result;
   };
   verifyProvenance(`oci://example.test/cli@sha256:${fingerprint}`, receipt, 'example/repo', { run });
+});
+
+test('current protected push signature must bind the certificate and exact retained attempt', () => {
+  const sourceEvidence = evidenceFixture(source);
+  const current = { ...receipt, sourceEvidence };
+  const predicate = artifactPredicate({ ...current, sourceCommit: source, repository: 'example/repo', platforms: ['win-x64'] });
+  const certificate = { buildTrigger: 'push', sourceRepositoryIdentifier: '123', sourceRepositoryOwnerIdentifier: '456',
+    runInvocationURI: 'https://github.com/example/repo/actions/runs/42/attempts/1' };
+  const proof = (certificate, claim = predicate) => (_exe, args) => {
+    assert.equal(args[args.indexOf('--signer-digest') + 1], source);
+    assert.equal(args[args.indexOf('--source-digest') + 1], source);
+    return JSON.stringify([{ verificationResult: { statement: { predicate: claim }, signature: { certificate } } }]);
+  };
+  const uri = `oci://example.test/cli@sha256:${fingerprint}`;
+  assert.deepEqual(verifyProvenance(uri, current, 'example/repo', { run: proof(certificate) }), predicate);
+  for (const change of [
+    { buildTrigger: 'workflow_run' },
+    { sourceRepositoryIdentifier: '999' },
+    { sourceRepositoryOwnerIdentifier: '999' },
+    { runInvocationURI: 'https://github.com/example/repo/actions/runs/42/attempts/2' },
+  ]) assert.throws(() => verifyProvenance(uri, current, 'example/repo', { run: proof({ ...certificate, ...change }) }), /does not match/);
+  assert.throws(() => verifyProvenance(uri, current, 'example/repo', { run: proof(certificate, historical) }), /does not match/);
+  assert.throws(() => verifyProvenance(uri, receipt, 'example/repo', {
+    run: () => JSON.stringify([{ verificationResult: { statement: { predicate }, signature: { certificate } } }]),
+  }), /does not match/);
 });

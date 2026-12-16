@@ -1,15 +1,17 @@
 ---
 created: 2026-09-28
-updated: 2026-11-09
+updated: 2026-11-30
 summary: Shell manages personal GitHub accounts and Git identity through Core-owned connections and narrow app permissions.
 components: [apps/core, apps/shell, apps/harness]
 ---
 
 # User Profile And Provider Connections
 
-Core exposes the current user's ID, email and display name through `/api/profile`; Shell renders
-name editing at `/settings?tab=profile`. This self-service API has no user-management permission
-requirement and does not expose source-provider connections or Git attribution.
+Core exposes the current user's ID, email, display name and language preferences through
+`/api/profile`. Shell exposes these preferences in **Settings → Profile**. A user can set a
+preferred BCP 47 language tag and enable automatic read-aloud translation independently. New
+and existing accounts start with the language unset and automatic translation off. See
+[read-aloud behavior](../provider-consumption/feature.md#read-aloud).
 
 Shell settings → **Security → Source connections** manages the current administrator's GitHub accounts through
 `/api/source-connections`. Its optional `sources.connections` permission requires explicit Core review.
@@ -117,8 +119,11 @@ GitHub Enterprise Server and Azure DevOps are outside the active provider set.
 
 ## Authorization And Storage
 
-`GET /api/profile` returns only the current enabled user's ID, email and display name.
-`PUT /api/profile` changes only `displayName`, never email, role, assignments or Git identity.
+`GET /api/profile` returns the current enabled user's ID, email, display name,
+`preferredLanguage` and `autoTranslateReadAloud`. `PUT /api/profile` applies the supplied
+fields and preserves omitted fields. This lets a user with an unset display name change either
+preference. A supplied display name must be nonempty. Explicit `preferredLanguage: null` clears
+the language. A legacy update containing only `displayName` retains both preferences.
 App callers authenticate with their service credential and app user grant, with no separate app
 permission for this self-service API. Direct Core browser mutations retain CSRF protection.
 

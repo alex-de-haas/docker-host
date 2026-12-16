@@ -105,9 +105,158 @@ Settings marked `required: true` must have a usable effective value before launc
 
 ## Storage And Backups
 
-Use `data.enabled: true` when the app needs a primary persistent data directory. Backups cover that primary app data directory only.
+Use `data.enabled: true` when the app needs a primary persistent data directory. By default a backup covers that primary app data directory. An app can instead declare
+`"backup": { "mode": "settings-only", "files": ["preferences.json"] }` to select a single
+top-level JSON file of up to 4 MiB. Core uses the installed policy for each checkpoint,
+including the checkpoint before an update. Coverage changes require review. Restoring
+a settings-only archive touches only the declared file. Core-managed secrets are separate.
 
 When an operator takes a manual backup of a running app, Core briefly stops and restarts the app to copy a consistent snapshot (the same happens for updates and runtime switches). Design the app to tolerate a clean stop/restart at any time and to flush or checkpoint persistent state on shutdown.
+
+### Named storage groups
+
+Apps can label existing storage for the host and per-app Storage views. A version 1 layout describes
+up to 32 groups with distinct lowercase IDs. Each group declares 1 to 8 non-overlapping paths
+under an enabled `data` or `cache` root. Use portable slash-separated paths. Declare `essential`,
+`cache`, `recoverable` or `optional`. Describe the rebuild for recoverable groups and the permanent consequences for optional groups. For a logical subset already counted in a removable parent, declare `paths: []`, `withinGroup: "<parent-id>"` and the same `cleanupInterface` as its parent. Core binds both path scopes to the review. The owner returns the eligible subset size at preview.
+
+```json
+"storageGroups": {
+  "version": 1,
+  "groups": [{
+    "id": "models",
+    "label": "Downloaded models",
+    "kind": "recoverable",
+    "description": "Verified model weights used for speech recognition.",
+    "paths": ["cache/models"],
+    "recovery": "The service downloads missing selected models at startup."
+  }]
+}
+```
+
+Only describe recovery behavior the installed app supports. These bindings label the files at their
+current locations. Service mounts, backup coverage and cleanup authority retain their independent
+contracts.
+
+#### Versioned backup coverage and path moves
+
+Use `schemaVersion: "app.0.3"` for a version 2 layout. Older Core releases reject this
+schema during manifest validation. The release publisher preserves the schema in the emitted
+manifest. Every physical group declares `backup: "include"` or `backup: "exclude"`.
+Logical subsets use their parent's physical backup choice. Give each independent backup
+unit a stable group ID. Multiple paths in one group use ordered slots inside the ZIP. Cross-revision restore requires the same physical path or an explicit transition from the archived revision for each restored binding.
+
+```json
+"storageGroups": {
+  "version": 2,
+  "revision": 1,
+  "groups": [{
+    "id": "weights",
+    "label": "Model weights",
+    "kind": "recoverable",
+    "description": "Downloaded inference model files.",
+    "recovery": "The service downloads the selected model on startup.",
+    "paths": ["cache/models"],
+    "backup": "exclude"
+  }],
+  "migrations": [{
+    "id": "relocate-models",
+    "fromRevision": 0,
+    "groupId": "weights",
+    "from": "data/models",
+    "to": "cache/models",
+    "service": "api",
+    "environment": "MODEL_DIR"
+  }]
+}
+```
+
+For this example the service declares a managed cache target for `MODEL_DIR` pointing at
+`models`, or a mapped parent used by its documented relative lookup. The binding must work
+in every selectable runtime profile. Enable the relevant data and cache tiers. A transition
+moves directories only. Keep database rewrites and selection reconciliation in the service.
+
+Revision zero represents a legacy installation. For a physical move, declare each supported
+source revision and its direct moves to this target. Increment the revision when changing
+physical coverage. Omit migrations for adoption in place. An update checkpoints the installed
+layout first. Operators can review estimated temporary space, already-adopted paths and conflicts
+before applying it.
+
+#### App-owned cleanup
+
+An application can opt a `cache`, `recoverable` or `optional` group into administrator-triggered online
+cleanup by setting `cleanupInterface` to a key in `interfaces["storage-maintenance"]`. Declare
+`"provides": ["storage-maintenance"]` or add the role to the existing list. Each interface
+declares its endpoint by key, an absolute path, `version: 1` and
+`"capabilities": ["preview", "apply"]`. This contract uses a fixed interface and configured
+group IDs. Core reviews additions and changes before routing to the owner.
+
+Core calls `POST <interface path>/preview` with the installation ID, group ID and mode. It calls
+`POST <interface path>/apply` with those fields plus the owner’s plan digest and a request
+UUID. The TypeScript SDK exports the owner wire types from `@hosty-sdk/app/providers`.
+Use `ProviderClient.validateMediated` from `@hosty-sdk/app/providers/server` with the
+`storage-maintenance` kind, declared key, operation, route suffix, and exact raw body on every
+request. Verify that the current caller is a host administrator and that the operation covers the
+supported group and mode. Resolve file locations from the app’s own reviewed configuration.
+
+Return `{ groupId, planDigest, eligibleBytes, eligibleFiles }` when preview succeeds. The
+owner’s digest is a lowercase SHA-256 hexadecimal string for the eligible candidate set and
+its conditions. Apply verifies the plan again under the same coordination used by readers
+and writers. Check containment, mount boundaries and file identities before removing files.
+Record durable receipts keyed by request ID, and return
+`{ groupId, requestId, removedBytes, removedFiles, skippedFiles }`. Return a stale conflict
+after the plan changes. Return the original result for an exact replay and reject reuse with
+different input. Counts are nonnegative safe integers, and bytes are logical file lengths.
+Keep original user files in essential groups. The Core API wraps the owner digest in its own
+signed plan token before presenting it to the caller.
+
+#### First-run reset
+
+An app can declare `"reset": "private-state-v1"` on `storageGroups` when its stopped
+runtime releases all writers and readers of its private data, and first launch initializes
+from empty data and cache roots. Include background children and detached work in that
+decision. Essential files, local history, app-owned credentials and manifest settings must
+be safe to return to first-run defaults together. Host-managed logs, mounts, port and origin
+settings, installation grants and backups survive. An app that needs to clear an external
+database or close a detached writer requires its own recovery procedure. Documents declares
+this contract. It is independent of group cleanup and requires a separate administrative
+review under `apps.reset`. Core implements the native file transaction on Linux and macOS.
+
+#### Scheduled cache maintenance
+
+A physical `cache` group bound below private `cache/` may declare
+`"maintenance": { "version": 1, "triggers": ["age", "size", "pressure"] }`.
+Only list triggers implemented by the owner. `generations` is also supported. An optional
+`defaults` policy is a recommendation. Scheduled eviction starts only after an administrator
+saves a policy. The same reviewed interface adds `policy-preview` and `policy-apply` alongside
+`preview` and `apply`. Existing manual interfaces keep their original two capabilities.
+
+Both policy routes accept `installationId`, `groupId`, `mode: "cache"`, `policy`, an ISO
+`observedAt` timestamp and nullable `availableBytes`. A policy requires `intervalMinutes`
+(60–10080), `maxFiles` (1–4096) and `maxBytes` (1–8589934592). Choose one or more
+declared triggers. Use `minAgeHours` (1–8760), ordered `lowBytes` and `highBytes` for group
+size, ordered `pressureLowBytes` and `pressureHighBytes` for free space, or `keepGenerations`
+(1–512). Watermarks are nonnegative and have a ceiling of 1125899906842624 bytes. Size
+triggers above its high watermark and evicts toward its low watermark. Pressure triggers
+below its low watermark and evicts toward its high watermark. Owners verify current
+available space before taking pressure-driven action. Protect the newest retained
+generations even when another configured trigger fires.
+
+Use the same owner inventory and writer/reader coordination for manual and scheduled
+cleanup. Report protected, busy and wanted candidate counts as available and keep
+those candidates out of automatic plans. The TypeScript SDK exports the policy DTOs,
+`isStorageMaintenancePolicy` and `selectStoragePolicyCandidates` from
+`@hosty-sdk/app/providers`. The .NET SDK exports equivalent wire records.
+
+Return `groupId`, `state` (`eligible`, `no_candidates`, `blocked`, or `protected`),
+and nullable `eligibleFiles` and `eligibleBytes`. Include `planDigest` for an eligible
+selection. The scheduler calls `policy-apply` with that exact observation, digest and
+request UUID. Validate the mediated credential again under the owner fence before
+side effects. The apply result accounts for every selected file as removed or skipped.
+If a fresh plan becomes stale before any side effect, return `storage_plan_stale`.
+For an uncertain operation, preserve the receipt so Core can retry the same UUID
+and payload across process restarts. Actual removals remain bounded by the preview
+and the saved policy.
 
 ### Cache Directory
 
@@ -225,7 +374,7 @@ Declare platform interfaces the app exposes for other components to discover wit
 }
 ```
 
-Core validates names and keys as kebab tokens, unique keys per interface and absolute paths. An `assistant`, `speech-to-text`, `translation`, `tasks`, `task-executor`, `conversation-history` or `agent-sessions` declaration also requires a positive integer `version` and a list of unique capability names (kebab tokens or dot-qualified tokens such as `history.search.text`, at most 200 characters); clients support version 1 and refuse unsupported versions. Core preserves these fields through installation, persistence, update and discovery, and surfaces the declarations on the apps API with each declaration resolved to a ready-to-call URL, so clients can gate features on an installed provider — e.g. Shell identifies assistants by the confirmed `assistant` role plus the `assistant` interface. Declaring an interface does not grant the app anything; it is discovery metadata. See `docs/features/ai-agent-bridge/feature.md` ("Manifest Interfaces And Registry").
+Core validates names and keys as kebab tokens, unique keys per interface and absolute paths. An `assistant`, `speech-to-text`, `text-to-speech`, `translation`, `tasks`, `task-executor`, `conversation-history` or `agent-sessions` declaration also requires a positive integer `version` and a list of unique capability names (kebab tokens or dot-qualified tokens such as `history.search.text`, at most 200 characters); clients support version 1 and refuse unsupported versions. Core preserves these fields through installation, persistence, update and discovery, and surfaces the declarations on the apps API with each declaration resolved to a ready-to-call URL, so clients can gate features on an installed provider — e.g. Shell identifies assistants by the confirmed `assistant` role plus the `assistant` interface. Declaring an interface does not grant the app anything; it is discovery metadata. See `docs/features/ai-agent-bridge/feature.md` ("Manifest Interfaces And Registry").
 
 The version-1 base contract accepts prompt text and app IDs through prepare/finalize, returning a conversation reference and provider-owned UI destination. `attachments` adds raw uploads of any type, with a guaranteed floor of ten files of 10,000,000 bytes each. Use `@hosty-sdk/app/assistant` and retain request/upload identities across retries. See `docs/features/hosty-harness-rename/feature.md` for routes, expiry and recovery. Interface metadata is separate from endpoint transport and UI navigation.
 
@@ -267,7 +416,7 @@ as a separate tab and owns its choice for Ask assistant. The role does not repla
 
 A translation supplier declares `provides: ["translation"]` and `interfaces.translation` entries with version 1. Each key identifies an independently selectable implementation. Consumers request `providers.translation` and call the server SDK with the selected app ID/key. See `docs/features/translation-provider/feature.md` for the text/Markdown request contract and limits.
 
-Core supports `optionalCorePermissions` and category-wide `providers.speech-to-text` /
+Core supports `optionalCorePermissions` and category-wide `providers.speech-to-text` / `providers.text-to-speech` /
 `providers.translation` / `providers.assistant` consumer permissions. A grant covers listing and use of every confirmed provider
 in that category. Required/optional lists must be disjoint; optional offers start unchecked and can
 be changed in Shell app settings through Core confirmation. Apps read effective choices through
@@ -282,6 +431,28 @@ against Core using the server SDK; service tokens never go to callers or another
 baseline recording format is 16 kHz mono PCM16 WAV. See
 `docs/features/provider-consumption/feature.md` for routes, limits, cancellation and assistant usage.
 `providers.agent` is not an accepted permission or interface in this release.
+
+### Named provider implementations
+
+An interface entry with the capability `implementations.named` publishes its current options
+from the provider backend. Publish a complete snapshot for each declared key through
+`ProviderClient.publishImplementations(kind, key, { revision, implementations })`.
+Each entry carries `id`, `displayName` and `available`. Keep the ID stable across renames and
+use a fresh identity when replacing an account. Persist the positive, increasing revision and
+resubmit the same snapshot after startup. An empty list withdraws every option for that key.
+
+Consumers use `listImplementations(kind)` or `ListImplementationsAsync(kind)`. Save the app ID,
+installation ID, interface key and optional implementation ID for each selection. Use the label
+only for display. Pass the whole selection when requesting capabilities, transcription or
+synthesis. The provider resolves the exact implementation from server-side credential introspection.
+The legacy `list` and `ListAsync` methods return static entries.
+
+Text-to-speech v1 requires the reviewed provider role `text-to-speech` and the consumer grant
+`providers.text-to-speech`. The provider serves `GET /capabilities` with `version: 1`, `ready`,
+`backend`, `mediaTypes` containing `audio/pcm` and a positive `maxCharacters` up to 4,000 UTF-16
+code units. `POST /speech` accepts JSON `{"text":"..."}` and streams mono signed little-endian
+PCM16 at 24 kHz with media type `audio/pcm;rate=24000`. Cancel the request and stop generating
+when the listener stops. Keep section text and audio out of logs.
 
 ### Tasks And Task Execution
 
@@ -360,6 +531,12 @@ change the app's behaviour rather than produce or consume content?* → `setting
 but no navigation gets no pages in a shell — no sidebar row, no entry on the Apps page. The
 entrypoint still says where `hosty apps open` and an explicit deep link land; it does not buy a
 place in the navigation. Declare navigation for every page you want offered.
+
+A workspace manager can add `"workspaceReview": true` to a navigation entry with a public HTTP
+or HTTPS endpoint. The page accepts a `workspace` query parameter containing the Core workspace
+ID and opens its review using the current user's access. Shell offers this link in Storage only
+when the app is accessible to the user and holds the reviewed `apps.workspaces.read` grant.
+Opening a review leaves lifecycle actions to the app's own authorized controls.
 
 Both fields are additive under `app.0.1` and need no `schemaVersion` bump. `endpoint` is optional and
 defaults to the entrypoint's; `path` is absolute on that origin. A panel's `label` names its tab —

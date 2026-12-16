@@ -1605,6 +1605,7 @@ public sealed partial class CoreLifecycleServiceTests
             new AppManualBackupRequest("manual"));
         var app = await fixture.Apps.GetAppAsync("com.example.notes");
 
+        Assert.Equal("restored", result.RuntimeRecovery);
         Assert.Equal("manual", result.Backup?.Reason);
         // App was stopped for the copy and restarted afterwards.
         Assert.Equal("running", app?.RuntimeState);
@@ -1627,6 +1628,7 @@ public sealed partial class CoreLifecycleServiceTests
             new AppManualBackupRequest("manual"));
         var app = await fixture.Apps.GetAppAsync("com.example.notes");
 
+        Assert.Equal("not_required", result.RuntimeRecovery);
         Assert.Equal("manual", result.Backup?.Reason);
         Assert.Equal("stopped", app?.RuntimeState);
         Assert.Equal(0, fixture.Adapter.StopCount);
@@ -2958,6 +2960,63 @@ public sealed partial class CoreLifecycleServiceTests
         var app = await fixture.Apps.GetAppAsync("com.example.notes");
         Assert.Equal("installed", app!.OperationStatus);
         Assert.Null(fixture.Service.TryGetRunningBackgroundUpdate("com.example.notes"));
+    }
+
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task UpdateWithBusyPreUpdateBackup_RestoresThePreviousRuntimeWithoutApplyingTheUpdate(
+        bool background, bool startBeforeUpdate, bool failRestart)
+    {
+        const string appId = "com.example.notes";
+        var fixture = await LifecycleFixture.CreateAsync();
+        var manifest = await fixture.WriteManifestAsync("1.0.0");
+        await fixture.Service.InstallAsync(new AppInstallRequest(manifest));
+        if (startBeforeUpdate) await fixture.Service.StartAsync(appId);
+        var installed = (await fixture.Apps.GetAppAsync(appId))!;
+        var installedManifest = await File.ReadAllTextAsync(installed.ManifestPath!);
+        var data = Directory.CreateDirectory(Path.Combine(fixture.Paths.AppsRoot, appId, "data")).FullName;
+        var heldFile = Path.Combine(data, "held.lock");
+        await File.WriteAllTextAsync(heldFile, "old data");
+        var target = await fixture.WriteManifestAsync("1.1.0");
+        var plan = await fixture.Service.CreateUpdatePlanAsync(appId, new AppUpdatePlanRequest(target));
+        Assert.True(plan.WillCreatePreUpdateBackup);
+        if (failRestart) fixture.Adapter.FailOnStartCount = fixture.Adapter.StartCount + 1;
+
+        using (File.Open(heldFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var request = new AppUpdateApplyRequest(plan.PlanDigest);
+            if (background)
+            {
+                await fixture.Service.EnqueueUpdateAsync(appId, request);
+                if (fixture.Service.TryGetRunningBackgroundUpdate(appId) is { } run) await run;
+            }
+            else
+            {
+                var error = await Assert.ThrowsAsync<AppLifecycleException>(() => fixture.Service.ApplyUpdateAsync(appId, request));
+                Assert.Equal("backup_source_busy", error.Code);
+                Assert.Equal(failRestart, error.Message.Contains("could not be restarted", StringComparison.Ordinal));
+            }
+        }
+
+        var final = (await fixture.Apps.GetAppAsync(appId))!;
+        Assert.Equal("1.0.0", final.Version);
+        Assert.Equal(installed.PermissionRevision, final.PermissionRevision);
+        Assert.Equal(installed.ManifestPath, final.ManifestPath);
+        Assert.Equal(installedManifest, await File.ReadAllTextAsync(final.ManifestPath!));
+        Assert.Equal(startBeforeUpdate && !failRestart ? AppRuntimeStates.Running : AppRuntimeStates.Stopped, final.RuntimeState);
+        Assert.Equal("failed", final.OperationStatus);
+        Assert.Equal("update", final.LastOperation);
+        Assert.Equal("failed", final.UpdateProgress?.Stage);
+        Assert.Contains("held.lock", final.LastError);
+        Assert.Equal(failRestart, final.LastError!.Contains("Runtime failed to start.", StringComparison.Ordinal));
+        Assert.Equal(startBeforeUpdate ? 1 : 0, fixture.Adapter.StopCount);
+        Assert.Equal(startBeforeUpdate ? 2 : 0, fixture.Adapter.StartCount);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(fixture.Paths.BackupsRoot, appId)));
+        Assert.Equal("old data", await File.ReadAllTextAsync(heldFile));
     }
 
     [Fact]
@@ -5363,6 +5422,77 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.True(load.LiveReconciled);
         Assert.Null(load.ManifestError);
         Assert.Equal("2.0.0", load.Selection.Manifest.Version);
+    }
+
+    [Fact]
+    public async Task EditingOnlyNamedSourcesDoNotRetainLegacyPrimaryOnUpdate()
+    {
+        var fixture = await LifecycleFixture.CreateAsync();
+        var manifestPath = Path.Combine(fixture.Root, "manifest.json");
+        const string initial = """
+            {
+              "schemaVersion":"app.0.1","id":"org.unrelated.portal","name":"Portal","version":"1.0.0",
+              "source":{"type":"git","repository":"https://example.test/team/old.git"},
+              "runtimeProfiles":[{"key":"docker","type":"docker"}],
+              "services":[{"key":"app","runtimes":{"docker":{"image":"example/portal:1.0.0"}}}]
+            }
+            """;
+        await File.WriteAllTextAsync(manifestPath, initial);
+        await fixture.Service.InstallAsync(new AppInstallRequest(manifestPath));
+        var installed = await fixture.Apps.GetAppAsync("org.unrelated.portal");
+        Assert.Equal("https://example.test/team/old.git", installed!.SourceState?.Repository);
+
+        var candidatePath = Path.Combine(fixture.Root, "candidate.json");
+        var candidate = initial.Replace(
+            """ "source":{"type":"git","repository":"https://example.test/team/old.git"} """.Trim(),
+            """ "sources":{"web":{"type":"git","repository":"https://example.test/team/web.git"}} """.Trim(),
+            StringComparison.Ordinal);
+        await File.WriteAllTextAsync(candidatePath, candidate);
+
+        var plan = await fixture.Service.CreateUpdatePlanAsync(installed.Id, new AppUpdatePlanRequest(candidatePath));
+        Assert.True(plan.RequiresReview);
+        await fixture.Service.ApplyUpdateAsync(installed.Id, new AppUpdateApplyRequest(plan.PlanDigest, candidatePath));
+
+        var updated = await fixture.Apps.GetAppAsync(installed.Id);
+        Assert.Null(updated!.SourceState);
+        Assert.Equal(candidate, await File.ReadAllTextAsync(updated.ManifestPath!));
+    }
+
+    [Fact]
+    public async Task LiveSourceFolderRequiresReviewedUpdateForChangedWorkspaceSources()
+    {
+        var fixture = await LifecycleFixture.CreateAsync();
+        var folder = Path.Combine(fixture.Root, "live-app");
+        Directory.CreateDirectory(folder);
+        var manifestPath = Path.Combine(folder, "manifest.json");
+        const string original = """
+            {
+              "schemaVersion":"app.0.1","id":"org.unrelated.portal","name":"Portal","version":"1.0.0",
+              "sources":{
+                "api":{"type":"git","repository":"."},
+                "web":{"type":"git","repository":"https://example.test/team/web.git"}
+              },
+              "primarySource":"api",
+              "runtimeProfiles":[{"key":"dev","type":"localCommand","development":true}],
+              "services":[{"key":"app","sourceRef":"web","runtimes":{"dev":{"command":"./start"}}}]
+            }
+            """;
+        await File.WriteAllTextAsync(manifestPath, original);
+        await fixture.Service.InstallAsync(new AppInstallRequest(manifestPath));
+        var app = await fixture.Apps.GetAppAsync("org.unrelated.portal");
+        Assert.NotNull(app);
+
+        await File.WriteAllTextAsync(manifestPath, original.Replace("team/web.git", "team/new-web.git", StringComparison.Ordinal));
+
+        var load = await fixture.Service.LoadSelectionWithStatusAsync(app, CancellationToken.None);
+        Assert.False(load.LiveReconciled);
+        Assert.Contains("review", load.ManifestError, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(original, load.Selection.ManifestJson);
+        Assert.Equal(original, await File.ReadAllTextAsync(app.ManifestPath!));
+
+        var plan = await fixture.Service.CreateUpdatePlanAsync(app.Id, new AppUpdatePlanRequest(manifestPath));
+        Assert.True(plan.RequiresReview);
+        Assert.Contains("workspace-sources", plan.Changes);
     }
 
     [Fact]

@@ -1,0 +1,106 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "core-native-qualification",
+  "tags": [
+    "pr:native-aot"
+  ],
+  "targets": {
+    "pr": {
+      "command": "npm run core:aot -- {args.rid}",
+      "cache": false,
+      "inputs": [
+        "{workspaceRoot}/global.json",
+        "{workspaceRoot}/Directory.Build.props",
+        "{workspaceRoot}/Directory.Build.targets",
+        "{workspaceRoot}/NuGet.config",
+        "{workspaceRoot}/scripts/HostyBuildIdentity.cs",
+        "{workspaceRoot}/shared/*.cs",
+        "{workspaceRoot}/.github/actions/setup-dotnet/**/*",
+        "{workspaceRoot}/apps/core/src/**/*",
+        "{workspaceRoot}/apps/cli/src/**/*",
+        "{workspaceRoot}/apps/core/**/*.csproj",
+        "{workspaceRoot}/apps/cli/**/*.csproj",
+        "{workspaceRoot}/scripts/*core-aot*",
+        "{workspaceRoot}/scripts/*platform-native-update*",
+        "{workspaceRoot}/scripts/check-workspace-activation.py",
+        "{workspaceRoot}/scripts/storage_layout_acceptance.py",
+        "{workspaceRoot}/scripts/fixtures/storage-layout-owner.py",
+        "{workspaceRoot}/packages/app-sdk-dotnet/HostySdk.App/LanguageTag.cs",
+        "coreResources",
+        "noNpm"
+      ],
+      "options": {
+        "env": {
+          "HOSTY_VERIFY_PLATFORM_UPDATE": "1"
+        }
+      }
+    },
+    "acceptance-activation": {
+      "command": "npm run test:integration -- activation",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/check-workspace-activation.py",
+        "{workspaceRoot}/scripts/check-workspace-discard.py",
+        "{workspaceRoot}/scripts/workspace_permission_acceptance.py"
+      ]
+    },
+    "acceptance-dependencies": {
+      "command": "npm run test:integration -- dependencies",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/check-dependency-startup.py"
+      ]
+    },
+    "acceptance-windows": {
+      "command": "npm run test:integration -- windows",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/check-platform-native-update.py",
+        "{workspaceRoot}/scripts/test-platform-native-update.py"
+      ]
+    },
+    "acceptance-storage-layout": {
+      "command": "npm run test:integration -- storage-layout",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/storage_layout_acceptance.py",
+        "{workspaceRoot}/scripts/fixtures/storage-layout-owner.py"
+      ]
+    },
+    "acceptance-transport": {
+      "command": "npm run test:integration -- transport",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/check-docker-core-transport.py"
+      ]
+    },
+    "acceptance-skills": {
+      "command": "npm run test:integration -- skills",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/skills_acceptance.py"
+      ]
+    },
+    "acceptance-pull-requests": {
+      "command": "npm run test:integration -- pull-requests",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/pull_requests_acceptance.py"
+      ]
+    }
+  }
+}

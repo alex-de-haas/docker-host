@@ -1,3 +1,4 @@
+import { fixtureCapabilities } from "./test-support/provider.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
@@ -20,14 +21,29 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 function fixture(options: { sdkError?: Error; supported?: boolean; stopped?: boolean } = {}) {
   const order: string[] = [];
   const sdkStop = vi.fn(async () => { order.push("sdk"); if (options.sdkError) throw options.sdkError; });
-  const run = { stop: vi.fn(async () => {}), ...(options.supported === false ? {} : { stopAndWait: sdkStop }) } as unknown as HarnessRun;
+  const run = {
+    send() {}, resolveApproval: () => false, resolveQuestion: () => false, setMcpServers: async () => false,
+    interrupt: async () => {}, stop: vi.fn(async () => {}), ...(options.supported === false ? {} : { stopAndWait: sdkStop }),
+    waitForAdmission: vi.fn(async function (this: HarnessRun) { expect(this).toBe(run); }),
+    detach: vi.fn(async function (this: HarnessRun) { expect(this).toBe(run); }),
+  } satisfies HarnessRun;
   const adapter = { name: "fixture", capabilities: {}, start: () => run } as unknown as HarnessAdapter;
   const processes = { transport: {}, confirmSdkStop: vi.fn(async () => { order.push("marker"); }),
     stop: vi.fn(async () => { order.push("receipts"); return { stopped: options.stopped ?? true, allClosed: true }; }) };
   const wrapped = trackedAdapter(adapter, processes as unknown as TrackedNativeProcesses).start({} as never);
   return { wrapped, run, processes, order };
 }
-it("requires SDK stop and owned receipts before returning a confirmed stop", async () => {
+it("binds remote admission and detach to the original run without starting shutdown", async () => {
+  const f = fixture();
+  const { waitForAdmission, detach } = f.wrapped;
+  await waitForAdmission!();
+  await detach!();
+  expect(f.run.waitForAdmission).toHaveBeenCalledOnce();
+  expect(f.run.detach).toHaveBeenCalledOnce();
+  expect(f.processes.stop).not.toHaveBeenCalled();
+  expect(f.wrapped.stopForCancellation).toBeUndefined();
+});
+it("confirms SDK stop and asks the owned runners to clean up", async () => {
   const f = fixture(); await f.wrapped.stopAndWait!();
   expect(f.order).toEqual(["sdk", "marker", "receipts"]);
 });
@@ -43,10 +59,15 @@ it("cannot confirm a best-effort stop when the SDK has no supported wait operati
   expect(f.run.stop).toHaveBeenCalledOnce(); expect(f.processes.confirmSdkStop).not.toHaveBeenCalled();
   expect(f.processes.stop).toHaveBeenCalledOnce();
 });
-it("keeps incomplete owned tree evidence unknown even after a successful SDK wait", async () => {
-  const f = fixture({ stopped: false });
-  await expect(f.wrapped.stopAndWait!()).rejects.toMatchObject({ code: "exit_unconfirmed" });
-  expect(f.processes.confirmSdkStop).toHaveBeenCalledOnce();
+it("returns after SDK exit even when descendant cleanup is still pending", async () => {
+  const f = fixture();
+  let cleanupFinished!: (proof: { stopped: boolean; allClosed: boolean }) => void;
+  f.processes.stop.mockImplementation(() => new Promise(resolve => { cleanupFinished = resolve; }));
+  try {
+    await expect(f.wrapped.stopAndWait!()).resolves.toBeUndefined();
+    expect(f.processes.confirmSdkStop).toHaveBeenCalledOnce();
+    expect(f.processes.stop).toHaveBeenCalledOnce();
+  } finally { cleanupFinished?.({ stopped: false, allClosed: false }); }
 });
 it("always disposes a pre-start probe without recording SDK completion, including cleanup failure", async () => {
   const dispose = vi.fn(async () => {}), failure = new Error("Receipt storage unavailable");
@@ -62,12 +83,12 @@ it.each([true, false])("retains public capacity, the account claim and workspace
   const workspaceId = "f".repeat(64), authority = { admit: vi.fn(async () => ({})), renew: vi.fn(async () => ({})), workspace: vi.fn(async (_ref, operation) => operation === "resolve" ? { id: workspaceId, revision: "1", path: worktree } : {}), skills: vi.fn() } as unknown as ProviderAuthority;
   let claims = 0;
   const adapter: HarnessAdapter = { name: "throwing-sdk", capabilities: { questions: true, appMcp: true, liveReconfigure: true, autoAllow: true, denyReason: true }, probe: async () => ({ available: true }), start: options => {
-    if (spawn) { const child = options.processTransport!.spawn("claude", ["-e", "setInterval(()=>{},1000)"], { command: process.execPath, cwd: worktree, env: { PATH: process.env.PATH, HOME: home } }); child.stdout.resume(); child.stderr.resume(); }
+    if (spawn) { const child = options.processTransport!.spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { command: process.execPath, cwd: worktree, env: { PATH: process.env.PATH, HOME: home } }); child.stdout.resume(); child.stderr.resume(); }
     throw new Error("SDK startup threw after initialization");
   } };
-  const connections = { binding: async () => ({ connectionId: "account", connectionRevision: 1, harnessKind: "claude" }), reserve: async () => { claims++; return () => { claims--; }; }, adapter: async () => adapter, executionHome: async () => home, shutdown: async () => {} } as unknown as AgentConnections;
+  const connections = { binding: async () => ({ connectionId: "account", connectionRevision: 1, harnessKind: "fixture-engine" }), reserve: async () => { claims++; return () => { claims--; }; }, prepareAdapter: async () => adapter, executionHome: async () => home, shutdown: async () => {} } as unknown as AgentConnections;
   const store = new ProviderStore(path.join(directory, "sessions"), provider); await store.initialize();
-  const controller = new ProviderController(store, authority, connections, "claude", 1), driver = new NativeExecution(controller, store, authority, connections, new AttachmentStore(path.join(directory, "assets"), provider), directory, () => "http://127.0.0.1:1");
+  const controller = new ProviderController(store, authority, connections, fixtureCapabilities, 1), driver = new NativeExecution(controller, store, authority, connections, new AttachmentStore(path.join(directory, "assets"), provider), directory, () => "http://127.0.0.1:1");
   controller.driver = driver; await driver.initialize(); cleanup.push(() => controller.close());
   const sessionId = randomUUID(), create = { configuration: { connection: { id: "account", revision: "1" } } }; await controller.createSession(sessionId, create, JSON.stringify(create), actor);
   const id = randomUUID(), input: AgentRunInput = { expectedSessionRevision: "1", configurationRevision: "1", continuation: "start", input: { text: "Begin" }, resources: [{ kind: "worktree", id: workspaceId, revision: "1" }] };

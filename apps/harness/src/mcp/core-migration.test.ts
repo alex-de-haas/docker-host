@@ -66,7 +66,7 @@ it("keeps disabled aliases unavailable when Core disappears or changes identity"
   expect(await policy.mode(legacy, oldIdentity, "prepare")).toBe("disabled");
 });
 it("enforces canonical Ask in autonomous mode and revocation before legacy dispatch", async () => {
-  policy.close(); policy = new McpToolPolicy(settings, notify, settled, 1000, () => true);
+  policy.close(); policy = new McpToolPolicy(settings, notify, settled, 1000);
   await settings.update({ mcpToolRules: { [ruleKey(legacy, "prepare")]: { identity: oldIdentity, mode: "ask" } } });
   await policy.catalog(legacy, oldIdentity, [{ name: "prepare" }]);
   await policy.catalog(core, identity, [tool("prepare_workspace")]);
@@ -90,6 +90,7 @@ it("does not replay migration when concurrent catalogs or unrelated provider mar
 it("invalidates an already approved alias if the canonical definition changes", async () => {
   await policy.catalog(legacy, oldIdentity, [{ name: "prepare" }]);
   await policy.catalog(core, identity, [tool("prepare_workspace")]);
+  await policy.update({ [ruleKey(core, "prepare_workspace")]: { identity, mode: "ask" } });
   const pending = policy.authorize("session", legacy, oldIdentity, "request", "prepare", {}, new AbortController().signal);
   await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
   policy.resolve("session", notify.mock.calls[0]![1].approvalId, true);

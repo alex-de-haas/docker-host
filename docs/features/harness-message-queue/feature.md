@@ -1,7 +1,7 @@
 ---
 created: 2026-11-09
-updated: 2026-11-12
-summary: Harness persists ordered messages, immutable attachments and edit reservations while keeping the composer available during background delivery.
+updated: 2026-12-14
+summary: Harness confirms composer submissions to a durable ordered queue with immutable attachments and edit reservations.
 components: [apps/harness]
 ---
 
@@ -27,21 +27,24 @@ messages without repeating that information on each row. Send and Stop remain
 separate actions. Successful completion advances the head in order; an approval or question holds
 the active turn. Stop and execution failure pause the queue, and Resume queue is explicit.
 
-Before server acceptance, a local row distinguishes saving/uploading from delivery to the agent.
-The browser stages submitted text and file blobs in IndexedDB before clearing their composer
-snapshot. Its sequence and serialized uploader preserve submission order when an earlier message
-contains slower uploads. Draft changes are tracked per conversation: switching away, typing in
-another conversation and returning does not leave an unchanged submitted draft available to send
-again. An intentional edit in the original conversation preserves its newer draft, including when
-the replacement text matches the submitted text. When browser storage is unavailable, the composer
-retains the submitted draft until the server accepts it.
+Send keeps the submitted text and attachments visible in the composer while Harness confirms that
+its server queue durably accepted the message. The browser saves a local copy with the original
+file bytes before uploading. If browser storage is unavailable, the draft stays visible with an
+error and sending waits for storage access. The composer shows Adding to queue and locks editing and
+attachment changes. Confirmation clears only the submitted draft in that conversation. Another
+conversation and a newer draft from another view keep their own text and attachments.
 
-A local failure exposes Recover draft only before an enqueue attempt or after a known rejection
-that proves non-admission. Recovery moves the original text, attachment references and file blobs
-into Saved drafts and removes the local row in one IndexedDB transaction, allowing later messages
-to continue without replacing the current composer. A full Saved drafts allowance or failed storage
-transaction preserves the local row. Once enqueue was attempted, unknown replies, authentication
-failures, conflicting identities and corrupt queue evidence retain their original Retry path.
+A failed upload, refused request or timeout unlocks the composer and displays the reason beside
+the retained text and file names. Reloading restores the submitted draft and lets the user send
+it explicitly. Browser reload and renewed access leave the draft available for that decision.
+When a request may already have reached the server, repeat submission uses the original command
+and looks up its receipt through the existing queue contract. If the user edits a message with an
+uncertain outcome, Send original message explicitly retries the original text and attachments first.
+The edited draft and its selected attachments are saved separately while the original is pending.
+They survive reload before, during or after the retry. A separate Send submits the edited draft under
+a new identity. Earlier browser outbox records keep their
+file bytes and request identities in a compatibility list. Retry reconciles the earliest saved
+request. Recover draft can move a definitively unadmitted record into Saved drafts.
 
 Server rows distinguish queued, editing, sending, failed and unknown outcomes. Sending and unknown
 rows remain locked against editing, deletion and reordering. Retry reconciles an uncertain attempt;
@@ -114,9 +117,15 @@ the transcript's resume cursor.
 
 ## Dispatch, Authority And Restart
 
+`MessageQueueDispatcher` runs one dispatch loop per conversation. Concurrent wake requests
+schedule a single follow-up pass. The loop freezes a claim under the session mutation lock,
+releases it for message admission, then reacquires it to reconcile the same entry and request.
+`MessageQueue` owns the durable queue changes. On restart, concurrent loads share a single live
+session. If an admission response was lost, a stored acceptance retires the row without a new send.
+
 Dispatch claims only the eligible head after prior execution cleanup. It freezes message content,
 attachment paths, settings/context revisions, a settings binding, payload fingerprint and a separate
-`clientRequestId` before calling `postMessage`. Provider/account, runtime, autonomy, profile, skills
+`clientRequestId` before calling `postMessage`. Provider/account, runtime, profile, skills
 or workspace changes after the claim cannot redirect that attempt. The legacy immediate-send
 endpoint cannot overtake accepted queue entries.
 Validated replies to an already parked native question or task Decision continue that same turn
@@ -133,6 +142,18 @@ that existing evidence:
 | Unknown or unreadable | Keep the row locked and pause advancement. |
 | Absent | Submit only the exact retained claim after eligibility and authority checks. |
 | Rejected | Show the reason; explicit corrected retry creates a distinct send identity. |
+
+When the provider declines an ordinary start because its parallel session limit is reached
+(`409 provider_busy`), Harness shows that the message is queued for a free slot. It retains
+the original start request and queue position across reloads. Background recovery checks the
+original run and retries the same request when needed. Pausing the queue suspends those
+retries until the operator resumes it. Acceptance retires the queue row once.
+A transport failure with an uncertain outcome still uses the message-confirmation flow.
+
+If preparation fails before Harness records a provider start request, it settles the queued
+message as failed and keeps its files available for review and retry. The conversation returns
+to idle when no prior execution is outstanding. A recorded start with an uncertain outcome
+keeps its existing recovery checks.
 
 Every automatic dispatch revalidates the current operator through Core and respects workspace
 admission. Task-owned attempts and unresolved handoffs reject ordinary queues. Finalized handoff
@@ -181,9 +202,11 @@ the sessions and worker integration suites. The real Chromium IndexedDB fixture 
 edit reservations, retained file blobs, atomic rejected-head recovery and independent transport
 attempts without assuming Web Locks.
 
-The opt-in `HOSTY_QUEUE_BROWSER=1 npm run test:integration -- harness-local` passes through normal
-Core password login and app PKCE in a parent-managed child. It verifies paused FIFO order, continued
-typing during upload, exact server attachment bytes, edit/reload/recover/Save/Cancel, stashed files,
+The opt-in `HOSTY_QUEUE_BROWSER=1 npm run test:integration -- harness-local` uses normal Core
+password login and app PKCE in a parent-managed child. It exercises paused FIFO order, retained
+composer text and attachments during upload, upload rejection, reload and explicit retry after a
+lost acknowledgement, an edited draft with attachments surviving original replay and reload, exact
+server attachment bytes, edit/reload/recover/Save/Cancel, stashed files,
 reorder/delete, independent edits from two tabs and the 360 px dark layout. Three actual Worker
 requests complete in order after the last browser page closes. Its owned deterministic Ollama HTTP
 fixture calls no external model. Paused queue entries and their exact attachment bytes survive
@@ -197,22 +220,30 @@ the parent verifies Finish and child resource removal.
   barriers, cancellation and concurrent queue changes without losing full reorder identities.
 - Exercise owner and same-origin guards, capacity refusal, command replay, revision races and
   retired-entry tombstones, including competing clients without browser locks.
+- Hold message admission open while queuing another message and restarting queue recovery.
+  Verify that only one claim is active and a lost acceptance response never causes a second send.
 - Inject interruption around frozen claims, receipt persistence, provider dispatch and acceptance.
   Unknown or unreadable evidence never authorizes another execution; settings changes do not
   replace frozen inputs, and missing native-stop evidence blocks overlap.
+- Fill the provider's execution slots, submit a message, then free a slot. Verify that Harness
+  shows the capacity wait and the original message starts once. Exercise a lost response and
+  the provider's separate writer-contention error to verify the uncertainty indicators.
 - Cover stable upload replay, immutable-byte verification, workspace-file modification, queue-only
   collection, restored draft pins, duplicate-byte identity limits and cache-path reuse.
 - Cover edit reservation recovery, stale saves, cancellation, original position and restoration of
   both the queued message and pre-existing draft with attachments. Edit different entries in
   separate views, reload both buffers and migrate the legacy single-record format without losing
   stashed or edited file blobs.
-- Verify IndexedDB ordering, reload during uploads/editing, account changes, unavailable storage,
-  late acknowledgements, legacy send recovery and accessible Send/Stop/stack controls. Include an
-  A-to-B-to-A switch while A stages, intentional identical-text replacements and B's retained draft.
-- Exercise atomic local rejection recovery into Saved drafts, byte preservation, full-capacity
-  rollback and advancement past the recovered head. Unknown or unsafe rejection evidence does not
-  authorize recovery. Distinct transport attempts sharing a server command remain fenced when one
-  rejection arrives while another call is unknown, including without browser locks.
+- Hold a queue request open and check that the visible draft is locked until confirmation or
+  failure. Verify that timeout, authentication failure, upload rejection and reload preserve the text
+  and attachment bytes. Confirm that recovery of browser access leaves repeat submission to the
+  user and that a lost response results in one server entry after an exact replay.
+- Verify IndexedDB reload, account changes, unavailable storage, late acknowledgements, legacy
+  send recovery and accessible Send/Stop controls. Switch conversations during submission and
+  preserve newer drafts, including intentional replacements with identical text.
+- Exercise byte preservation and atomic recovery of earlier outbox records. Distinct transport
+  attempts sharing a server command remain fenced when one rejection arrives while another call
+  is unknown, including without browser locks.
 - Run affected Harness tests and type checks, production web/local builds and the sessions,
   worker and Harness Local integration suites. Keep deterministic fixture results distinct from
   Core-managed browser/login/runtime evidence. `HOSTY_QUEUE_PLAYWRIGHT_MODULE` selects an installed

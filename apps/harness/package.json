@@ -1,6 +1,6 @@
 {
   "name": "@haas/hosty-harness",
-  "version": "0.99.0",
+  "version": "0.123.9",
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -10,20 +10,21 @@
     "test": "vitest run",
     "build:web": "npm run build --workspace @haas/hosty-harness-web",
     "build:local": "node scripts/local-runtime.mjs prepare",
-    "build:api": "node scripts/build-local.mjs --api-only"
+    "build:api": "node scripts/build-local.mjs --api-only",
+    "recover:legacy-cutover": "tsx src/recover-legacy-cutover.ts"
   },
   "dependencies": {
     "@hosty-sdk/app": "*",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "ws": "8.22.2"
+    "ws": "8.23.2"
   },
   "devDependencies": {
-    "@types/node": "^24.19.2",
+    "@types/node": "^24.19.5",
     "@types/ws": "8.18.2",
     "esbuild": "0.28.2",
     "jsdom": "^31.0.1",
     "typescript": "^6.0.3",
-    "vitest": "^5.1.0",
+    "vitest": "^5.1.2",
     "tsx": "^4.23.15"
   }
 }

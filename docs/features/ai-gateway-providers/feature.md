@@ -1,6 +1,6 @@
 ---
 created: 2026-09-17
-updated: 2026-11-13
+updated: 2026-12-12
 summary: Harness discovers independent local agent providers and pins qualified accounts while provider applications own credentials, native execution and history.
 components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime]
 ---
@@ -59,8 +59,7 @@ Accounts are shared within their provider application under its administrator bo
 name is not a user boundary. Account type and authentication method are fixed after creation.
 Secrets are write-only. Replacing credentials, changing an endpoint or changing an existing-login
 directory advances the account revision; renaming alone does not. Editing or removing an existing
-account requires its current decimal-string revision. Active executions prevent account mutation;
-changing the provider's default only affects later selections.
+account requires its current decimal-string revision. Active executions protect account identity and credentials. Speech publication switches can change while a run is active. Changing the provider's default only affects later selections.
 
 ChatGPT sign-in uses the provider's Codex app-server `account/login/start` with
 `chatgptDeviceCode`. Success is reported after the native completion and Core secret publication.
@@ -73,17 +72,43 @@ reachability. Model discovery and the first execution can report a missing serve
 expired credential or upstream failure. Optional quota diagnostics distinguish unavailable,
 unsupported and not-applicable data from an account's execution readiness.
 
+Codex Provider reads picker-visible models and reasoning efforts from the native client for the
+selected account. A model can require a newer client. GPT-6.3-Astra requires Codex 0.177.0 or
+later, and the provider bundles 0.177.3. [Codex model catalog](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json)
+
 Each provider resolves its own pinned runtime dependencies. Codex and Claude native execution
 belongs to their respective applications. Ollama Provider connects to an operator-managed server;
 it does not install/start Ollama, download model weights or change the server's environment.
 
+### Speech on Codex API connections
+
+Codex Provider 0.5.0 gives each managed OpenAI API-key connection independent **Provide speech to text** and
+**Provide text to speech** switches, initially off. The API-key connection row shows the saved On or Off state
+of each switch. Enabling a switch publishes one named
+implementation under that speech interface. The connection name supplies the user-facing label.
+Renaming preserves the selection. Rotating its API key changes its published identity. Removing
+the connection or disabling a switch withdraws the corresponding choice. Users of ChatGPT
+sign-in and existing host login retain their agent connection.
+
+Codex Provider sends completed recordings to OpenAI file transcription with `gpt-transcribe` and streams
+read-aloud audio from OpenAI Realtime using `gpt-realtime-2.1-mini`. Each call uses the credential of the
+selected connection. Codex Provider 0.10.0 advertises translation in its text-to-speech capabilities.
+When a consumer supplies `targetLanguage`, the adapter asks the model to translate and speak the passage
+once in a single `response.create`. A request with only `text` asks for verbatim speech in the original
+language. The audio response uses the same PCM stream in both modes.
+The Harness user selects dictation and read-aloud independently of the chat's agent.
+The shared provider runtime also retains the implementation identity in history and native execution references.
+Claude Code Provider 0.4.1 and Ollama Provider 0.3.1 include that change.
+See [provider consumption and speech](../provider-consumption/feature.md), [file transcription](https://developers.openai.com/api/docs/guides/speech-to-text)
+and [OpenAI Realtime](https://developers.openai.com/api/docs/guides/realtime-conversations).
+
 ## Chats And Capabilities
 
-Harness connection entries expose a neutral `agent` kind, an opaque selection ID, display name,
-readiness and declared capabilities. A binding contains the provider app ID, installation ID and
-interface key together with the provider account ID and decimal-string revision. Neither names,
-vendor-looking IDs nor native paths select a provider or confer authority. Reinstalling a provider
-or replacing an account requires a current qualified selection.
+Harness connection entries expose a neutral `agent` kind, an opaque logical connection ID,
+display name, readiness and declared capabilities. Harness derives the logical ID from the
+provider application, interface key, optional implementation ID and provider-owned account
+ID. Each execution binds the exact installation and decimal-string account revision. Older
+selection hashes resolve only with matching qualified evidence and a unique current account.
 
 A new chat takes the explicitly configured Harness default unless its creation request or profile
 selects another connection. The composer applies an empty chat's dropdown selection immediately
@@ -92,12 +117,17 @@ disables sending; failure preserves the confirmed selection. Before admission, s
 current account again can refresh a changed revision. A profile applies provider, model, effort,
 role and skills together; see [Shared Agent Profiles](../agent-profiles/feature.md).
 
-The first admitted message locks the provider/profile selection. The conversation retains its
+The first admitted message binds the provider and profile. Between completed turns the owner
+can switch executors in [Agent settings](../agent-profiles/feature.md#change-executor-after-a-completed-reply).
+The conversation retains its
 qualified account binding and public provider session/run references. Native SDK session IDs,
 processes and discovery homes remain provider-owned. Model and reasoning changes between turns
 use the selected provider's current catalog and declared capabilities. Missing providers, changed
 accounts and unavailable models fail explicitly; aggregate readiness never authorizes substituting
-another connection.
+another connection. After a reinstall, ordinary owner Send can resume an exact context verified
+by the current provider. Agent settings also offers explicit recovery or a fresh context with
+a reviewed connection and model for this provider in the existing chat.
+[Recovery after provider reinstallation](../provider-reinstallation-recovery/feature.md)
 
 Harness explicitly captures Core-provenanced platform introduction text and adds the platform
 package before its first provider configuration, alongside the operator's optional profile skills.
@@ -123,6 +153,19 @@ committed replay watermark. Provider applications store their own public session
 native session bindings, account metadata and native conversation history. An app restart or
 backup therefore operates on that app's state; a Harness backup does not include another
 application's native history or credentials.
+
+Codex registers the selected immutable skill snapshot directly with each native process. The
+provider retains the session directory for Codex configuration and history. Native skill discovery
+creates no generated symbolic link in the session directory.
+
+Older Codex Provider versions can leave a generated `native-sessions/<session-id>/.agents/skills`
+link in managed application data. Core refuses these links during workspace activation's backup
+preflight. A package-update ZIP can also follow a directory link or fail if its target is missing.
+For an affected installation, stop Codex Provider, confirm its native attempts have stopped, and
+review each link in that exact location. Remove only generated link entries whose targets match the
+provider's empty skill snapshot or the same Core's app-scoped immutable skill exports. Keep the
+session directories, ordinary files, and snapshot targets. Then use the regular Core update or
+workspace activation workflow.
 
 Each provider's `connections.json` contains account metadata and its secret cleanup journal.
 Managed credentials use that provider's namespace in the
@@ -197,15 +240,19 @@ consumer binds its task-executor interface, logical conversation and a fixed set
 to the provider admission. The provider's local workflow tool adapter calls Core's bounded business
 API; Core mediates the original actor and exact public provider session/run to Harness. It does not
 create general Core MCP access or change a disabled Core connection. Without the optional
-task-executor permission, ordinary conversations omit task instructions and workflow tools;
+task-executor permission, ordinary conversations omit task instructions and task tools;
 task-bound admission reports the missing setup before starting native work. A disabled required
 `task_result` tool also prevents task admission.
 The selected provider must declare `workflow.consumer`; Harness checks it before fresh and
 resumed workflow turns and retains that requirement in the immutable prepared run command.
 
+Chat subagent tools use the `workflow.subagents` capability and the consumer's reviewed
+`agent-sessions` callback. The explicit tool selection supports child chats with or without
+the task workflow. See the [provider contract](../agent-provider-interface/feature.md).
+
 Workflow invocation rules are immutable for the admitted turn and apply to the next turn when
 changed. Explicit task-specific Disabled rules remain disabled, and Run requires the same tool
-definition. General Core defaults and Autonomous mode do not silently grant workflow calls.
+definition. Task workflow tools use their own admission and invocation rules.
 Current Core permissions and the original actor remain subject to revalidation on each dispatch.
 Signed workflow replies retain the original action/input UUID acknowledgement across response
 loss and consumer restart.
@@ -247,7 +294,7 @@ on the next model step without granting access. The discovery catalog supports u
 and a combined 16 MiB definition budget, with per-schema and pagination checks; excess fails
 explicitly rather than silently dropping tools.
 
-Normal mode asks before patches and commands. Decisions retain their original identities.
+Ollama runs available native patch and command tools without a confirmation step.
 Patches check the original content hash both at proposal and immediately before replacement and
 preserve replacement text literally. File tools reject workspace and symlink escapes. Newly
 encountered nested `AGENTS.md` instructions require a fresh proposal. Shell commands retain the
@@ -259,9 +306,8 @@ decisions and effect receipts remain distinct inputs. Public Ollama execution ac
 UTF-8 text attachments and rejects images/binary documents; its current per-attachment text limit
 is 32,000 bytes. A vision-capable model alone does not enable image delivery.
 
-Execution has limits of 32 model steps, 64 tool calls and 15 active minutes per turn, excluding
-decision waits. Model requests have a five-minute deadline; commands default to two minutes and
-allow at most five. Output is bounded and marked when truncated. Effective context is at most
+Each Ollama turn can use up to 32 model steps and 64 tool calls. Each model request has a
+five-minute deadline. Commands default to two minutes and allow at most five. Output is bounded and marked when truncated. Effective context is at most
 32,768 tokens and no greater than the model's advertised limit, with an 8,192 fallback. Requests
 reserve output space and compact older complete turns without dropping their tail. Oversized
 current input or failed compaction stops explicitly; reported model usage remains distinct from
@@ -340,6 +386,9 @@ or model quality.
 - Keep Ollama model fixtures deterministic. Cover catalogs beyond 128 tools, eight-schema search,
   aggregate budgets, completed text/tool/command persistence, decisions and revocation, literal
   patches, repository instructions, resource changes, cancellation, compaction and UTF-8 refusal.
+- Verify Codex registers the selected snapshot before starting or resuming a native thread,
+  retains its session home and finalizes shared authorization after native exit. Exercise selected
+  roots with the pinned Codex CLI without inference.
 - Run `node scripts/check-agent-provider-native.mjs` for disposable fake CLI/process/tool checks.
   Installed CLI metadata probes are the explicit `--installed-clis` variant and do not submit a
   model turn. Real account or model smoke checks require their own authorized fixture.

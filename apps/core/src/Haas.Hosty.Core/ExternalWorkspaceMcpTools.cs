@@ -9,55 +9,44 @@ namespace Haas.Hosty.Core;
 internal sealed class ExternalWorkspaceMcpTools
 {
     [McpServerTool(Name = "prepare_workspace", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Prepare a Core-owned worktree for an installed source app on this local host. Requires direct mcp:read and mcp:workspaces, or reviewed application source authority. Use one stable opaque taskId per work context and a UUID requestId; reuse the same request and arguments after an uncertain response. Supply name as a short, purpose-based description of the work (for example Simplify runtime switching), not an agent name or generated branch/ID. Use rename_workspace when the task scope changes materially. Supply a UUID activity lease before editing or starting native processes. Read repository instructions and approved plans in the returned absolute directory. Keep verified plan progress current without waiting for commits. No app runtime, publication or conversation is created.")]
+    [Description("Prepare the registered worktrees for an installed source app on this host. Requires direct mcp:read and mcp:workspaces, or reviewed application source authority. Use one stable opaque taskId per work context and a UUID requestId; reuse the same request and arguments after an uncertain response. Supply name as a short English description of the task (for example Fix sign-in), translating the purpose if needed. Core uses it to name new branches. Use rename_workspace when the task scope changes materially. Supply a UUID activity lease before editing or starting native processes. Read repository instructions in each returned worktree. For named sources, inspect preparation.complete, worktrees, failures, and leases. Supply reviewed Git connections for additional private sources by name in sourceConnections. Keep verified plan progress current without waiting for commits. No app runtime, publication or conversation is created.")]
     public static Task<string> PrepareAsync(string requestId, string taskId, string appId, string leaseId, string name,
         ExternalWorkspaceMcpAuthorization authorization, DevelopmentWorkspaceService workspaces,
         IHttpContextAccessor accessor, AuditStore audit, IClock clock, CancellationToken cancellationToken,
-        string? targetBranch = null, string? label = null, string? navigationPath = null)
+        string? targetBranch = null, string? label = null, string? navigationPath = null,
+        Dictionary<string, string>? sourceConnections = null)
         => ExecuteAsync(async caller =>
         {
             DevelopmentWorkspaceService.ValidateWorkspaceName(name!);
             var owner = caller.Owner(taskId, label);
             var agent = caller.Authority?.Mcp?.AgentAdmissionRef is not null ? accessor.HttpContext!.RequestServices.GetRequiredService<CoreAgentExecution>() : null;
-            Task<DevelopmentWorkspace> Prepare() => workspaces.PrepareAsync(owner,
-                new WorkspacePrepare(requestId, owner.SessionId, appId, navigationPath, targetBranch, leaseId, label, Name: name), cancellationToken);
-            var result = agent is null ? await Prepare()
-                : await agent.McpLease(caller.Authority, caller.UserId, owner, requestId, leaseId, Prepare, cancellationToken);
-            await AuditAsync(audit, clock, caller, result, requestId, "prepare");
-            return CoreJson.Text(await workspaces.SessionProjectionAsync(result, owner, cancellationToken));
+            var input = new WorkspacePrepare(requestId, owner.SessionId, appId, navigationPath, targetBranch, leaseId, label,
+                Name: name, SourceConnections: sourceConnections);
+            var result = agent is null ? await workspaces.PrepareApplicationAsync(owner, input, cancellationToken)
+                : await agent.McpPrepare(caller.Authority!, caller.UserId, owner, input, cancellationToken);
+            await WorkspacePreparationAudit.RecordAsync(audit, clock, caller.UserId, input, result);
+            return CoreJson.Text(await WorkspacePreparationResponse.ProjectAsync(workspaces, result, owner, cancellationToken));
         }, authorization, accessor, cancellationToken);
 
     [McpServerTool(Name = "list_workspaces", ReadOnly = true)]
-    [Description("List all registered Core workspaces accessible with the current application and initiating-user workspace authority. Requires mcp:read and mcp:workspaces. Optional taskId filters allocation context; creators, sessions and credentials do not restrict collection access. Released records are included by default for operation recovery.")]
+    [Description("List authorized Core worktrees with each logical workspace's workflowState and available completedAt. Requires mcp:read and mcp:workspaces. Optional taskId filters allocation context; workflowState filters the logical workflow (for example completed or in-progress). Released records are included by default for operation recovery.")]
     public static Task<string> ListAsync(ExternalWorkspaceMcpAuthorization authorization,
         DevelopmentWorkspaceService workspaces, IHttpContextAccessor accessor, CancellationToken cancellationToken,
-        string? taskId = null, bool includeReleased = true)
-        => ExecuteAsync(async caller =>
-        {
-            var owned = (await workspaces.ListAsync(null, includeReleased, cancellationToken)).Workspaces
-                .Where(w => taskId is null || w.Owner.SessionId == taskId).ToArray();
-            // Observation is service-owned and revalidates source grants before exposing byte-level
-            // change metadata. A revoked private source must not leak through a catalog shortcut.
-            var observed = new List<DevelopmentWorkspace>();
-            foreach (var workspace in owned)
-            {
-                try { observed.Add(await workspaces.SessionProjectionAsync(await workspaces.ObserveAsync(workspace.Id, caller.Owner(workspace.Owner.SessionId), cancellationToken), caller.Owner(workspace.Owner.SessionId), cancellationToken)); }
-                catch (Exception ex) when (ex is AppLifecycleException or IOException or UnauthorizedAccessException)
-                {
-                    // Revoked source access and unavailable records must not hide unrelated owned
-                    // workspaces. Omit this record rather than exposing its cached private metadata.
-                    // Credential authorization stays outside the loop; cancellation propagates.
-                }
-            }
-            return CoreJson.Text(new WorkspaceList(observed.ToArray(), new(true, true, caller.UserId, caller.PrincipalId)));
-        }, authorization, accessor, cancellationToken);
+        string? taskId = null, bool includeReleased = true, string? workflowState = null)
+        => ExecuteAsync(async caller => CoreJson.Text(await CoreSourceApi.ListAsync(new(taskId, includeReleased, workflowState),
+            caller, workspaces, cancellationToken)), authorization, accessor, cancellationToken);
 
     [McpServerTool(Name = "get_workspace", ReadOnly = true)]
-    [Description("Observe one registered workspace with current workspace authority, including uncommitted changes, branch/base and durable operations. Requires mcp:read and mcp:workspaces. After an uncertain mutation, inspect its operation using the original UUID; do not retry with a new request ID.")]
+    [Description("Observe one registered workspace with current workspace authority, including uncommitted changes, branch/base and durable operations. Requires mcp:read and mcp:workspaces. For an aggregate workspace ID use deletionDetails=true for the current runtime replacement keys or deletionRequestId for confirmed cleanup progress. After an uncertain mutation, inspect its operation using the original UUID; do not retry with a new request ID.")]
     public static Task<string> GetAsync(string workspaceId, ExternalWorkspaceMcpAuthorization authorization,
-        DevelopmentWorkspaceService workspaces, IHttpContextAccessor accessor, CancellationToken cancellationToken)
+        DevelopmentWorkspaceService workspaces, WorkspaceCleanupService cleanup, IHttpContextAccessor accessor, CancellationToken cancellationToken,
+        bool deletionDetails = false, string? deletionRequestId = null)
         => ExecuteAsync(async caller =>
         {
+            if (deletionRequestId is not null)
+                return CoreJson.Text(await cleanup.DeleteStatusAsync(workspaceId, caller.UserId, caller.App?.Id, deletionRequestId, cancellationToken));
+            if (deletionDetails)
+                return CoreJson.Text(await cleanup.DeleteDetailsAsync(workspaceId, caller.UserId, caller.App?.Id, cancellationToken));
             var actor = await OwnerAsync(workspaceId, caller, workspaces, cancellationToken);
             return CoreJson.Text(await workspaces.SessionProjectionAsync(await workspaces.ObserveAsync(workspaceId, actor, cancellationToken), actor, cancellationToken));
         },
@@ -139,18 +128,19 @@ internal sealed class ExternalWorkspaceMcpTools
             authorization, workspaces, accessor, audit, clock, cancellationToken);
 
     [McpServerTool(Name = "delete_workspace", ReadOnly = false, Destructive = true, Idempotent = true)]
-    [Description("Delete registered logical workspaces, including unfinished source, unmerged commits and activity leases. Requires current mcp:read and mcp:workspaces authority. Supply a UUID requestId and either workspaceId, workspaceIds, or all=true. No review or confirmation token is required. MCP Ask/Run unprompted/Disabled is the approval policy. Bulk targets are fixed on acceptance; retry the same request after uncertainty. Core or ordinary apps using the workspace block deletion; explicitly switch them away first. Owned test environments are finished before source removal. Remote published source and ordinary app data are retained.")]
+    [Description("Delete registered logical workspaces, including unfinished source, unmerged commits and activity leases. Requires current mcp:read and mcp:workspaces authority. Supply a UUID requestId and either workspaceId, workspaceIds, or all=true. No review or confirmation token is required. MCP Ask/Run unprompted/Disabled is the approval policy. Bulk targets are fixed on acceptance; retry the same request after uncertainty. For one workspace include the exact returnTargets keys from its inspected deletion details to authorize verified runtime replacements; unreviewed live consumers are preserved. Owned test environments are finished before source removal. Remote published source and ordinary app data are retained.")]
     public static Task<string> DeleteAsync(string requestId, ExternalWorkspaceMcpAuthorization authorization,
         DevelopmentWorkspaceService workspaces, WorkspaceCleanupService cleanup, IHttpContextAccessor accessor,
         AuditStore audit, IClock clock, CancellationToken cancellationToken, string? workspaceId = null,
-        string[]? workspaceIds = null, bool all = false)
+        string[]? workspaceIds = null, bool all = false, string[]? returnTargets = null)
         => ExecuteAsync(async caller =>
         {
             if (workspaceId is not null)
             {
                 if (all || workspaceIds is not null) throw DevelopmentWorkspaceService.Error("request_invalid", "Choose workspaceId, workspaceIds or all.");
-                return CoreJson.Text(await cleanup.ApplyDeleteAsync(workspaceId, caller.UserId, caller.App?.Id, new(requestId), cancellationToken));
+                return CoreJson.Text(await cleanup.ApplyDeleteAsync(workspaceId, caller.UserId, caller.App?.Id, new(requestId, ReturnTargets: returnTargets), cancellationToken, authority: caller.ActivationActor()));
             }
+            if (returnTargets is { Length: > 0 }) throw DevelopmentWorkspaceService.Error("request_invalid", "Confirm runtime replacements for one workspace at a time.");
             return CoreJson.Text(await cleanup.DeleteBatchAsync(caller.UserId, caller.App?.Id, new(requestId, workspaceIds, all), cancellationToken));
         }, authorization, accessor, cancellationToken);
 

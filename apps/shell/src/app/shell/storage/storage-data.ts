@@ -1,5 +1,15 @@
 export type StorageSize = { allocatedBytes: number | null; logicalBytes: number };
 export type StorageCategory = StorageSize & { id: string; partial: boolean };
+export type StorageGroup = {
+  id: string;
+  label: string;
+  kind: "essential" | "cache" | "recoverable" | "optional";
+  description: string;
+  recovery?: string | null;
+  paths: string[];
+  withinGroup?: string | null;
+};
+export type StoragePart = StorageSize & { id: string; group?: StorageGroup | null; backupCoverage?: "included" | "excluded" | "partial" | null };
 export type StorageResource = StorageSize & {
   id: string;
   category: string;
@@ -11,10 +21,12 @@ export type StorageResource = StorageSize & {
   relatedAppIds: string[];
   workspaceId: string | null;
   worktreeId: string | null;
-  parts: (StorageSize & { id: string })[];
+  parts: StoragePart[];
+  installationId?: string | null;
 };
 export type StorageSnapshot = StorageSize & {
   id: string;
+  installationScoped?: boolean;
   startedAt: string;
   measuredAt: string;
   durationMs: number;
@@ -27,7 +39,7 @@ export type StorageSnapshot = StorageSize & {
   excludedSymlinkCount: number;
   excludedMountCount: number;
 };
-export type StorageState = { snapshot: StorageSnapshot | null; isScanning: boolean; lastError: string | null };
+export type StorageState = { cleanupVersion?: number; supportsStoragePolicies?: boolean; supportsAppReset?: boolean; supportsOptionalCleanup?: boolean; supportsBackupCleanup?: boolean; snapshot: StorageSnapshot | null; isScanning: boolean; lastError: string | null; isStale?: boolean };
 
 export const STORAGE_CATEGORIES: Record<string, { label: string; color: string; description: string }> = {
   apps: { label: "Applications", color: "#6366f1", description: "Installed files, application data, caches and logs." },
@@ -63,7 +75,11 @@ export function storagePercent(bytes: number | null, total: number | null): stri
 export function largestFirst<T extends StorageSize & { id: string }>(items: T[]): T[] {
   return [...items].sort((left, right) => (right.allocatedBytes ?? right.logicalBytes) - (left.allocatedBytes ?? left.logicalBytes) || left.id.localeCompare(right.id));
 }
-export function appStorage(snapshot: StorageSnapshot, appId: string) {
+export function appStorage(snapshot: StorageSnapshot, appId: string, installationId?: string | null) {
+  if (snapshot.installationScoped && installationId && !snapshot.resources.some(resource =>
+    resource.appId === appId && resource.installationId === installationId)) {
+    return { own: [], related: [], allocatedBytes: null };
+  }
   const own = largestFirst(snapshot.resources.filter(resource => resource.appId === appId));
   const related = largestFirst(snapshot.resources.filter(resource => resource.appId !== appId && resource.relatedAppIds.includes(appId)));
   const allocatedBytes = own.length > 0 && own.every(resource => resource.allocatedBytes !== null)

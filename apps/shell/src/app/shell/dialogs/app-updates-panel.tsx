@@ -1,10 +1,11 @@
 "use client";
 
+import { backupCoverageLabel } from "../backup-coverage";
 import { useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, Info, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { HostyLoader } from "../../../../../../shared/web/hosty-states";
-import { appSupportsReviewedUpdate, formatUpdateChange } from "../app-helpers";
+import { appSupportsReviewedUpdate, formatBytes, formatUpdateChange } from "../app-helpers";
 import { fetchCore } from "../core-transport.js";
 import { isAuthRequiredRedirectError, readCoreError, redirectToCoreLoginIfAuthRequired } from "../core-api";
 import type { AppPendingUpdatePlanResponse, CoreApp, CoreUpdatePlan } from "../types";
@@ -76,6 +77,13 @@ export function AppUpdatesPanel({ app, coreOrigin, active, isShell, busyAction, 
     {failed && <div role="alert" className="rounded-xl border border-warning/30 bg-warning-soft p-4"><h3 className="font-medium">Update check incomplete</h3><p className="mt-1 break-words text-muted-foreground">{failed}</p></div>}
     {validPlan && validPlan.changes.length > 0 && <section aria-label="Update changes"><h3 className="mb-2 text-xs font-medium text-muted-foreground">What changed</h3><ul className="list-disc space-y-1 pl-5 text-muted-foreground">{validPlan.changes.map((change, index) => <li key={`${index}:${change}`}>{formatUpdateChange(change)}</li>)}</ul></section>}
     <dl className="divide-y border-y">
+      {validPlan && <div className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3"><dt className="w-full shrink-0 text-muted-foreground sm:w-44">Pre-update backup</dt><dd className="min-w-0 flex-1">{validPlan.willCreatePreUpdateBackup ? backupCoverageLabel(validPlan.backupCoverage) : "No checkpoint"}</dd></div>}
+      {validPlan?.storageMigration?.map(move => <div key={move.id} className="flex flex-wrap items-start gap-x-4 gap-y-2 py-3">
+        <dt className="w-full shrink-0 text-muted-foreground sm:w-44">Storage migration</dt>
+        <dd className="min-w-0 flex-1"><p className="break-all">{move.from} → {move.to}</p>
+          <p>{[move.state, move.logicalBytes != null && formatBytes(move.logicalBytes), move.temporaryBytes != null && `${formatBytes(move.temporaryBytes)} temporary space`, move.reason].filter(Boolean).join(" · ")}</p>
+        </dd></div>)}
+      {validPlan && backupCoverageLabel(validPlan.backupCoverage) !== backupCoverageLabel(validPlan.targetBackupCoverage) && <div className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3"><dt className="w-full shrink-0 text-muted-foreground sm:w-44">Backup coverage after update</dt><dd className="min-w-0 flex-1">{backupCoverageLabel(validPlan.targetBackupCoverage)}</dd></div>}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3"><dt className="w-full shrink-0 text-muted-foreground sm:w-44">Installed version</dt><dd className="min-w-0 flex-1 font-mono">{app.version}</dd></div>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3"><dt className="w-full shrink-0 text-muted-foreground sm:w-44">Last update check</dt><dd className="min-w-0 flex-1 space-y-1"><p>{observedTime(verdict?.checkedAt)}</p><p className="text-xs text-muted-foreground">{app.live ? "This runtime runs from source. Restart adopts manifest changes; hot reload depends on its profile." : validPlan?.sourceConfigured === false ? "No external update source is configured. Core cannot detect newer releases from the installed copy." : failed ? "Resolve the source or check error, then try again." : available ? "Core reported an available update." : verdict && !verdict.updateAvailable ? "The latest check reported no available update." : "Check the configured source for available updates."}</p></dd>
         {supported && onCheckUpdate && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void check()}>{checking ? <HostyLoader label={null} className="size-4" /> : <RefreshCw className="size-4" />}Check now</Button>}

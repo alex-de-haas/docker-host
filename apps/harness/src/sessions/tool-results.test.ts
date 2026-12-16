@@ -39,7 +39,7 @@ it("persists bounded output, streams it and restores the same recorded result wi
   const saved = (await results())[0]!;
   expect(saved.output).toHaveLength(32_768); expect(saved.truncated).toBe(true);
   expect(Object.keys(saved).sort()).toEqual(["seq", "ts", "type", "toolUseId", "status", "output", "truncated"].sort());
-  expect(seen.find(event => event.type === "tool_result")).toEqual(saved);
+  await vi.waitFor(() => expect(seen.find(event => event.type === "tool_result")).toEqual(saved));
   sub.unsubscribe(); adapter.emit({ type: "result", status: "success" });
   await vi.waitFor(async () => expect((await manager.getSession(id))?.status).toBe("idle"));
   await manager.shutdown();
@@ -84,13 +84,13 @@ it("ignores a late output after a terminal turn and an old run after cancellatio
 });
 
 
-it("recovers a durably appended call after its record write failed before caching the identity", async () => {
+it("retains a durably appended call without a record checkpoint write", async () => {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   const save = vi.spyOn(store, "saveRecord").mockRejectedValueOnce(new Error("interrupted record write"));
   try {
     call("recoverable");
-    await vi.waitFor(() => expect(warn).toHaveBeenCalled());
-    expect((await store.readEvents(id)).some(event => event.type === "tool_use" && event.toolUseId === "recoverable")).toBe(true);
+    // A tool call changes only the transcript; its sequence is read back from the transcript tail.
+    await vi.waitFor(async () => expect((await store.readEvents(id)).some(event => event.type === "tool_use" && event.toolUseId === "recoverable")).toBe(true));
     adapter.emit({ type: "tool_result", toolUseId: "recoverable", status: "completed", output: "retained after recovery" });
     await vi.waitFor(async () => expect(await results()).toHaveLength(1));
     expect((await results())[0]).toMatchObject({ toolUseId: "recoverable", output: "retained after recovery" });

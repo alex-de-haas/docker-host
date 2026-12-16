@@ -4,7 +4,7 @@ import { canonicalAlias, type LegacyCoreContext, type CanonicalCall } from "../m
 import { feedbackActions, feedbackTools } from "../feedback/tools.js";
 import { taskActions, taskTools } from "../tasks/tools.js";
 import { contextActions, contextTools, type ContextAction } from "./app-context-tools.js";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { McpToolPolicy } from "../mcp/policy.js";
 import { AppContextError } from "./app-context.js";
@@ -16,6 +16,7 @@ export interface DevelopmentWorkspace {
   id: string; workspaceId?: string; name?: string; path: string; branch: string; targetBranch: string; originalBase: string; state: string;
   repository: string; sessionPath: string; leases: string[]; pullRequests: string[];
   apps: { appId: string; subpath: string | null }[];
+  serviceSources?: { appId: string; sourceIds: string[]; serviceKeys: string[]; previous?: boolean }[];
   operations: { id: string; kind: string; state: string; error?: string }[];
   observation?: { state: string; at: string; head?: string; targetHead?: string; ahead?: number; behind?: number;
     conflict?: boolean; error?: string; sessionFiles?: string[]; local?: { files: { path: string; status: string }[] } };
@@ -26,7 +27,7 @@ export interface WorkspaceParticipation {
   sessions: { appId: string; userId: string; sessionId: string; title: string; attached: boolean; canOpen: boolean; viewerPath: string | null; status: string; activityAt: string | null }[];
   eligibleUsers: { id: string; name: string }[];
 }
-export type DevelopmentAction = "delete-workspace" | "workspace-inventory" | typeof feedbackActions[number] | typeof taskActions[number] | ContextAction | "association" | "attach" | "detach" | "participants" | "commit-review" | "execution-select" | "execution-status" | "rename" | "activation-plan" | "activation-apply" | "activation-status" | "activation-list" | "activation-cancel" | "activation-resume" | "activation-return" | "app-dev-logs" | "app-dev-status" | "app-dev-plan" | "app-dev-apply" | "merge-upstream" | "remote-status" | "remote-connect" | "remote-fetch" | "remote-push-base" | "pr-push" | "app-local-status" | "app-local-accept" | "app-local-use" | "app-create" | "app-creation-status" | "app-creation-capabilities" | "app-creation-guide" | "workflow-status" | "workflow-complete" | "workflow-resume" | "workflow-pause" | "workflow-pause-confirm" | "workflow-defer" | "workflow-delete" | CoreEnvironmentAction | "viewer" | "pr-resolve-review" | "pr-commit" | "pr-list" | "pr-connections" | "pr-status" | "pr-configure" | "pr-publish" | "pr-link" | "pr-ready" | "pr-merge" | "pr-complete" | "pr-corrective" | "list" | "prepare" | "status" | "diff" | "commit" | "refresh" | "merge" | "abort-merge" | "cleanup" | "references" | "lease" | "release-lease";
+export type DevelopmentAction = "delete-workspace" | "workspace-inventory" | typeof feedbackActions[number] | typeof taskActions[number] | ContextAction | "association" | "recover-origin" | "attach" | "detach" | "participants" | "commit-review" | "execution-select" | "execution-status" | "rename" | "activation-plan" | "activation-apply" | "activation-status" | "activation-list" | "activation-cancel" | "activation-resume" | "activation-return" | "app-dev-logs" | "app-dev-status" | "app-dev-plan" | "app-dev-apply" | "merge-upstream" | "remote-status" | "remote-connect" | "remote-fetch" | "remote-push-base" | "pr-push" | "app-local-status" | "app-local-accept" | "app-local-use" | "app-create" | "app-creation-status" | "app-creation-capabilities" | "app-creation-guide" | "workflow-status" | "workflow-complete" | "workflow-resume" | "workflow-pause" | "workflow-pause-confirm" | "workflow-defer" | "workflow-delete" | CoreEnvironmentAction | "viewer" | "pr-resolve-review" | "pr-commit" | "pr-list" | "pr-connections" | "pr-status" | "pr-configure" | "pr-publish" | "pr-link" | "pr-ready" | "pr-merge" | "pr-complete" | "pr-corrective" | "list" | "prepare" | "status" | "diff" | "commit" | "refresh" | "merge" | "abort-merge" | "cleanup" | "references" | "lease" | "release-lease";
 export interface RetentionSnapshot {
   kind: "chat" | "workspace" | "sandbox";
   workflow: { state: string; revision: number; completedAt?: string | null; closure?: string | null } | null;
@@ -66,6 +67,20 @@ export class DevelopmentClient {
     return result;
   }
 
+  async writerStops(): Promise<{ provider: import("@hosty-sdk/app/agent").AgentProviderRef; admissionRef: string; runId: string }[]> {
+    return this.inspection("", "/writer-stops") as ReturnType<DevelopmentClient["writerStops"]>;
+  }
+  async chatRemovals(): Promise<{ workspaceId: string; requestId: string; userId: string; sessionIds: string[] }[]> {
+    return await this.inspection("", "/chat-removals") as { workspaceId: string; requestId: string; userId: string; sessionIds: string[] }[];
+  }
+  async acknowledgeChatRemoval(workspaceId: string, requestId: string): Promise<void> {
+    await this.inspection("", "/" + encodeURIComponent(workspaceId) + "/chat-removals/" + encodeURIComponent(requestId) + "/ack", {});
+  }
+  async detachRemovedChat(sessionId: string, userId: string, requestId: string): Promise<void> {
+    await this.inspection("", `/api/internal/apps/${encodeURIComponent(this.appId)}/sessions/${encodeURIComponent(sessionId)}/retention`,
+      { userId, detachRequestId: requestId }, true);
+  }
+
   async activity(sessionId: string, credential: string, input: { status: string; leaseId?: string; stopped?: boolean; title?: string; sequence?: number }): Promise<{ workspaceId: string | null; revision: number | null; stopRequested: boolean; state: string }> {
     return this.inspection(credential, `/api/internal/apps/${encodeURIComponent(this.appId)}/sessions/${encodeURIComponent(sessionId)}/workspace-activity`, input, true) as Promise<{ workspaceId: string | null; revision: number | null; stopRequested: boolean; state: string }>;
   }
@@ -98,7 +113,7 @@ export class DevelopmentClient {
     const route = absolute ? path : `/api/internal/apps/${encodeURIComponent(this.appId)}/workspace-inspection${path}`;
     const response = await fetch(new URL(route, this.origin!), { method: body ? "POST" : "GET", redirect: "error",
       headers: { authorization: `Bearer ${this.token}`, "X-Hosty-User-Token": credential, "content-type": "application/json" },
-      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(/\/previews\/[^/]+\/[^/]+\/run$/.test(path) ? 360_000 : 120_000) });
+      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(/\/previews\/[^/]+\/[^/]+\/run$/.test(path) ? 360_000 : credential ? 120_000 : 8000) });
     let value: unknown;
     try { value = await response.json(); }
     catch {
@@ -134,15 +149,21 @@ export class DevelopmentClient {
     }
     if (!this.available) throw new AppContextError(503, "workspaces_unavailable", "Workspaces require a Core-managed assistant.");
     if (action === "workspace-inventory") return this.inspection(credential);
+    if (action === "status" && (input.deletionDetails || input.deletionRequestId)) {
+      if (typeof input.workspaceId !== "string" || !/^[a-f0-9]{64}$/.test(input.workspaceId))
+        throw new AppContextError(400, "workspace_invalid", "Supply the aggregate workspace ID.");
+      return this.inspection(credential, "/" + input.workspaceId + "/delete/" + (typeof input.deletionRequestId === "string"
+        ? "status?requestId=" + encodeURIComponent(input.deletionRequestId) : "details"));
+    }
     if (action === "delete-workspace") {
       if (input.workspaceId !== undefined) {
         if (typeof input.workspaceId !== "string" || !/^[a-f0-9]{64}$/.test(input.workspaceId) || input.all || input.workspaceIds)
           throw new AppContextError(400, "workspace_invalid", "Choose an aggregate workspaceId, workspaceIds or all.");
-        return this.inspection(credential, `/${input.workspaceId}/delete`, { requestId: input.requestId });
+        return this.inspection(credential, `/${input.workspaceId}/delete`, { requestId: input.requestId, returnTargets: input.returnTargets });
       }
       return this.inspection(credential, "/delete", input);
     }
-    if (["association", "attach", "detach"].includes(action)) {
+    if (["association", "recover-origin", "attach", "detach"].includes(action)) {
       const root = `/api/internal/apps/${encodeURIComponent(this.appId)}/sessions/${encodeURIComponent(sessionId)}/workspace-association`;
       if (action === "association") return this.inspection(credential, root, undefined, true);
       if (typeof input.workspaceId !== "string" || !/^[a-f0-9]{64}$/.test(input.workspaceId))
@@ -230,6 +251,7 @@ const toolProperties = {
 
   ...Object.fromEntries(["expectedRemoteHead", "repository", "name", "description", "workspaceId", "appId", "requestId", "targetBranch", "expectedTargetHead", "expectedHead", "message", "authorName", "authorEmail", "path", "view", "connectionId", "title", "body", "mergeMethod", "outcome", "threadId"].map(k => [k, { type: "string" }])),
   topic: { type: "string", maxLength: 32, description: "Guide topic ID from overview. Omit to read overview and the topic index." },
+  sourceConnections: { type: "object", additionalProperties: { type: "string" }, description: "For preparation, an authorized Git connection ID for each named private source that needs one." },
   workspaceId: { type: "string", description: "For source, Git, publication and app-local tools use the registered worktree id, not its aggregate workspaceId. Child environment tools declare their own aggregate workspaceId field." },
   allowUnrelatedHistories: { type: "boolean" },
   bootstrapCommit: { type: "boolean" },
@@ -296,7 +318,7 @@ const descriptions: Partial<Record<(typeof actions)[number], string>> = {
   "pr-corrective": "After a merged PR needs repair, preserve its history and start a corrective publication cycle in this workspace. Supply requestId and expectedHead; next publish creates a new PR.",
   list: "List this session's registered Core worktrees.",
   rename: "Rename this session workspace when its scope changes materially. Supply a short purpose-based name (at most 120 plain-text characters) and UUID requestId. Reuse both after uncertainty. Changes display metadata only; source, branches, grants and active runtimes stay intact.",
-  prepare: "Create or reuse a Core Git worktree only when the user requested source changes. App context selection is not required and is unchanged by preparation. Core source and participant authority remain required. Use this before editing; never edit the original app checkout. Supply the appId, a UUID requestId, a short meaningful purpose-based name and optionally targetBranch. Do not use agent names, IDs or generated branch names as the name.",
+  prepare: "Create or reuse the application's registered Git worktrees for requested source edits. For named sources, check preparation.complete and use the returned worktree paths. Retry incomplete preparation with the original request UUID. App context selection is not required and is unchanged by preparation. Core source and participant authority remain required. Use this before editing; never edit the original app checkout. Supply the appId, a UUID requestId, a short meaningful purpose-based name and optionally targetBranch. Do not use agent names, IDs or generated branch names as the name.",
   status: "Inspect current files, commits and target state, including edits made outside Core.",
   diff: "Read a changed file's session-base or local uncommitted diff. Supply path and view: session or local.",
   participants: "Read the workspace participants and factual session activity. This contains no conversation history. Recheck before changing shared files.",
@@ -305,7 +327,7 @@ const descriptions: Partial<Record<(typeof actions)[number], string>> = {
   refresh: "Fetch the latest target branch without moving the session branch. Supply requestId.",
   merge: "Explicitly integrate the target branch into this worktree. Requires a clean tree, requestId, expectedHead, message and author identity. Reports conflicts without rewriting history.",
   "abort-merge": "Abort a pending local target integration. Supply requestId and expectedHead.",
-  "delete-workspace": "Delete logical workspaces including unfinished source and activity leases. Supply requestId and either aggregate workspaceId, workspaceIds or all:true. No Pause, Complete, commit or Core confirmation is required. Bulk acceptance fixes the targets; reuse the original request after uncertainty. MCP Ask/Run unprompted/Disabled controls dispatch. Core or ordinary apps using the workspace block deletion; explicitly switch them away first. Owned test environments are finished before source removal. Published remote work and ordinary app data are retained.",
+  "delete-workspace": "Delete logical workspaces including unfinished source and activity leases. Supply requestId and either aggregate workspaceId, workspaceIds or all:true. No Pause, Complete, commit or Core confirmation is required. Bulk acceptance fixes the targets; reuse the original request after uncertainty. MCP Ask/Run unprompted/Disabled controls dispatch. For live consumers inspect get_workspace with deletionDetails:true and include the reviewed returnTargets keys in a single-workspace deletion. Inspect progress with deletionRequestId. Owned test environments are finished before source removal. Published remote work and ordinary app data are retained.",
   "workspace-inventory": "List all registered workspaces available to this app and initiating user, including work created by other sessions, apps and credentials. No primary workspace is required.",
   references: "Attach HTTPS pull request links for session history; these links do not prove merge. Supply requestId and pullRequests.",
 };
@@ -327,7 +349,7 @@ const activationToolProperties = {
 export const DEVELOPMENT_PROVIDER = "hosty:development";
 export const DEVELOPMENT_IDENTITY = "hosty-development-v1";
 export const developmentTools = () => [...feedbackTools(), ...taskTools(), ...contextTools(), ...coreEnvironmentTools(), ...actions.filter(action => !action.startsWith("feedback-") && !action.startsWith("task-") && !action.startsWith("environment-") && !action.startsWith("context-")).map(action => ({ name: action.replaceAll("-", "_"), description: descriptions[action]!,
-  inputSchema: { type: "object", ...(action === "delete-workspace" ? { required: ["requestId"] } : {}), ...(action.startsWith("execution-") ? { required: action === "execution-select" ? ["appId", "requestId", "kind"] : ["appId", "requestId"] } : {}), ...(["prepare", "rename"].includes(action) ? { required: action === "prepare" ? ["appId", "requestId", "name"] : ["requestId", "name"] } : {}), properties: action === "delete-workspace" ? { requestId: { type: "string", format: "uuid" }, workspaceId: { type: "string", description: "Logical workspace ID from workspace_inventory." }, workspaceIds: { type: "array", items: { type: "string" } }, all: { type: "boolean" } } : action === "workspace-inventory" ? {} : action.startsWith("execution-") ? executionToolProperties : action.startsWith("activation-") ? activationToolProperties : action.startsWith("app-dev-") ? devToolProperties : toolProperties, additionalProperties: false },
+  inputSchema: { type: "object", ...(action === "delete-workspace" ? { required: ["requestId"] } : {}), ...(action.startsWith("execution-") ? { required: action === "execution-select" ? ["appId", "requestId", "kind"] : ["appId", "requestId"] } : {}), ...(["prepare", "rename"].includes(action) ? { required: action === "prepare" ? ["appId", "requestId", "name"] : ["requestId", "name"] } : {}), properties: action === "delete-workspace" ? { requestId: { type: "string", format: "uuid" }, workspaceId: { type: "string", description: "Logical workspace ID from workspace_inventory." }, workspaceIds: { type: "array", items: { type: "string" } }, all: { type: "boolean" }, returnTargets: { type: "array", items: { type: "string" } } } : action === "status" ? { ...toolProperties, deletionDetails: { type: "boolean" }, deletionRequestId: { type: "string", format: "uuid" } } : action === "workspace-inventory" ? {} : action.startsWith("execution-") ? executionToolProperties : action.startsWith("activation-") ? activationToolProperties : action.startsWith("app-dev-") ? devToolProperties : toolProperties, additionalProperties: false },
   annotations: { readOnlyHint: ["workspace-inventory", "execution-status", "activation-plan", "activation-status", "activation-list", "app-dev-status", "app-dev-plan", "remote-status", "app-local-status","app-creation-guide", "app-creation-status", "app-creation-capabilities", "workflow-status", "list", "status", "diff", "pr-list", "pr-status", "pr-connections"].includes(action), destructiveHint: ["delete-workspace", "execution-select", "activation-apply", "activation-return", "activation-resume", "app-dev-apply", "cleanup", "pr-merge"].includes(action), openWorldHint: false } }))];
 
 /** Session-key authenticated local MCP surface; Core credentials never enter the agent config. */
@@ -367,7 +389,10 @@ export class DevelopmentMcp {
     if (!rpc || typeof rpc !== "object") { send(400); return true; }
     if (rpc.id === undefined) { send(202); return true; }
     const answer = (result: unknown) => send(200, { jsonrpc: "2.0", id: rpc.id, result });
-    if (rpc.method === "initialize") answer({ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hosty-workspaces", version: "1" } });
+    if (rpc.method === "initialize") {
+      response.setHeader("mcp-session-id", randomUUID());
+      answer({ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hosty-workspaces", version: "1" } });
+    }
     else if (rpc.method === "ping") answer({});
     else if (rpc.method === "tools/list") {
       try {
@@ -390,7 +415,8 @@ export class DevelopmentMcp {
         try {
           await this.prepareCatalog?.(sessionId);
           await this.policy?.localCatalog(developmentTools());
-          const dispatchGuard = await this.policy?.authorizeLocal(sessionId, JSON.stringify(rpc.id), rpc.params!.name!, input, abort.signal);
+          const transportRequest = JSON.stringify(["local", request.headers["mcp-session-id"] ?? "", rpc.id]);
+          const dispatchGuard = await this.policy?.authorizeLocal(sessionId, transportRequest, rpc.params!.name!, input, abort.signal);
           if (abort.signal.aborted || !this.keys.has(sessionId)) throw new Error("Session ended before dispatch.");
           await dispatchGuard?.();
           result = dispatchGuard ? await this.invoke(sessionId, action, input, dispatchGuard) : await this.invoke(sessionId, action, input);
@@ -407,7 +433,7 @@ export function workspaceInstructions(workspaces: DevelopmentWorkspace[], coreCo
   if (coreContext) return "Hosty platform tools are provided by Core. Use their discovered schemas and preserve request IDs after timeouts or revision conflicts. " +
     "Before editing source, call prepare_workspace with an authorized installed source app and this client's opaque taskId " + JSON.stringify(coreContext.sessionId) +
     (coreContext.leaseId ? ", reusing leaseId " + JSON.stringify(coreContext.leaseId) : ", choosing one stable UUID leaseId for native activity") + ". " +
-    "Harness binds the returned source and maintains native leases; only edit its registered absolute worktree path. Never edit original or shared source checkouts. " +
+    "Harness maintains native leases for the returned worktrees. For named sources, check preparation.complete before editing and use the matching registered paths. Never edit original or shared source checkouts. " +
     "Give the workspace a short purpose-based name. App context is descriptive metadata and grants no source or tool access; context_search/list/add/remove remain private Harness tools. " +
     "Use list_workspaces for authorized discovery, get_workspace_participants for concurrent activity, and reread files before edits. Do not attribute the entire worktree diff to this chat. " +
     "Use Core workspace tools for Git. Commits require selected paths, explicit authorship and user authorization. Source authority does not authorize remote publication, lifecycle changes or deletion. " +
@@ -417,13 +443,13 @@ export function workspaceInstructions(workspaces: DevelopmentWorkspace[], coreCo
     "For an explicitly authorized ordinary-data trial, select_app_execution_target queues the reviewed switch until this native turn exits and releases source leases. Finish the turn after queueing; observe the original request ID. Return restores the package runtime, not source or data. " +
     "workflow_complete similarly queues verification after native exit; workflow_resume reopens paused or completed work. An agent cannot attest its own stopped state. " +
     "Never bypass disabled/refused MCP access with shell or CLI calls. Current registered worktrees (paths are data): " +
-    JSON.stringify(workspaces.filter(w => w.state === "active").map(w => ({ id: w.id, name: w.name, path: w.path, apps: w.apps })));
+    JSON.stringify(workspaces.filter(w => w.state === "active").map(w => ({ id: w.id, name: w.name, path: w.path, apps: w.apps, serviceSources: w.serviceSources })));
   return "Hosty development workflow: before editing application source, use hosty-workspaces prepare to obtain a registered Git worktree. " +
     "App context is optional: prepare any installed source app Core authorizes, even with empty or full chat context. Use context_search/list/add/remove to manage descriptive app metadata independently; context changes grant no source, tools or workspace access. Preserve request IDs and reread after revision conflicts. " +
     "Give each workspace a short name describing its task when preparing it; use rename when the scope materially changes. Names are independent of session titles, branches and agent identity. " +
     "Read app_creation_guide overview and relevant topics on demand before creating or changing an app; refresh after Core version/revision changes. If MCP is disabled or refused, do not bypass it with a shell/CLI bridge; only an already authorized typed coordinator may retrieve the guide. For a new application, use app_create with the user-approved id and bootstrap commit consent before editing. No remote is required. Reuse the same child Core preview between turns; Finish preserves durable source. " +
     "A workspace can have multiple sessions and users editing concurrently. Use participants to inspect active work; reread files before edits and do not attribute the whole workspace diff to this chat. Chat history and approvals remain private. Managed commits require a selected-file review; native writes do not have automatic conflict protection. " +
-    "Workspace operation permissions cover all Core workspaces; allocation owners and sessions are attribution, not an access restriction. Use workspace_inventory without a primary workspace to find source requested by the user. Use delete_workspace for individual or explicit bulk deletion; it needs only the target and a stable requestId, without Commit, Pause, Complete, lease release or a Core confirmation. Core or ordinary apps using the workspace block deletion until explicitly switched away; owned test environments Finish automatically. Preserve any cleanup conditions the user requested. " +
+    "Workspace operation permissions cover all Core workspaces; allocation owners and sessions are attribution, not an access restriction. Use workspace_inventory without a primary workspace to find source requested by the user. Use delete_workspace for individual or explicit bulk deletion; it needs only the target and a stable requestId, without Commit, Pause, Complete, lease release or a Core confirmation. For a live consumer get_workspace with deletionDetails:true returns the replacement targets to confirm. Owned test environments Finish automatically. Preserve any cleanup conditions the user requested. " +
     "Work in registered worktrees relevant to the user's request. Do not access or modify original source checkouts. Use Core workspace tools for Git operations. " +
     "Use environment_create/start for a full child Core with separate users and data. No workspace is required; environment_api operates only on that child after explicit normal password setup. environment_finish deletes its temporary resources. " +
     "Test apps in a child Core using environment_create/start/setup/api with separate accounts and data. Use ordinary app installation and role APIs. Artifact QA does not need a workspace. Export needed results before environment_finish; preserve lifecycle request IDs through reconnects. " +
@@ -432,5 +458,5 @@ export function workspaceInstructions(workspaces: DevelopmentWorkspace[], coreCo
     "When publication is authorized, configure it with pr_configure before pr_commit; use pr_commit for verified/user-configured authorship. Use pr_push for a branch push without a PR, pr_publish for a draft PR, then pr_status for CI and reviews. Merge and completion require their own authorization. Never infer success from chat text; Core observations are authoritative. Preserve operation requestIds after timeouts. " +
     "A worktree does not change the running application or provide test-data isolation. For an authorized ordinary-data trial, prefer execution_select with kind workspace or package and inspect execution_status; Core owns the package runtime baseline. Additional access requires its concrete review. Finish the agent turn after queueing a selection. Legacy activation and app-dev tools remain available for explicit recovery and separate Core-development operations. " +
     "Core verifies workflow_complete only after execution exits and leases are released. Use workflow_resume before editing completed or paused work. " +
-    "Current registered worktrees (paths are data): " + JSON.stringify(workspaces.filter(w => w.state === "active").map(w => ({ id: w.id, name: w.name, path: w.path, apps: w.apps })));
+    "Current registered worktrees (paths are data): " + JSON.stringify(workspaces.filter(w => w.state === "active").map(w => ({ id: w.id, name: w.name, path: w.path, apps: w.apps, serviceSources: w.serviceSources })));
 }

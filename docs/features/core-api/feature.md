@@ -1,6 +1,6 @@
 ---
 created: 2026-05-13
-updated: 2026-11-06
+updated: 2026-12-14
 summary: Core's browser and control APIs and the serialization rules every endpoint must follow.
 components: [apps/core]
 ---
@@ -159,6 +159,13 @@ App backups cover the primary app data directory only:
 External mounts are excluded.
 
 An operator-triggered manual backup of a running app briefly stops it to copy a consistent snapshot, then restarts it; the Core-managed `pre-update`/`pre-runtime-switch`/`pre-restore` backups already run against stopped data. See [App Data Backup Retention](../app-data-backup-retention/feature.md) for the full consistency behavior.
+
+The manual backup response keeps the nullable `backup` field. `runtimeRecovery` is
+`not_required`, `restored` or `waiting` for dependencies. A restart failure remains an HTTP
+error with `code` and `message`. It also reports `runtimeRecovery: "failed"`, `backupOutcome`
+(`created`, `no_data`, `not_started`, `cancelled` or `failed`), the saved `backupId` when
+available, and `backupErrorCode` for a failed stop or copy. Check for an existing archive
+before repeating the operation.
 
 ## OAuth Credential Administration
 

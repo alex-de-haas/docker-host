@@ -1,6 +1,6 @@
 ---
 created: 2026-08-19
-updated: 2026-11-04
+updated: 2026-12-04
 ---
 
 # Hosty Platform Vision
@@ -1335,7 +1335,9 @@ Decisions 1–5: 2026-08-19.
 
     Saved profile descriptions guide selection. The owner accepts a one-off instruction/installed-
     skill configuration only when available profiles do not fit, with an observable reason and
-    retained execution snapshot. Agents do not mutate the profile catalog. Manual agent-task
+    retained execution snapshot. Task delegation uses the existing profile catalog. On 2026-11-21
+    the owner approved [profile and skill management](features/agent-profiles/feature.md#managing-profiles-from-chat)
+    at an administrator's request in an ordinary Harness chat. Manual agent-task
     assignment retains saved-profile selection. With an empty directory, a no-profile chat creates
     the root using its existing configuration and may delegate one-off children. A single generalist
     also remains usable; no mandatory role names or seeded profile are selected. Initially inherit
@@ -1383,6 +1385,60 @@ Decisions 1–5: 2026-08-19.
     explicit Normal-mode consent, native continuation, optional source binding and editable limits.
     The broader artifact/provider/event/scheduler plans retain their own remaining scope and status.
     Commits, publication and an ordinary-data runtime switch remain outside this authorization.
+
+71. **Delegate development end to end (2026-11-19).** Set the desired outcome, meaningful
+    product choices, target environments and publication scope when agreeing on the task.
+    Once work starts, an agent carries the agreed steps through implementation, isolated
+    setup, installation, verification, recovery and cleanup. It can commit, open a pull
+    request and follow review when the task and repository authorize those actions.
+    An autonomous chat executes enabled MCP tools according to their configured policy,
+    including explicit per-tool Ask and Disabled settings. Standing grants and agreed task
+    decisions cover repeated operations within their scope. Ask the operator when a new
+    decision changes the outcome or requires additional authority.
+
+72. **Plan a continuing personal assistant and reusable memory (2026-11-16).**
+    The owner requests a separate [Personal Assistant Draft](features/personal-assistant/plan.md):
+    one continuing point of contact that accepts unrelated requests, dispatches independent task
+    coordinators, reports current progress and delivers selected results. The visible history and
+    personal memory outlive individual bounded model interactions. Persistent personal memory and
+    recall by date/keywords are part of the desired design, rather than replaying the full history
+    or rediscovering stable preferences through service calls on every turn.
+
+    Adapt or extend existing delegation, admission, context and event contracts where necessary;
+    do not duplicate them or force the product into an unsuitable long-running task conversation.
+    [Persistent Memory](features/persistent-memory/plan.md),
+    [Conversation History recall](features/conversation-history/plan.md) and
+    [Invocation Admission](features/agent-invocation-admission/plan.md) own reusable new scope.
+    Existing continuation/notification plans retain their work with explicit consumer boundaries.
+    Research other systems and actual user reports, distinguishing anecdotes from verified behavior.
+
+    This selects detailed planning only. All new plans remain Draft; implementation, automatic
+    history extraction, external-channel deployment, commits and publication are not authorized.
+    Memory remains optional for Core, ordinary chats and the separate composable-work examples.
+    Broader I1/I2 knowledge/indexing questions and the current user/permission boundaries remain.
+
+73. **The assistant as the single entry point (2026-11-17).**
+    The owner refined the [Personal Assistant Draft](features/personal-assistant/plan.md). The Shell
+    side-panel assistant becomes one continuing chat without a session list, synchronized with
+    Telegram and other devices. It discusses and refines requests before delegating, never sends the
+    owner to a worker's session to explain again, stays quiet by default and summarizes running work
+    in a side panel and on request. Delegated work must not clutter the global Tasks list; the owner
+    expects to start most work through the assistant and accepts reworking the task model if needed.
+    Recurring routines, specialist roles in the same chat and dispatch checks that prevent mid-run
+    permission failures belong to the target. The owner also questioned the default provider
+    capacity of four. Mechanisms are chosen after comparing existing systems; this remains planning
+    only, with no implementation, commits or publication authorized.
+
+    **2026-11-27 refinement.** Keep one continuing assistant and explore voice and text in its
+    native interface. A work overview and searchable recall are alternatives to a long timeline.
+    Transcript retention and presentation remain open. Telegram and Discord are optional and may
+    use a limited text view. The [Draft comparison](features/personal-assistant/plan.md#voice-text-and-history-2026-11-27)
+    records the choices without selecting a channel or retention policy.
+
+    **2026-12-04 direction.** Use a Dot with a server-side Codex App as the personal assistant for
+    now. Continue improving its authorized MCP and registered-workspace workflow. The native
+    Harness assistant remains a [Draft option](features/personal-assistant/plan.md#current-direction-external-personal-assistant-2026-12-04).
+    Revisit it in light of gaps observed in the external workflow.
 
 ## Personal And Shared Environments (owner exploration, 2026-10-23)
 

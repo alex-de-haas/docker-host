@@ -28,6 +28,38 @@ function expectResync(action: () => unknown, reason?: string) {
 }
 
 describe("public provider run projection", () => {
+  it("retains parallel child status transitions and rejects changed ancestry or invalid state", () => {
+    let current = createAgentRunProjection(snapshot());
+    const sibling = { ...child, agentId: "sibling", parentToolCallId: "delegate-two" };
+    current = apply(current, "agent.updated", { agent: { ...child, state: "running", stopConfirmed: false } }, child);
+    current = apply(current, "agent.updated", { agent: { ...sibling, state: "waiting_for_input" } }, sibling);
+    current = apply(current, "agent.updated", { agent: { ...child, state: "succeeded", stopConfirmed: true } }, child);
+    expect(current.snapshot.agents).toEqual([{ ...child, state: "succeeded", stopConfirmed: true }, { ...sibling, state: "waiting_for_input" }]);
+    expect(current.snapshot.state).toBe("running");
+    expect(current.snapshot.stopConfirmed).toBe(false);
+    const duplicate = event("3", "agent.updated", { agent: { ...child, state: "succeeded", stopConfirmed: true } }, child);
+    expect(reduceAgentRunProjection(current, { kind: "event", event: duplicate, cursor: "cursor-3" })).toBe(current);
+    expectResync(() => apply(current, "agent.updated", { agent: { ...child, state: "invalid" } }, child), "invalid agent status");
+    expectResync(() => apply(current, "agent.updated", { agent: { ...child, state: "running", parentAgentId: "other" } }, child), "agent status source changed");
+    const moved = { ...child, parentToolCallId: "different" };
+    expectResync(() => apply(current, "agent.updated", { agent: { ...moved, state: "running" } }, moved), "agent parent changed");
+    const replacement = snapshot({ lastSequence: "4", revision: "4", agents: [{ ...child, state: "unknown" }] });
+    current = reduceAgentRunProjection(current, { kind: "snapshot", snapshot: replacement });
+    replacement.agents![0]!.state = "running";
+    expect(current.snapshot.agents).toEqual([{ ...child, state: "unknown" }]);
+    expectResync(() => createAgentRunProjection(snapshot({ agents: [{ ...child, state: "running" }, { ...child, state: "succeeded" }] })), "duplicate snapshot agent identity");
+  });
+
+  it("keeps the lifecycle snapshot replayable when the child journal exceeds its byte allowance", () => {
+    let projection = createAgentRunProjection(snapshot());
+    const response = "x".repeat(65536);
+    for (let index = 0; index < 17; index++) {
+      const source = { ...child, agentId: `child-${index}` };
+      projection = apply(projection, "agent.updated", { agent: { ...source, state: "succeeded", response } }, source);
+    }
+    expect(createAgentRunProjection(projection.snapshot).snapshot.agents).toHaveLength(17);
+  });
+
   it("retains the latest root context with its original event identity across replacement and explicit clearing", () => {
     const usage = { usedTokens: 42, maxTokens: 1000, estimated: false };
     const initial = snapshot({ revision: "1", lastSequence: "1", latestContext: { sequence: "1", usage } });
@@ -88,6 +120,17 @@ describe("public provider run projection", () => {
     expect(current.pending).toEqual([decision()]);
     expect(current.snapshot.messages).toBe(current.messages);
     expect(current.snapshot.pending).toBe(current.pending);
+  });
+
+  it("applies live status-only Bash completion to the observed child command", () => {
+    let current = createAgentRunProjection(snapshot());
+    current = apply(current, "tool.started", { toolCallId: "same", name: "Bash", input: { command: "pwd" } });
+    current = apply(current, "tool.started", { toolCallId: "same", name: "Bash", input: { command: "pwd" } }, child);
+    current = apply(current, "tool.completed", { toolCallId: "same", name: "Bash", state: "completed", command: { status: "completed" } }, child);
+
+    expect(current.tools).toMatchObject([{ state: "running", source: root },
+      { state: "completed", source: child, command: { status: "completed" } }]);
+    expect(current.tools[1]).not.toHaveProperty("output");
   });
 
   it("deduplicates at-least-once delivery without advancing its saved cursor backwards", () => {

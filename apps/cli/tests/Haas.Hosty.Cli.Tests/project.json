@@ -1,0 +1,27 @@
+{
+  "$schema": "../../../../node_modules/nx/schemas/project-schema.json",
+  "name": "Haas.Hosty.Cli.Tests",
+  "tags": [
+    "pr:dotnet"
+  ],
+  "targets": {
+    "pr": {
+      "command": "npm run cli:test",
+      "cache": false,
+      "inputs": [
+        "default",
+        "^default",
+        "{workspaceRoot}/global.json",
+        "{workspaceRoot}/Directory.Build.props",
+        "{workspaceRoot}/Directory.Build.targets",
+        "{workspaceRoot}/NuGet.config",
+        "{workspaceRoot}/scripts/HostyBuildIdentity.cs",
+        "{workspaceRoot}/shared/*.cs",
+        "{workspaceRoot}/.github/actions/setup-dotnet/**/*",
+        "{workspaceRoot}/channels/**/*",
+        "platformResources",
+        "noNpm"
+      ]
+    }
+  }
+}

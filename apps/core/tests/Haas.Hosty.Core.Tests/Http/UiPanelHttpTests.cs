@@ -185,6 +185,71 @@ public sealed partial class UiPanelHttpTests
     }
 
     [Fact]
+    public async Task AdminCanOpenOwnDeclaredSettingsOnAnotherEndpointWithoutCatalogAuthority()
+    {
+        await using var host = await Setup();
+        await AddAdmin(host);
+        const string route = "/configuration?tab=accounts#roles";
+        var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        await apps.UpdateAppAsync("target", app => app with {
+            Endpoints = [.. app.Endpoints, new("config", "http", "http://127.0.0.1:3104", true, Service: "config")],
+            Ui = app.Ui! with { Settings = new(route, "config", null) }
+        });
+        using var member = await Client(host, "target");
+        using var admin = await Client(host, "target", "admin");
+        const string bootstrap = "/api/internal/apps/target/ui/bootstrap";
+        Assert.Null((await member.GetFromJsonAsync<UiBootstrap>(bootstrap))!.SettingsHref);
+        var result = (await admin.GetFromJsonAsync<UiBootstrap>(bootstrap))!;
+        Assert.False(result.CanHost);
+        var href = Assert.IsType<string>(result.SettingsHref);
+
+        using var browser = host.CreateClient();
+        browser.BaseAddress = new Uri(result.CoreOrigin);
+        Assert.StartsWith("/login?returnTo=", (await browser.GetAsync(href)).Headers.Location!.OriginalString);
+        await BrowserAuthorityFixture.Grant(host, "target", "admin");
+        browser.DefaultRequestHeaders.Add("Cookie", "hosty_session=browser-session");
+        var opened = await browser.GetAsync(href);
+        Assert.Equal(HttpStatusCode.Redirect, opened.StatusCode);
+        Assert.Equal(3104, opened.Headers.Location!.Port);
+        var shellSurface = AppSummary.From((await apps.GetAppAsync("target"))!).SettingsSurface!;
+        var shellUrl = new Uri(shellSurface.EmbeddedUrl!);
+        Assert.Equal(route, shellUrl.PathAndQuery + shellUrl.Fragment);
+        Assert.Equal(shellUrl.Authority, opened.Headers.Location.Authority);
+        Assert.Equal("/configuration?tab=accounts&hosty_launch=standalone#roles",
+            opened.Headers.Location.PathAndQuery + opened.Headers.Location.Fragment);
+
+        await BrowserAuthorityFixture.Grant(host, "target", "member");
+        Assert.Equal(HttpStatusCode.Forbidden, (await browser.GetAsync(href)).StatusCode);
+    }
+
+    [Fact]
+    public async Task SettingsLinkRechecksTheExactDeclarationAndAvailabilityDespiteOverlappingEntryPage()
+    {
+        await using var host = await Setup();
+        await AddAdmin(host);
+        var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        using var admin = await Client(host, "target", "admin");
+        const string bootstrap = "/api/internal/apps/target/ui/bootstrap";
+        Assert.Null((await admin.GetFromJsonAsync<UiBootstrap>(bootstrap))!.SettingsHref);
+        await apps.UpdateAppAsync("target", app => app with { Ui = app.Ui! with { Settings = new("/options", "web", null) } });
+        var href = Assert.IsType<string>((await admin.GetFromJsonAsync<UiBootstrap>(bootstrap))!.SettingsHref);
+        using var browser = host.CreateClient();
+        browser.BaseAddress = new Uri("http://localhost:7070");
+        await BrowserAuthorityFixture.Grant(host, "target", "admin");
+        browser.DefaultRequestHeaders.Add("Cookie", "hosty_session=browser-session");
+
+        await apps.UpdateAppAsync("target", app => app with { RuntimeState = "stopped" });
+        Assert.Null((await admin.GetFromJsonAsync<UiBootstrap>(bootstrap))!.SettingsHref);
+        Assert.Equal(HttpStatusCode.Conflict, (await browser.GetAsync(href)).StatusCode);
+        await apps.UpdateAppAsync("target", app => app with {
+            RuntimeState = "running", Ui = app.Ui! with { Settings = new("/new-options", "web", null) }
+        });
+        Assert.Equal(HttpStatusCode.Conflict, (await browser.GetAsync(href)).StatusCode);
+        await apps.UpdateAppAsync("target", app => app with { Ui = app.Ui! with { Settings = new("//foreign.test", "web", null) } });
+        Assert.Null((await admin.GetFromJsonAsync<UiBootstrap>(bootstrap))!.SettingsHref);
+    }
+
+    [Fact]
     public async Task OwnIconRequiresServiceAndCurrentUserWithoutCoreBrowserCookie()
     {
         await using var host = await Setup();
@@ -397,11 +462,19 @@ public sealed partial class UiPanelHttpTests
     private static async Task<UiPanelTarget> Target(CoreHttpHarness host)
         => new(new("target", PanelIdentity.Installation((await host.Services.GetRequiredService<AppRegistryStore>().GetAppAsync("target"))!), "tool"), "/panel/session-1");
 
-    private static async Task<HttpClient> Client(CoreHttpHarness host, string appId = "consumer")
+    private static async Task AddAdmin(CoreHttpHarness host)
+    {
+        var now = DateTimeOffset.UtcNow;
+        await host.Services.GetRequiredService<UserDirectoryStore>().UpdateAsync(state => state with {
+            Users = [.. state.Users, new("admin", "admin@example.test", "Admin", "host.admin", false, now, now)]
+        });
+    }
+
+    private static async Task<HttpClient> Client(CoreHttpHarness host, string appId = "consumer", string userId = "member")
     {
         var client = host.CreateClient();
         client.DefaultRequestHeaders.Authorization = new("Bearer", host.Services.GetRequiredService<AppServiceTokenService>().CreateToken(appId));
-        var token = await host.Services.GetRequiredService<AppIdentityService>().CreateLaunchTokenAsync(appId, "member");
+        var token = await host.Services.GetRequiredService<AppIdentityService>().CreateLaunchTokenAsync(appId, userId);
         client.DefaultRequestHeaders.Add("X-Hosty-User-Token", token.AccessToken);
         return client;
     }

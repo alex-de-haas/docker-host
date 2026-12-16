@@ -86,7 +86,7 @@ it("preserves parameter and folder drafts across all presentation tabs and saves
 
 it("keeps backup coverage and running-app interruption explicit", async () => {
   props.settingsTab = "backups"; await render();
-  expect(container.querySelector('[aria-label="Backup coverage"]')?.textContent).toContain("primary data directory");
+  expect(container.querySelector('[aria-label="Backup coverage"]')?.textContent).toContain("Primary data");
   expect(container.textContent).toContain("briefly stops this running app");
   await click("Create backup"); await click("Preview prune");
   expect(props.onCreateBackup).toHaveBeenCalledExactlyOnceWith(app);

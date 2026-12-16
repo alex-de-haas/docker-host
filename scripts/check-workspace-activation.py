@@ -22,8 +22,8 @@ windows = os.name == 'nt'
 suffix = '.exe' if windows else ''
 root = base / 'instance'
 remote = base / 'fixture-source'
-cli = pathlib.Path(os.environ.get('HOSTY_ACTIVATION_CLI', str(workspace / ('apps/cli/src/Haas.Hosty.Cli/bin/Debug/net10.0/hosty' + suffix)))).resolve()
-core = pathlib.Path(os.environ.get('HOSTY_ACTIVATION_CORE', str(workspace / ('apps/core/src/Haas.Hosty.Core/bin/Debug/net10.0/hosty-core' + suffix)))).resolve()
+cli = pathlib.Path(os.environ.get('HOSTY_ACTIVATION_CLI', str(workspace / ('apps/cli/src/Haas.Hosty.Cli/bin/Debug/net11.0/hosty' + suffix)))).resolve()
+core = pathlib.Path(os.environ.get('HOSTY_ACTIVATION_CORE', str(workspace / ('apps/core/src/Haas.Hosty.Core/bin/Debug/net11.0/hosty-core' + suffix)))).resolve()
 project = 'apps/core/src/Haas.Hosty.Core/Haas.Hosty.Core.csproj'
 # Keep native SDK OS-directory discovery while excluding credentials and provider configuration.
 env = {k: os.environ[k] for k in [
@@ -123,6 +123,7 @@ def export_diagnostics(stage, error=None):
         logs = [base/'initial-core.log']
         logs.extend((root/'core/logs').glob('core.log*'))
         logs.extend((root/'core/logs').glob('workspace-*.log'))
+        logs.extend((root/'core/logs').glob('environment-*.log'))
         logs.extend((root/'core/builds').glob('*/build.log'))
         owned = []
         for path in set(logs):
@@ -226,7 +227,8 @@ def wait_for(fn, seconds=90):
     raise TimeoutError('Timed out waiting for fixture state') from last_error
 
 try:
-    files=run(['git','ls-files','-z','--cached','--others','--exclude-standard'],workspace).split('\0')
+    files = ['scripts/fixtures/storage-layout-owner.py'] if scenario == 'storage-layout' else run(
+        ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], workspace).split('\0')
     for name in files:
         if not name or any(part.startswith('.next') for part in pathlib.Path(name).parts): continue
         source=workspace/name
@@ -263,7 +265,11 @@ try:
                HOSTY_DISTRIBUTION_APPS_PATH=str(root/'core/distribution-apps.json'),
                HOSTY_CORE_LAUNCH_MODE='dev',HOSTY_CORE_PROJECT=str(workspace/project),HOSTY_CLI_PATH=str(cli))
     log=open(base/'initial-core.log','w')
-    process=subprocess.Popen([str(core)],env=env,stdout=log,stderr=subprocess.STDOUT)
+    launch = [str(core)]
+    if scenario == 'storage-layout' and not managed:
+        # A native-only test host can use a supported source generation without Docker.
+        launch = [str(cli), '--data-root', str(root), 'core', 'start', '--foreground', '--project', str(workspace/project), '--url', origin]
+    process=subprocess.Popen(launch,env=env,stdout=log,stderr=subprocess.STDOUT)
     owned_pids.add(process.pid)
     threading.Thread(target=process.wait,daemon=True).start()
     def initial_ready():
@@ -314,6 +320,26 @@ try:
         sys.dont_write_bytecode = True
         from workspace_permission_acceptance import check
         check(globals())
+    if scenario == 'storage-layout':
+        sys.dont_write_bytecode = True
+        from storage_layout_acceptance import check
+        check(globals())
+        success = True
+        sys.exit(0)
+    if scenario == 'codex-storage':
+        assert managed, 'Codex storage acceptance requires a managed child Core'
+        sys.dont_write_bytecode = True
+        from codex_storage_acceptance import check
+        check(globals())
+        success = True
+        sys.exit(0)
+    if scenario == 'agent-cutover':
+        assert managed, 'Execution cutover acceptance requires a managed child Core'
+        sys.dont_write_bytecode = True
+        from execution_cutover_acceptance import check
+        check(globals())
+        success = True
+        sys.exit(0)
     if scenario == 'skills':
         assert managed, 'Skills acceptance requires a managed child Core'
         sys.dont_write_bytecode = True
@@ -345,7 +371,7 @@ try:
         check(globals())
         success = True
         sys.exit(0)
-    if scenario in ('harness-local', 'feedback', 'agent-providers'):
+    if scenario in ('harness-local', 'feedback', 'agent-providers', 'native-storage'):
         assert managed, 'Harness local acceptance requires a managed child Core'
         import importlib.util
         sys.dont_write_bytecode = True
@@ -444,7 +470,7 @@ try:
         sys.exit(0)
     if managed and scenario == 'return':
         delete_credential = request('/api/auth/credentials', {'label': 'Disposable workspace deletion acceptance',
-            'audience': 'hosty:core', 'scopes': ['mcp:read', 'mcp:workspaces']}, confirm_settings=True)
+            'audience': 'hosty:core', 'scopes': ['mcp:read', 'mcp:workspaces', 'mcp:lifecycle', 'mcp:core-restart']}, confirm_settings=True)
         diagnostic_secrets.add(delete_credential['token'])
         delete_request_id = str(uuid.uuid4())
         def deletion_rpc(method, params):
@@ -460,12 +486,15 @@ try:
             envelope = next(value for value in envelopes if value.get('id') == rpc_id)
             assert 'error' not in envelope, envelope.get('error')
             return envelope['result']
-        def delete_fixture_workspace():
-            result = deletion_rpc('tools/call', {'name': 'delete_workspace', 'arguments': {
-                'requestId': delete_request_id, 'workspaceId': tree['workspaceId']}})
+        def workspace_tool(name, arguments):
+            result = deletion_rpc('tools/call', {'name': name, 'arguments': arguments})
             assert not result.get('isError'), result
             return result.get('structuredContent') or json.loads(next(
                 item['text'] for item in result['content'] if item['type'] == 'text'))
+        def delete_fixture_workspace(targets=None):
+            command = {'requestId': delete_request_id, 'workspaceId': tree['workspaceId']}
+            if targets: command['returnTargets'] = targets
+            return workspace_tool('delete_workspace', command)
         deletion_rpc('initialize', {'protocolVersion': '2025-03-26', 'capabilities': {},
             'clientInfo': {'name': 'workspace-deletion-acceptance', 'version': '1'}})
     activation_id=str(uuid.uuid4())
@@ -634,6 +663,20 @@ try:
         if scenario == 'direct': assert_idle_preserved()
         say('PASS: reviewed HTTP Return restored exact prior target, kept current users/session/source/snapshot, and replay did not restart')
         if managed and scenario == 'return':
+            # Switch the disposable Core to this tree again. Its second Return belongs to the
+            # confirmed Delete and has to finish even if the initiating MCP call disconnects.
+            selection = {'coreSelected': True}
+            reviewed = request(f"/api/development/workspaces/{tree['workspaceId']}/activation/plan", {'selection': selection})
+            activation_id = str(uuid.uuid4())
+            activation_path = root/'core/workspace-activations'/f'{activation_id}.json'
+            helper_path = root/'core/workspace-activations/helpers'/f'{activation_id}.json'
+            request(f"/api/development/workspaces/{tree['workspaceId']}/activation/apply",
+                {'requestId': activation_id, 'selection': selection, 'planDigest': reviewed['planDigest']})
+            active = wait_for(completed, 600)
+            owned_pids.add(active['activatedCore']['processId'])
+            preflight = workspace_tool('get_workspace', {'workspaceId': tree['workspaceId'], 'deletionDetails': True})
+            target, = preflight['returnTargets']
+            assert target['kind'] == 'core' and target['operation'] == activation_id
             attached = request('/api/core-environments/from-workspace', {'requestId': str(uuid.uuid4()),
                 'label': 'Workspace deletion child fixture', 'workspaceId': tree['workspaceId'], 'worktreeIds': [tree['id']]})
             attached = request('/api/core-environments/'+attached['id']+'/operations/start',
@@ -642,16 +685,27 @@ try:
             attached_root = pathlib.Path(attached['dataRoot'])
             assert attached_root.exists()
             owned_pids.add(attached['process']['pid'])
-            removed = delete_fixture_workspace()
+            delete_request_id = str(uuid.uuid4())
+            accepted = delete_fixture_workspace([target['key']])
+            assert accepted['requestId'] == delete_request_id and accepted['state'] in ('pending', 'removed')
+            def removal_receipt():
+                receipt = workspace_tool('get_workspace', {'workspaceId': tree['workspaceId'], 'deletionRequestId': delete_request_id})
+                return receipt if receipt['state'] == 'removed' else None
+            removed = wait_for(removal_receipt, 180)
             assert removed.get('state') == 'removed', removed
             assert not pathlib.Path(tree['path']).exists()
             finished = request('/api/core-environments/'+attached['id'])
             assert finished['state'] == 'finished' and not attached_root.exists(), finished
             assert not alive(attached['process']['pid'])
-            assert request('/control/v1/core/status', control=True)['launch'] == restored['launch']
-            assert delete_fixture_workspace()['state'] == 'removed'
+            current = request('/control/v1/core/status', control=True)['launch']
+            owned_pids.add(current['processId'])
+            assert all(current.get(key) == restored['launch'].get(key) for key in ('mode', 'projectPath', 'generationPath'))
+            assert current['processId'] != active['activatedCore']['processId']
+            assert read_receipt(activation_path)['coreReturned'] and request('/api/auth/session')['authenticated']
+            assert delete_fixture_workspace([target['key']])['state'] == 'removed'
+            assert request('/control/v1/core/status', control=True)['launch'] == current
             request('/api/auth/credentials/'+delete_credential['id'], method='DELETE', confirm_settings=True)
-            say('PASS: the original Delete request succeeded after Return, Finished its running child, removed only owned source/test data, and replay preserved Core')
+            say('PASS: one confirmed Delete returned the self-hosted Core to its prior executable, Finished the owned child, erased the selected tree and replay preserved the replacement process')
     success=True
 except BaseException as error:
     failure = error

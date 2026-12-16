@@ -7,7 +7,7 @@ namespace Haas.Hosty.Core;
 // Background admission revalidates that authority for the actual provider, not just the consumer.
 internal sealed class DependencyStartAuthorization(IHttpContextAccessor http, UserDirectoryStore users,
     AppRegistryStore apps, AppIdentityService identity, AssistantMcpAccess assistants,
-    CoreSettingsService settings, IClock clock)
+    CoreSettingsService settings, IClock clock, OAuthStore oauth)
 {
     internal async Task<DependencyStartAuthority> CaptureAsync(CancellationToken ct)
     {
@@ -35,9 +35,17 @@ internal sealed class DependencyStartAuthorization(IHttpContextAccessor http, Us
                 var user = state.Users.FirstOrDefault(u => u.Id == authority.UserId);
                 if (record is null || user is null || user.Disabled || !AppAccessPolicy.IsAdmin(user) ||
                     !CoreSessionAuthorization.IsSessionLive(record, clock.UtcNow, settings.AuthLifetimes.IdleFor(record.Kind))) throw Denied(target);
-                if (record.Audience is not null && (record.Audience != AccessTokenScopes.CoreAudience ||
-                    !AccessTokenScopes.Grants(record.Scopes, AccessTokenScopes.McpRead) ||
-                    !AccessTokenScopes.Grants(record.Scopes, AccessTokenScopes.McpLifecycle))) throw Denied(target);
+                if (record.Audience is not null)
+                {
+                    if (record.Audience != AccessTokenScopes.CoreAudience ||
+                        !AccessTokenScopes.Grants(record.Scopes, AccessTokenScopes.McpRead) ||
+                        !AccessTokenScopes.Grants(record.Scopes, AccessTokenScopes.McpLifecycle)) throw Denied(target);
+                    if (ScopedCredentials.IsFromFullCoreOAuthGrant(record) &&
+                        (record.Kind != AccessTokenKinds.OAuth || record.GrantId is not { } grantId ||
+                            await oauth.ReadLiveCoreGrantAsync(grantId, user.Id, ct) is not { } current ||
+                            !AccessTokenScopes.IsSubset(record.Scopes, current.Grant.Scopes)))
+                        throw Denied(target);
+                }
                 return;
             }
             if (authority.Kind == "app" && authority.CallerAppId is { } callerId && authority.CredentialHash is { } hash)

@@ -1,3 +1,4 @@
+import { CODEX_QUESTION_GUIDANCE, PROVIDER_SYSTEM_PROMPT } from "../sessions/host-prompt.js";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentControlReceipt, AgentPreparedRequest, AgentRunInput, AgentRunSnapshot, AgentSession, AgentWatchItem } from "@hosty-sdk/app/agent";
 import type { AgentClient } from "@hosty-sdk/app/agent/client";
@@ -24,7 +25,7 @@ function fixture() {
       { id: "approval", revision: decisionRevision, kind: "approval", delivery: "continue_run", source: { agentId: "root" }, toolName: "Edit" },
     ], effects: { certainty: "known", unresolvedCallIds: [] } });
   const client = {
-    capabilities: vi.fn(async () => ({ version: 1 as const, eventVersions: ["agent-event.1"], capabilities: ["runs.live-configure"],
+    capabilities: vi.fn(async () => ({ version: 2 as const, eventVersions: ["agent-event.1"], capabilities: ["runs.live-configure"],
       limits: { maxCommandBytes: 1048576, maxEventBytes: 1048576, maxSnapshotBytes: 1048576, maxReplayBytes: 1048576,
         replayRetentionMs: 1000, maxControls: 10, maxPageSize: 10 }, configuration: { resumeCompatible: [] } })),
     session: vi.fn(async () => session),
@@ -149,7 +150,9 @@ describe("consumer provider run handle", () => {
   });
 
   it("configures changed approval/prediction policy before preparing the next pinned turn", async () => {
-    const f = fixture(), run = new ProviderHarnessRun(async () => f.context, { ...options(), autonomy: "autonomous", promptSuggestions: true });
+    const f = fixture();
+    f.context.configuration = { ...f.context.configuration, approvalMode: "autonomous" };
+    const run = new ProviderHarnessRun(async () => f.context, { ...options(), promptSuggestions: true });
     f.client.execute.mockImplementation(async request => {
       if (request.operation === "sessions.configure") return { ...session, revision: "6", configurationRevision: "3", configurationDigest: "b".repeat(64), configuration: JSON.parse(request.body).configuration };
       return f.snapshot(request.runId);
@@ -202,6 +205,59 @@ describe("consumer provider run handle", () => {
     expect(JSON.parse(original.body).expectedSessionRevision).toBe("5");
     expect(f.client.execute.mock.calls.map(([request]) => request.operation)).toEqual(["sessions.configure", "sessions.configure", "runs.start"]);
     await recovered.detach();
+  });
+
+  it.each([undefined, "normal"] as const)("recovers an older configuration before resuming a provider using %s on its host", async legacyRestricted => {
+    const f = fixture();
+    f.context.configuration = { ...f.context.configuration, approvalMode: "normal",
+      instructions: [{ id: "harness-2", text: "# Hosty assistant through an independent provider\n\nOld command approval instructions." }] };
+    f.client.execute.mockRejectedValueOnce(new Error("Lost response"));
+    const first = new ProviderHarnessRun(async () => f.context, options());
+    first.send("Prepare policy");
+    await expect(first.waitForAdmission()).rejects.toThrow("Lost response");
+    await first.detach();
+    const original = f.client.execute.mock.calls[0]![0];
+    f.context.configuration = { connection: f.context.configuration.connection, approvalMode: legacyRestricted,
+      instructions: [{ id: "harness-2", text: PROVIDER_SYSTEM_PROMPT }] };
+    let revision = 5;
+    f.client.execute.mockImplementation(async request => request.operation === "sessions.configure"
+      ? { ...session, revision: String(++revision), configurationRevision: String(revision), configuration: JSON.parse(request.body).configuration }
+      : f.snapshot(request.runId));
+    const resumed = new ProviderHarnessRun(async () => f.context, options());
+    resumed.send("Continue");
+    await resumed.waitForAdmission();
+    expect(f.client.execute.mock.calls[1]![0]).toEqual(original);
+    expect(f.client.execute.mock.calls.map(([r]) => r.operation)).toEqual(["sessions.configure", "sessions.configure", "sessions.configure", "runs.start"]);
+    expect(JSON.parse(f.client.execute.mock.calls[3]![0].body)).toMatchObject({ continuation: "resume", configurationRevision: "7" });
+    await resumed.detach();
+  });
+
+  it("replays an uncertain configuration across the question guidance update without accepting other changes", async () => {
+    const f = fixture();
+    const runtime = PROVIDER_SYSTEM_PROMPT + "\n\nTask workflow";
+    const instructions = (text: string) => [{ id: "runtime", text }, { id: "operator", text: "Use the worktree" }];
+    f.context.configuration.instructions = instructions(runtime.replace(CODEX_QUESTION_GUIDANCE + "\n\n", ""));
+    f.client.execute.mockRejectedValueOnce(new Error("Lost response"));
+    const first = new ProviderHarnessRun(async () => f.context, options());
+    first.send("Prepare configuration");
+    await expect(first.waitForAdmission()).rejects.toThrow("Lost response");
+    await first.detach();
+    const original = f.client.execute.mock.calls[0]![0];
+
+    f.context.configuration.instructions = instructions(runtime + " changed");
+    const changed = new ProviderHarnessRun(async () => f.context, options());
+    changed.send("Changed workflow");
+    await expect(changed.waitForAdmission()).rejects.toMatchObject({ code: "configuration_unknown" });
+    await changed.detach();
+    f.context.configuration.instructions = instructions(runtime);
+    f.client.execute.mockImplementation(async request => request.operation === "sessions.configure"
+      ? { ...session, configuration: JSON.parse(request.body).configuration } : f.snapshot(request.runId));
+    const resumed = new ProviderHarnessRun(async () => f.context, options());
+    resumed.send("Resume");
+    await resumed.waitForAdmission();
+    expect(f.client.execute.mock.calls[1]![0]).toEqual(original);
+    expect(f.client.execute.mock.calls.map(([r]) => r.operation)).toEqual(["sessions.configure", "sessions.configure", "sessions.configure", "runs.start"]);
+    await resumed.detach();
   });
 
   it("can cancel after admission while the manager projection callback is blocked", async () => {
@@ -372,6 +428,24 @@ describe("consumer provider run handle", () => {
     expect(f.client.control).toHaveBeenCalledWith(f.sourceId(), response.requestId);
     expect(f.context.input).toHaveBeenCalledOnce();
     await restored.detach();
+  });
+
+  it("observes a confirmed stop even while the answer's earlier source read is still in flight", async () => {
+    const f = continuationFixture(), run = new ProviderHarnessRun(async () => f.context, options());
+    run.send("Original question"); await run.waitForAdmission();
+    const active: AgentRunSnapshot = { ...f.original(), state: "running", phase: "executing", stopConfirmed: false };
+    const earlierRead = deferred<AgentRunSnapshot>(), reading = deferred<void>();
+    f.client.run.mockResolvedValueOnce(active).mockImplementationOnce(() => { reading.resolve(); return earlierRead.promise; });
+    const answer = run.resolveQuestion("question", { answer: "Yes" });
+    await reading.promise;
+    const receipt = f.response()!;
+    run.onHistoryObserved({ kind: "snapshot", snapshot: { ...f.original(),
+      pendingContinuations: [{ requestId: receipt.requestId, ...receipt.continuation! }] } });
+    await vi.waitFor(() => expect(f.state.runId).toBe(f.reservedId));
+    earlierRead.resolve(active);
+    await expect(answer).resolves.toBe(true);
+    expect(f.client.execute.mock.calls.map(([request]) => request.operation)).toEqual(["runs.start", "runs.respond", "runs.start"]);
+    await run.detach();
   });
 
   it("rejects a reserved continuation when the original provider configuration changed", async () => {

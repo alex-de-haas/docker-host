@@ -13,7 +13,7 @@ internal sealed record UiFramePolicy(bool Microphone, bool PopupEscape)
 internal sealed record UiPeer(string AppId, string InstallationId, IReadOnlyList<string> Origins,
     string? DisplayName = null, string? IconUrl = null);
 internal sealed record UiBootstrap(int Version, string CoreOrigin, string UserId, UiPeer App,
-    bool CanHost, bool PinnedOpen, UiPeer? Peer = null);
+    bool CanHost, bool PinnedOpen, UiPeer? Peer = null, string? SettingsHref = null);
 internal sealed record UiPanel(UiPanelRef Panel, string Label, string AppName, string? Icon,
     string Endpoint, string Route, string? Origin, bool Available, string State, bool CanStart, UiFramePolicy FramePolicy, bool FeedbackComposer = false, string? AssistantKey = null);
 internal sealed record UiPanelCatalog(IReadOnlyList<UiPanel> Panels);
@@ -43,7 +43,7 @@ internal sealed partial class UiPanelService(AppRegistryStore apps, AppIdentityS
         => Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
            && string.IsNullOrEmpty(uri.UserInfo) ? uri.GetLeftPart(UriPartial.Authority) : null;
 
-    public async Task<UiBootstrap> BootstrapAsync(AppRecord caller, string userId, string? parentOrigin, CancellationToken ct)
+    public async Task<UiBootstrap> BootstrapAsync(AppRecord caller, AppSessionValidationResult actor, string? parentOrigin, CancellationToken ct)
     {
         UiPeer? peer = null;
         if (parentOrigin is not null)
@@ -52,14 +52,22 @@ internal sealed partial class UiPanelService(AppRegistryStore apps, AppIdentityS
             var matches = (await apps.ListAppRecordsAsync(ct)).Where(a => Peer(a).Origins.Contains(parentOrigin, StringComparer.Ordinal)).ToArray();
             if (matches.Length != 1) throw new AppIdentityException("origin_denied", "The parent origin does not identify one installed app.");
             var parent = matches[0];
-            await identity.RequireAccessibleUserAsync(parent.Id, userId, ct);
+            await identity.RequireAccessibleUserAsync(parent.Id, actor.UserId, ct);
             RequireHost(parent);
             peer = Peer(parent);
         }
-        var icon = AppSummary.From(caller).IconUrl;
+        var summary = AppSummary.From(caller);
+        var icon = summary.IconUrl;
         var app = Peer(caller) with { DisplayName = caller.DisplayName,
             IconUrl = icon is null ? null : new Uri(new Uri(coreOrigins.Effective), icon).AbsoluteUri };
-        return new(1, Origin(coreOrigins.Effective)!, userId, app, CanHost(caller), true, peer);
+        string? settingsHref = null;
+        if (actor.HostRole == "host.admin" && summary.SettingsSurface is { Endpoint: { } endpoint } settings
+            && UiSurfaceRoutes.Valid(settings.Path) && Available(caller, settings))
+        {
+            var open = BuildOpenUrl(coreOrigins.Effective, caller.Id, app.InstallationId, endpoint, settings.Path);
+            settingsHref = QueryHelpers.AddQueryString(open, "surface", "settings");
+        }
+        return new(1, Origin(coreOrigins.Effective)!, actor.UserId, app, CanHost(caller), true, peer, settingsHref);
     }
 
     public async Task<UiPanelCatalog> ListAsync(AppRecord caller, string userId, CancellationToken ct)
@@ -202,43 +210,43 @@ internal static class UiPanelEndpoints
         });
         app.MapGet(root + "/activity", async (string appId, HttpContext context,
             ProviderAccessService access, AppIdentityService identity, UiPanelService ui) =>
-            await Handle(context, appId, access, identity, async (caller, userId) =>
-                CoreJson.Json(await ui.ActivityAsync(caller, userId, context.RequestAborted))));
+            await Handle(context, appId, access, identity, async (caller, actor) =>
+                CoreJson.Json(await ui.ActivityAsync(caller, actor.UserId, context.RequestAborted))));
         app.MapGet(root + "/bootstrap", async (string appId, string? parentOrigin, HttpContext context,
             ProviderAccessService access, AppIdentityService identity, UiPanelService ui) =>
-            await Handle(context, appId, access, identity, async (caller, userId) =>
-                CoreJson.Json(await ui.BootstrapAsync(caller, userId, parentOrigin, context.RequestAborted))));
+            await Handle(context, appId, access, identity, async (caller, actor) =>
+                CoreJson.Json(await ui.BootstrapAsync(caller, actor, parentOrigin, context.RequestAborted))));
         app.MapGet(root + "/icon", async (string appId, HttpContext context,
             ProviderAccessService access, AppIdentityService identity, CoreDataPaths paths, DevelopmentWorkspaceService workspaces) =>
             await Handle(context, appId, access, identity, (caller, _) =>
                 AppAssetEndpoints.ServeOwnIconAsync(caller, context, paths, workspaces)));
         app.MapGet(root + "/panels", async (string appId, HttpContext context,
             ProviderAccessService access, AppIdentityService identity, UiPanelService ui) =>
-            await Handle(context, appId, access, identity, async (caller, userId) =>
-                CoreJson.Json(await ui.ListAsync(caller, userId, context.RequestAborted))));
+            await Handle(context, appId, access, identity, async (caller, actor) =>
+                CoreJson.Json(await ui.ListAsync(caller, actor.UserId, context.RequestAborted))));
         app.MapGet(root + "/navigation", async (string appId, HttpContext context,
             ProviderAccessService access, AppIdentityService identity, UiPanelService ui) =>
-            await Handle(context, appId, access, identity, async (caller, userId) =>
-                CoreJson.Json(await ui.NavigationAsync(caller, userId, context.RequestAborted))));
+            await Handle(context, appId, access, identity, async (caller, actor) =>
+                CoreJson.Json(await ui.NavigationAsync(caller, actor.UserId, context.RequestAborted))));
         app.MapPost(root + "/navigation/resolve", async (string appId, UiNavigationTarget target, HttpContext context,
             ProviderAccessService access, AppIdentityService identity, UiPanelService ui) =>
-            await Handle(context, appId, access, identity, async (caller, userId) =>
-                CoreJson.Json(await ui.ResolveNavigationAsync(caller, userId, target, context.RequestAborted))));
+            await Handle(context, appId, access, identity, async (caller, actor) =>
+                CoreJson.Json(await ui.ResolveNavigationAsync(caller, actor.UserId, target, context.RequestAborted))));
         app.MapPost(root + "/panels/resolve", async (string appId, UiPanelTarget target, HttpContext context,
             ProviderAccessService access, AppIdentityService identity, UiPanelService ui) =>
-            await Handle(context, appId, access, identity, async (caller, userId) =>
-                CoreJson.Json(await ui.ResolveAsync(caller, userId, target, context.RequestAborted))));
+            await Handle(context, appId, access, identity, async (caller, actor) =>
+                CoreJson.Json(await ui.ResolveAsync(caller, actor.UserId, target, context.RequestAborted))));
     }
 
     private static async Task<IResult> Handle(HttpContext context, string appId, ProviderAccessService access,
-        AppIdentityService identity, Func<AppRecord, string, Task<IResult>> action)
+        AppIdentityService identity, Func<AppRecord, AppSessionValidationResult, Task<IResult>> action)
     {
         context.Response.Headers.CacheControl = "no-store";
         try
         {
             var caller = await access.AuthenticateAsync(appId, context.Request, context.RequestAborted);
             var actor = await identity.RevalidateAsync(context.Request.Headers["X-Hosty-User-Token"].ToString(), appId, context.RequestAborted);
-            return await action(caller, actor.UserId);
+            return await action(caller, actor);
         }
         catch (AppIdentityException ex)
         {

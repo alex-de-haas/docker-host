@@ -11,6 +11,8 @@
 // expensive way — it worked against demo-app's hand-rolled server, which does not enforce the
 // lifecycle, so every SDK-based app would have silently answered nothing.
 
+import { randomUUID } from "node:crypto";
+
 export const PROTOCOL_VERSION = "2025-06-18";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -165,7 +167,7 @@ async function post(
         jsonrpc: "2.0",
         // A notification carries no id, and adding one would make the app answer something the
         // protocol says it must not.
-        ...(notification ? {} : { id: 1 }),
+        ...(notification ? {} : { id: randomUUID() }),
         method,
         ...(params ? { params } : {}),
       }),

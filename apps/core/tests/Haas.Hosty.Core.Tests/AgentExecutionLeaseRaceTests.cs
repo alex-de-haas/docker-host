@@ -135,6 +135,47 @@ public sealed partial class CoreLifecycleServiceTests
     }
 
     [Fact]
+    public async Task AgentLeaseOperatorRecoveryKeepsTheOriginalProviderClaimForAutomaticCleanup()
+    {
+        await using var f = await AgentLeaseRaceFixture.Create();
+        var lease = Guid.NewGuid().ToString();
+        await f.Acquire("direct", Guid.NewGuid().ToString(), lease);
+        var tree = await f.Workspaces.Read(f.Tree.Id, null, default);
+        var owner = tree.Owner;
+        var workflow = await f.Workspaces.WorkflowAsync(owner, default);
+        await f.Workspaces.ChangeWorkflowAsync(owner, owner.UserId, "pause", new(Guid.NewGuid().ToString(), workflow.Revision),
+            new Dictionary<string, string>(), default, prepareOnly: true);
+        var recovery = new WorkspaceLeaseRecovery(Guid.NewGuid().ToString(), tree.Observation!.Head!, lease, true);
+        Assert.Equal("workspace_provider_lease_active", (await Assert.ThrowsAsync<AppLifecycleException>(() =>
+            f.Workspaces.RecoverExternalLeaseAsync(tree.Id, owner, owner.UserId, recovery, default))).Code);
+        Assert.Contains(lease, (await f.Workspaces.Read(tree.Id, null, default)).Leases);
+        await f.ReleaseAll();
+        Assert.DoesNotContain(lease, (await f.Workspaces.Read(tree.Id, null, default)).Leases);
+    }
+
+    [Fact]
+    public async Task AgentLeaseReleaseClosesOnlyTheAdmittedGenerationAndKeepsItsStrongestEvidence()
+    {
+        await using var f = await AgentLeaseRaceFixture.Create();
+        var generation = Guid.NewGuid().ToString();
+        await f.Store.Change(f.Reference, prior => prior with { Generation = generation }, default);
+        var input = new CoreAgentWorkspaceRequest(f.Reference, "release_all",
+            new("", RequestId: Guid.NewGuid().ToString(), Generation: generation, WriterScopeClosed: false));
+        var wrong = input with { Input = input.Input with { Generation = Guid.NewGuid().ToString(), WriterScopeClosed = true } };
+        Assert.Equal("execution_conflict", (await Assert.ThrowsAsync<CoreProviderException>(() => f.Service.Workspace(f.Provider, wrong, default))).Error.Code);
+        Assert.False((await f.Store.Get(f.Reference, default)).WorkspaceLeasesClosed);
+
+        await f.Service.Workspace(f.Provider, input, default);
+        var logical = await f.Store.Get(f.Reference, default);
+        Assert.True(logical.WorkspaceLeasesClosed);
+        Assert.False(logical.WriterScopeClosed);
+
+        await f.Service.Workspace(f.Provider, input with { Input = input.Input with { WriterScopeClosed = true } }, default);
+        await f.Service.Workspace(f.Provider, input, default);
+        Assert.True((await new CoreAgentAuthorizationStore(f.Paths).Get(f.Reference, default)).WriterScopeClosed);
+    }
+
+    [Fact]
     public async Task AgentLeaseUncertainMcpReplyRecoversOnlyItsExactClaimAfterRevocation()
     {
         await using var f = await AgentLeaseRaceFixture.Create();
@@ -304,12 +345,147 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.True(await f.Store.WithWorkspaceLease(f.Reference, _ => Task.FromResult(true), default).WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NativeWorkspacePreparationKeepsOriginAndExecutionSeparateAndRecoversLegacyReceipts(bool atAdmission)
+    {
+        var origin = new CoreAgentConversation(Guid.NewGuid().ToString(), "/chats/initial", "Originating conversation");
+        await using var f = await AgentLeaseRaceFixture.Create(atAdmission ? origin : null);
+        var chat = new WorkspaceOwner(f.Consumer.Id, f.Consumer.InstalledAt, f.Owner.UserId, origin.SessionId);
+        var requestId = Guid.NewGuid().ToString();
+        var lease = Guid.NewGuid().ToString();
+        await f.Acquire("mcp-prepare", requestId, lease);
+        var state = await f.Workspaces.ParticipationAsync(f.Tree.WorkspaceId, chat.UserId, default);
+        var admission = await f.Store.Get(f.Reference, default);
+        if (!atAdmission)
+            await f.Store.Change(f.Reference, r => r with { Leases = r.Leases?.Select(l => l.LeaseId == lease
+                ? l with { WorktreeId = "", WorkspaceId = "" } : l).ToArray() }, default);
+        var repair = new CoreAgentWorkspaceRecovery(Guid.NewGuid().ToString(), state.Revision,
+            new(f.Provider.Id, PanelIdentity.Installation(f.Provider), "native"), f.Owner.SessionId, origin.ViewerPath, origin.Title,
+            new Dictionary<string, string> { [admission.Request.RunId!] = "reported-generation" });
+        if (atAdmission)
+        {
+            await f.Acquire("mcp-prepare", requestId, lease);
+            Assert.Equal(state.Revision, (await f.Workspaces.ParticipationAsync(f.Tree.WorkspaceId, chat.UserId, default)).Revision);
+        }
+        else
+        {
+            Assert.DoesNotContain(state.Sessions, s => s.Session.SameIdentity(chat));
+            var missing = await Assert.ThrowsAsync<CoreProviderException>(() => f.Service.RecoverWorkspace(chat, f.Tree.WorkspaceId,
+                repair with { Runs = null }, default));
+            Assert.Equal("origin_unresolved", missing.Error.Code);
+            var foreign = await Assert.ThrowsAsync<CoreProviderException>(() => f.Service.RecoverWorkspace(
+                chat with { UserId = "another-user" }, f.Tree.WorkspaceId, repair, default));
+            Assert.Equal("origin_unresolved", foreign.Error.Code);
+            var apps = f.Host.Services.GetRequiredService<AppRegistryStore>();
+            await apps.UpsertAppAsync(f.Consumer with { ConfirmedRoles = ["assistant"] });
+            var grant = await BrowserAuthorityFixture.Grant(f.Host, chat.AppId, chat.UserId);
+            using var http = f.Host.CreateClient();
+            http.DefaultRequestHeaders.Authorization = new("Bearer", f.Host.Services.GetRequiredService<AppServiceTokenService>().CreateToken(chat.AppId));
+            http.DefaultRequestHeaders.Add("X-Hosty-User-Token", grant.AccessToken);
+            using var recovered = await http.PostAsJsonAsync($"/api/internal/apps/{chat.AppId}/sessions/{chat.SessionId}/workspace-association/{f.Tree.WorkspaceId}/recover-origin", repair);
+            Assert.Equal(HttpStatusCode.OK, recovered.StatusCode);
+            var view = (await recovered.Content.ReadFromJsonAsync<WorkspaceAssociationView>())!;
+            Assert.Equal(chat.SessionId, Assert.Single(view.Workspace!.Sessions, s => s.CanOpen).SessionId);
+            state = await f.Workspaces.ParticipationAsync(f.Tree.WorkspaceId, chat.UserId, default);
+            Assert.Equal(state.Revision, (await f.Service.RecoverWorkspace(chat, f.Tree.WorkspaceId, repair, default)).Revision);
+        }
+        var evidence = Assert.Single(state.Operations, o => o.Preparation is not null).Preparation!;
+        Assert.Equal(f.Reference, evidence.AdmissionRef);
+        Assert.Equal(admission.Request.RunId, evidence.RunId);
+        Assert.Equal(requestId, evidence.PrepareRequestId);
+        var installed = await WorkspaceParticipationEndpoints.Project(state, chat.UserId, chat.AppId, null,
+            f.Host.Services.GetRequiredService<AppRegistryStore>(), default);
+        Assert.Equal(origin.ViewerPath, Assert.Single(installed.Sessions, s => s.CanOpen).ViewerPath);
+        var execution = Assert.Single(installed.Sessions, s => s.Kind == "execution");
+        Assert.False(execution.CanOpen);
+        Assert.Null(execution.ViewerPath);
+        Assert.Equal(Assert.Single(installed.Sessions, s => s.CanOpen).ActivityGroup, execution.ActivityGroup);
+        var tree = await f.Workspaces.Read(f.Tree.Id, null, default);
+        Assert.Equal(f.Owner, Assert.Single(tree.LeaseClaims!, l => l.Id == lease).Session);
+        Assert.DoesNotContain(tree.LeaseClaims!, c => c.Session.SameIdentity(chat));
+        var detached = await f.Workspaces.ChangeSessionAsync(f.Tree.WorkspaceId, chat, "detach",
+            new(Guid.NewGuid().ToString(), state.Revision), default);
+        await Assert.ThrowsAsync<AppLifecycleException>(() => f.Service.RecoverWorkspace(chat, f.Tree.WorkspaceId,
+            repair with { RequestId = Guid.NewGuid().ToString(), ExpectedRevision = detached.Revision }, default));
+        Assert.Null(await f.Workspaces.SessionParticipationAsync(chat, default));
+    }
+
+    [Fact]
+    public async Task NativeWorkspacePreparationGroupsTwoSourceRepositoriesAndAdmittedSessionsInOneOriginatingChat()
+    {
+        const string secondApp = "unrelated.second-source";
+        var conversation = new CoreAgentConversation(Guid.NewGuid().ToString(), "/conversations/working", "Edit two repositories");
+        await using var first = await AgentLeaseRaceFixture.Create(conversation);
+        await ExternalWorkspaceMcpHttpTests.SeedSourceAsync(first.Host, secondApp);
+        await first.Acquire("mcp-prepare", Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+        var firstAdmission = await first.Store.Get(first.Reference, default);
+        var native = first.Owner with { SessionId = Guid.NewGuid().ToString() };
+        var run = Guid.NewGuid().ToString();
+        var request = firstAdmission.Request with { SessionId = native.SessionId, RunId = run, Path = $"/sessions/{native.SessionId}/runs/{run}" };
+        var grant = await BrowserAuthorityFixture.Grant(first.Host, first.Consumer.Id, native.UserId);
+        var authorization = await first.Service.Authorize(first.Consumer, grant.AccessToken, request, default);
+        await first.Service.Admit(first.Provider, authorization.AdmissionRef, default, "second-generation");
+        var token = await first.Service.McpToken(first.Provider, new(authorization.AdmissionRef, new("core")), default);
+        var second = first with { Owner = native, Reference = authorization.AdmissionRef, McpToken = token.Token };
+        var prepareId = Guid.NewGuid().ToString();
+        var lease = Guid.NewGuid().ToString();
+        var source = await second.PrepareSource(secondApp, prepareId, lease);
+        Assert.False(source.TryGetProperty("error", out var error), error.ToString());
+        var worktreeId = source.GetProperty("id").GetString()!;
+        Assert.NotEqual(first.Tree.Id, worktreeId);
+        Assert.Equal(first.Tree.WorkspaceId, source.GetProperty("workspaceId").GetString());
+        var replay = await second.PrepareSource(secondApp, prepareId, lease);
+        Assert.Equal(worktreeId, replay.GetProperty("id").GetString());
+        var state = await first.Workspaces.ParticipationAsync(first.Tree.WorkspaceId, native.UserId, default);
+        var views = await WorkspaceParticipationEndpoints.Project(state, native.UserId, first.Consumer.Id, null,
+            first.Host.Services.GetRequiredService<AppRegistryStore>(), default);
+        Assert.Equal(conversation.SessionId, Assert.Single(views.Sessions, s => s.CanOpen).SessionId);
+        Assert.Equal(2, views.Sessions.Count(s => s.Kind == "execution"));
+        Assert.Equal("second-generation", Assert.Single(state.Operations, o => o.Id == prepareId).Preparation!.Generation);
+        Assert.Equal(native, Assert.Single((await first.Workspaces.Read(worktreeId, null, default)).LeaseClaims!).Session);
+    }
+
+    [Fact]
+    public async Task NamedWorkspaceSourcesRetainAndReleaseEveryNativeLease()
+    {
+        await using var fixture = await AgentLeaseRaceFixture.Create();
+        var apps = fixture.Host.Services.GetRequiredService<AppRegistryStore>();
+        const string sourceApp = "com.example.external-source";
+        var primary = (await apps.GetAppAsync(sourceApp))!.SourceState!.Repository!;
+        var secondary = await ExternalWorkspaceMcpHttpTests.SeedSourceAsync(fixture.Host, "unrelated.git-fixture");
+        await ExternalWorkspaceMcpHttpTests.SetNamedSourceManifestAsync(fixture.Host, primary, secondary);
+
+        var requestId = Guid.NewGuid().ToString();
+        var leaseId = Guid.NewGuid().ToString();
+        var response = await fixture.PrepareSource(sourceApp, requestId, leaseId);
+        Assert.False(response.TryGetProperty("error", out var error), error.ToString());
+        Assert.Equal(fixture.Tree.WorkspaceId, response.GetProperty("workspaceId").GetString());
+        var prep = response.GetProperty("preparation");
+        Assert.True(prep.GetProperty("complete").GetBoolean());
+        var leases = prep.GetProperty("leases").Deserialize<WorkspacePreparationLease[]>(JsonSerializerOptions.Web)!;
+        Assert.Equal(2, leases.Select(lease => lease.LeaseId).Distinct().Count());
+        Assert.Contains(leases, lease => lease.RequestId == requestId && lease.LeaseId == leaseId);
+        var admission = await fixture.Store.Get(fixture.Reference, default);
+        foreach (var lease in leases)
+        {
+            var claim = Assert.Single(admission.Leases!, retained => retained.LeaseId == lease.LeaseId);
+            Assert.Equal(lease.WorktreeId, claim.WorktreeId);
+            Assert.Contains(lease.LeaseId, (await fixture.Workspaces.Read(lease.WorktreeId, null, default)).Leases);
+        }
+        await fixture.ReleaseAll();
+        foreach (var lease in leases)
+            Assert.DoesNotContain(lease.LeaseId, (await fixture.Workspaces.Read(lease.WorktreeId, null, default)).Leases);
+        Assert.All((await fixture.Store.Get(fixture.Reference, default)).Leases!, lease => Assert.True(lease.Released));
+    }
+
     private sealed record AgentLeaseRaceFixture(CoreHttpHarness Host, CoreAgentExecution Service,
         CoreAgentAuthorizationStore Store, DevelopmentWorkspaceService Workspaces, CoreDataPaths Paths,
         AppRecord Provider, AppRecord Consumer, WorkspaceOwner Owner, DevelopmentWorkspace Tree,
         string Reference, string McpToken) : IAsyncDisposable
     {
-        internal static async Task<AgentLeaseRaceFixture> Create()
+        internal static async Task<AgentLeaseRaceFixture> Create(CoreAgentConversation? conversation = null)
         {
             var host = await CoreHttpHarness.StartAsync();
             try
@@ -323,7 +499,7 @@ public sealed partial class CoreLifecycleServiceTests
                 var provider = AssistantMcpAccessHttpTests.Record("independent.lease.provider", now) with
                 {
                     ConfirmedRoles = ["agent"], Endpoints = [new("api", "http", "http://127.0.0.1:3999", true)],
-                    Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { ["agent"] = [new("native", "api", "/api/agent/v1", 1, [])] }
+                    Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { ["agent"] = [new("native", "api", "/api/agent/v2", 2, [])] }
                 };
                 var apps = services.GetRequiredService<AppRegistryStore>();
                 await apps.UpsertAppAsync(consumer); await apps.UpsertAppAsync(provider);
@@ -340,7 +516,7 @@ public sealed partial class CoreLifecycleServiceTests
                 var request = new CoreAgentAuthorizeRequest(new(provider.Id, PanelIdentity.Installation(provider), "native"),
                     "runs.start", "PUT", $"/sessions/{owner.SessionId}/runs/{run}", new string('a', 64),
                     Resources: JsonSerializer.SerializeToElement(new[] { new { kind = "worktree", id = tree.Id, revision = participation.Revision.ToString() } }),
-                    SessionId: owner.SessionId, RunId: run,
+                    SessionId: owner.SessionId, RunId: run, Conversation: conversation,
                     Ceiling: JsonSerializer.SerializeToElement(new { mcp = new { targets = new[] { new { target = new { kind = "core" },
                         tools = new[] { "prepare_workspace", "acquire_workspace_lease", "release_workspace_lease" } } } } }));
                 var binding = await service.Authorize(consumer, credential.AccessToken, request, default);
@@ -395,6 +571,8 @@ public sealed partial class CoreLifecycleServiceTests
                 : new { requestId, workspaceId = Tree.Id, leaseId };
             return await McpTool(tool, arguments);
         }
+        internal Task<JsonElement> PrepareSource(string appId, string requestId, string leaseId)
+            => McpTool("prepare_workspace", new { requestId, taskId = "caller-provided-label", appId, leaseId, name = "Edit two repositories", targetBranch = "main" });
         internal Task<JsonElement> McpRelease(string requestId, string leaseId)
             => McpTool("release_workspace_lease", new { requestId, workspaceId = Tree.Id, leaseId });
         private async Task<JsonElement> McpTool(string tool, object arguments)

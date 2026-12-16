@@ -1,13 +1,16 @@
+import { realpathSync } from "node:fs";
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, writeFile, readdir, lstat, stat, rename, rm, rmdir, readlink } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, readdir, lstat, stat, rename, rm, readlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { projectNpm } from '../../../scripts/npm-workspace.mjs';
+import { applicationSlug, commonAssets, providerBuildConfig } from './build-config.mjs';
+
+import { initializeGeneration, useGeneration, generationBuildEnvironment, lockGenerationStore as lock, reclaimGenerations } from './generation-use.mjs';
 
 export const repository = fileURLToPath(new URL('../../../', import.meta.url));
-const slugs = ['codex-provider', 'claude-code-provider', 'ollama-provider'];
-const selected = slug => { if (!slugs.includes(slug)) throw new Error('Select a provider application directory.'); return slug; };
+const selected = applicationSlug;
 export const platformIdentity = () => ({ node: process.version, platform: process.platform, arch: process.arch });
 const canonical = value => JSON.stringify(value, null, 2) + '\n';
 const excluded = /(?:^|\/)(?:node_modules|dist|[^/]+\.(?:test|spec)\.[^/]+|__tests__)(?:\/|$)/;
@@ -75,44 +78,14 @@ export async function completeBundle(directory, key, slug) {
         await stat(target);
       } else if (!info.isFile() || info.size !== size) return false;
     }
+    const { assets } = await providerBuildConfig(directory, slug);
     const fonts = ['plex-sans', 'jetbrains-mono'].flatMap(family => [
       ...['latin', 'latin-ext', 'cyrillic'].map(subset => `fonts/${family}-${subset}.woff2`), `fonts/${family}-LICENSE.txt`,
     ]);
-    return ['main.mjs', 'native-runner.mjs', 'native-windows.mjs', 'windows-native-job.ps1', 'windows-native-job.cs', 'claude-child-history.mjs',
+    return ['main.mjs', ...commonAssets, ...assets.map(asset => asset.target),
       'settings-browser.mjs', 'hosty-theme.css', 'settings-bootstrap.js', 'settings.css', ...fonts]
       .every(file => receipt.files.some(([entry]) => entry === `apps/${slug}/dist/${file}`));
   } catch { return false; }
-}
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function lock(store) {
-  const directory = path.join(store, 'prepare.lock'), id = randomUUID();
-  const candidate = path.join(store, '.lock-' + id), ownerFile = 'owner-' + id + '.json';
-  await mkdir(candidate); await writeFile(path.join(candidate, ownerFile), JSON.stringify({ pid: process.pid }));
-  const deadline = Date.now() + 300_000;
-  async function removeEmpty() { try { await rmdir(directory); } catch (error) { if (!['ENOENT','ENOTEMPTY','EEXIST'].includes(error.code)) throw error; } }
-  try {
-    while (true) {
-      try {
-        await rename(candidate, directory);
-        return async () => { await rm(path.join(directory, ownerFile), { force: true }); await removeEmpty(); };
-      } catch (error) {
-        if (!['EEXIST','ENOTEMPTY','EPERM'].includes(error.code)) throw error;
-        try {
-          const entries = await readdir(directory);
-          if (!entries.length) await removeEmpty();
-          else {
-            if (entries.length !== 1 || !/^owner-[a-f0-9-]{36}\.json$/.test(entries[0])) throw new Error('Invalid provider preparation lock.');
-            const ownerPath = path.join(directory, entries[0]), owner = JSON.parse(await readFile(ownerPath, 'utf8'));
-            if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw new Error('Invalid provider preparation owner.');
-            try { process.kill(owner.pid, 0); }
-            catch (probe) { if (probe.code === 'ESRCH') { await rm(ownerPath, { force: true }); await removeEmpty(); } else if (probe.code !== 'EPERM') throw probe; }
-          }
-        } catch (probe) { if (probe.code !== 'ENOENT') throw probe; }
-        if (Date.now() >= deadline) throw new Error('Timed out waiting for provider preparation.');
-        await wait(100);
-      }
-    }
-  } finally { await rm(candidate, { recursive: true, force: true }); }
 }
 export function buildEnvironment(input = process.env) {
   const env = {};
@@ -123,7 +96,7 @@ export function buildEnvironment(input = process.env) {
 }
 async function run(command, args, cwd) {
   await new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env: buildEnvironment(), stdio: 'inherit', shell: process.platform === 'win32' && command === 'npm' });
+    const child = spawn(command, args, { cwd, env: { ...buildEnvironment(), ...generationBuildEnvironment(cwd) }, stdio: 'inherit', shell: process.platform === 'win32' && command === 'npm' });
     child.once('error', reject); child.once('exit', (code, signal) => code === 0 ? resolve() : reject(new Error(command + ' failed (' + (signal || code) + ').')));
   });
 }
@@ -151,8 +124,12 @@ function cacheStore(cache, root, slug) {
 async function generationFor(store, key) {
   try {
     const pointer = JSON.parse(await readFile(path.join(store, key + '.json'), 'utf8'));
-    if (pointer.key !== key || !new RegExp('^' + key + '-[a-f0-9-]{36}$').test(pointer.directory)) return null;
-    return path.join(store, pointer.directory);
+    // Retain old hash-prefixed generations without adding that hash to every native binary path.
+    const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
+    const directory = typeof pointer.directory === 'string'
+      ? new RegExp('(?:g|' + key + ')-' + uuid).exec(pointer.directory)?.[0] : undefined;
+    if (pointer.key !== key || !directory || directory !== pointer.directory) return null;
+    return path.join(store, directory);
   } catch { return null; }
 }
 export async function prepare({ root = repository, slug, cache = process.env.HOSTY_APP_CACHE_DIR,
@@ -161,9 +138,13 @@ export async function prepare({ root = repository, slug, cache = process.env.HOS
   await mkdir(store, { recursive: true }); const release = await lock(store);
   try {
     const previous = await generationFor(store, key);
+    await reclaimGenerations(store, previous);
     if (previous && await completeBundle(previous, key, slug)) { log('[provider-runtime] Reusing ' + slug + ' ' + key.slice(0,12)); return previous; }
-    const id = randomUUID(), staging = path.join(store, '.build-' + id), generation = path.join(store, key + '-' + id);
+    // A full hash here pushes packaged native executables past Windows CreateProcess limits.
+    // The pointer and bundle receipt still retain the full source/toolchain fingerprint.
+    const id = randomUUID(), staging = path.join(store, '.build-' + id), generation = path.join(store, 'g-' + id);
     await mkdir(staging);
+    initializeGeneration(staging);
     try {
       for (const file of files) {
         const target = path.join(staging, file.path); await mkdir(path.dirname(target), { recursive: true }); await writeFile(target, file.bytes);
@@ -182,12 +163,19 @@ export async function prepare({ root = repository, slug, cache = process.env.HOS
 }
 export async function start({ root = repository, slug, cache = process.env.HOSTY_APP_CACHE_DIR } = {}) {
   const store = cacheStore(cache, root, slug), key = fingerprint(await inputSnapshot(root, slug));
-  const generation = await generationFor(store, key);
-  if (!generation || !await completeBundle(generation, key, slug)) throw new Error('Provider bundle is absent or incomplete; run its Core-managed setup first.');
+  const release = await lock(store);
+  let generation;
+  try {
+    generation = await generationFor(store, key);
+    if (!generation || !await completeBundle(generation, key, slug)) throw new Error('Provider bundle is absent or incomplete; run its Core-managed setup first.');
+    useGeneration(generation);
+  } finally { await release(); }
+  process.env.HOSTY_PROVIDER_GENERATION = generation;
+  process.env.HOSTY_PROVIDER_ENTRY = path.join(generation, 'apps', slug, 'dist/main.mjs');
   process.env.NODE_ENV = 'production';
   return import(pathToFileURL(path.join(generation, 'apps', slug, 'dist/main.mjs')).href);
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
     if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('Local providers require Node.js 24 or newer.');
     if (process.argv[2] === 'prepare') await prepare({ slug: process.argv[3] });

@@ -1,74 +1,55 @@
 name: Ready releases
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      force-rebuild:
-        description: Explicitly rebuild all candidates instead of reusing verified artifacts
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   prepare:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
-      actions: read
       attestations: read
       packages: read
     outputs:
-      source: ${{ steps.validation.outputs.source-sha }}
-      run-id: ${{ steps.validation.outputs.run-id }}
+      source: ${{ steps.source.outputs.source-sha }}
       images: ${{ steps.plan.outputs.images }}
       has-images: ${{ steps.plan.outputs.has-images }}
+      apps-publish: ${{ steps.plan.outputs.apps-publish }}
       platform: ${{ steps.plan.outputs.platform }}
       platform-publish: ${{ steps.plan.outputs.platform-publish }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - uses: ./.github/actions/ci-validation-gate
-        id: validation
-        with:
-          token: ${{ github.token }}
-          components: core,cli,shell,desktop,documents,marketplace,harness,telemetry-backend,telemetry-ui,demo-app,opus,codex-provider,claude-code-provider,ollama-provider
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ steps.validation.outputs.source-sha }}
-          fetch-depth: 0
+          cache: npm
+      - name: Require this protected main push
+        id: source
+        run: node scripts/releases/source.mjs .github/workflows/ready-releases.yml
+      - name: Install Nx tooling for release input qualification
+        run: npm ci --workspaces=false --include-workspace-root --ignore-scripts
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Select artifact builds independently of check selection
+      - name: Select builds and recover unfinished releases
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH_SOURCE_SHA: ${{ steps.validation.outputs.source-sha }}
-          VALIDATED_CI_RUN_ID: ${{ steps.validation.outputs.run-id }}
-          FORCE_REBUILD: ${{ inputs.force-rebuild || false }}
         run: node scripts/releases/prepare.mjs
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-plan
+          overwrite: true
           path: |
             release-plan/release-plan.json
             release-plan/*.inputs.json
@@ -110,18 +91,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - name: Install Nx tooling
+        run: npm ci --ignore-scripts
       - name: Build only the selected exact context
         id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-        with:
-          context: release-plan/contexts/${{ matrix.id }}
-          file: release-plan/contexts/${{ matrix.id }}/${{ matrix.dockerfile }}
-          platforms: ${{ matrix.platforms }}
-          build-args: ${{ matrix.buildArgs }}
-          push: true
-          tags: ${{ matrix.repository }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
-          provenance: mode=max
-          sbom: true
+        env:
+          IMAGE_ID: ${{ matrix.id }}
+          NX_DOTNET_DISABLE: 'true'
+        run: npx --no-install nx run release-artifacts:build-image
       - name: Record original build inputs and source
         env:
           IMAGE_ID: ${{ matrix.id }}
@@ -137,6 +114,7 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: image-${{ matrix.id }}
+          overwrite: true
           path: release-artifacts/${{ matrix.id }}.json
 
   native:
@@ -181,18 +159,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: ./scripts/test-platform-feed-bootstrap.ps1
+      - name: Install Nx tooling
+        run: npm ci --ignore-scripts
       - name: Build the matched native pair
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p release-artifacts
-          dotnet publish apps/cli/src/Haas.Hosty.Cli/Haas.Hosty.Cli.csproj --configuration Release --runtime "$RID" --self-contained true --output native-cli
-          dotnet publish apps/core/src/Haas.Hosty.Core/Haas.Hosty.Core.csproj --configuration Release --runtime "$RID" --self-contained true --output native-core
-          ext=""
-          if [[ "$RID" == win-* ]]; then ext=".exe"; fi
-          cp "native-cli/hosty$ext" "release-artifacts/hosty-$ARTIFACT_SUFFIX"
-          cp "native-core/hosty-core$ext" "release-artifacts/hosty-core-$ARTIFACT_SUFFIX"
-          node scripts/releases/artifacts.mjs native
+        env:
+          NX_DOTNET_DISABLE: 'true'
+        run: npx --no-install nx run release-artifacts:publish-native
+      - name: Record original build inputs and source
+        run: node scripts/releases/artifacts.mjs native
       - uses: actions/attest@v4
         with:
           predicate-type: https://hosty.dev/attestations/release-artifact/v1
@@ -206,11 +180,12 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: native-${{ matrix.rid }}
+          overwrite: true
           path: release-artifacts/hosty-*
 
   publish-apps:
     needs: [prepare, images]
-    if: always() && needs.prepare.result == 'success' && needs.images.result != 'cancelled'
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.apps-publish == 'true' && needs.images.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -242,8 +217,12 @@ jobs:
           merge-multiple: true
           path: release-artifacts
       - uses: ./.github/actions/setup-dotnet
+      - name: Install Nx tooling
+        run: npm ci --ignore-scripts
       - name: Build the consumer manifest validator
-        run: dotnet build apps/core/tests/Haas.Hosty.ReleaseValidation/Haas.Hosty.ReleaseValidation.csproj --configuration Release
+        env:
+          NX_DOTNET_DISABLE: 'true'
+        run: npx --no-install nx run release-artifacts:build-validator
       - name: Verify complete apps, retain releases, then advance configured automatic feeds
         env:
           GH_TOKEN: ${{ github.token }}

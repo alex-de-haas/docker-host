@@ -54,7 +54,7 @@ export function historicalSuggestions(events: readonly StoredEvent[]): Map<strin
 type Append = (sessionId: string, payload: Record<string, unknown> & { type: string }) => Promise<number | undefined>;
 /** The caller holds the existing session serializer for every operation, including reconciliation. */
 export class SuggestionHistory {
-  constructor(private readonly store: Pick<SessionStore, "readEvents">, private readonly append: Append) {}
+  constructor(private readonly store: Pick<SessionStore, "readEvents" | "readSuggestionEvents">, private readonly append: Append) {}
 
   async create(record: SessionRecord, input: { attemptId: string; text: string; contextKey: string }): Promise<HistoricalSuggestion> {
     const text = suggestionText(input.text);
@@ -70,7 +70,7 @@ export class SuggestionHistory {
   }
 
   async read(record: SessionRecord): Promise<Map<string, HistoricalSuggestion>> {
-    return historicalSuggestions(await this.store.readEvents(record.id));
+    return historicalSuggestions(await this.store.readSuggestionEvents(record.id));
   }
 
   async reconcile(record: SessionRecord, contextKey: string): Promise<void> {

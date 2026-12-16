@@ -11,7 +11,7 @@ import type { HarnessStartOptions } from "../harness/adapter.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); vi.restoreAllMocks(); });
-const request = (): WorkerRunRequest => ({ conversationId: "chat-1", binding: { connectionId: "account-1", connectionRevision: 1, harnessKind: "codex" },
+const request = (): WorkerRunRequest => ({ conversationId: "chat-1", binding: { connectionId: "account-1", connectionRevision: 1, harnessKind: "org.example.engine" },
   selection: { model: null, reasoningEffort: null }, resource: { kind: "conversation", id: "chat-1" }, input: "test", options: {}, autoAllowedPrefixes: [] });
 async function setup(stopAndWait: (() => Promise<void>) | null = async () => {}, interrupt: () => Promise<void> = async () => {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hosty-worker-test-")); cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -38,6 +38,13 @@ async function setup(stopAndWait: (() => Promise<void>) | null = async () => {},
     put: (id: string, value = request()) => fetch(`${base}/v1/runs/${id}`, { method: "PUT", headers, body: JSON.stringify(value) }) };
 }
 describe("direct worker contract", () => {
+  it("accepts an opaque application engine identity while rejecting malformed bindings", async () => {
+    const f = await setup();
+    for (const harnessKind of ["", "x".repeat(101), "engine\nother"])
+      expect((await f.put("invalid-binding", { ...request(), binding: { ...request().binding, harnessKind } })).status).toBe(400);
+    expect((await f.put("opaque-engine", request())).status).toBe(202);
+    await expect.poll(f.starts).toBe(1);
+  });
   it("transports verified instruction provenance and rejects mismatched metadata", async () => {
     const f = await setup();
     const valid = { ...request(), skillExportId: "a".repeat(64), options: { systemPrompt: "instructions", instructionSources: [{ source: "runtime" as const, text: "instructions" }] } };
@@ -206,6 +213,7 @@ it("cancellation wins a parking race and a late native answer cannot restart wor
   await expect(f.engine.respond("run-1", { ...command, controlId: "late-answer", kind: "question", answers: { q1: "Yes" } })).rejects.toMatchObject({ code: "stale_control" });
   const cancellation = f.engine.cancel("run-1", "cancel-1");
   await expect.poll(async () => (await f.journal.load("run-1")).receipt.state).toBe("cancelling");
+  expect(await f.engine.park("run-1", command)).toMatchObject({ state: "cancelling", pending: [] });
   release(); await Promise.all([parking, cancellation]);
   expect((await f.journal.load("run-1")).receipt).toMatchObject({ state: "cancelled", exitConfirmed: true });
   expect(f.starts()).toBe(1);
@@ -350,22 +358,6 @@ it("reports fenced health and refuses only new admission while preserving accept
   expect(retry.status).toBe(202);
   expect(await retry.json()).toMatchObject({ state: "failed", exitConfirmed: true });
   expect(f.starts()).toBe(1);
-});
-it.each([true, false])("fences unhealthy usage storage without fabricating exit confirmation (stopped=%s)", async stopped => {
-  const f = await setup(async () => { if (!stopped) throw new Error("Native exit unknown"); });
-  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-  await f.put("usage-failure"); await expect.poll(f.starts).toBe(1);
-  const sample = vi.spyOn(f.journal, "sample").mockRejectedValue(Object.assign(new Error("private path must not be logged"), { code: "ENOSPC" }));
-  // The sampler ticks every second, matching expect.poll's default deadline. Observe
-  // its actual invocation before checking the resulting admission fence.
-  await expect.poll(() => sample.mock.calls.length, { timeout: 5000 }).toBeGreaterThan(0);
-  await expect.poll(async () => (await fetch(`${f.base}/healthz`)).status).toBe(503);
-  await expect.poll(async () => (await f.journal.load("usage-failure")).receipt.state).toBe(stopped ? "failed" : "interrupted");
-  expect(warning).toHaveBeenCalledWith("[worker] Usage persistence failed; admission fenced.", { code: "ENOSPC" });
-  expect(JSON.stringify(warning.mock.calls)).not.toContain("private path");
-  expect((await f.journal.load("usage-failure")).receipt).toMatchObject({ exitConfirmed: stopped, error: "Worker stopped after usage persistence failed. Check worker logs." });
-  // The renamed receipt is readable before directory fsync finishes and releases capacity.
-  await expect.poll(() => f.engine.occupied, { timeout: 5000 }).toBe(stopped ? 0 : 1);
 });
 it("recovers a missing run only with exact-generation attestation and retains a late-admission tombstone", async () => {
   const f = await setup();

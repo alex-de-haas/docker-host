@@ -20,6 +20,18 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256
+        },
+        "implementationId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -812,8 +824,62 @@
       ],
       "additionalProperties": false
     },
+    "DiscardInput": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "deleteNativeContext": {
+          "const": true
+        }
+      },
+      "required": [
+        "requestId"
+      ],
+      "additionalProperties": false
+    },
+    "DiscardReceipt": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "runId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "state": {
+          "const": "discarded"
+        },
+        "nativeContextDeleted": {
+          "const": true
+        }
+      },
+      "required": [
+        "requestId",
+        "runId",
+        "state"
+      ],
+      "additionalProperties": false
+    },
     "CancelInput": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "requestId": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "requestId"
+          ],
+          "additionalProperties": false
+        },
         {
           "type": "object",
           "properties": {
@@ -1024,6 +1090,33 @@
               "pattern": "^[1-9][0-9]{0,39}$"
             },
             "command": {
+              "const": "retire"
+            }
+          },
+          "required": [
+            "requestId",
+            "expectedGeneration",
+            "expectedRevision",
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "requestId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "expectedGeneration": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "expectedRevision": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,39}$"
+            },
+            "command": {
               "const": "liveConfigure"
             },
             "mcp": {
@@ -1123,6 +1216,62 @@
         "agentId"
       ],
       "additionalProperties": false
+    },
+    "ChildAgent": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,256}$"
+        },
+        "parentAgentId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,256}$"
+        },
+        "parentToolCallId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,256}$"
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "running",
+            "waiting_for_input",
+            "succeeded",
+            "failed",
+            "cancelled",
+            "unknown"
+          ]
+        },
+        "stopConfirmed": {
+          "type": "boolean"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "response": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "promptTruncated": {
+          "type": "boolean"
+        },
+        "responseTruncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agentId",
+        "state"
+      ],
+      "additionalProperties": true
     },
     "PendingDecision": {
       "type": "object",
@@ -1381,6 +1530,104 @@
       ],
       "additionalProperties": true
     },
+    "Output": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$"
+        },
+        "kind": {
+          "enum": [
+            "file",
+            "image",
+            "audio",
+            "video"
+          ]
+        },
+        "state": {
+          "enum": [
+            "generating",
+            "ready",
+            "failed",
+            "cancelled",
+            "expired"
+          ]
+        },
+        "messageId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,256}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\\\/\\r\\n\\t]+$"
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[\\w.+-]+/[\\w.+-]+$"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 33554432
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "state"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "state": {
+            "const": "ready"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "name",
+          "mimeType",
+          "sizeBytes",
+          "sha256"
+        ]
+      }
+    },
+    "OutputAck": {
+      "type": "object",
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "OutputReceipt": {
+      "type": "object",
+      "properties": {
+        "acknowledged": {
+          "const": true
+        }
+      },
+      "required": [
+        "acknowledged"
+      ],
+      "additionalProperties": false
+    },
     "RunSnapshot": {
       "type": "object",
       "properties": {
@@ -1423,6 +1670,9 @@
           ]
         },
         "stopConfirmed": {
+          "type": "boolean"
+        },
+        "writerScopeClosed": {
           "type": "boolean"
         },
         "freshness": {
@@ -1502,40 +1752,14 @@
           "type": "array",
           "maxItems": 1024,
           "items": {
-            "type": "object",
-            "properties": {
-              "agentId": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-]{1,256}$"
-              },
-              "parentAgentId": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-]{1,256}$"
-              },
-              "parentToolCallId": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-]{1,256}$"
-              },
-              "state": {
-                "enum": [
-                  "queued",
-                  "running",
-                  "waiting_for_input",
-                  "succeeded",
-                  "failed",
-                  "cancelled",
-                  "unknown"
-                ]
-              },
-              "stopConfirmed": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "agentId",
-              "state"
-            ],
-            "additionalProperties": true
+            "$ref": "#/$defs/ChildAgent"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/Output"
           }
         },
         "selection": {
@@ -1709,6 +1933,490 @@
       ],
       "additionalProperties": true
     },
+    "HistoryObservation": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,256}$"
+        },
+        "runId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,256}$"
+        },
+        "generation": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "principalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "item": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "snapshot"
+                },
+                "snapshot": {
+                  "$ref": "#/$defs/RunSnapshot"
+                }
+              },
+              "required": [
+                "kind",
+                "snapshot"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "event"
+                },
+                "event": {
+                  "$ref": "#/$defs/Event"
+                },
+                "cursor": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8192
+                }
+              },
+              "required": [
+                "kind",
+                "event",
+                "cursor"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "runId",
+        "generation",
+        "principalId",
+        "userId",
+        "item"
+      ],
+      "additionalProperties": false
+    },
+    "LiveHistoryReady": {
+      "type": "object",
+      "properties": {
+        "through": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        }
+      },
+      "required": [
+        "through"
+      ],
+      "additionalProperties": false
+    },
+    "LiveHistoryObservation": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,256}$"
+        },
+        "runId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,256}$"
+        },
+        "generation": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "principalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "item": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "snapshot"
+                },
+                "snapshot": {
+                  "$ref": "#/$defs/RunSnapshot"
+                }
+              },
+              "required": [
+                "kind",
+                "snapshot"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "event"
+                },
+                "event": {
+                  "$ref": "#/$defs/Event"
+                },
+                "cursor": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8192
+                }
+              },
+              "required": [
+                "kind",
+                "event",
+                "cursor"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "epoch": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "sessionPosition": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sourceHistoryIncomplete": {
+          "const": true
+        }
+      },
+      "required": [
+        "sessionId",
+        "runId",
+        "generation",
+        "principalId",
+        "userId",
+        "item",
+        "epoch",
+        "sessionPosition"
+      ],
+      "additionalProperties": false
+    },
+    "HistoryStates": {
+      "type": "object",
+      "properties": {
+        "through": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "nextSession": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        },
+        "sessions": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "properties": {
+              "sessionId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,256}$"
+              },
+              "userId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "principalId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "epoch": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "head": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "snapshot": {
+                "$ref": "#/$defs/RunSnapshot"
+              },
+              "sourceHistoryIncomplete": {
+                "const": true
+              }
+            },
+            "required": [
+              "sessionId",
+              "userId",
+              "principalId",
+              "epoch",
+              "head",
+              "snapshot"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "through",
+        "nextSession",
+        "sessions"
+      ],
+      "additionalProperties": false
+    },
+    "HistoryRange": {
+      "type": "object",
+      "properties": {
+        "nextPosition": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "observations": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "properties": {
+              "sessionId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,256}$"
+              },
+              "runId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,256}$"
+              },
+              "generation": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "principalId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "userId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "item": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "snapshot"
+                      },
+                      "snapshot": {
+                        "$ref": "#/$defs/RunSnapshot"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "snapshot"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "event"
+                      },
+                      "event": {
+                        "$ref": "#/$defs/Event"
+                      },
+                      "cursor": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 8192
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "event",
+                      "cursor"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8192
+              },
+              "epoch": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "sessionPosition": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "sourceHistoryIncomplete": {
+                "const": true
+              }
+            },
+            "required": [
+              "sessionId",
+              "runId",
+              "generation",
+              "principalId",
+              "userId",
+              "item",
+              "cursor",
+              "epoch",
+              "sessionPosition"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "nextPosition",
+        "observations"
+      ],
+      "additionalProperties": false
+    },
+    "HistoryPage": {
+      "type": "object",
+      "properties": {
+        "observations": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "properties": {
+              "sessionId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,256}$"
+              },
+              "runId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,256}$"
+              },
+              "generation": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "principalId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "userId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "item": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "snapshot"
+                      },
+                      "snapshot": {
+                        "$ref": "#/$defs/RunSnapshot"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "snapshot"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "event"
+                      },
+                      "event": {
+                        "$ref": "#/$defs/Event"
+                      },
+                      "cursor": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 8192
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "event",
+                      "cursor"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8192
+              }
+            },
+            "required": [
+              "sessionId",
+              "runId",
+              "generation",
+              "principalId",
+              "userId",
+              "item",
+              "cursor"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "through": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "observations",
+        "through",
+        "nextCursor"
+      ],
+      "additionalProperties": false
+    },
     "Session": {
       "type": "object",
       "properties": {
@@ -1795,6 +2503,95 @@
         "resolvedSkills"
       ],
       "additionalProperties": true
+    },
+    "Closure": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/QualifiedRef"
+        },
+        "sessionId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,256}$"
+        },
+        "generation": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "revision": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,39})$"
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "running",
+            "waiting_for_input",
+            "succeeded",
+            "failed",
+            "cancelled",
+            "unknown"
+          ]
+        },
+        "phase": {
+          "enum": [
+            "preparing",
+            "executing",
+            "waiting",
+            "finalizing",
+            "cancelling",
+            "parked",
+            "interrupted",
+            "terminal"
+          ]
+        },
+        "stopConfirmed": {
+          "type": "boolean"
+        },
+        "writerScopeClosed": {
+          "type": "boolean"
+        },
+        "pendingContinuations": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {
+              "requestId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "run": {
+                "$ref": "#/$defs/QualifiedRef"
+              },
+              "state": {
+                "enum": [
+                  "pending",
+                  "awaiting_authorization",
+                  "admitted",
+                  "superseded"
+                ]
+              }
+            },
+            "required": [
+              "requestId",
+              "run",
+              "state"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "ref",
+        "sessionId",
+        "generation",
+        "revision",
+        "state",
+        "phase",
+        "stopConfirmed"
+      ],
+      "additionalProperties": false
     },
     "ControlReceipt": {
       "type": "object",
@@ -2035,7 +2832,7 @@
       "type": "object",
       "properties": {
         "version": {
-          "const": 1
+          "const": 2
         },
         "eventVersions": {
           "type": "array",
@@ -2672,6 +3469,12 @@
             "properties": {
               "data": {
                 "type": "object",
+                "properties": {
+                  "agent": {
+                    "$ref": "#/$defs/ChildAgent"
+                  }
+                },
+                "required": [],
                 "additionalProperties": true
               }
             }

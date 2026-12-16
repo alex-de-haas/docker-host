@@ -1,6 +1,6 @@
 ---
 created: 2026-11-04
-updated: 2026-11-10
+updated: 2026-12-10
 summary: Harness task trees select saved profiles or scoped configurations, retain execution history and coordinate optional source access through Core.
 components: [apps/harness, apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -30,7 +30,7 @@ conversation reference. Uncertain native termination prevents a replacement atte
 ## Starting In Chat
 
 Ordinary chat work runs in its independent session, with an authorized workspace for source edits.
-Multiple steps and Autonomous mode do not trigger task creation. Tasks start only on an explicit
+Tasks start only on an explicit
 user request or when the selected profile explicitly requires them. A manager profile's name alone
 does not impose task orchestration.
 
@@ -39,15 +39,11 @@ on the next store write and excluded from tree execution, listing and reconcilia
 not converted into executable trees; their presence does not block new root creation.
 
 `task_adopt` persists one root before delegation and binds the originating conversation to its first
-attempt. Repeated requests recover the same root. A declined proposal leaves an unstarted Draft;
-a fresh proposal reuses it. An adoption configuration cannot be assigned to a child.
-
-Normal chats require a separate owner action in Decisions. Approval applies at a confirmed native
-boundary and persists Autonomous on the same session; completion does not restore Normal. Decline
-continues ordinary chat without task execution. Already-Autonomous chats need no mode question.
+attempt. Repeated requests recover the same root. Adoption waits for the native checkpoint and
+retains the chat's provider and selected configuration. Only the originating chat can adopt it.
 A retry of an adopted root uses a fresh session with the retained configuration.
 
-New assigned task sessions start in Autonomous. Explicit MCP Ask/Disabled preferences, current Core
+Assigned task sessions use the same autonomous native execution policy. Explicit MCP Ask/Disabled preferences, current Core
 grants and repository instructions still apply. Neither a task prompt nor a profile grants additional
 source, lifecycle, publication or settings authority.
 
@@ -104,10 +100,9 @@ simultaneous native executions including the coordinator, delegation depth three
 and two retries per task. A root pause fences new work and parks active execution. Resume verifies
 the original checkpoints before clearing the owner pause. Stop cannot be reversed by Resume.
 
-Optional active-time limits use monotonic Worker segment counters and retain overshoot. Parked wait
-time does not consume active execution time. Unknown usage remains visible; monetary caps are
-rejected because no exact provider-independent enforcement is available. Replays and reassignment
-do not reset counts. Agents cannot modify owner limits or grant their own mode approval.
+Harness starts provider turns without a duration cap. It ignores active-time caps saved by earlier versions and continues
+to enforce the configured concurrency, delegation and retry limits. Monetary caps require exact
+provider-independent enforcement and are rejected. Only the owner can change limits or grant mode approval.
 
 Independent recovery phases keep a pending permission in one phase from blocking executor polling.
 Concurrent foreground/recovery delegation shares its in-flight request. Persistent requests and
@@ -134,7 +129,7 @@ plan. The task and executor interface versions and HTTP routes remain at v1.
   per-invocation Docker tags so concurrent builds cannot replace its fixture implementation.
 - Real Codex and Claude complete a text-only parent/child objective with saved profiles, exact
   child review, explicit results and same-native-session continuation after API/Worker restart.
-  Normal approval persists Autonomous; decline retains an unstarted root. Claude also completes
+  The earlier acceptance run also exercised the retired mode decision. Claude completes
   the empty-directory one-off case without creating a saved profile. The final Claude restart
   case uses a unique request namespace and explicit tool rediscovery after waiting.
 - Review regression checks reproduce and fix retry selection-revision mismatches, external-provider
@@ -163,7 +158,7 @@ Artifact versions are Platform 0.174.0, Harness 0.91.0, TypeScript SDK 0.44.0 an
   policy. Selected managed runs use separate users, data and dependencies and verify actual child
   readiness and parent Finish resource removal.
 - Exercise real configured Codex and Claude separately from scripted fixtures: profile discovery,
-  delegation, exact child review, explicit final result, Normal consent/decline, native checkpoint
+  delegation, exact child review, explicit final result, adoption without a mode decision, native checkpoint
   restart and same-attempt continuation.
 - Cover empty directories, one-off roles, immutable snapshots, fresh attempts, graph limits,
   cancellation, lost replies, unknown exits, grant revocation, source rebinding and writer overlap.

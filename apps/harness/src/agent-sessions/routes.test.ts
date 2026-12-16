@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { AgentApiError } from "@hosty-sdk/app/agent";
 import { ProviderClient } from "@hosty-sdk/app/providers/server";
 import { ProviderError, type MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import { SessionManager } from "../sessions/manager.js";
@@ -36,6 +37,30 @@ it("validates actual bytes twice and refuses legacy or mixed credentials", async
   }
   for (const headers of [{}, { authorization: "Bearer hosty_provider.1.legacy" }, { authorization: `Bearer ${token}`, cookie: "session=other" }] as Record<string, string>[]) expect((await get(headers)).status).toBe(401);
 });
+it.each([null, "work"])("accepts only the admitted conversation workflow on the agent-sessions callback (%s)", async implementationId => {
+  const agent = { provider: { appId: "native.provider", installationId: "native-installation", key: "coding", implementationId }, sessionId: "native-session", runId: "native-run" };
+  const validation = vi.spyOn(ProviderClient.prototype, "validateMediated").mockResolvedValue({ ...actor, operation: "session.workflow", agentExecution: agent });
+  const dispatch = vi.spyOn(manager, "providerWorkflow").mockResolvedValue({ profiles: [] });
+  const call = (body: unknown) => fetch(origin + "/api/agent-sessions/v1/sessions/chat-1/workflow", {
+    method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+  });
+  const command = { action: "subagent-profiles", input: {}, agent };
+  expect(await (await call(command)).json()).toEqual({ profiles: [] });
+  expect(dispatch.mock.calls[0]?.slice(0, 2)).toEqual(["chat-1", command]);
+  expect(validation.mock.calls[0]?.slice(1, 3)).toEqual(["agent-sessions", {
+    operation: "session.workflow", method: "POST", path: "/sessions/chat-1/workflow", body: Buffer.from(JSON.stringify(command)),
+  }]);
+  for (const invalid of [{ ...command, action: "task-create" }, { ...command, source: provider }])
+    expect((await call(invalid)).status).toBe(400);
+  expect((await call({ ...command, agent: { ...agent, runId: "another-run" } })).status).toBe(403);
+  expect((await call({ ...command, agent: { ...agent, provider: { ...agent.provider, implementationId: "personal" } } })).status).toBe(403);
+  expect(dispatch).toHaveBeenCalledOnce();
+  dispatch.mockRejectedValueOnce(new AgentApiError("model_unavailable", "Choose an available model.", 400));
+  const profile = await call({ ...command, action: "profile-edit", input: { changes: { model: "old-model" } } });
+  expect(profile.status).toBe(400);
+  expect(await profile.json()).toMatchObject({ error: { code: "model_unavailable", retryable: false } });
+});
+
 it("withholds execution metadata after revocation during the read", async () => {
   vi.spyOn(ProviderClient.prototype, "validateMediated").mockResolvedValueOnce(actor).mockRejectedValueOnce(new ProviderError("permission_denied", "Revoked", 403));
   const response = await get({ authorization: `Bearer ${token}` }); expect(response.status).toBe(403); expect(await response.text()).not.toContain('"run"');

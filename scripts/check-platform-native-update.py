@@ -13,8 +13,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -26,6 +28,74 @@ import uuid
 def digest(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def run_with_launcher_group(command, *, cwd, env, stdout, stderr, timeout):
+    """Kill only the owned Unix launcher group after the direct CLI has exited."""
+    # Keep the group leader alive until cleanup so its group ID cannot be recycled.
+    # The CLI and any incorrectly attached replacement inherit this isolated group.
+    anchor_program = """
+from pathlib import Path
+import subprocess
+import sys
+import time
+result = subprocess.run(sys.argv[2:])
+completion = Path(sys.argv[1])
+completion.with_suffix('.tmp').write_text(str(result.returncode))
+completion.with_suffix('.tmp').replace(completion)
+while True:
+    time.sleep(60)
+"""
+    with tempfile.TemporaryDirectory(prefix='hosty-cli-group-') as directory:
+        completion = Path(directory) / 'exit-code'
+        anchor = subprocess.Popen([sys.executable, '-c', anchor_program, str(completion),
+                                   *[str(x) for x in command]], cwd=cwd, env=env,
+                                  stdout=stdout, stderr=stderr, start_new_session=True)
+        try:
+            deadline = time.monotonic() + timeout
+            while not completion.exists():
+                if anchor.poll() is not None:
+                    raise RuntimeError('Isolated CLI group exited without reporting the CLI outcome')
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                time.sleep(.02)
+            return subprocess.CompletedProcess(command, int(completion.read_text()))
+        finally:
+            if anchor.poll() is None:
+                assert os.getpgid(anchor.pid) == anchor.pid and os.getsid(anchor.pid) == anchor.pid
+                os.killpg(anchor.pid, signal.SIGKILL)
+            anchor.wait(timeout=10)
+
+
+def run_process(command, *, cwd=None, env=None, expected=0, timeout=300,
+                terminate_launcher_group=False):
+    """Wait for the command, independently of descendants retaining its output handles."""
+    def read_output(stream, limit=None):
+        stream.seek(0, os.SEEK_END)
+        length = stream.tell()
+        start = max(0, length - limit) if limit is not None else 0
+        stream.seek(start)
+        return stream.read(length - start).decode('utf-8', errors='replace')
+
+    # A detached Core can outlive the CLI with inherited standard handles. Pipes wait for
+    # every writer to close; on Windows even subprocess.run's timeout recovery drains them
+    # without a deadline. Files let us wait for the direct child and keep bounded diagnostics.
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as error:
+        try:
+            if terminate_launcher_group and os.name != 'nt':
+                result = run_with_launcher_group(command, cwd=cwd, env=env,
+                                                 stdout=output, stderr=error, timeout=timeout)
+            else:
+                result = subprocess.run([str(x) for x in command], cwd=cwd, env=env,
+                                        stdout=output, stderr=error, timeout=timeout)
+        except subprocess.TimeoutExpired as failure:
+            raise RuntimeError(f'{command[0]} timed out after {timeout} seconds:\n'
+                               + read_output(output, 6000) + read_output(error, 6000)) from failure
+        if result.returncode != expected:
+            # Build/CLI output only; never dump identity stores or control headers.
+            raise RuntimeError(f'{command[0]} exited {result.returncode}, expected {expected}:\n'
+                               + read_output(output, 6000) + read_output(error, 6000))
+        return read_output(output)
 
 
 def main():
@@ -57,16 +127,12 @@ def main():
     log = None
     stopped = False
     succeeded = False
+    stage = 'building isolated fixtures'
 
-    def run(command, expected=0, timeout=300, build=False):
-        result = subprocess.run([str(x) for x in command], cwd=repository,
-                                env=None if build else env, capture_output=True,
-                                text=True, encoding='utf-8', errors='replace', timeout=timeout)
-        if result.returncode != expected:
-            # Build/CLI output only; never dump identity stores or control headers.
-            raise RuntimeError(f'{command[0]} exited {result.returncode}, expected {expected}:\n'
-                               + result.stdout[-6000:] + result.stderr[-6000:])
-        return result.stdout
+    def run(command, expected=0, timeout=300, build=False, terminate_launcher_group=False):
+        return run_process(command, cwd=repository, env=None if build else env,
+                           expected=expected, timeout=timeout,
+                           terminate_launcher_group=terminate_launcher_group)
 
     def command(*arguments, **kw):
         return run([cli, '--data-root', root, *arguments], **kw)
@@ -109,6 +175,8 @@ def main():
         publish('cli', target_cli_dir)
         publish('cli', cli_dir, previous=True)
         publish('core', core_dir, previous=True)
+        previous_core = base / ('original-core' + suffix)
+        shutil.copy2(core, previous_core)
         target_cli = target_cli_dir / ('hosty' + suffix)
         version = run([target_cli, '--version']).strip()
         assert version != '0.0.0', 'Target must be newer than the fixture'
@@ -126,7 +194,9 @@ def main():
         # Reap the directly launched fixture promptly; a zombie PID must not look like
         # a Core that refused the CLI stop request.
         threading.Thread(target=process.wait, daemon=True).start()
+        stage = 'initial Core readiness'
         before = wait_ready()
+        stage = 'ordinary setup and password login'
         token = control('/auth/setup-token', {})['token']
         password = uuid.uuid4().hex + 'aA1!'
         account = {'setupToken': token, 'email': 'pair-fixture@example.test',
@@ -163,6 +233,7 @@ def main():
         previous = {str(path): digest(path) for path in [cli, core]}
         assert previous[str(cli)] != records[0]['sha256'] and previous[str(core)] != records[1]['sha256']
         (assets / target_core.name).write_bytes(b'corrupt counterpart')
+        stage = 'corrupt counterpart rejection'
         command('update', '--feed', 'Candidate-QA', '--index', index, expected=1)
         journal = root / 'core/platform-update.json'
         pending = json.loads(journal.read_text())
@@ -173,7 +244,9 @@ def main():
         index.write_text('{}')
         descriptor.write_text('{}')
         shutil.copy2(target_core, assets / target_core.name)
-        command('update')
+        stage = 'frozen no-argument update recovery'
+        print('Resuming the frozen update and verifying native replacement readiness', flush=True)
+        command('update', terminate_launcher_group=True)
         completed = json.loads(journal.read_text())
         assert completed['id'] == pending['id'] and completed['phase'] == 'completed'
         assert completed['readyCore']['version'] == version
@@ -183,21 +256,68 @@ def main():
         assert run([cli, '--version']).strip() == version
         assert json.loads((root / 'core/update-source.json').read_text())['feedId'] == 'Candidate-QA'
         process.wait(timeout=20)
-        print('PASS: frozen no-argument recovery replaces the distinct pair and verifies native readiness', flush=True)
+        stage = 'replacement survival after updater group termination'
+        surviving = wait_ready()
+        assert surviving['launch'] == completed['readyCore']['launch'], 'Replacement launch changed after CLI exit'
+        assert surviving['listenUrl'] == before['listenUrl']
+        if os.name != 'nt':
+            os.kill(surviving['launch']['processId'], 0)
+        with browser.open(origin + '/api/auth/session', timeout=20) as response:
+            assert json.load(response)['authenticated'], 'Replacement HTTP listener did not survive CLI cleanup'
+        print('PASS: frozen recovery replaces the pair; replacement PID and listener survive updater cleanup', flush=True)
+        stage = 'feed selection and verified stopped-Core no-op'
         index.write_text(json.dumps(feeds))
         descriptor.write_text(json.dumps(release))
         ready = control('/core/status')['launch']
         command('core', 'feed', 'Reviewed-QA')
         assert control('/core/status')['launch'] == ready
         command('core', 'stop', '--keep-apps')
-        stopped = True
+        discovery_path = root / 'core/run/control.json'
+        assert not discovery_path.exists()
+        previous_journal = journal.read_bytes()
+        # The descriptor remains available. A verified no-op must need neither target payload.
+        hidden_assets = []
+        for asset in records:
+            path = assets / asset['fileName']
+            hidden = path.with_name(path.name + '.held')
+            path.rename(hidden)
+            hidden_assets.append((hidden, path))
+        try:
+            assert 'already installed and verified' in command('update')
+        finally:
+            for hidden, path in hidden_assets:
+                hidden.rename(path)
+        assert journal.read_bytes() == previous_journal
+        assert digest(cli) == records[0]['sha256'] and digest(core) == records[1]['sha256']
+        assert not discovery_path.exists()
+        print('PASS: verified stopped-Core no-op preserves its previous journal without staging payloads', flush=True)
+
+        stage = 'feed selection and changed stopped-Core installation'
+        # The initially published apphost leaves the stopped Core different from the reviewed
+        # pair. Keep the verified current CLI to exercise exact same-version Core repair.
+        shutil.copy2(previous_core, core)
+        assert digest(core) == previous[str(core)] and digest(core) != records[1]['sha256']
         command('update')
-        assert json.loads(journal.read_text())['previousCore'] is None
-        assert not (root / 'core/run/control.json').exists()
+        repaired = json.loads(journal.read_text())
+        assert repaired['id'] != completed['id'] and repaired['phase'] == 'completed'
+        assert repaired['previousCore'] is None and repaired['readyCore'] is None
+        assert digest(cli) == records[0]['sha256'] and digest(core) == records[1]['sha256']
+        assert not discovery_path.exists()
         assert json.loads((root / 'core/update-source.json').read_text())['feedId'] == 'Reviewed-QA'
-        print('PASS: feed selection preserves the process; no-argument update keeps a stopped Core stopped', flush=True)
+        print('PASS: feed selection preserves the process; changed no-argument installation keeps a stopped Core stopped', flush=True)
+        stopped = True
         succeeded = True
     finally:
+        if not succeeded:
+            # Report only the state name, never the journal's sources, identities or headers.
+            journal_phase = 'unavailable'
+            try:
+                phase = json.loads((root / 'core/platform-update.json').read_text()).get('phase')
+                if phase in ('preparing', 'prepared', 'stopping', 'replacing', 'installed', 'launching', 'completed'):
+                    journal_phase = phase
+            except (OSError, ValueError, AttributeError):
+                pass
+            print(f'Native acceptance failed during {stage}; update journal phase: {journal_phase}', flush=True)
         if process is not None and not stopped:
             try:
                 control('/core/stop', {})

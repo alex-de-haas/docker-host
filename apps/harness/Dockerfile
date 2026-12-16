@@ -15,12 +15,13 @@ COPY packages/app-sdk/src packages/app-sdk/src
 COPY shared/web shared/web
 # These shared DTOs and pure presentation helpers are the web's complete backend import closure.
 # API-only changes keep the static export cached; Next still checks every shipped source type.
-COPY apps/harness/src/agent-providers/decision-identity.ts apps/harness/src/agent-providers/
+COPY apps/harness/src/agent-providers/decision-identity.ts apps/harness/src/agent-providers/history-content.ts apps/harness/src/agent-providers/transcript-source.ts apps/harness/src/agent-providers/
 COPY apps/harness/src/feedback/presentation.ts apps/harness/src/feedback/workspace.ts apps/harness/src/feedback/
 COPY apps/harness/src/harness/activity.ts apps/harness/src/harness/context-mcp.ts apps/harness/src/harness/context-sources.ts apps/harness/src/harness/context-usage.ts apps/harness/src/harness/provider-usage.ts apps/harness/src/harness/
 COPY apps/harness/src/profiles/types.ts apps/harness/src/profiles/
 COPY apps/harness/src/prompt-templates/types.ts apps/harness/src/prompt-templates/
 COPY apps/harness/src/sessions/transcript-edit-types.ts apps/harness/src/sessions/
+COPY apps/harness/src/subagents/types.ts apps/harness/src/subagents/
 ENV NEXT_TELEMETRY_DISABLED=1 HOSTY_HARNESS_BOUNDED_BUILD=1
 RUN npm run build --workspace @haas/hosty-harness-web -- --webpack
 
@@ -30,6 +31,7 @@ COPY apps/harness/shared apps/harness/shared
 COPY apps/harness/scripts apps/harness/scripts
 COPY packages/app-sdk/src packages/app-sdk/src
 COPY scripts/npm-workspace.mjs scripts/npm-workspace.mjs
+COPY packages/agent-provider-runtime/scripts/generation-use.mjs packages/agent-provider-runtime/scripts/generation-use.mjs
 RUN node apps/harness/scripts/build-local.mjs --api-only
 
 FROM api AS package

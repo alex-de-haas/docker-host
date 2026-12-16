@@ -70,12 +70,15 @@ internal sealed partial class UpdateCommand(CommandContext context)
         {
             var operation = await new PlatformUpdateTransaction(reader, new UpdateHost(context)).ExecuteAsync(
                 context.Environment.RootDirectory, executable, CoreInstallationService.GetInstalledExecutablePath(context.Environment), selection, requestId: accepted?.Id);
-            context.Console.WriteLine($"CLI/Core release {operation.Selection.Release.Version} installed and verified.");
+            context.Console.WriteLine(operation.Unchanged
+                ? $"CLI/Core release {operation.Selection.Release.Version} is already installed and verified."
+                : $"CLI/Core release {operation.Selection.Release.Version} installed and verified.");
             if (operation.PreviousCore?.Launch.Mode == "dev") context.Console.WriteLine("The development Core remains running from its selected project.");
             else if (operation.PreviousCore is null) context.Console.WriteLine("Core remains stopped. Start it with 'hosty core start'.");
             return 0;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or HttpRequestException or OperationCanceledException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException
+            or HttpRequestException or OperationCanceledException or System.ComponentModel.Win32Exception)
         {
             context.Error.WriteLine($"Platform update failed: {error.Message}");
             context.Error.WriteLine($"Recovery journal: {PlatformUpdateTransaction.JournalPath(context.Environment.RootDirectory)}. Resume the same release with 'hosty update'.");

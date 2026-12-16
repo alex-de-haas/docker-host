@@ -57,7 +57,7 @@ public sealed class CoreTracePullTests : IDisposable
     {
         using var store = new SqliteTelemetryStore(Options);
         store.RecordCoreTracePage(CoreTracePullParser.Parse(Payload())!);
-        using (var connection = new SqliteConnection("Data Source=" + Options.DatabasePath))
+        using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Options.DatabasePath, Pooling = false }.ToString()))
         {
             connection.Open(); using var command = connection.CreateCommand();
             command.CommandText = "CREATE TRIGGER fail_page BEFORE UPDATE ON core_trace_ingest BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;";
@@ -116,7 +116,17 @@ public sealed class CoreTracePullTests : IDisposable
         var log = Assert.Single(parsed.Records).Record;
         Assert.Equal("abc", log.TraceId); Assert.Equal("def", log.SpanId); Assert.Equal("caller", log.Attributes["hosty.caller.app.id"]);
     }
-    public void Dispose() { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    public void Dispose()
+    {
+        if (!Directory.Exists(root)) return;
+        // A pooled handle keeps the fixture file locked on Windows. Release only this store's pool.
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Options.DatabasePath, Mode = SqliteOpenMode.ReadWriteCreate,
+        }.ToString());
+        SqliteConnection.ClearPool(connection);
+        Directory.Delete(root, true);
+    }
     private sealed class Replies : HttpMessageHandler
     {
         public Queue<HttpResponseMessage> Queue { get; } = new();

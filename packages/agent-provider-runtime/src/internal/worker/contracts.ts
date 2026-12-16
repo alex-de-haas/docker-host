@@ -18,7 +18,7 @@ export type WorkerRunRequest = {
   selection: ExecutionSelection;
   resource: ResourceReference;
   input: string;
-  options: Pick<HarnessStartOptions, "nativeTools" | "subagents" | "autonomy" | "systemPrompt" | "instructionSources" | "resumeHarnessSessionId" | "mcpServers" | "promptSuggestions" | "requireNativeResume">;
+  options: Pick<HarnessStartOptions, "restrictedHost" | "nativeTools" | "subagents" | "systemPrompt" | "instructionSources" | "resumeHarnessSessionId" | "mcpServers" | "promptSuggestions" | "requireNativeResume">;
   autoAllowedPrefixes: string[];
 };
 export type RunState = "accepted" | "running" | "awaiting_input" | "suggesting" | "parking" | "parked" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
@@ -26,12 +26,11 @@ export type WorkerEvent = { runId: string; generation: string; sequence: number;
 export type WorkerRecovery = { requestId: string; generation: string; expectedRevision: number; consumerExitConfirmed: true; actorId: string; conversationId?: string };
 export type WorkerReceipt = {
   runId: string; conversationId: string; generation: string; state: RunState; revision: number;
-  boundary?: "container" | "local"; exitConfirmed?: boolean;
+  boundary?: "container" | "local"; exitConfirmed?: boolean; writerScopeClosed?: boolean;
   recovery?: { requestId: string; actorId: string; confirmedAt: string };
   pending?: WorkerEvent[];
   barrier?: WorkerBarrier;
   effects?: Record<string, "started" | "unknown">;
-  usage?: { sequence: number; activeMs: number; unknown: boolean };
   selection: ExecutionSelection; snapshot?: { text?: string; nativeSessionId?: string; result?: HarnessEvent; contextUsage?: WorkerEvent }; createdAt: string; updatedAt: string; error?: string;
 };
 export type WorkerBarrier = { controlId: string; expectedRevision: number; kind: "task_adoption" | "child_wait" | "source_rebind" | "limits" | "human_input"; barrierId: string; generation: number; acknowledgedSequence: number; origin?: "coordinator" };
@@ -50,15 +49,16 @@ export function validateRun(value: unknown): asserts value is WorkerRunRequest {
   const r = value as WorkerRunRequest;
   if (!r || ![undefined, "chat", "task"].includes(r.operation) || !safeIdentity(r.conversationId) || !r.binding || !safeIdentity(r.binding.connectionId)
     || !Number.isSafeInteger(r.binding.connectionRevision) || r.binding.connectionRevision < 1
-    || !["codex", "claude", "ollama"].includes(r.binding.harnessKind) || typeof r.input !== "string" || !r.input.trim()
+    || (typeof r.binding.harnessKind !== "string" || !r.binding.harnessKind || r.binding.harnessKind.length > 100 || /[\u0000-\u001f\u007f]/.test(r.binding.harnessKind)) || typeof r.input !== "string" || !r.input.trim()
     || !r.selection || ![r.selection.model, r.selection.reasoningEffort].every(v => v === null || typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._/:-]{0,255}$/.test(v))
     || !r.resource || !safeIdentity(r.resource.id) || !["conversation", "worktree"].includes(r.resource.kind)
-    || !r.options || ![undefined, "normal", "autonomous"].includes(r.options.autonomy)
+    || !r.options
     || !Array.isArray(r.autoAllowedPrefixes) || r.autoAllowedPrefixes.some(p => typeof p !== "string" || !/^mcp__[A-Za-z0-9_-]+__$/.test(p)))
     throw new WorkerApiError(400, "invalid_run", "Invalid worker run request.");
   if (r.skillExportId !== undefined && (typeof r.skillExportId !== "string" || !/^[a-f0-9]{64}$/.test(r.skillExportId)))
     throw new WorkerApiError(400, "invalid_skills", "Invalid skill export reference.");
-  if (Object.keys(r.options).some(key => !["nativeTools", "subagents", "autonomy", "systemPrompt", "instructionSources", "resumeHarnessSessionId", "mcpServers", "promptSuggestions", "requireNativeResume"].includes(key))
+  if (Object.keys(r.options).some(key => !["restrictedHost", "nativeTools", "subagents", "systemPrompt", "instructionSources", "resumeHarnessSessionId", "mcpServers", "promptSuggestions", "requireNativeResume"].includes(key))
+    || r.options.restrictedHost !== undefined && (r.options.restrictedHost !== true || r.options.subagents?.enabled === true)
     || r.options.systemPrompt !== undefined && typeof r.options.systemPrompt !== "string"
     || r.options.instructionSources !== undefined && (!validInstructionTexts(r.options.instructionSources)
       || r.options.instructionSources.map(block => block.text).join("\n\n") !== r.options.systemPrompt?.trim())
@@ -80,9 +80,11 @@ export function validateRun(value: unknown): asserts value is WorkerRunRequest {
 export function validateMcpServers(servers: unknown): asserts servers is Record<string, unknown> {
   if (!servers || typeof servers !== "object" || Array.isArray(servers)) throw new WorkerApiError(400, "invalid_configuration", "MCP servers must be an object.");
   for (const [name, value] of Object.entries(servers)) {
-    const server = value as { type?: unknown; url?: unknown; headers?: unknown };
+    const server = value as { type?: unknown; url?: unknown; headers?: unknown; timeout?: unknown; workspacePreparation?: unknown };
     if (!/^[A-Za-z0-9_-]+$/.test(name) || !server || typeof server !== "object" || Array.isArray(server)
-      || Object.keys(server).some(key => !["type", "url", "headers", "hostyPolicy"].includes(key))
+      || Object.keys(server).some(key => !["type", "url", "headers", "hostyPolicy", "timeout", "workspacePreparation"].includes(key))
+      || server.workspacePreparation !== undefined && server.workspacePreparation !== true
+      || server.timeout !== undefined && (typeof server.timeout !== "number" || !Number.isSafeInteger(server.timeout) || server.timeout < 1000 || server.timeout > 240_000)
       || server.type !== "http" || typeof server.url !== "string") throw new WorkerApiError(400, "invalid_configuration", "Only declared HTTP MCP callbacks are supported.");
     let url: URL; try { url = new URL(server.url); } catch { throw new WorkerApiError(400, "invalid_configuration", "Invalid MCP callback URL."); }
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash

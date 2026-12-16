@@ -115,7 +115,9 @@ internal sealed record HostUserRecord(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     PublicationIdentity? GitIdentity = null,
-    string? AuthRevision = null);
+    string? AuthRevision = null,
+    string? PreferredLanguage = null,
+    bool AutoTranslateReadAloud = false);
 
 internal sealed record HostInvitationRecord(
     string Id,
@@ -167,7 +169,9 @@ internal sealed record AuthSessionRecord(
     string? GrantId = null,
     // Origin that issued a browser login. Legacy/browser-token sessions cannot approve app requests
     // until a fresh login on a Core hostname isolated from runtime app cookies.
-    string? BrowserOrigin = null);
+    string? BrowserOrigin = null,
+    // Narrowed tokens from a Full Core OAuth grant still require online grant validation.
+    bool? FromFullCoreOAuthGrant = null);
 
 internal sealed record LocalPasswordCredentialRecord(
     string UserId,

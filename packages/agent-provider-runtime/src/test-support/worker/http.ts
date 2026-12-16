@@ -103,7 +103,6 @@ export function createWorkerServer(engine: WorkerEngine, identity: () => Promise
                 response.end(); return;
               }
             }
-            if (record.receipt.usage) response.write(`event: usage\ndata: ${JSON.stringify({ runId: id, generation: record.receipt.generation, usage: record.receipt.usage })}\n\n`);
             if (terminal(record.receipt.state)) {
               response.write(`event: state\ndata: ${JSON.stringify(record.receipt)}\n\n`); response.end(); return;
             }

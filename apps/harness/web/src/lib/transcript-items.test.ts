@@ -1,10 +1,46 @@
 import { describe, expect, it } from "vitest";
-import { transcriptItems } from "./transcript-items";
+import { orderedHistory, transcriptItems } from "./transcript-items";
 import type { AssistantEvent } from "./assistant-api";
 
 const event = (seq: number, type: string, extra = {}): AssistantEvent => ({ seq, ts: "", type, ...extra });
 
 describe("transcript activity", () => {
+  it("places an older run's recovered answer in its original turn", () => {
+    const providerSource = { runId: "old", generation: "first", provider: { installationId: "one", appId: "agent", key: "chat" } };
+    const events = [event(1, "user_message"), event(2, "assistant_text", { providerSource }), event(3, "result", { providerSource }),
+      event(4, "user_message"), event(5, "assistant_text"), event(6, "assistant_text", { providerSource, providerHistoryEarlier: true })];
+    expect(transcriptItems(events, new Set()).map(item => item.key)).toEqual(["event-1", "event-2", "event-6", "event-4", "event-5"]);
+  });
+
+  it("applies original content to a summary already rendered in the live chat", () => {
+    const events = [event(1, "assistant_text", { providerEventId: "r:message:m", text: "Excerpt" }),
+      event(2, "tool_result", { providerEventId: "r:output:cmd", output: "Excerpt", truncated: true }),
+      event(3, "provider_history_order", { target: "r:message:m", messageText: "Full message" }),
+      event(4, "provider_history_order", { target: "r:output:cmd", toolOutput: "Full output", toolOutputTruncated: false })];
+    expect(orderedHistory(events).map(row => [row.seq, row.text ?? row.output, row.truncated]))
+      .toEqual([[1, "Full message", undefined], [2, "Full output", undefined]]);
+  });
+
+  it("orders recovered records by provider position", () => {
+    const scope = { sessionId: "s", epoch: "archive" };
+    const msg = (seq: number, position: number) => event(seq, "assistant_text", {
+      text: String(position), providerSource: { runId: "run" }, providerHistoryPosition: { ...scope, position },
+    });
+    expect(orderedHistory([msg(1, 140), msg(2, 185), msg(3, 211), msg(4, 210), msg(5, 180)]).map(e => e.text)).toEqual(["140", "180", "185", "210", "211"]);
+  });
+
+  it("joins live fragments by offset, restates the draft after a reconnect and yields to the finalized message", () => {
+    const fragment = (seq: number, offset: number, text: string) => event(seq, "provider_fragment", { target: "r:message:root:m", transient: true, offset, text });
+    const shown = (events: AssistantEvent[]) => orderedHistory(events).map(row => [row.type, row.text, row.incomplete]);
+    const live = [event(1, "user_message", { text: "hi" }), fragment(1, 0, "Hel"), fragment(1, 3, "lo")];
+    expect(shown(live)).toEqual([["user_message", "hi", undefined], ["assistant_text", "Hello", true]]);
+    // A reconnect snapshot restates the whole draft from offset 0; a repeated fragment adds nothing.
+    const reconnected = [...live, fragment(1, 0, "Hello wo"), fragment(1, 5, " wo"), fragment(1, 8, "rld")];
+    expect(shown(reconnected)).toEqual([["user_message", "hi", undefined], ["assistant_text", "Hello world", true]]);
+    const final = [...reconnected, event(2, "assistant_text", { providerEventId: "r:message:root:m", text: "Hello world!" })];
+    expect(shown(final)).toEqual([["user_message", "hi", undefined], ["assistant_text", "Hello world!", undefined]]);
+  });
+
   it("groups calls without hiding approvals, questions or answer prose", () => {
     const items = transcriptItems([
       event(1, "user_message"), event(2, "tool_use", { toolName: "Read" }),
@@ -25,6 +61,17 @@ describe("transcript activity", () => {
     expect(before[0].key).toBe(after[0].key);
     expect(after).toHaveLength(1);
     expect(after[0]).toMatchObject({ events: [{ seq: 2 }, { seq: 3 }] });
+  });
+
+  it("groups a paged transcript with usage and settings events exactly like live calls", () => {
+    const first = event(1, "tool_use", { toolName: "Read", toolUseId: "first" });
+    const second = event(5, "tool_use", { toolName: "Grep", toolUseId: "second" });
+    const failure = event(6, "tool_result", { toolUseId: "second", status: "failed", output: "Search failed" });
+    const live = transcriptItems([first, second, failure], new Set());
+    const history = transcriptItems([first, event(2, "context_usage"), event(3, "session_activity"),
+      event(4, "model_selection_changed"), second, failure], new Set());
+    expect(history).toEqual(live);
+    expect(history).toMatchObject([{ key: "activity-1", events: [first, second], toolResults: { 5: { status: "failed" } } }]);
   });
 });
 
@@ -49,6 +96,27 @@ it("does not bind ambiguous native IDs and retains unmatched result records at t
 it("deduplicates identical result delivery and makes conflicting results explicitly unknown", () => {
   const items = transcriptItems([event(1, "tool_use", { toolName: "Bash", toolUseId: "command" }), event(2, "command_result", { toolUseId: "command", status: "completed", exitCode: 0 }), event(3, "command_result", { toolUseId: "command", status: "failed", exitCode: 1 }), event(4, "command_result", { toolUseId: "command", status: "completed", exitCode: 0 })], new Set());
   expect(items).toHaveLength(1); expect(items[0]).toMatchObject({ commandResults: { 1: { status: "unknown", conflict: true } } });
+});
+
+it("keeps a reordered receipt separate without one earlier recorded call from the same turn and provider generation", () => {
+  const run = "9ba7e7b0-7c31-41c4-8cf5-89d743a28610";
+  const generation = "c0892982-ded2-4e8d-a5af-e69ab980e7bf";
+  const scope = { toolUseId: "one", providerGeneration: generation };
+  const call = event(2, "tool_use", { ...scope, toolName: "Command", providerEventId: `${run}:tool:root:a` });
+  const result = event(3, "tool_result", { ...scope, providerEventId: `${run}:output:root:a:completed`, status: "completed", output: "output" });
+  const command = event(4, "command_result", { ...scope, providerEventId: `${run}:command:root:a:completed`, status: "completed" });
+  for (const tail of [
+    [],
+    [{ ...call, seq: 5 }],
+    [{ ...call, providerGeneration: undefined }],
+    [{ ...call, providerEventId: `${run}:tool:child:a` }],
+    [event(6, "user_message"), call],
+    [call, { ...call, seq: 1 }],
+    [{ ...call, toolName: "ToolSearch" }, { ...call, seq: 1, toolName: "Read" }],
+  ]) {
+    const items = transcriptItems([result, command, ...tail], new Set(), new Map(), true);
+    expect(items.slice(0, 2).map(item => item.key)).toEqual(["event-3", "event-4"]);
+  }
 });
 
 it.each([event(2, "result", { status: "success" }), event(2, "error"), ...["idle", "cancelled", "failed", "abandoned"].map(status => event(2, "session_status", { status }))])("does not associate a late result after a terminal turn boundary: %j", boundary => {
@@ -152,4 +220,25 @@ it("never shows hidden setup output or assigns a hidden duplicate identity to a 
   const output = event(3, "tool_result", { toolUseId: "same", status: "completed", output: "private" });
   expect(transcriptItems([visible, hidden, output], new Set())[0]).toMatchObject({ toolResults: {} });
   expect(transcriptItems([{ ...hidden, toolName: "mcp__hosty-workspaces__environment_setup" }, output], new Set())).toHaveLength(1);
+});
+
+it("renders sparse partial input in its original item until final content replaces it", () => {
+  const fragment = (seq: number, position: number, text: string) => ({ seq, ts: "", type: "provider_fragment", target: "run:message:child:a",
+    providerEventId: "run:fragment:" + position, providerHistoryPosition: { sessionId: "s", epoch: "e", position }, text });
+  const chunks = [fragment(1, 2, "world"), fragment(2, 1, "Hello ")];
+  expect(orderedHistory(chunks)).toMatchObject([{ type: "assistant_text", text: "Hello world", incomplete: true }]);
+  expect(orderedHistory([...chunks, { seq: 3, ts: "", type: "assistant_text", providerEventId: "run:message:child:a", text: "Final" }]))
+    .toMatchObject([{ type: "assistant_text", text: "Final" }]);
+});
+
+it("recovers a replaced draft in one row only after the complete range arrives", () => {
+  const target = "run:message:root:msg";
+  const fragment = (seq: number, sourceSequence: string, text: string, messageBoundary?: "start" | "complete") =>
+    event(seq, "provider_fragment", { target, sourceSequence, text, messageBoundary });
+  const draft = fragment(1, "20", "obsolete"), reset = fragment(3, "21", "", "start");
+  const summary = event(2, "assistant_text", { providerEventId: target, text: "excerpt" });
+  const right = fragment(4, "23", "reply"), end = fragment(5, "24", "", "complete");
+  expect(orderedHistory([draft, summary, reset, right, end]).map(row => row.text)).toEqual(["excerpt"]);
+  const left = fragment(6, "22", "new ");
+  expect(orderedHistory([draft, summary, reset, right, end, left, left]).map(row => row.text)).toEqual(["new reply"]);
 });

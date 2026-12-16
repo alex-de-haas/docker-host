@@ -1,0 +1,18 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "release-artifacts",
+  "targets": {
+    "build-image": {
+      "command": "node scripts/releases/build.mjs image",
+      "cache": false
+    },
+    "publish-native": {
+      "command": "node scripts/releases/build.mjs native",
+      "cache": false
+    },
+    "build-validator": {
+      "command": "dotnet build apps/core/tests/Haas.Hosty.ReleaseValidation/Haas.Hosty.ReleaseValidation.csproj --configuration Release",
+      "cache": false
+    }
+  }
+}

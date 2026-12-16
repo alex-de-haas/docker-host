@@ -23,11 +23,26 @@ internal sealed record WorkspaceOwner(string AppId, DateTimeOffset Installation,
 }
 internal sealed record WorkspaceCoreBinding(string SourceRevision, string ProjectPath);
 internal sealed record WorkspaceApp(string AppId, DateTimeOffset Installation, string? Subpath);
+internal sealed record WorkspaceSourceBinding(string AppId, DateTimeOffset Installation, string[] SourceIds,
+    string[] ServiceKeys, string? TargetBranch, bool Primary, bool Previous = false);
 internal sealed record WorkspacePrepare(string RequestId, string SessionId, string AppId, string? SessionPath, string? TargetBranch = null,
     string? LeaseId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ExternalLabel = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ExpectedLocalHead = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, string>? SourceConnections = null);
+internal sealed record WorkspacePreparationFailure(string Repository, string[] SourceIds, string Code, string Error);
+internal sealed record WorkspacePreparationLease(string WorktreeId, string RequestId, string LeaseId);
+internal sealed record WorkspacePreparedWorktree(DevelopmentWorkspace Tree, string RequestId);
+internal sealed record WorkspacePreparationResult(DevelopmentWorkspace? Primary, WorkspacePreparedWorktree[] Worktrees,
+    WorkspacePreparationFailure[] Failures, WorkspacePreparationLease[] Leases, bool UsesNamedSources = false, string? WorkspaceId = null)
+{
+    public bool Complete => Failures.Length == 0;
+}
+internal sealed record WorkspacePreparationRepository(string Repository, string RequestId, string? LeaseId,
+    WorkspaceSourceBinding Binding, string? ConnectionId, WorkspacePreparationFailure? AdmissionFailure = null, string? AllocationGeneration = null);
+internal sealed record WorkspacePreparationReceipt(string Fingerprint, string ManifestRevision, DateTimeOffset Installation, string WorkspaceId,
+    WorkspacePreparationRepository[] Repositories, WorkspacePreparationFailure[]? Failures = null, string? AllocationGeneration = null);
 internal sealed record WorkspaceCommand(string RequestId, string? ExpectedHead = null, string? Message = null,
     string[]? Paths = null, string? AuthorName = null, string? AuthorEmail = null, string? LeaseId = null,
     string[]? PullRequests = null,
@@ -36,10 +51,12 @@ internal sealed record WorkspaceCommand(string RequestId, string? ExpectedHead =
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ReviewId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ConnectionId = null);
 internal sealed record WorkspaceDiffRequest(string Path, string View = "session");
+internal sealed record WorkspaceMergeConflict(string[]? Paths, bool Truncated = false);
 internal sealed record WorkspaceOperation(string Id, string Kind, string Fingerprint, string State,
     string? BeforeHead = null, string? ResultHead = null, string? Error = null, WorkspaceCommand? Command = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LocalRemoteCommand? RemoteCommand = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkspaceOwner? Actor = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkspaceOwner? Actor = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkspaceMergeConflict? MergeConflict = null);
 internal sealed record WorkspaceObservation(DateTimeOffset At, string State, string? Head = null,
     string? TargetHead = null, int? Ahead = null, int? Behind = null, bool Conflict = false,
     AppSourceStatus? Local = null, string[]? SessionFiles = null, string? Error = null);
@@ -54,6 +71,8 @@ internal sealed record DevelopmentWorkspace
     public string WorkspaceId => DevelopmentWorkspaceService.Hash("workspace\n" + DevelopmentWorkspaceService.OwnerIdentity(Owner));
     public required string Repository { get; init; }
     public required string RepositoryId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AllocationGeneration { get; init; }
     public required string Path { get; init; }
     public required string Branch { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -64,9 +83,16 @@ internal sealed record DevelopmentWorkspace
     public required string? SessionPath { get; init; }
     public SourceReadGrant? SourceGrant { get; init; }
     public string State { get; init; } = "preparing";
+    // Collection projection only; the logical workspace owns the workflow record.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkflowState { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? CompletedAt { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WorkspaceCoreBinding? Core { get; init; }
     public WorkspaceApp[] Apps { get; init; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkspaceSourceBinding[]? ServiceSources { get; init; }
     public WorkspaceOperation[] Operations { get; init; } = [];
     public string[] Leases { get; init; } = [];
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

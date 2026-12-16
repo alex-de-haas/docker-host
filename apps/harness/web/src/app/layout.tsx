@@ -4,6 +4,7 @@ import { HostyNextOverlay as HostyOverlay } from "@hosty-sdk/app/next";
 import { HostLaunchBridge, HostThemeBridge } from "@hosty-sdk/app/react";
 import { themeBootstrapScript } from "@hosty-sdk/app/theme";
 import { ThemeFavicon } from "../../../../../shared/web/theme-favicon";
+import { ActionToastProvider } from "@/components/action-feedback";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -47,7 +48,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         */}
         <HostLaunchBridge />
         <HostThemeBridge />
-        <HostyOverlay>{children}</HostyOverlay>
+        <ActionToastProvider><HostyOverlay>{children}</HostyOverlay></ActionToastProvider>
       </body>
     </html>
   );

@@ -1,6 +1,6 @@
 ---
 created: 2026-10-30
-updated: 2026-11-06
+updated: 2026-12-08
 summary: Core-owned annotated feedback with app-owned local drafts, reviewed Harness chat delivery, exact-prompt outcomes and workspace-aware retention.
 components: [apps/core, apps/harness, apps/shell, apps/desktop, packages/app-sdk]
 ---
@@ -207,16 +207,15 @@ Each review refreshes destination availability. Administrators can send successi
 same existing chat without creating a new one or changing its agent settings. Reloading the page
 restores the normal new-chat default.
 
-New-chat review offers an agent profile or custom provider connection, model, catalog-supported
-reasoning effort and Normal/Autonomous mode. A profile retains its provider/model/reasoning bundle;
-custom settings select these separately without changing saved defaults. Choosing Autonomous is
-explicit and describes its approval behavior. Existing destinations use the chat's current agent,
-reasoning and autonomy; feedback delivery never reconfigures them. Unavailable choices block new-chat
+New-chat review offers an agent profile or a custom provider connection, model and catalog-supported
+reasoning effort. A profile retains its provider/model/reasoning bundle. Custom settings select
+these separately without changing saved defaults. Existing destinations keep the chat's current
+agent and reasoning settings. Unavailable choices block new-chat
 delivery and offer an explicit refresh. Changing models clears effort unsupported by the new model.
 All choices remain draft-only until Send. The server validates and stores initial configuration
 atomically with creation and includes it in the creation receipt, preserving the same configuration
 and chat across uncertain retries. A selected profile includes its reviewed revision.
-The review initializes compatible custom model/effort and autonomy from the authenticated user's
+The review initializes compatible model and effort settings from the authenticated user's
 [remembered browser choices](../harness-composer-controls/feature.md#remembered-manual-choices).
 An explicit choice in the review takes precedence, and cancellation writes no browser preferences.
 
@@ -345,7 +344,7 @@ without a workspace remain in the global inbox. Retention is independent of PR m
   owner/permission checks, current-installation scope, exact historical/live identity and redacted
   snapshots. Component and hook coverage checks compact summaries, Markdown disclosures, inert
   images, original text, attachments, session changes, focus recovery and failed/stale reads.
-- New-chat tests cover atomic provider/model/effort/autonomy creation, selected profile revisions,
+- New-chat tests cover atomic provider, model and effort selection at creation, selected profile revisions,
   unavailable catalogs, profile refresh/review, unsupported-effort reset, cancellation without writes,
   unchanged settings on existing chats and replay after provider/profile removal. Browser checks
   measure long destination names at desktop, narrow and short viewport sizes with fixed dialog actions.

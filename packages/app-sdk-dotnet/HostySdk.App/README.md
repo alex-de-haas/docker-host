@@ -60,6 +60,19 @@ app identity or delegated token. Provider-side `ValidateAsync()` checks live aut
 Service credentials stay in the app backend and are sent only to Core. A provider credential conveys
 no general administrator authority. See [Provider consumption](../../../docs/features/provider-consumption/feature.md).
 
+For named implementations, call `ListImplementationsAsync` and save the exact app installation,
+interface key and implementation ID. Use `TextToSpeechCapabilitiesAsync` before calling
+`SynthesizeAsync(selected, text, cancellationToken)`. Dispose the streaming HTTP response after
+playback or cancellation. Providers publish each complete revision with `PublishImplementationsAsync`
+and obtain its authorized implementation ID from `ValidateAsync`.
+
+Use `HostyProviderClient.ResolveSpeechTargetLanguage(requested, preferences, capabilities)` to
+resolve the target once per playback. It gives an explicit request priority over the acting user's
+`HostySpeechLanguagePreferences`. An unsupported explicit language raises
+`speech_target_language_unsupported`. An unavailable automatic target resolves to `null`.
+Pass the result to `SynthesizeAsync(selected, text, targetLanguage, cancellationToken)`.
+See the [app manifest guide](../../../skills/hosty-app-skill/references/app-manifest.md#named-provider-implementations).
+
 ## Assistant MCP credentials
 
 Use `HostyScopedTokenClient.IntrospectMcpAsync` only in MCP handlers. It sends an explicit MCP
@@ -82,3 +95,12 @@ replaying a possibly completed mutation. Provider/MCP clients can use `TokenAsyn
 existing user credential input. Keep these credentials on the server. See
 [Continuous App Access](../../../docs/features/continuous-app-access/feature.md) for scope creation,
 ordinary logout versus explicit revocation, and installation/permission checks.
+
+### Owner-managed storage
+
+The `storage-maintenance` provider kind supports exact operation-bound validation with
+`HostyProviderClient.ValidateMediatedAsync`. A reviewed disposable cache that opts into
+scheduled eviction can use `HostyStoragePolicyPreviewRequest` and
+`HostyStoragePolicyApplyRequest` for the `policy-preview` and `policy-apply` routes. Validate
+the raw request bytes under the owner lock, verify the group and the current installation,
+and return a durable, idempotent `HostyStorageCleanupResult` for the same request UUID.

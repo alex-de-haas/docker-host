@@ -8,12 +8,11 @@ import { DevelopmentMcp, DEVELOPMENT_PROVIDER, DEVELOPMENT_IDENTITY, development
 import { SettingsStore } from "../settings/store.js";
 import { McpToolPolicy, ruleKey, type ToolMode } from "./policy.js";
 
-const cases = [false, true].flatMap(autonomous => (["ask", "run", "disabled"] as ToolMode[]).map(mode => ({ autonomous, mode })));
-it.each(cases)("keeps context HTTP tools session-bound with autonomous=$autonomous and mode=$mode", async ({ autonomous, mode }) => {
+it.each<ToolMode>(["ask", "run", "disabled"])("keeps context HTTP tools session-bound with mode=%s", async mode => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "hosty-context-policy-"));
   const invoked = vi.fn(async (_id, _action, _input, guard?: () => Promise<void>) => { await guard?.(); return { revision: 1, appIds: ["notes"] }; });
   const approvals: string[] = [];
-  const policy = new McpToolPolicy(new SettingsStore(dir), async (_id, event) => { approvals.push(event.approvalId); }, async () => {}, 10_000, () => autonomous);
+  const policy = new McpToolPolicy(new SettingsStore(dir), async (_id, event) => { approvals.push(event.approvalId); }, async () => {}, 10_000);
   const mcp = new DevelopmentMcp(invoked); mcp.policy = policy;
   const server = createServer((req, res) => { void mcp.handle(req, res, new URL(req.url!, "http://local").pathname); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));

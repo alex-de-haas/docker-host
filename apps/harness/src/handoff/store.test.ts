@@ -78,7 +78,7 @@ describe("durable assistant handoffs", () => {
   });
   it.each(["cancelled", "abandoned"])("settles accepted execution when the conversation is %s", async state => {
     await settings.update({ immediateHandoffs: true });
-    const { value } = await handoffs.prepare("alice", { ...input(), prompt: "write a file" });
+    const { value } = await handoffs.prepare("alice", { ...input(), prompt: "reviewtool" });
     await handoffs.finalize("alice", value.handoffId, []);
     await vi.waitFor(async () => expect((await manager.getSession(value.conversationId))?.status).toBe("awaiting_approval"));
     if (state === "cancelled") await manager.cancelSession(value.conversationId);
@@ -87,7 +87,7 @@ describe("durable assistant handoffs", () => {
   });
   it("settles a persisted abandoned execution without hydrating its session", async () => {
     await settings.update({ immediateHandoffs: true });
-    const { value } = await handoffs.prepare("alice", { ...input(), prompt: "write a file" });
+    const { value } = await handoffs.prepare("alice", { ...input(), prompt: "reviewtool" });
     await handoffs.finalize("alice", value.handoffId, []);
     await vi.waitFor(async () => expect((await manager.getSession(value.conversationId))?.status).toBe("awaiting_approval"));
     await manager.shutdown(); manager = makeManager();

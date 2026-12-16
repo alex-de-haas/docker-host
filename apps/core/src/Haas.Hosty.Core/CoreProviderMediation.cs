@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HostySdk.App;
 
 namespace Haas.Hosty.Core;
@@ -12,13 +14,27 @@ internal sealed record CoreProviderPolicy(string Kind, string Operation, string 
     internal void Require(CoreCapabilityCaller caller)
     {
         if (Administrator && !AppAccessPolicy.IsAdmin(caller.User))
-            throw new AppIdentityException("admin_required", "Native execution requires a current administrator.");
+            throw new AppIdentityException("admin_required", "This operation requires a current administrator.");
+        if (Kind == PlatformCapabilities.StorageMaintenance)
+        {
+            if (Operation == AppStorageCleanupContract.PolicyApply && caller.Authority?.Kind != "storage-policy"
+                || caller.Authority?.Kind == "storage-policy" && !AppStorageCleanupContract.IsPolicyOperation(Operation)
+                || caller.Authority?.Kind is not ("operator" or "app" or "storage-policy"))
+                throw new AppIdentityException("permission_denied", "Use current authority for this reviewed storage operation.");
+        }
         if (caller.App is not null)
             foreach (var permission in Permissions) caller.Require("", permission);
         else foreach (var scope in Scopes) caller.Require(scope, "");
     }
     internal static CoreProviderPolicy For(string kind, string operation)
     {
+        if (kind == PlatformCapabilities.StorageMaintenance && (operation is "preview" or "apply" || AppStorageCleanupContract.IsPolicyOperation(operation)))
+        {
+            var apply = operation is "apply" or AppStorageCleanupContract.PolicyApply;
+            return new(kind, operation, "storage_cleanup_" + operation, [],
+                [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage, .. apply ? new[] { CoreAppPermissions.CleanupStorage } : []],
+                operation, Administrator: true, Mutation: apply);
+        }
         if (kind == "tasks" && operation is "options" or "list" or "get" or "create" or "edit" or "action" or "execute")
         {
             var write = operation is "create" or "edit" or "action" or "execute";
@@ -39,6 +55,9 @@ internal sealed record CoreProviderPolicy(string Kind, string Operation, string 
         {
             var details = operation switch
             {
+                "profiles.list" => ("agent_session_profiles", "session.profiles"),
+                "launch.options" => ("agent_session_launch_options", "session.launch-options"),
+                "sessions.start" => ("start_session", "session.start"),
                 "sessions.query" => ("agent_session_list", "session.list"),
                 "sessions.get" => ("agent_session_get", "session.read"),
                 "runs.get" => ("agent_run_get", "session.read"),
@@ -47,10 +66,11 @@ internal sealed record CoreProviderPolicy(string Kind, string Operation, string 
                 _ => throw Invalid(),
             };
             var control = operation == "runs.cancel";
+            var start = operation == "sessions.start";
             return new(kind, operation, details.Item1,
-                [AccessTokenScopes.McpAgentSessionsRead, .. control ? new[] { AccessTokenScopes.McpAgentSessionsControl } : []],
-                [CoreAppPermissions.AgentSessionProviders, CoreAppPermissions.AgentSessionsRead, .. control ? new[] { CoreAppPermissions.AgentSessionsControl } : []],
-                details.Item2, true, control);
+                [AccessTokenScopes.McpAgentSessionsRead, .. control ? new[] { AccessTokenScopes.McpAgentSessionsControl } : [], .. start ? new[] { AccessTokenScopes.McpAgentSessionsStart } : []],
+                [CoreAppPermissions.AgentSessionProviders, CoreAppPermissions.AgentSessionsRead, .. control ? new[] { CoreAppPermissions.AgentSessionsControl } : [], .. start ? new[] { CoreAppPermissions.AgentSessionsStart } : []],
+                details.Item2, true, control || start);
         }
         if (kind == "conversation-history")
         {
@@ -92,28 +112,33 @@ internal sealed record CoreProviderPolicy(string Kind, string Operation, string 
 }
 internal sealed record CoreProviderClaims(int Version, string UserId, string PrincipalId, CoreCallerAuthority Origin,
     HostyProviderRef Provider, string? ProviderRevision, string Kind, string Operation, string Method, string Path,
-    string BodyHash, string[] ResourceIds, long Expires, CoreHistoryExportScope? Export = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskExecutorDelegation? TaskDelegation = null, CoreAgentWorkflowGrant? AgentWorkflow = null);
+    string BodyHash, string[] ResourceIds, long Expires, CoreHistoryExportScope? Export = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskExecutorDelegation? TaskDelegation = null, CoreAgentWorkflowGrant? AgentWorkflow = null, string? ImplementationIncarnation = null);
 internal sealed record CoreProviderIntrospectionRequest(string Token, string Kind, string Key, string Operation,
     string Method, string Path, string BodyHash);
 internal sealed record CoreProviderInvocation(int Version, string UserId, string HostRole, string PrincipalId,
-    string? CallerAppId, string? CallerInstallation, string Kind, string Key, string Operation, string[] ResourceIds, CoreHistoryExportScope? Export = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskExecutorDelegation? TaskDelegation = null, CoreTaskWorkflowBinding? TaskWorkflow = null, CoreAgentWorkflowInvocation? AgentExecution = null);
+    string? CallerAppId, string? CallerInstallation, string Kind, string Key, string Operation, string[] ResourceIds, CoreHistoryExportScope? Export = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskExecutorDelegation? TaskDelegation = null, CoreTaskWorkflowBinding? TaskWorkflow = null, CoreAgentWorkflowInvocation? AgentExecution = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? ImplementationId = null);
 internal sealed record CoreProviderBinding(string Token, ProviderDescriptor Descriptor);
-internal sealed record CoreProviderError(string Code, string Message, bool Retryable, string? OperationRef = null);
+internal sealed record CoreProviderDiagnostic(string Id, string Stage, long ElapsedMs, string Failure);
+internal sealed record CoreProviderError(string Code, string Message, bool Retryable, string? OperationRef = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoreProviderDiagnostic? Diagnostic = null);
 internal sealed record CoreProviderFailure(CoreProviderError Error);
-internal sealed class CoreProviderException(string code, string message, int status, bool retryable = false, string? operationRef = null) : Exception(message)
+internal sealed class CoreProviderException(string code, string message, int status, bool retryable = false, string? operationRef = null,
+    CoreProviderDiagnostic? diagnostic = null) : Exception(message)
 {
     internal int Status { get; } = status;
-    internal CoreProviderError Error { get; } = new(code, message, retryable, operationRef);
+    internal CoreProviderError Error { get; } = new(code, message, retryable, operationRef, diagnostic);
 }
 
 internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppIdentityService identity, CoreCapabilityAuthorization authorization,
-    DelegatedTokenSigningKey signing, IClock clock, IHttpClientFactory clients, CoreProviderOperationStore operations, CoreHistoryExportStore historyExports, IServiceProvider services)
+    DelegatedTokenSigningKey signing, IClock clock, IHttpClientFactory clients, CoreProviderOperationStore operations, CoreHistoryExportStore historyExports, IServiceProvider services, CoreDataPaths storagePaths,
+    ILogger<CoreProviderMediation> logger)
 {
     internal const string Prefix = "hosty_provider.2.";
     internal const string ClientName = "core-provider";
     internal const int MaxBytes = 1024 * 1024;
 
-    internal async Task<ProviderDirectory> ListAsync(CoreCapabilityCaller caller, string kind, CancellationToken ct)
+    internal async Task<ProviderDirectory> ListAsync(CoreCapabilityCaller caller, string kind, CancellationToken ct, bool named = false)
     {
         var policy = CoreProviderPolicy.For(kind, kind == "tasks" ? "list" : kind == "task-executor" ? "options" : kind == "agent-sessions" ? "sessions.get" : "capabilities");
         // Discovery carries no content, but still needs current client permission and provider access.
@@ -122,7 +147,7 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         var result = new List<ProviderDescriptor>();
         foreach (var app in await apps.ListAppRecordsAsync(ct))
         {
-            var descriptors = ProviderAccessService.Describe(app, kind).ToArray();
+            var descriptors = ProviderAccessService.Describe(app, kind, named).ToArray();
             if (descriptors.Length == 0) continue;
             try { await identity.RequireAccessibleUserAsync(app.Id, caller.User.Id, ct); }
             catch (AppIdentityException) { continue; }
@@ -131,6 +156,14 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         }
         return new(result);
     }
+    internal async Task<bool> DeclaresConversationHistoryAsync(HostyProviderRef provider, CancellationToken ct)
+    {
+        var app = await apps.GetAppAsync(provider.AppId, ct);
+        return app is not null && PanelIdentity.Installation(app) == provider.InstallationId
+            && ProviderAccessService.Find(app, "conversation-history", provider.Key, provider.ImplementationId) is { Version: 1 } history
+            && history.Capabilities.Contains("history.read");
+    }
+
     internal async Task<ProviderDescriptor> ResolveAsync(CoreCapabilityCaller caller, HostyProviderRef provider, string kind, CancellationToken ct)
     {
         ValidateReference(provider);
@@ -138,7 +171,7 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         if (app is null || PanelIdentity.Installation(app) != provider.InstallationId)
             throw new CoreProviderException("provider_unavailable", "The selected provider installation is unavailable.", 503, true);
         await identity.RequireAccessibleUserAsync(app.Id, caller.User.Id, ct);
-        return ProviderAccessService.Describe(app, kind).SingleOrDefault(d => d.Key == provider.Key)
+        return ProviderAccessService.Find(app, kind, provider.Key, provider.ImplementationId)
             ?? throw new CoreProviderException("provider_unavailable", "The selected installation does not declare this interface.", 503, true);
     }
     internal async Task<CoreProviderBinding> IssueAsync(CoreCapabilityCaller caller, HostyProviderRef provider,
@@ -146,7 +179,7 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
     {
         ValidateReference(provider);
         if (caller.Authority is null) throw new AppIdentityException("permission_denied", "Current originating authority is required.");
-        caller = await authorization.RevalidateAsync(caller.Authority, caller.User.Id, caller.PrincipalId, policy.Kind, provider.AppId, provider.Key, policy.ToolName, ct);
+        caller = await authorization.RevalidateAsync(caller.Authority, caller.User.Id, caller.PrincipalId, policy.Kind, provider, policy.ToolName, ct);
         policy.Require(caller);
         var descriptor = await ResolveAsync(caller, provider, policy.Kind, ct);
         if (descriptor.Version != 1) throw new CoreProviderException("version_unsupported", "The selected provider does not implement version 1.", 422);
@@ -161,84 +194,189 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         foreach (var id in resources) ValidateId(id);
         var app = (await apps.GetAppAsync(provider.AppId, ct))!;
         var export = await ExportScopeAsync(caller, provider, policy, ct);
+        var bodyHash = Hash(body);
+        if (policy.Kind == PlatformCapabilities.StorageMaintenance)
+            RequireStorageScope(app, provider, resources, policy.Operation, caller.Authority, method, path, bodyHash);
         var claims = new CoreProviderClaims(2, caller.User.Id, caller.PrincipalId, caller.Authority!, provider,
-            app.PermissionRevision, policy.Kind, policy.Operation, method, path, Hash(body), resources, clock.UtcNow.AddSeconds(120).ToUnixTimeSeconds(), export, taskDispatch, taskDelegation);
+            app.PermissionRevision, policy.Kind, policy.Operation, method, path, bodyHash, resources, clock.UtcNow.AddSeconds(120).ToUnixTimeSeconds(), export, taskDispatch, taskDelegation, ImplementationIncarnation: descriptor.Incarnation);
         var data = Prefix + Encode(JsonSerializer.SerializeToUtf8Bytes(claims, CoreJson.TypeInfo<CoreProviderClaims>()));
         return new(data + "." + Encode(signing.Sign(Encoding.UTF8.GetBytes(data))), descriptor);
     }
     internal async Task<CoreProviderInvocation> IntrospectAsync(AppRecord provider, CoreProviderIntrospectionRequest input, CancellationToken ct)
     {
-        CoreProviderClaims claims;
-        try
-        {
-            if (input.Token.Length > 32768 || !input.Token.StartsWith(Prefix, StringComparison.Ordinal)) throw new FormatException();
-            var parts = input.Token[Prefix.Length..].Split('.');
-            if (parts.Length != 2 || !signing.Verify(Encoding.UTF8.GetBytes(Prefix + parts[0]), Decode(parts[1]))) throw new FormatException();
-            claims = JsonSerializer.Deserialize(Decode(parts[0]), CoreJson.TypeInfo<CoreProviderClaims>()) ?? throw new FormatException();
-        }
-        catch (Exception ex) when (ex is FormatException or JsonException or CryptographicException or ArgumentException)
-        { throw new AppIdentityException("token_invalid", "Invalid mediated provider credential."); }
+        var claims = ReadClaims(input.Token);
         if (claims.Version != 2 || claims.Expires <= clock.UtcNow.ToUnixTimeSeconds() || claims.Provider.AppId != provider.Id
             || claims.Provider.InstallationId != PanelIdentity.Installation(provider) || claims.ProviderRevision != provider.PermissionRevision
             || claims.Kind != input.Kind || claims.Provider.Key != input.Key || claims.Operation != input.Operation
             || claims.Method != input.Method || claims.Path != input.Path || claims.BodyHash != input.BodyHash)
             throw new AppIdentityException("token_invalid", "The credential does not match this exact current provider operation.");
-        var policy = CoreProviderPolicy.For(claims.Kind, claims.Operation);
+        return await InspectClaims(provider, claims, input, ct);
+    }
+
+    private CoreProviderClaims ReadClaims(string token)
+    {
+        try
+        {
+            if (token.Length > 32768 || !token.StartsWith(Prefix, StringComparison.Ordinal)) throw new FormatException();
+            var parts = token[Prefix.Length..].Split('.');
+            if (parts.Length != 2 || !signing.Verify(Encoding.UTF8.GetBytes(Prefix + parts[0]), Decode(parts[1]))) throw new FormatException();
+            return JsonSerializer.Deserialize(Decode(parts[0]), CoreJson.TypeInfo<CoreProviderClaims>()) ?? throw new FormatException();
+        }
+        catch (Exception ex) when (ex is FormatException or JsonException or CryptographicException or ArgumentException)
+        { throw new AppIdentityException("token_invalid", "Invalid mediated provider credential."); }
+    }
+
+    // A provider can redeem this operation-bound credential only at the agent authorization
+    // boundary, using the installation service identity of the agent-session consumer.
+    internal async Task<CoreProviderClaims> SessionStartClaimsAsync(AppRecord consumer, string token, CancellationToken ct, bool allowProfileRead = false)
+    {
+        var claims = ReadClaims(token);
+        if (claims.Version != 2 || claims.Expires <= clock.UtcNow.ToUnixTimeSeconds()
+            || claims.Kind != "agent-sessions" || (claims.Operation != "sessions.start" && !(allowProfileRead && claims.Operation is ("profiles.list" or "launch.options")))
+            || claims.Provider.AppId != consumer.Id || claims.Provider.InstallationId != PanelIdentity.Installation(consumer)
+            || claims.ProviderRevision != consumer.PermissionRevision
+            || (claims.Operation == "sessions.start"
+                ? claims.ResourceIds.Length != 1 || !Guid.TryParseExact(claims.ResourceIds[0], "D", out _)
+                : claims.ResourceIds.Length != 0))
+            throw new AppIdentityException("token_invalid", "The credential does not authorize an external session start for this installation.");
+        await InspectClaims(consumer, claims, new(token, claims.Kind, claims.Provider.Key, claims.Operation,
+            claims.Method, claims.Path, claims.BodyHash), ct);
+        return claims;
+    }
+
+    private async Task<CoreProviderInvocation> InspectClaims(AppRecord provider, CoreProviderClaims claims, CoreProviderIntrospectionRequest input, CancellationToken ct)
+    {
         if (claims.Operation == "session.workflow" || claims.AgentWorkflow is not null)
             return await IntrospectSessionWorkflow(provider, claims, input, ct);
+        var policy = CoreProviderPolicy.For(claims.Kind, claims.Operation);
         if (claims.Kind == "task-executor" && claims.Operation.StartsWith("dispatch.", StringComparison.Ordinal)
             && (claims.TaskDelegation is null || claims.Origin.Kind != "task-dispatch"
                 || claims.TaskDelegation.Dispatch != claims.Origin.TaskDispatch))
             throw new AppIdentityException("token_invalid", "Executor dispatch requires its exact Core authorization.");
-        var caller = await authorization.RevalidateAsync(claims.Origin, claims.UserId, claims.PrincipalId, claims.Kind, provider.Id, claims.Provider.Key, policy.ToolName, ct);
+        var caller = await authorization.RevalidateAsync(claims.Origin, claims.UserId, claims.PrincipalId, claims.Kind, claims.Provider, policy.ToolName, ct);
         policy.Require(caller);
         var descriptor = await ResolveAsync(caller, claims.Provider, claims.Kind, ct);
-        if (!descriptor.Available || descriptor.Version != 1 || policy.Capability is { } capability && !descriptor.Capabilities.Contains(capability))
+        if (!descriptor.Available || descriptor.Incarnation != claims.ImplementationIncarnation || descriptor.Version != 1 || policy.Capability is { } capability && !descriptor.Capabilities.Contains(capability))
             throw new AppIdentityException("provider_unavailable", "The reviewed provider interface changed or is unavailable.");
+        if (policy.Kind == PlatformCapabilities.StorageMaintenance)
+            RequireStorageScope(await apps.GetAppAsync(provider.Id, ct), claims.Provider, claims.ResourceIds,
+                policy.Operation, caller.Authority, claims.Method, claims.Path, claims.BodyHash);
         var export = await ExportScopeAsync(caller, claims.Provider, policy, ct);
         if (CoreJson.Text(export) != CoreJson.Text(claims.Export)) throw new AppIdentityException("permission_denied", "The approved export corpus changed.");
         return new(2, caller.User.Id, caller.User.Role, caller.PrincipalId, caller.App?.Id,
-            caller.App is null ? null : PanelIdentity.Installation(caller.App), claims.Kind, claims.Provider.Key, claims.Operation, claims.ResourceIds, export, claims.TaskDispatch, claims.TaskDelegation, claims.Kind == "tasks" ? claims.Origin.TaskWorkflow : null);
+            caller.App is null ? null : PanelIdentity.Installation(caller.App), claims.Kind, claims.Provider.Key, claims.Operation, claims.ResourceIds, export, claims.TaskDispatch, claims.TaskDelegation, claims.Kind == "tasks" ? claims.Origin.TaskWorkflow : null, ImplementationId: claims.Provider.ImplementationId);
     }
     internal async Task<JsonElement> SendAsync<T>(CoreCapabilityCaller caller, HostyProviderRef provider, CoreProviderPolicy policy,
         string method, string path, T input, string[] resources, string? requestId, CancellationToken ct,
-        CoreTaskDispatchRef? taskDispatch = null, CoreTaskExecutorDelegation? taskDelegation = null)
+        CoreTaskDispatchRef? taskDispatch = null, CoreTaskExecutorDelegation? taskDelegation = null,
+        Func<JsonElement, JsonElement>? validateResponse = null, string? requiredCapability = null)
     {
         ValidateReference(provider);
         var body = RequestBody(input, policy.Mutation ? requestId = CoreProviderOperationStore.Normalize(requestId) : null);
+        policy.Require(caller);
+        var bindLaunch = policy is { Kind: "agent-sessions", Operation: "sessions.start" } && provider.ImplementationId is not null;
+        var launchIncarnation = bindLaunch ? (await ResolveAsync(caller, provider, policy.Kind, ct)).Incarnation : null;
         async Task<JsonElement> Dispatch()
         {
-            var binding = await IssueAsync(caller, provider, policy, method, path, body, resources, ct, taskDispatch, taskDelegation);
+            var diagnosticId = policy.Kind == "conversation-history" && policy.Operation is
+                "entries.query" or "entries.get" or "conversations.get" or "conversations.query" or "capabilities"
+                ? Guid.NewGuid().ToString("N") : null;
+            var started = Stopwatch.GetTimestamp();
+            var stage = "provider_admission";
+            CoreProviderDiagnostic? Diagnose(string failure)
+            {
+                if (diagnosticId is null) return null;
+                var elapsed = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                logger.LogWarning("History {Operation} diagnostic {DiagnosticId} failed at {Stage} after {ElapsedMs} ms ({Failure})",
+                    policy.Operation, diagnosticId, stage, elapsed, failure);
+                return new(diagnosticId, stage, elapsed, failure);
+            }
+            CoreProviderBinding binding;
+            try
+            {
+                binding = await IssueAsync(caller, provider, policy, method, path, body, resources, ct, taskDispatch, taskDelegation);
+            }
+            catch (CoreProviderException ex) when (diagnosticId is not null && ex.Status >= 500)
+            {
+                throw new CoreProviderException(ex.Error.Code, ex.Message, ex.Status, ex.Error.Retryable, ex.Error.OperationRef, Diagnose("provider_unavailable"));
+            }
+            if (requiredCapability is not null && !binding.Descriptor.Capabilities.Contains(requiredCapability))
+                throw new CoreProviderException("provider_capability_required", "The selected provider does not support this launch option.", 409);
+            if (bindLaunch && binding.Descriptor.Incarnation != launchIncarnation)
+                throw new CoreProviderException("provider_changed", "The selected launch implementation changed.", 409);
             using var request = new HttpRequestMessage(new HttpMethod(method), binding.Descriptor.Url!.TrimEnd('/') + path);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", binding.Token);
             request.Headers.Accept.Add(new("application/json"));
+            if (diagnosticId is not null) request.Headers.Add("X-Hosty-History-Diagnostic", diagnosticId);
             if (body.Length > 0) { request.Content = new ByteArrayContent(body); request.Content.Headers.ContentType = new("application/json"); }
             try
             {
+                stage = "response_headers";
                 using var response = await clients.CreateClient(ClientName).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                stage = "response_body";
                 var bytes = await ReadBoundedAsync(response.Content, ct);
+                stage = "response_json";
                 using var document = JsonDocument.Parse(bytes);
                 if (!response.IsSuccessStatusCode)
                 {
-                    var error = document.RootElement.TryGetProperty("error", out var nested) && nested.ValueKind == JsonValueKind.Object ? nested : document.RootElement;
-                    throw new CoreProviderException(error.TryGetProperty("code", out var code) ? code.GetString() ?? "provider_failed" : "provider_failed",
-                        error.TryGetProperty("message", out var message) ? message.GetString() ?? "Provider request failed." : "Provider request failed.",
+                    stage = "provider_status";
+                    var root = document.RootElement;
+                    var error = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var nested)
+                        && nested.ValueKind == JsonValueKind.Object ? nested : root;
+                    throw new CoreProviderException(ErrorText(error, "code") ?? "provider_failed",
+                        ErrorText(error, "message") ?? "Provider request failed.",
                         (int)response.StatusCode, (int)response.StatusCode >= 500, requestId);
                 }
                 // Recheck originating grants before delivering data after a slow provider call.
-                var fresh = await authorization.RevalidateAsync(caller.Authority!, caller.User.Id, caller.PrincipalId, policy.Kind, provider.AppId, provider.Key, policy.ToolName, ct);
+                stage = "reauthorization";
+                var fresh = await authorization.RevalidateAsync(caller.Authority!, caller.User.Id, caller.PrincipalId, policy.Kind, provider, policy.ToolName, ct);
                 policy.Require(fresh);
                 await ExportScopeAsync(fresh, provider, policy, ct);
-                return document.RootElement.Clone();
+                if (policy.Kind == PlatformCapabilities.StorageMaintenance)
+                    RequireStorageScope(await apps.GetAppAsync(provider.AppId, ct), provider, resources,
+                        policy.Operation, fresh.Authority, method, path, Hash(body));
+                stage = "response_validation";
+                return validateResponse?.Invoke(document.RootElement) ?? document.RootElement.Clone();
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
-            { throw new CoreProviderException("provider_unavailable", policy.Mutation ? "The provider outcome is uncertain. Recover using the same request ID and unchanged input." : "The provider did not return a valid bounded response.", 503, true, requestId); }
+            catch (CoreProviderException ex) when (diagnosticId is not null && (ex.Status >= 500 || ex.Error.Code == "budget_exceeded"))
+            {
+                var diagnostic = Diagnose(stage == "provider_status" ? "provider_error" : "response_rejected");
+                throw new CoreProviderException(ex.Error.Code, ex.Message, ex.Status, ex.Error.Retryable, ex.Error.OperationRef, diagnostic);
+            }
+            catch (OperationCanceledException) when (diagnosticId is not null && ct.IsCancellationRequested)
+            { throw; }
+            catch (JsonException) when (diagnosticId is not null && stage == "response_validation")
+            { throw new CoreProviderException("provider_response_invalid", "The provider returned an invalid response.", 502, diagnostic: Diagnose("invalid_response")); }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException
+                || diagnosticId is not null && stage == "response_body" && ex is IOException)
+            {
+                var failure = ex is TaskCanceledException ? "timeout" : ex is JsonException ? "invalid_json" : "transport";
+                throw new CoreProviderException("provider_unavailable",
+                    policy.Mutation ? "The provider outcome is uncertain. Recover using the same request ID and unchanged input." : "The provider did not return a valid bounded response.",
+                    503, true, requestId, Diagnose(failure));
+            }
         }
-        policy.Require(caller);
-        return policy.Mutation
-            ? await operations.ExecuteAsync(caller, provider, policy, method, path, body, requestId, Dispatch, ct)
+        // Scheduled storage has its own bounded pending receipt and passes the same stable
+        // request to the owner. Hourly runs do not allocate unbounded generic operation receipts.
+        return policy.Mutation && caller.Authority?.Kind != "storage-policy"
+            ? await operations.ExecuteAsync(caller, provider, policy, method, path, body, requestId, Dispatch, ct,
+                policy.Kind == PlatformCapabilities.StorageMaintenance ? resources.LastOrDefault() : launchIncarnation)
             : await Dispatch();
     }
+    private static string? ErrorText(JsonElement error, string field)
+        => error.ValueKind == JsonValueKind.Object && error.TryGetProperty(field, out var value)
+            && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private void RequireStorageScope(AppRecord? app, HostyProviderRef provider, string[] resources,
+        string operation, CoreCallerAuthority? origin, string method, string path, string bodyHash)
+    {
+        if (origin?.StoragePolicy is { } grant && (resources.Length != 3 || grant.GroupId != resources[0]
+            || method != "POST" || path != "/" + operation
+            || operation == AppStorageCleanupContract.PolicyApply && grant.PendingBodyHash != bodyHash))
+            throw AppStorageMaintenance.Denied();
+        AppStorageCleanupContract.RequireCurrent(storagePaths, app, provider, resources, operation);
+    }
+
     internal static byte[] RequestBody<T>(T input, string? requestId = null)
     {
         var body = input is null ? [] : JsonSerializer.SerializeToUtf8Bytes(input, CoreJson.TypeInfo<T>());
@@ -272,6 +410,8 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
     {
         if (reference is null) throw new CoreProviderException("provider_selection_required", "Select a provider installation and interface explicitly.", 400);
         ValidateId(reference.AppId); ValidateId(reference.InstallationId); ValidateId(reference.Key);
+        if (reference.ImplementationId is { } id && !NamedProviderImplementations.ValidId(id))
+            throw new CoreProviderException("invalid_reference", "Select a valid named provider implementation.", 400);
     }
     internal static void ValidateId(string? id)
     {

@@ -10,8 +10,11 @@ import { MetadataStore } from './metadata.mjs';
 import { verifyProvenance } from './evidence.mjs';
 import { bytes } from './registry.mjs';
 import { promote, verifyMetadata, verifyNativeAssets } from './publish.mjs';
+import { assertReadyPlanEvidence, assertSamePublicationRun, readProtectedPushEvidence, readyWorkflow } from './source.mjs';
+import { nativeSuffixes } from './build.mjs';
 
-export async function publishNative({ plan, artifacts, store, request = fetch, run = execFileSync, prove = verifyProvenance }) {
+export async function publishNative({ plan, artifacts, store, sourceEvidence = plan.sourceEvidence, request = fetch, run = execFileSync, prove = verifyProvenance }) {
+  assertReadyPlanEvidence(plan, sourceEvidence);
   if (!plan.platform.selected) return;
   if (plan.platform.recoveryOnly) {
     const previous = plan.platform.previous;
@@ -22,22 +25,23 @@ export async function publishNative({ plan, artifacts, store, request = fetch, r
       feedId: feed.id, kind: 'automatic', actor: process.env.GITHUB_ACTOR ?? 'publisher', promotionId: randomUUID(), prove, request });
     return;
   }
-  const suffixes = { 'osx-arm64': 'darwin-arm64', 'linux-arm64': 'linux-arm64', 'linux-x64': 'linux-x64', 'win-x64': 'windows-x64.exe' };
   const assets = [];
   for (const rid of plan.config.platform.rids) for (const role of ['cli','core']) {
-    const name = `hosty${role === 'core' ? '-core' : ''}-${suffixes[rid]}`;
+    const name = `hosty${role === 'core' ? '-core' : ''}-${nativeSuffixes[rid]}`;
     const receipt = JSON.parse(readFileSync(join(artifacts, name + '.json')));
     const data = readFileSync(join(artifacts, name));
     if (receipt.role !== role || receipt.rid !== rid || receipt.fileName !== name || receipt.buildSourceCommit !== plan.sourceCommit
       || receipt.qualifiedInputs !== plan.platform.inputFingerprint || data.length !== receipt.size || sha256(data) !== receipt.sha256) throw new Error(`Native build result differs from the qualified plan: ${name}`);
+    assertSamePublicationRun(plan.sourceEvidence, receipt.sourceEvidence);
     await prove(join(artifacts, name), receipt, plan.repository); assets.push(receipt);
   }
   const release = platformRelease({ version: plan.platform.version, sourceCommit: plan.sourceCommit, assets,
     repository: plan.repository, rids: plan.config.platform.rids });
+  release.descriptor.publication = { sourceEvidence };
   const temporary = mkdtempSync(join(tmpdir(), 'hosty-native-release-'));
   try {
     const notes = join(temporary, 'notes.md');
-    writeFileSync(notes, `Immutable Core and CLI release ${release.descriptor.releaseId}.\n\nSource: ${plan.sourceCommit}\nValidated CI: https://github.com/${plan.repository}/actions/runs/${plan.validationRunId}\n`);
+    writeFileSync(notes, `Immutable Core and CLI release ${release.descriptor.releaseId}.\n\nSource: ${plan.sourceCommit}\nPublishing run: https://github.com/${plan.repository}/actions/runs/${sourceEvidence.runId}/attempts/${sourceEvidence.runAttempt}\n`);
     const supplemental = [
       { fileName: 'VERSION', data: Buffer.from(plan.platform.version + '\n') },
       { fileName: 'SHA256SUMS', data: Buffer.from(assets.map(a => `${a.sha256}  ${a.fileName}`).join('\n') + '\n') },
@@ -68,7 +72,11 @@ export async function publishNative({ plan, artifacts, store, request = fetch, r
     if (existing.draft) run('gh', ['release', 'edit', release.tag, '--repo', plan.repository, '--draft=false'], { stdio: 'inherit' });
   } finally { rmSync(temporary, { recursive: true, force: true }); }
   const path = `platform/releases/${release.descriptor.releaseId}/release.json`;
-  const metadataCommit = await store.update(`retain platform ${release.descriptor.releaseId}`, () => ({ [path]: { value: release.descriptor, immutable: true } }));
+  const completion = release.descriptor;
+  const metadataCommit = await store.update(`retain platform ${completion.releaseId}`, head => {
+    release.descriptor = store.json(head, path) ?? completion;
+    return { [path]: { value: release.descriptor, immutable: true } };
+  });
   await verifyMetadata(`https://raw.githubusercontent.com/${plan.repository}/${metadataCommit}/${path}`, canonical(release.descriptor) + '\n', request);
   await verifyNativeAssets(release.descriptor, plan.repository, { request, prove });
   await store.update('record completed platform candidate', head => {
@@ -86,5 +94,9 @@ export async function publishNative({ plan, artifacts, store, request = fetch, r
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const plan = JSON.parse(readFileSync(process.env.RELEASE_PLAN ?? 'release-plan/release-plan.json'));
-  await publishNative({ plan, artifacts: resolve(process.env.ARTIFACT_OUTPUT ?? 'release-artifacts'), store: new MetadataStore(process.cwd(), plan.config.metadataBranch) });
+  const sourceEvidence = readProtectedPushEvidence(readyWorkflow);
+  if (execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== sourceEvidence.sourceCommit) {
+    throw new Error('Publication checkout does not match the protected push.');
+  }
+  await publishNative({ plan, sourceEvidence, artifacts: resolve(process.env.ARTIFACT_OUTPUT ?? 'release-artifacts'), store: new MetadataStore(process.cwd(), plan.config.metadataBranch) });
 }

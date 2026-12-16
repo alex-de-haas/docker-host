@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { isPrivateToolProvider } from "../shared/chat-workflow.js";
 import { DecisionsService } from "./decisions/service.js";
 import { decisionsRoute } from "./decisions/routes.js";
 import { DecisionError } from "@hosty-sdk/app/decisions";
@@ -12,6 +14,7 @@ import { TaskService } from "./tasks/service.js";
 import { isSkillManagementRoute, manageSkills, migrateSkillSelection, validSkillIds } from "./skills.js";
 import { createHash } from "node:crypto";
 import { EventStreamTransport } from "./event-stream-transport.js";
+import { MAX_TRANSCRIPT_PAGE_SIZE, parseTranscriptWindow } from "./sessions/chat-transcript.js";
 import type { ConnectionService } from "./connections/service.js";
 import { WorkerError } from "./runtime/errors.js";
 import { createHostySessionResponse } from "@hosty-sdk/app/session/server";
@@ -19,6 +22,7 @@ import { createHostyUiResponse } from "@hosty-sdk/app/ui/server";
 import { readOwnPermissionNotice } from "@hosty-sdk/app/permissions/server";
 import { delegationCredential } from "./session-delegation.js";
 import { speechRoute } from "./speech.js";
+import { SpeechPreferences } from "./speech-preferences.js";
 import { ProviderClient } from "@hosty-sdk/app/providers/server";
 import { ProviderError, type ProviderInvocation } from "@hosty-sdk/app/providers";
 import { HandoffStore } from "./handoff/store.js";
@@ -33,7 +37,7 @@ import { stat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isSameOriginRequest, resolveAdminActor } from "./auth.js";
-import { readAppCredential, resolveAppSession, exchangeLaunchCode, getAppRecoveryParams } from "./app-session.js";
+import { readAppCredential, resolveAppSession, exchangeLaunchCode, getAppRecoveryParams, readSpeechLanguagePreferences } from "./app-session.js";
 import { isValidCodeVerifier } from "@hosty-sdk/app/app-code";
 import { isSourceConnectionRoute, requestSourceConnection } from "./source-connections.js";
 import { isWorkspaceAccessReviewRoute, requestWorkspaceAccessReview } from "./workspace-access-reviews.js";
@@ -45,7 +49,7 @@ import { serveStaticSite } from "./settings/static-site.js";
 // cookie is re-validated per request, but a stream is one request, so it gets an explicit ceiling.
 const APP_SESSION_STREAM_SECONDS = 3600;
 import { SessionBusyError, SessionNotFoundError, type SessionManager } from "./sessions/manager.js";
-import { SessionStorageError } from "./sessions/store.js";
+import { SessionStorageError, type SessionRecord } from "./sessions/store.js";
 import type { HarnessAdapter } from "./harness/adapter.js";
 import { MAX_SYSTEM_PROMPT_CHARS, type SettingsStore } from "./settings/store.js";
 import { validRetention } from "./settings/store.js";
@@ -84,13 +88,15 @@ export function createGatewayServer(
   const history = new HistoryService(manager.store, { appId: process.env.HOSTY_APP_ID ?? "hosty.harness", installationId: process.env.HOSTY_APP_INSTALLATION_ID ?? "standalone", key: "default" });
   const execution = new AgentSessionService(manager, history.provider);
   const feedback = new FeedbackService(manager, undefined, providers);
-  const promptTemplates = new PromptTemplateStore(manager.store.dataDir);
+  const promptTemplates = new PromptTemplateStore(manager.store.preferencesDir);
+  const speechPreferences = new SpeechPreferences(manager.store.preferencesDir);
   const handoffs = new HandoffStore(manager, settings, providers);
   const eventStreams = new EventStreamTransport(manager, Date.now, connections, tasks);
   const recovered = (async () => {
     const stages: Array<[string, () => Promise<unknown>]> = [
       ["handoffs", () => handoffs.sweep()], ["runs", () => manager.recoverProviderRuns()],
       ["approvals", () => manager.recoverMcpApprovals()], ["queue", () => manager.recoverMessageQueues()],
+      ["subagents", () => manager.recoverSubagents()],
     ];
     for (const [stage, recover] of stages) {
       try { await recover(); }
@@ -102,12 +108,14 @@ export function createGatewayServer(
   })();
   const timer = setInterval(() => { void handoffs.sweep().catch(error => console.error("[handoff] cleanup failed", error)); }, 60_000);
   timer.unref();
+  const stopReconciliation = setInterval(() => { void manager.reconcilePendingStops().catch(() => {}); }, 5000);
+  stopReconciliation.unref();
   const server = createServer((request, response) => {
     void recovered.then(() => withAgentAuthority(async () => {
       const credential = readAppCredential(request) ?? request.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
       if (!credential) throw new AgentApiError("actor_required", "Sign in through Core before using a provider.", 401);
       return credential;
-    }, async () => { if (await internal?.(request, response)) return; return route(request, response, manager, adapter, settings, providers, proxy, facade, connections, handoffs, eventStreams, tasks, feedback, history, execution, promptTemplates); })).catch((error) => {
+    }, async () => { if (await internal?.(request, response)) return; return route(request, response, manager, adapter, settings, providers, proxy, facade, connections, handoffs, eventStreams, tasks, feedback, history, execution, promptTemplates, speechPreferences); })).catch((error) => {
       if (response.destroyed) return;
       if (error instanceof ProviderError || error instanceof AgentApiError || error instanceof FeedbackError) { sendJson(response, error.status, { code: error.code, message: error.message }); return; }
       if (error instanceof SessionStorageError) { sendJson(response, error.status, { code: error.code, message: error.message }); return; }
@@ -139,11 +147,24 @@ export function createGatewayServer(
   const taskServer = Object.assign(server, { stopTaskDispatch: async () => { await manager.decisions?.close(); await tasks.close(); await feedback.close(); } });
   const close = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => { history.close(); void tasks.close(); eventStreams.close(); return close(callback); }) as typeof server.close;
-  server.on("close", () => { void manager.decisions?.close(); history.close(); clearInterval(timer); tasks.close(); void feedback.close(); });
+  server.on("close", () => { void manager.decisions?.close(); history.close(); clearInterval(timer); clearInterval(stopReconciliation); tasks.close(); void feedback.close(); });
   return taskServer;
 }
 
 class PayloadTooLargeError extends Error {}
+
+async function sessionDetails(manager: SessionManager, providers: ProviderDirectory | null, connections: ConnectionService | null, record: SessionRecord) {
+  // Copy before discovery yields, since an event can update the live record.
+  const current = { ...record, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(record) || undefined,
+    waitingForProviderCapacity: manager.isWaitingForProviderCapacity(record) || undefined,
+    recoverableQuestionIds: manager.recoverableQuestionCards(record).map(card => card.id),
+    stopUnconfirmed: manager.isProviderStopUnconfirmed(record) || undefined };
+  const [appContext, providerLocked] = await Promise.all([
+    captureContext(providers, current.appIds ?? [], current.appContextRevision ?? 0, true),
+    connections ? manager.sessionProviderLocked(current) : undefined,
+  ]);
+  return { ...current, appContext, ...(connections ? { providerLocked } : {}) };
+}
 
 async function route(
   request: IncomingMessage,
@@ -162,6 +183,7 @@ async function route(
   history: HistoryService,
   execution: AgentSessionService,
   promptTemplates: PromptTemplateStore,
+  speechPreferences: SpeechPreferences,
 ): Promise<void> {
   const url = new URL(request.url ?? "/", "http://gateway.local");
   const method = request.method ?? "GET";
@@ -202,7 +224,8 @@ async function route(
     return;
   }
 
-  if (url.pathname.startsWith("/api/hosty/ui/")) {
+  const legacyFeedbackSpeech = url.pathname === "/api/hosty/ui/feedback/speech";
+  if (url.pathname.startsWith("/api/hosty/ui/") && !legacyFeedbackSpeech) {
     const token = readAppCredential(request);
     const session = await resolveAppSession(token);
     const headers = new Headers();
@@ -413,7 +436,12 @@ async function route(
     sendJson(response, result.status, result.body); return;
   }
 
-  if (await speechRoute(request, response, url)) return;
+  if (legacyFeedbackSpeech && actor.via !== "app-session") throw new ProviderError("app_session_required", "Open feedback through Hosty.", 403);
+  if (await speechRoute(request, response, url, { userId: actor.userId, preferences: speechPreferences,
+    readJson: () => readJson(request, legacyFeedbackSpeech ? 6 * 1024 * 1024 : MAX_BODY_BYTES),
+    ownsSession: async id => (await manager.getSession(id))?.createdBy === actor.userId,
+    readLanguagePreferences: signal => readSpeechLanguagePreferences(actor.via === "app-session" ? readAppCredential(request) : null, actor.userId, signal),
+  })) return;
 
   if (url.pathname === "/api/assistant/v1/handoffs" && method === "POST") {
     const prepared = await handoffs.prepare(actor.userId, await readJson(request), consumer);
@@ -475,6 +503,13 @@ async function route(
     return;
   }
 
+  if (url.pathname === "/api/agent-launch-access" && (method === "GET" || method === "PUT")) {
+    if (actor.via !== "app-session") throw new AppContextError(403, "operator_session_required", "Open Harness settings through Core to review agent launch access.");
+    response.setHeader("cache-control", "no-store");
+    sendJson(response, 200, method === "GET" ? await manager.launchAccess.operatorOptions() : await manager.launchAccess.set(await readJson(request)));
+    return;
+  }
+
   if (url.pathname.startsWith("/api/profiles")) response.setHeader("cache-control", "no-store");
   if (manager.profiles && url.pathname === "/api/profiles") {
     if (method === "GET") { sendJson(response, 200, await manager.profiles.read()); return; }
@@ -502,6 +537,7 @@ async function route(
 
   const connectionModels = url.pathname.match(/^\/api\/connections\/([a-zA-Z0-9-]+)\/models$/);
   if (connections && connectionModels && method === "GET") {
+    response.setHeader("Cache-Control", "no-store");
     sendJson(response, 200, await connections.models(connectionModels[1]!)); return;
   }
 
@@ -571,7 +607,7 @@ async function route(
     await settings.transform(latest => {
       if (body.revision !== mcpPreferencesRevision(latest)) throw new AppContextError(409, "settings_changed", "Invocation preferences changed. Reload before saving.");
       const rules = { ...latest.mcpToolRules };
-      for (const key of Object.keys(rules)) if (rules[key]?.mode === "disabled" ? migratedDenials.has(key) || JSON.parse(key)[0] === "hosty:development" && removeRules.includes(key) : resetProviders.includes(JSON.parse(key)[0]) || removeRules.includes(key)) delete rules[key];
+      for (const key of Object.keys(rules)) if (rules[key]?.mode === "disabled" ? migratedDenials.has(key) || isPrivateToolProvider(JSON.parse(key)[0]) && removeRules.includes(key) : resetProviders.includes(JSON.parse(key)[0]) || removeRules.includes(key)) delete rules[key];
       return { mcpDefaults: { ...latest.mcpDefaults, ...prepared.defaults }, mcpToolRules: { ...rules, ...prepared.rules } };
     });
     sendJson(response, 200, { revision: mcpPreferencesRevision(await settings.read()) }); return;
@@ -713,7 +749,6 @@ async function route(
       clientRequestId: body.clientRequestId,
       connectionId: body.connectionId,
       executionSelection: body.executionSelection,
-      autonomy: body.autonomy,
       browserDefaults: body.browserDefaults,
     });
     sendJson(response, 200, record);
@@ -730,7 +765,10 @@ async function route(
   }
 
   if (url.pathname === "/api/sessions" && method === "GET") {
-    const records = (await manager.listSessions()).filter(record => record.createdBy === actor.userId);
+    const records = (await manager.listSessions(actor.userId)).filter(record => record.createdBy === actor.userId)
+      .map(record => ({ ...record, sourceAdmissionInFlight: manager.isSourceAdmissionInFlight(record) || undefined,
+        waitingForProviderCapacity: manager.isWaitingForProviderCapacity(record) || undefined,
+        stopUnconfirmed: manager.isProviderStopUnconfirmed(record) || undefined }));
     const roster = records.some(record => record.appIds?.length)
       ? await readContextApps(providers).catch(() => null) : [];
     sendJson(response, 200, { sessions: records.map(record => ({
@@ -750,9 +788,10 @@ async function route(
     const credential = actor.via === "app-session" ? readAppCredential(request) : null;
     if (!credential) throw new AppContextError(401, "reauth_required", "Open Harness through Core to join a workspace.");
     const body = await readJson(request);
-    sendJson(response, 200, await manager.newWorkspaceSession(actor.userId, credential, {
+    const record = await manager.newWorkspaceSession(actor.userId, credential, {
       workspaceId: body.workspaceId as string, requestId: body.requestId as string, expectedRevision: body.expectedRevision as number,
-      browserDefaults: body.browserDefaults })); return;
+      browserDefaults: body.browserDefaults });
+    sendJson(response, 200, await sessionDetails(manager, providers, connections, record)); return;
   }
 
   if (url.pathname === "/api/building-sessions" && method === "POST") {
@@ -824,6 +863,22 @@ async function route(
   }
 
   const sessionId = sessionMatch[1]!;
+  if (!sessionMatch[2] && method === "DELETE") {
+    const credential = actor.via === "app-session" ? readAppCredential(request) : await delegationCredential(request, false);
+    if (!credential && actor.via === "app-session") throw new AppContextError(401, "reauth_required", "The owning app session is required.");
+    const accepted = await manager.confirmSessionRemoval(sessionId, actor.userId, randomUUID(), credential ?? undefined);
+    const receipt = accepted ? manager.removalStatus(sessionId, actor.userId) : undefined;
+    sendJson(response, receipt ? receipt.state === "removed" ? 200 : 202 : 404, receipt
+      ? { deleted: true, cleanup: receipt.state, requestId: receipt.requestId }
+      : { code: "session_not_found", message: "Session not found." });
+    return;
+  }
+  if (sessionMatch[2] === "/deletion" && method === "GET") {
+    const receipt = manager.removalStatus(sessionId, actor.userId);
+    sendJson(response, receipt ? 200 : 404, receipt ? { state: receipt.state, reason: receipt.reason, localErased: receipt.localErased, requestId: receipt.requestId } :
+      { code: "session_not_found", message: "Removal not found." });
+    return;
+  }
   const ownedSession = await manager.getSession(sessionId);
   if (!ownedSession || ownedSession.createdBy !== actor.userId) {
     sendJson(response, 404, { code: "session_not_found", message: "Session not found." }); return;
@@ -847,9 +902,17 @@ async function route(
       await delegationCredential(request, false), actor.via === "app-session" ? readAppCredential(request) ?? undefined : undefined));
     return;
   }
-  if (rest === "/autonomy" && method === "PUT") {
-    const body = await readJson(request);
-    sendJson(response, 200, await manager.setAutonomy(sessionId, body.autonomy, actor.userId)); return;
+  if (rest === "/history/refresh" && method === "POST") {
+    await manager.refreshProviderHistory(sessionId, actor.userId, actor.via === "app-session" ? readAppCredential(request) ?? undefined : undefined);
+    sendJson(response, 202, { accepted: true }); return;
+  }
+  if (rest === "/authorize-pending" && method === "POST") {
+    const credential = actor.via === "app-session" ? readAppCredential(request) : null;
+    if (!credential) throw new AppContextError(401, "reauth_required", "Sign in to authorize the retained message.");
+    const body = await readJson(request, 4096);
+    if (typeof body.clientRequestId !== "string") throw new AppContextError(400, "message_request_invalid", "Select the original message.");
+    await manager.authorizePendingMessage(sessionId, actor.userId, body.clientRequestId, credential);
+    sendJson(response, 200, { authorized: true }); return;
   }
   if (rest === "/credentials" && method === "POST") {
     const credential = readAppCredential(request);
@@ -862,15 +925,32 @@ async function route(
   }
 
 
-  if (rest === "/models" && method === "GET") { sendJson(response, 200, await manager.modelCatalog(sessionId)); return; }
+  if (rest === "/executor-options" && method === "GET") {
+    const credential = actor.via === "app-session" ? readAppCredential(request) : null;
+    if (!credential) throw new AppContextError(401, "reauth_required", "Sign in through Core to review this conversation's executor.");
+    response.setHeader("Cache-Control", "no-store");
+    sendJson(response, 200, await manager.executorOptions(sessionId, actor.userId, credential)); return;
+  }
+  if ((rest === "/context-options" && method === "GET") || (rest === "/context" && method === "POST")) {
+    const credential = actor.via === "app-session" ? readAppCredential(request) : null;
+    if (!credential) throw new AppContextError(401, "reauth_required", "Sign in through Core to review this conversation's context.");
+    response.setHeader("Cache-Control", "no-store");
+    const result = method === "GET" ? await manager.contextOptions(sessionId, actor.userId, credential)
+      : await manager.changeContext(sessionId, actor.userId, credential, await readJson(request));
+    sendJson(response, 200, result); return;
+  }
+  if (rest === "/models" && method === "GET") {
+    response.setHeader("Cache-Control", "no-store");
+    sendJson(response, 200, await manager.modelCatalog(sessionId)); return;
+  }
   if (rest === "/model" && method === "PUT") { sendJson(response, 200, await manager.setModel(sessionId, await readJson(request))); return; }
 
   if (rest === "/provider" && method === "PUT") {
     const body = await readJson(request);
-    sendJson(response, 200, await manager.setConnection(sessionId, body.connectionId, body.confirmLegacy === true)); return;
+    sendJson(response, 200, await manager.setConnection(sessionId, body.connectionId, body.confirmLegacy === true, body.expectedRevision)); return;
   }
 
-  if ((await manager.getSession(sessionId))?.handoffPending) {
+  if (ownedSession.handoffPending) {
     sendJson(response, 409, { code: "handoff_pending", message: "Finalize or cancel the prepared handoff first." }); return;
   }
 
@@ -889,15 +969,7 @@ async function route(
   }
 
   if (rest === "" && method === "GET") {
-    const record = await manager.getSession(sessionId);
-    if (!record) {
-      sendJson(response, 404, { code: "session_not_found", message: "Session not found." });
-      return;
-    }
-    // Copy before discovery yields: an SSE update may mutate the live record in the meantime.
-    const current = { ...record };
-    const appContext = await captureContext(providers, current.appIds ?? [], current.appContextRevision ?? 0, true);
-    sendJson(response, 200, { ...current, appContext, ...(connections ? { providerLocked: await manager.sessionProviderLocked(current) } : {}) });
+    sendJson(response, 200, await sessionDetails(manager, providers, connections, ownedSession));
     return;
   }
 
@@ -918,13 +990,13 @@ async function route(
     return;
   }
 
-  if (rest === "" && method === "DELETE") {
-    const deleted = await manager.deleteSession(sessionId, actor.userId, (actor.via === "app-session" ? readAppCredential(request) : await delegationCredential(request, false)) ?? undefined);
-    if (!deleted) {
-      sendJson(response, 404, { code: "session_not_found", message: "Session not found." });
-      return;
-    }
-    sendJson(response, 200, { deleted: true });
+  if (rest === "/history-page" && method === "GET") {
+    const before = positiveCursor(url.searchParams.get("before"));
+    const limit = positiveCursor(url.searchParams.get("limit") ?? "100");
+    if (before === undefined || limit === undefined || limit > MAX_TRANSCRIPT_PAGE_SIZE)
+      throw new AppContextError(400, "history_page_invalid", "Provide a transcript cursor and a valid page size.");
+    response.setHeader("Cache-Control", "no-store");
+    sendJson(response, 200, await manager.conversationHistoryPage(sessionId, before, limit));
     return;
   }
 
@@ -974,6 +1046,8 @@ async function route(
 
   if (rest === "/messages" && method === "POST") {
     const body = await readJson(request);
+    if (body.executorChange !== undefined && (actor.via !== "app-session" || !readAppCredential(request)))
+      throw new AppContextError(401, "reauth_required", "Sign in through Core to change this conversation's executor.");
     // Stored names only — the manager resolves each to a workspace path and refuses any that is
     // not one, before the message is written anywhere.
     const attachments = Array.isArray(body.attachments)
@@ -987,7 +1061,7 @@ async function route(
       // The presented token seeds the session's delegation chain; see SessionManager.postMessage.
       const receipt = await manager.postMessage(sessionId, body.text, await delegationCredential(request, false), attachments, { selectionRevision: body.selectionRevision, expectedRevision: body.appContextRevision, withoutDetails: body.withoutAppDetails === true,
         workspaceCredential: actor.via === "app-session" ? readAppCredential(request) : undefined,
-        clientRequestId: body.clientRequestId, actorUserId: actor.userId, promptSuggestions: body.promptSuggestions === true });
+        clientRequestId: body.clientRequestId, actorUserId: actor.userId, promptSuggestions: body.promptSuggestions === true, executorChange: body.executorChange });
       response.setHeader("Cache-Control", "no-store");
       sendJson(response, 202, { accepted: true, ...receipt });
       return;
@@ -1039,6 +1113,13 @@ async function route(
   const questionMatch = rest.match(/^\/questions\/([a-zA-Z0-9-]+)$/);
   if (questionMatch && method === "POST") {
     const body = await readJson(request);
+    if (body.resumeSaved === true) {
+      const credential = actor.via === "app-session" ? readAppCredential(request) : await delegationCredential(request, false);
+      if (!credential) throw new AppContextError(401, "reauth_required", "Sign in to continue with the saved answer.");
+      if (!await manager.resumeSavedQuestion(sessionId, questionMatch[1]!, actor.userId, credential))
+        throw new AppContextError(409, "continuation_unavailable", "This answer no longer has a reserved turn waiting to continue.");
+      sendJson(response, 200, { resolved: true }); return;
+    }
     if (!isQuestionAnswers(body.answers) || Object.keys(body.answers).length === 0) {
       sendJson(response, 400, {
         code: "answers_required",
@@ -1060,22 +1141,11 @@ async function route(
     return;
   }
 
-  if (rest === "/execution-recovery" && (method === "GET" || method === "POST")) {
-    const credential = readAppCredential(request);
-    if (actor.via !== "app-session" || !credential)
-      throw new AppContextError(403, "recovery_operator_required", "Sign in through Core as the owning operator to recover an execution.");
-    response.setHeader("Cache-Control", "no-store");
-    if (method === "GET") sendJson(response, 200, await manager.executionRecovery(sessionId, actor.userId));
-    else {
-      await manager.recoverExecution(sessionId, actor.userId, await readJson(request), credential);
-      sendJson(response, 200, { recovered: true });
-    }
-    return;
-  }
-
   if (rest === "/cancel" && method === "POST") {
-    await manager.cancelSession(sessionId);
-    sendJson(response, 200, { cancelled: true });
+    const cancelled = await manager.cancelSession(sessionId, actor.via === "app-session" ? readAppCredential(request) ?? undefined : undefined);
+    const record = await manager.getSession(sessionId);
+    const pending = record && manager.isProviderStopUnconfirmed(record);
+    sendJson(response, pending ? 202 : 200, { cancelled, ...(pending ? { state: "stopping" } : {}) });
     return;
   }
 
@@ -1088,6 +1158,12 @@ async function route(
   sendJson(response, 404, { code: "not_found", message: "Unknown route." });
 }
 
+function positiveCursor(value: string | null): number | undefined {
+  if (!value || !/^[1-9]\d{0,15}$/.test(value)) return undefined;
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
 async function streamEvents(
   request: IncomingMessage,
   response: ServerResponse,
@@ -1097,6 +1173,9 @@ async function streamEvents(
   tokenExpSeconds: number,
 ): Promise<void> {
   const afterSeq = Number.parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
+  const recent = parseTranscriptWindow(url.searchParams.get("recent"));
+  if (url.searchParams.has("recent") && (afterSeq !== 0 || recent === undefined))
+    throw new AppContextError(400, "event_stream_invalid", "The history window requires an initial stream cursor and a valid page size or turn selector.");
   let closed = false;
   let unsubscribe: (() => void) | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -1147,7 +1226,7 @@ async function streamEvents(
 
   let subscription;
   try {
-    subscription = await manager.subscribe(sessionId, afterSeq, write);
+    subscription = await manager.subscribe(sessionId, afterSeq, write, recent);
   } catch {
     // Deleted between the check above and this line. The headers are already out, so the only
     // honest answer is to close; the client's next attempt gets the 404.

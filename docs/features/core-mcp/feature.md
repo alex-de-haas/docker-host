@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-11-03
+updated: 2026-12-10
 summary: Canonical Core tools group platform features and mediate provider-owned tasks, sessions and history with current authority and conservative Harness policy migration.
 components: [apps/core, apps/harness]
 ---
@@ -49,8 +49,7 @@ never performs or proxies work that belongs to a runtime app's own domain API.
   require `apps.install`. Discovery-only credentials cannot call tools. See
   [Agent MCP directory](../agent-mcp-directory/feature.md).
 
-[OAuth issuance](../mcp-oauth/feature.md#resource-indicators-are-the-audience-rule) can grant the same
-Core lifecycle/update scopes through explicit selectable consent. Invocation enforcement is unchanged:
+[OAuth issuance](../mcp-oauth/feature.md#resource-indicators-are-the-audience-rule) can grant individual Core scopes or Full access to all current and future Core MCP permissions. Invocation enforcement is unchanged:
 a catalog entry is not permission to execute it, and delegated/facade callers remain unable to mutate.
 New authorization creates a new grant; refresh cannot exceed its approved authority.
 
@@ -121,6 +120,7 @@ lifecycle authority — and the tools consult it:
 | administrator session | yes | yes — the full-role credential, by role, as on every `/api` lifecycle route |
 | `hosty:core` token with `mcp:read` | yes | refused, naming the scope |
 | `hosty:core` token with `mcp:lifecycle` | yes | yes |
+| Direct Core OAuth token with `mcp:read` and `mcp:full` | yes | yes, subject to current administrator authority and operation requirements |
 | delegated token (the facade path) | yes | **never** |
 | assistant-specific MCP credential | per Core permission | per Core permission and confirmed assistant link |
 
@@ -188,7 +188,11 @@ case-insensitive. The timestamp range includes both endpoints and excludes futur
 | `limit` | Effective result limit, clamped to 1–200; default 50 |
 | `limitClamped` | The requested limit was outside those bounds |
 | `returned` | Number of entries in this result |
-| `truncated` | The result limit or 20,000-record scan ceiling was reached, or retained history has been discarded |
+| `skippedInvalidRecords` | Number of unreadable records encountered while scanning |
+| `truncated` | The result limit or 20,000-record scan ceiling was reached, unreadable records were skipped, or retained history was discarded |
+
+When a search skips unreadable records, the response includes an `audit_record_invalid` warning
+with a diagnostic ID alongside the readable entries.
 
 Entries are newest **append** first. Concurrent writers and clock adjustments can put timestamps out
 of order, so an old timestamp does not end a search. Truncation is conservative: a retained-history
@@ -310,6 +314,24 @@ checks the current source attempt, executor installation, input revision and ori
 it issues no general user credential. Stop acknowledgements after revocation release only the exact
 previously admitted session and lease. `task_result` belongs to the bound executor's private channel.
 
+External clients discover reviewed interfaces with `agent_session_providers`, then read approved
+saved profiles and direct connection bindings with `agent_session_launch_options`. The
+`agent_session_profiles` operation still lists approved saved profiles. Use `start_session` with
+the qualified provider, the opening prompt, a fresh request UUID, and either a saved profile ID
+and revision or the direct connection ID and binding revision. Core mediates a Normal Harness
+conversation for the authenticated user. See [Agent launch access](../agent-launch-access/feature.md).
+Retain the
+same UUID and unchanged input after an uncertain response. The receipt returns the qualified
+conversation and run. Use `agent_run_get` for current execution and stop confirmation, then
+`history_read` for the assistant message recorded by the provider. The run can take time to appear
+while Harness projects the provider's execution history. History access requires its own grant. Starting requires `mcp:agent-sessions-start` in addition
+to `mcp:agent-sessions-read`. The external grant covers only the opening turn and supplies no
+workspace or additional MCP target authority. Opening settings stay fixed while admission is
+pending. A definitely rejected opening leaves the chat available to its owner and cannot be
+resubmitted by retrying the launch. A potentially dispatched opening retains its recovery fence.
+For a named launch interface, the grant and request replay are bound to its reviewed implementation
+incarnation. The conversation reference points to a separately declared history interface.
+
 The `agent-sessions` provider interface exposes minimal native-session references, current run
 observations, read/control capabilities, cancellation receipts and subject-bound notifications through
 `/api/agent-sessions/v1`. Conversation, native-session and run IDs are separate, provider-qualified
@@ -345,6 +367,10 @@ restart or an uncertain native stop requires explicit recovery. Core contains no
 conversation dependency for these canonical operations.
 
 ## Testing Expectations
+
+- Exercise an external scoped client against an isolated Core, installed Harness and independent
+  agent provider. Verify profile discovery, exact launch replay, a conflicting prompt under the
+  same UUID, provider-confirmed stop and the final reply through history.
 
 - Managed session acceptance verifies an empty Core, canonical MCP environment replay and disposal,
   cross-user history sharing/revocation, actual application ownership and Core/Shell password login.

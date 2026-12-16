@@ -12,14 +12,13 @@ import { readPendingSend, rememberPendingSend, type PendingSend } from "@/lib/pe
 const controls = vi.hoisted(() => ({ ui: { reportSurfaceState: vi.fn(), getNavigation: () => ({ entries: [] }), navigate: vi.fn() } }));
 vi.mock("@hosty-sdk/app/ui/react", () => ({ useHostyUi: () => controls.ui }));
 vi.mock("@/lib/message-queue-api", async original => ({ ...await original<object>(), getMessageQueue: vi.fn(), commandMessageQueue: vi.fn(), uploadQueueAttachment: vi.fn() }));
-vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>(), listOutbox: vi.fn(), stageOutbox: vi.fn(), saveOutbox: vi.fn(), removeOutbox: vi.fn(), readEditDraft: vi.fn(), recordOutboxAttempt: vi.fn() }));
+vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>(), listOutbox: vi.fn(), readComposerStorage: vi.fn(), confirmComposerDraft: vi.fn(), saveEditedComposerFiles: vi.fn(), stageOutbox: vi.fn(), saveOutbox: vi.fn(), removeOutbox: vi.fn(), retireComposerDraft: vi.fn(), listPreservedDrafts: vi.fn(), readEditDraft: vi.fn(), recordOutboxAttempt: vi.fn() }));
 vi.mock("@/lib/assistant-api", async original => ({ ...await original<object>(), getHealth: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(),
   listAppNames: vi.fn(), listAgentConnections: vi.fn(), streamEvents: vi.fn(), postMessage: vi.fn(), getMessageReceipt: vi.fn(), uploadAttachment: vi.fn(),
-  getStorageRecovery: vi.fn(), getExecutionRecovery: vi.fn(), recoverExecution: vi.fn(), stopSession: vi.fn() }));
+  getStorageRecovery: vi.fn(), stopSession: vi.fn() }));
 vi.mock("@/lib/development-api", async original => ({ ...await original<object>(), useDevelopmentInventory: () => ({ workspaces: [], loading: false, error: "", refresh: vi.fn() }) }));
 vi.mock("./speech-input", () => ({ SpeechInput: () => null }));
 vi.mock("./session-credentials", () => ({ SessionCredentials: () => null }));
-vi.mock("./session-autonomy", () => ({ SessionAutonomy: () => null }));
 vi.mock("./app-context-picker", () => ({ AppContextPicker: () => null }));
 vi.mock("./ui/message-scroller", async original => {
   const Wrap = ({ children }: { children: ReactNode }) => <div>{children}</div>;
@@ -50,26 +49,36 @@ const write = (value: string) => act(async () => {
 });
 const send = () => act(async () => { container.querySelector('form[aria-label="Message composer"]')!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
 const retry = () => act(async () => { button("Retry send").click(); });
-const retryQueued = () => act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="Message saving to queue"] button')!.click(); });
 function seedPending() {
   localStorage.setItem(draftKey, original.draftText); localStorage.setItem(attachmentsKey, JSON.stringify(original.attachments)); rememberPendingSend(original);
 }
 async function reload() { await act(async () => root.unmount()); root = createRoot(container); await mount(); }
 
 beforeEach(() => {
+  vi.stubGlobal("indexedDB", {});
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); localStorage.clear(); sessionStorage.clear(); vi.resetAllMocks();
-  delete session.storageRecovery; delete session.sourceAdmission; session.status = "idle";
-  vi.mocked(api.getStorageRecovery).mockResolvedValue({ issues: [] }); vi.mocked(api.getExecutionRecovery).mockResolvedValue(null);
-  vi.mocked(api.recoverExecution).mockResolvedValue();
+  delete session.storageRecovery; delete session.sourceAdmission; delete session.sourceAdmissionInFlight; delete session.stopUnconfirmed;
+  delete session.waitingForProviderCapacity; session.status = "idle";
+  vi.mocked(api.getStorageRecovery).mockResolvedValue({ issues: [] });
   vi.mocked(api.stopSession).mockResolvedValue();
   localRows = []; queue = { version: 1, revision: 0, ownerId: "owner", installationId: "installation", entries: [], paused: false, updatedAt: "" };
   vi.mocked(queueApi.getMessageQueue).mockImplementation(async () => queue);
   vi.mocked(queueApi.commandMessageQueue).mockImplementation(acceptCommand);
   vi.mocked(queueApi.uploadQueueAttachment).mockResolvedValue({ name: "stored-file.txt", displayName: "local-file.txt", size: 13 });
   vi.mocked(outboxApi.listOutbox).mockImplementation(async scope => localRows.filter(row => row.scope === scope));
+  vi.mocked(outboxApi.readComposerStorage).mockImplementation(async scope => ({ rows: localRows.filter(row => row.scope === scope), files: [] }));
+  vi.mocked(outboxApi.confirmComposerDraft).mockImplementation(async entry => {
+    localRows = localRows.map(row => row.scope === entry.scope && row.id === entry.id ? { ...entry, accepted: true } : row);
+    return false;
+  });
+  vi.mocked(outboxApi.saveEditedComposerFiles).mockResolvedValue(undefined);
   vi.mocked(outboxApi.stageOutbox).mockImplementation(async value => { const row = { ...value, sequence: localRows.length + 1 }; localRows.push(row); return row; });
   vi.mocked(outboxApi.saveOutbox).mockImplementation(async value => { localRows = localRows.map(row => row.scope === value.scope && row.id === value.id ? value : row); });
   vi.mocked(outboxApi.removeOutbox).mockImplementation(async (scope, id) => { localRows = localRows.filter(row => row.scope !== scope || row.id !== id); });
+  vi.mocked(outboxApi.retireComposerDraft).mockImplementation(async (scope, id) => {
+    localRows = localRows.filter(row => row.scope !== scope || row.id !== id || !row.accepted);
+  });
+  vi.mocked(outboxApi.listPreservedDrafts).mockResolvedValue([]);
   vi.mocked(outboxApi.readEditDraft).mockResolvedValue(undefined);
   vi.mocked(outboxApi.recordOutboxAttempt).mockResolvedValue(true);
   vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("min-width: 1100px"), addEventListener() {}, removeEventListener() {} }));
@@ -83,17 +92,16 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it("moves the submitted snapshot to durable local staging and preserves a newer draft after acceptance", async () => {
+it("retains and locks the submitted composer until the queue acknowledges it", async () => {
   let accepted!: (value: queueApi.QueueCommandReply) => void;
   vi.mocked(queueApi.commandMessageQueue).mockImplementation(() => new Promise(resolve => { accepted = resolve; }));
   localStorage.setItem(attachmentsKey, JSON.stringify(original.attachments)); await mount(); await write(original.draftText); const field = message();
   await send();
   expect(localRows[0]).toMatchObject({ draftText: original.draftText, attachments: original.attachments });
-  expect(field.value).toBe(""); expect(field.disabled).toBe(false); expect(attachment()).toBeNull();
-  await write("New draft while saving");
+  expect(field.value).toBe(original.draftText); expect(field.disabled).toBe(true); expect(attachment()).not.toBeNull();
   const [id, request] = vi.mocked(queueApi.commandMessageQueue).mock.calls[0];
   await act(async () => accepted(await acceptCommand(id, request)));
-  expect(message()).toBe(field); expect(field.value).toBe("New draft while saving");
+  expect(message()).toBe(field); expect(field.value).toBe(""); expect(field.disabled).toBe(false); expect(attachment()).toBeNull();
   expect(readPendingSend(session.id)).toBeNull(); expect(button("Retry send")).toBeUndefined(); expect(api.postMessage).not.toHaveBeenCalled();
 });
 
@@ -106,9 +114,10 @@ it("restores an uncertain enqueue with uploaded files and retries its exact UUID
   await send();
   expect(queueApi.uploadQueueAttachment).toHaveBeenCalledOnce(); expect(localRows[0].files[0].stored?.name).toBe("stored-file.txt");
   const request = vi.mocked(queueApi.commandMessageQueue).mock.calls[0][1];
-  await reload(); expect(message().value).toBe(""); expect(container.querySelector('[aria-label="Message saving to queue"]')?.textContent).toContain(original.draftText);
+  await reload(); expect(message().value).toBe(original.draftText); expect(attachment("local-file.txt")).not.toBeNull();
+  expect(container.querySelector('[aria-label="Message saved in this browser"]')).toBeNull();
   expect(queueApi.commandMessageQueue).toHaveBeenCalledOnce(); expect(api.getMessageReceipt).not.toHaveBeenCalled();
-  await retryQueued();
+  await send();
   expect(vi.mocked(queueApi.commandMessageQueue).mock.calls[1][1]).toEqual(request);
   expect(queueApi.uploadQueueAttachment).toHaveBeenCalledOnce(); expect(api.postMessage).not.toHaveBeenCalled();
   expect(localRows).toHaveLength(0); expect(readPendingSend(session.id)).toBeNull();
@@ -166,12 +175,14 @@ it("blocks a new send when the saved recovery journal is corrupt while keeping i
   await send(); expect(api.postMessage).not.toHaveBeenCalled(); expect(localStorage.getItem(journalKey)).toBe("{corrupt");
 });
 
-it("retains the editable draft if local staging is unavailable and the server has not accepted it", async () => {
+it("retains the editable draft and explains a browser storage failure without submitting", async () => {
   await mount(); await write(original.draftText);
   vi.mocked(outboxApi.stageOutbox).mockRejectedValueOnce(new DOMException("Quota", "QuotaExceededError"));
-  vi.mocked(queueApi.commandMessageQueue).mockRejectedValueOnce(new Error("Queue connection lost"));
-  await send(); expect(api.postMessage).not.toHaveBeenCalled(); expect(message().value).toBe(original.draftText); expect(message().disabled).toBe(false);
-  expect(container.textContent).toContain("Queue connection lost"); expect(container.querySelector<HTMLButtonElement>('[aria-label="Send"]')?.disabled).toBe(true);
+  await send();
+  expect(api.postMessage).not.toHaveBeenCalled(); expect(queueApi.commandMessageQueue).not.toHaveBeenCalled();
+  expect(message().value).toBe(original.draftText); expect(message().disabled).toBe(false);
+  expect(container.querySelector('[aria-label="Message composer"] [role="alert"]')?.textContent).toMatch(/browser storage|quota/i);
+  expect(container.querySelector<HTMLButtonElement>('[aria-label="Send"]')?.disabled).toBe(false);
 });
 
 it("settles exact missing-request replay's pre-admission refusal and keeps the editable draft", async () => {
@@ -253,120 +264,52 @@ it("settles a legacy replay's known workspace refusal and queues an intentional 
   expect(attachment()).toBeNull();
 });
 
-it("retains a refused enqueue on its row and retries the identical command after workspace recovery", async () => {
+it("retains a refused enqueue in the composer and retries the identical command after workspace recovery", async () => {
   const refusal = new api.AssistantApiError("workspace_in_use", "Recover the workspace before submitting this message.", 409);
   localStorage.setItem(attachmentsKey, JSON.stringify(original.attachments));
   await mount(); await write(original.draftText);
   vi.mocked(queueApi.commandMessageQueue).mockRejectedValueOnce(refusal);
   await send();
   const request = vi.mocked(queueApi.commandMessageQueue).mock.calls[0][1];
-  expect(message().value).toBe(""); expect(message().disabled).toBe(false);
-  expect(container.querySelector('[aria-label="Message saving to queue"]')?.textContent).toContain(refusal.message);
+  expect(message().value).toBe(original.draftText); expect(message().disabled).toBe(false);
+  expect(container.querySelector('[aria-label="Message composer"] [role="alert"]')?.textContent).toContain(refusal.message);
   expect(readPendingSend(session.id)).toBeNull();
-  await retryQueued();
+  await send();
   expect(vi.mocked(queueApi.commandMessageQueue).mock.calls[1][1]).toEqual(request);
   expect(api.postMessage).not.toHaveBeenCalled(); expect(queueApi.uploadQueueAttachment).not.toHaveBeenCalled();
   expect(localRows).toHaveLength(0);
 });
 
-it("retains a visible draft and attachments while a source storage fence blocks submission across reload", async () => {
-  session.storageRecovery = { state: "required", code: "session_storage_unavailable", message: "This session needs storage recovery." };
+it("keeps a draft and attachments visible across reload while storage is unavailable", async () => {
+  session.storageRecovery = { state: "required", code: "session_storage_unavailable", message: "Conversation storage is unavailable." };
   localStorage.setItem(draftKey, original.draftText); localStorage.setItem(attachmentsKey, JSON.stringify(original.attachments));
   await mount();
-  expect(message().value).toBe(original.draftText); expect(message().readOnly).toBe(true); expect(attachment()).not.toBeNull();
-  expect(container.querySelector('[aria-label="Session storage recovery"]')?.textContent).toContain("Your draft is preserved");
-  expect(container.querySelector<HTMLButtonElement>('[aria-label="Send"]')?.disabled).toBe(true);
+  expect(message().readOnly).toBe(true);
+  expect(attachment()).not.toBeNull();
+  expect(container.querySelector('[aria-label="Execution status"]')?.textContent).toContain("Conversation storage unavailable");
   await send(); await reload();
-  expect(message().value).toBe(original.draftText); expect(localStorage.getItem(draftKey)).toBe(original.draftText);
-  expect(queueApi.commandMessageQueue).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
-  expect(api.recoverExecution).not.toHaveBeenCalled();
-});
-
-it("opens source-only recovery and preserves the draft after an explicitly confirmed recovery without sending it", async () => {
-  session.sourceAdmission = { state: "preparing", clientRequestId: original.clientRequestId, runId: "interrupted-run" };
-  vi.mocked(api.getExecutionRecovery).mockResolvedValue({ sourceOnly: true, recoverable: true, runId: "interrupted-run", generation: "worker", expectedRevision: 1 });
-  localStorage.setItem(draftKey, original.draftText); await mount();
-  const field = message(); expect(field.readOnly).toBe(true);
-  const panel = container.querySelector('[aria-label="Interrupted execution recovery"]')!;
-  expect(panel.textContent).toContain("before a Worker execution receipt was recorded");
-  expect(api.recoverExecution).not.toHaveBeenCalled();
-  vi.mocked(api.getSession).mockResolvedValue({ ...session, sourceAdmission: undefined });
-  await act(async () => panel.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
-  await act(async () => panel.querySelector<HTMLButtonElement>("button")!.click());
-  expect(api.recoverExecution).toHaveBeenCalledExactlyOnceWith(session.id, expect.objectContaining({ runId: "interrupted-run", consumerExitConfirmed: true }));
-  expect(message()).toBe(field); expect(message().value).toBe(original.draftText); expect(message().readOnly).toBe(false);
-  expect(queueApi.commandMessageQueue).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
-});
-
-it("keeps Stop available when a failed admission still needs native exit confirmation", async () => {
-  session.status = "failed";
-  session.sourceAdmission = { state: "dispatching", runId: "retained-native-run" };
-  vi.mocked(api.getExecutionRecovery).mockRejectedValue(new api.AssistantApiError("recovery_active", "Retry Stop before recovery.", 409));
-  localStorage.setItem(draftKey, original.draftText); await mount();
-  const stop = container.querySelector<HTMLButtonElement>('[aria-label="Stop"]');
-  expect(stop).not.toBeNull(); expect(stop!.disabled).toBe(false);
-  await act(async () => stop!.click());
-  expect(api.stopSession).toHaveBeenCalledExactlyOnceWith(session.id);
   expect(message().value).toBe(original.draftText);
-  expect(api.recoverExecution).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
+  expect(queueApi.commandMessageQueue).not.toHaveBeenCalled();
 });
 
-
-it.each(["preparing", "dispatching"] as const)("refreshes a settled %s admission after a null recovery review without reopening the chat", async state => {
-  session.sourceAdmission = { state, clientRequestId: original.clientRequestId, runId: "normal-run" };
-  const initial = { ...session };
-  vi.mocked(api.getSession).mockResolvedValueOnce(initial).mockResolvedValue({ ...initial, sourceAdmission: undefined });
+it("dismisses a retained Stop notice across reload without issuing another command", async () => {
+  session.status = "running"; session.stopUnconfirmed = true; session.waitingForProviderCapacity = true;
   localStorage.setItem(draftKey, original.draftText);
   await mount();
-  expect(api.getExecutionRecovery).toHaveBeenCalledWith(session.id);
-  expect(vi.mocked(api.getSession).mock.calls.length).toBeGreaterThan(1);
-  expect(message().value).toBe(original.draftText); expect(message().readOnly).toBe(false);
-  expect(container.querySelector('[aria-label="Session storage recovery"]')).toBeNull();
-  expect(localStorage.getItem(draftKey)).toBe(original.draftText);
-  expect(api.recoverExecution).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
-  expect(queueApi.commandMessageQueue).not.toHaveBeenCalled();
+  expect(container.querySelector('[aria-label="Execution status"]')?.textContent).toContain("Waiting for stop confirmation");
+  expect(container.textContent).not.toContain("concurrent session limit");
+  await act(async () => button("Dismiss").click());
+  await reload();
+  expect(container.querySelector('[aria-label="Execution status"]')).toBeNull();
+  expect(message().value).toBe(original.draftText);
+  expect(api.stopSession).not.toHaveBeenCalled();
 });
 
-it("refreshes the admission fence on a live completion even when recovery review is still unavailable", async () => {
-  session.status = "running";
-  session.sourceAdmission = { state: "dispatching", runId: "normal-run" };
-  vi.mocked(api.getExecutionRecovery).mockRejectedValue(new api.AssistantApiError("recovery_active", "The execution is active.", 409));
-  localStorage.setItem(draftKey, original.draftText); await mount();
-  const field = message(); expect(field.readOnly).toBe(true);
-  const emit = vi.mocked(api.streamEvents).mock.calls.at(-1)![1];
-  const completed = { ...session, status: "idle", sourceAdmission: undefined, lastEventSeq: 4, updatedAt: "2026-11-12T12:00:00Z" };
-  vi.mocked(api.getSession).mockResolvedValue(completed);
-  await act(async () => emit({ type: "session_status", status: "idle", seq: 4, ts: completed.updatedAt }));
-  expect(message()).toBe(field); expect(field.value).toBe(original.draftText); expect(field.readOnly).toBe(false);
-  expect(container.querySelector('[aria-label="Session storage recovery"]')).toBeNull();
-  expect(api.recoverExecution).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
-  expect(queueApi.commandMessageQueue).not.toHaveBeenCalled();
-});
-
-
-it("keeps the admission fence when the authoritative refresh still reports it", async () => {
-  session.sourceAdmission = { state: "preparing", runId: "unresolved-run" };
-  localStorage.setItem(draftKey, original.draftText); await mount();
-  expect(vi.mocked(api.getSession).mock.calls.length).toBeGreaterThan(1);
-  expect(message().readOnly).toBe(true); expect(message().value).toBe(original.draftText);
-  expect(container.querySelector('[aria-label="Session storage recovery"]')).not.toBeNull();
-  expect(api.recoverExecution).not.toHaveBeenCalled(); expect(queueApi.commandMessageQueue).not.toHaveBeenCalled();
-});
-
-it("does not let a delayed null-review refresh roll back a newer live status", async () => {
-  session.sourceAdmission = { state: "preparing", runId: "normal-run" };
-  let finish!: (value: api.AssistantSession) => void;
-  const initial = { ...session };
-  vi.mocked(api.getSession).mockResolvedValueOnce(initial).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-  localStorage.setItem(draftKey, original.draftText); await mount();
-  const current = { ...session, status: "running", sourceAdmission: undefined, lastEventSeq: 4, updatedAt: "2026-11-12T12:00:00Z" };
-  vi.mocked(api.getSession).mockResolvedValue(current);
-  const emit = vi.mocked(api.streamEvents).mock.calls.at(-1)![1];
-  await act(async () => {
-    emit({ type: "session_status", status: "running", seq: 4, ts: current.updatedAt });
-    finish({ ...initial, sourceAdmission: undefined, lastEventSeq: 2, updatedAt: "2026-11-12T11:59:00Z" });
-  });
-  expect(container.querySelector("header")?.textContent).toContain("running");
-  expect(message().value).toBe(original.draftText); expect(message().readOnly).toBe(false);
-  expect(api.recoverExecution).not.toHaveBeenCalled(); expect(queueApi.commandMessageQueue).not.toHaveBeenCalled();
+it("keeps Stop available for an interrupted admission without prompting for process attestation", async () => {
+  session.status = "failed";
+  session.sourceAdmission = { runId: "original", state: "dispatching" };
+  await mount();
+  expect(container.querySelector('[aria-label="Stop"]')).not.toBeNull();
+  expect(container.querySelector('[aria-label="Execution status"]')?.textContent).toContain("Waiting for message confirmation");
+  expect(button("Retry recovery")).toBeUndefined();
 });

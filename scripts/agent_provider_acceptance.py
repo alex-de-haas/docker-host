@@ -7,6 +7,7 @@ import base64
 import hashlib
 import http.cookiejar
 import json
+import os
 import pathlib
 import urllib.error
 import urllib.parse
@@ -18,6 +19,18 @@ def execution_stopped(session):
     """Only an authoritative public provider snapshot can confirm an admitted run stopped."""
     execution = session.get('providerExecution') or {}
     return not execution.get('runId') or (execution.get('run') or {}).get('stopConfirmed') is True
+
+
+def provider_run_events(db, record):
+    """Read the run replay from the same SQLite snapshot as its metadata."""
+    if 'events' in record:
+        return record['events']
+    snapshot = record['snapshot']
+    return [json.loads(body) for (body,) in db.execute("""
+        SELECT COALESCE(r.body, json_extract(f.body, '$.item.event'))
+        FROM public_replay r LEFT JOIN history_facts f ON f.scope=r.scope AND f.position=r.position
+        WHERE r.run=? AND r.generation=? ORDER BY length(r.sequence),r.sequence
+        """, (snapshot['ref']['id'], snapshot['generation']))]
 
 
 class ProviderAcceptance:
@@ -57,6 +70,9 @@ class ProviderAcceptance:
                 failure = {}
             details = failure.get('error') if isinstance(failure, dict) else None
             code = (failure.get('code') if isinstance(failure, dict) else None) or (details.get('code') if isinstance(details, dict) else None) or 'request_failed'
+            if route == '/probe' and code == 'acceptance_failed' and isinstance(details, dict):
+                # The test consumer uses fixed assertion messages for this code.
+                raise AssertionError(f'Independent consumer probe: {details.get("message", code)}') from None
             raise AssertionError(f'Provider acceptance request {route} failed: HTTP {error.code}, {code}') from None
 
     def authenticate(self, app_id):
@@ -82,9 +98,16 @@ class ProviderAcceptance:
             manifest = json.loads((self.workspace/'apps'/slug/'manifest.json').read_text())
             manifest['source']['repository'] = self.context['repository']
             if scripted_codex and kind == 'codex':
-                fixture = self.workspace/'packages/agent-provider-runtime/test/fake-codex-server.mjs'
+                fixture = self.workspace/'apps/codex-provider/test/fake-codex-server.mjs'
                 assert fixture.is_file()
-                manifest['services'][0]['runtimes']['local'].setdefault('environment', {})['HOSTY_HARNESS_CODEX_COMMAND'] = str(fixture)
+                environment = manifest['services'][0]['runtimes']['local'].setdefault('environment', {})
+                environment['HOSTY_HARNESS_CODEX_COMMAND'] = str(fixture)
+                if self.context.get('scenario') in ('agent-providers', 'harness-local'):
+                    environment['TEST_UNIQUE_THREAD_IDS'] = '1'
+                if os.environ.get('HOSTY_LIVE_HISTORY_ACCEPTANCE') == '1':
+                    runtime = manifest['services'][0]['runtimes']['local']
+                    runtime['environment']['HOSTY_RANGE_TEST_POLICY'] = str(self.base / 'range-policy.json')
+                    runtime['command'] = runtime['command'].replace('node ', 'node --import ./apps/codex-provider/test/history-network.mjs ', 1)
             target = self.base/(slug+'-acceptance.json')
             target.write_text(json.dumps(manifest))
             self.context['run']([self.context['cli'], '--data-root', self.root, 'apps', 'install', target, '--runtime', 'local', '--no-autostart'])

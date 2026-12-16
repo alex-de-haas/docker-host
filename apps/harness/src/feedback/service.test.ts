@@ -356,10 +356,10 @@ it.each(["attach", "reserve"])("replays original workspace attachment after a lo
   expect(calls.mock.calls.filter(c => c[2] === "attach")).toHaveLength(2); expect(sent).toHaveBeenCalledTimes(1);
 });
 
-it.each(["profileId", "profileRevision", "connectionId", "executionSelection", "autonomy"])("does not apply %s to an existing feedback destination", async field => {
+it.each(["profileId", "profileRevision", "connectionId", "executionSelection"])("does not apply %s to an existing feedback destination", async field => {
   const session = await manager.createSession({ createdBy: "owner" });
   const before = await manager.store.readRecord(session.id);
-  await expect(service.send({ ...body(session.id), [field]: field === "autonomy" ? "autonomous" : null }, "grant", "owner"))
+  await expect(service.send({ ...body(session.id), [field]: null }, "grant", "owner"))
     .rejects.toMatchObject({ code: "feedback_existing_settings", status: 400 });
   expect(await manager.store.readRecord(session.id)).toEqual(before);
   expect(client.reserve).not.toHaveBeenCalled(); expect(sent).not.toHaveBeenCalled();
@@ -381,11 +381,11 @@ async function configureAgentSettings() {
 it("keeps initial feedback agent settings through a lost reserve reply, restart and exact concurrent replay", async () => {
   const config = await configureAgentSettings();
   const { sessionId: _unused, ...input } = { ...body(""), profileId: null, connectionId: "account",
-    executionSelection: { model: "model-one", reasoningEffort: "high" }, autonomy: "autonomous" };
+    executionSelection: { model: "model-one", reasoningEffort: "high" } };
   client.reserve.mockRejectedValueOnce(new Error("Lost reserve response"));
   await expect(service.send(input, "grant", "owner")).rejects.toThrow("Lost reserve response");
   const created = (await manager.store.listRecords())[0]!;
-  expect(created).toMatchObject({ agentProfile: null, connectionId: "account", executionSelection: input.executionSelection, autonomy: "autonomous" });
+  expect(created).toMatchObject({ agentProfile: null, connectionId: "account", executionSelection: input.executionSelection });
   await service.close(); await manager.shutdown(); manager = buildManager(null, config.connections, config.profiles);
   service = new FeedbackService(manager, () => client as unknown as FeedbackServerClient, directory);
   config.binding.mockRejectedValue(new Error("Provider catalog unavailable"));
@@ -394,16 +394,15 @@ it("keeps initial feedback agent settings through a lost reserve reply, restart 
   const [first, replay] = await Promise.all([service.send(input, "grant", "owner"), service.send(input, "grant", "owner")]);
   expect(first.id).toBe(replay.id); expect(first.input.sessionId).toBe(created.id);
   expect(await manager.store.listRecords()).toHaveLength(1); expect(sent).toHaveBeenCalledTimes(1);
-  expect(run).toMatchObject({ model: "model-one", reasoningEffort: "high", autonomy: "autonomous" });
-  await expect(service.send({ ...input, autonomy: "normal" }, "grant", "owner")).rejects.toMatchObject({ code: "creation_conflict" });
-  expect((await manager.getSession(created.id))!.autonomy).toBe("autonomous");
+  expect(run).toMatchObject({ model: "model-one", reasoningEffort: "high" });
+  await expect(service.send({ ...input, executionSelection: { model: null, reasoningEffort: null } }, "grant", "owner")).rejects.toMatchObject({ code: "creation_conflict" });
   expect(sent).toHaveBeenCalledTimes(1);
 });
 
 it("preserves a feedback profile snapshot after its deletion and rejects replacement on retry", async () => {
   const { profiles } = await configureAgentSettings();
   const directory = await profiles.read(); const profile = directory.profiles[0]!;
-  const { sessionId: _unused, ...input } = { ...body(""), profileId: profile.id, profileRevision: profile.revision, autonomy: "normal" };
+  const { sessionId: _unused, ...input } = { ...body(""), profileId: profile.id, profileRevision: profile.revision };
   const attempt = await service.send(input, "grant", "owner");
   await profiles.remove(profile.id, directory.revision);
   expect((await service.send(input, "grant", "owner")).input.sessionId).toBe(attempt.input.sessionId);
@@ -426,18 +425,16 @@ it("replays completed new-chat dispatches after later app selection changes", as
 it("resolves concurrent conflicting settings to one original feedback chat", async () => {
   await configureAgentSettings();
   const { sessionId: _unused, ...input } = { ...body(""), profileId: null, connectionId: "account",
-    executionSelection: { model: "model-one", reasoningEffort: "high" }, autonomy: "normal" };
-  const results = await Promise.allSettled([service.send(input, "grant", "owner"), service.send({ ...input, autonomy: "autonomous" }, "grant", "owner")]);
+    executionSelection: { model: "model-one", reasoningEffort: "high" } };
+  const results = await Promise.allSettled([service.send(input, "grant", "owner"), service.send({ ...input, executionSelection: { model: null, reasoningEffort: null } }, "grant", "owner")]);
   expect(results[0]!.status).toBe("fulfilled");
   expect(results[1]).toMatchObject({ status: "rejected", reason: { code: "creation_conflict" } });
   expect(await manager.store.listRecords()).toHaveLength(1); expect(sent).toHaveBeenCalledTimes(1);
-  expect((await manager.store.listRecords())[0]!.autonomy).toBe("normal");
 });
 
 it.each([
   [{ executionSelection: { model: "unavailable", reasoningEffort: null } }, "model_unavailable"],
   [{ executionSelection: { model: "model-one", reasoningEffort: "unsupported" } }, "effort_unavailable"],
-  [{ autonomy: "unrestricted" }, "autonomy_invalid"],
 ] as const)("rejects invalid new feedback chat settings before reserving or creating a chat: %j", async (settings, code) => {
   await configureAgentSettings();
   const { sessionId: _unused, ...input } = { ...body(""), profileId: null, connectionId: "account", ...settings };
@@ -449,23 +446,23 @@ it("keeps new feedback browser defaults after response loss and changed browser 
   await configureAgentSettings();
   const selection = { model: "model-one", reasoningEffort: "high" };
   const { sessionId: _unused, ...input } = { ...body(""), profileId: null,
-    browserDefaults: { ownerId: "owner", models: { account: selection }, autonomy: "autonomous" } };
+    browserDefaults: { ownerId: "owner", models: { account: selection } } };
   client.reserve.mockRejectedValueOnce(new Error("Lost reserve response"));
   await expect(service.send(input, "grant", "owner")).rejects.toThrow("Lost reserve response");
   const created = (await manager.store.listRecords())[0]!;
-  expect(created).toMatchObject({ executionSelection: selection, autonomy: "autonomous" });
-  const replay = await service.send({ ...input, browserDefaults: { ownerId: "owner", models: { account: { model: null, reasoningEffort: null } }, autonomy: "normal" } }, "grant", "owner");
+  expect(created).toMatchObject({ executionSelection: selection });
+  const replay = await service.send({ ...input, browserDefaults: { ownerId: "owner", models: { account: { model: null, reasoningEffort: null } } } }, "grant", "owner");
   expect(replay.input.sessionId).toBe(created.id);
-  expect((await manager.getSession(created.id))).toMatchObject({ executionSelection: selection, autonomy: "autonomous" });
+  expect((await manager.getSession(created.id))).toMatchObject({ executionSelection: selection });
   expect(sent).toHaveBeenCalledTimes(1); expect(await manager.store.listRecords()).toHaveLength(1);
 });
 
 it("ignores browser defaults when feedback targets an existing chat", async () => {
   const session = await manager.createSession({ createdBy: "owner" });
-  await service.send({ ...body(session.id), browserDefaults: { ownerId: "owner", autonomy: "autonomous", models: { account: { model: "missing", reasoningEffort: "high" } } } }, "grant", "owner");
+  await service.send({ ...body(session.id), browserDefaults: { ownerId: "owner", models: { account: { model: "missing", reasoningEffort: "high" } } } }, "grant", "owner");
   const saved = (await manager.getSession(session.id))!;
-  expect(saved.autonomy).toBeUndefined(); expect(saved.executionSelection).toBeUndefined();
-  expect(run.autonomy).toBe("normal"); expect(sent).toHaveBeenCalledTimes(1);
+  expect(saved.executionSelection).toBeUndefined();
+  expect(sent).toHaveBeenCalledTimes(1);
 });
 
 it("retains read-only feedback after cancellation, continuation and service restart", async () => {

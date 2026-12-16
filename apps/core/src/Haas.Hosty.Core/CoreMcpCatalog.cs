@@ -96,6 +96,9 @@ internal static class CoreMcpCatalog
         ProviderTool("task_edit", Tasks, "tasks", "edit"),
         ProviderTool("task_action", Tasks, "tasks", "action"),
         ProviderTool("agent_session_providers", Sessions, "agent-sessions", "sessions.get"),
+        ProviderTool("agent_session_launch_options", Sessions, "agent-sessions", "launch.options"),
+        ProviderTool("agent_session_profiles", Sessions, "agent-sessions", "profiles.list"),
+        ProviderTool("start_session", Sessions, "agent-sessions", "sessions.start"),
         ProviderTool("agent_session_list", Sessions, "agent-sessions", "sessions.query"),
         ProviderTool("agent_session_get", Sessions, "agent-sessions", "sessions.get"),
         ProviderTool("agent_run_get", Sessions, "agent-sessions", "runs.get"),
@@ -307,6 +310,14 @@ internal static class CoreMcpCatalog
 
         var copy = JsonSerializer.Deserialize(JsonSerializer.SerializeToElement(tool, CoreJson.TypeInfo<Tool>()),
             CoreJson.TypeInfo<Tool>())!;
+        if (tool.Name is "workflow_complete" or "workflow_resume")
+        {
+            // Existing clients can send the previous default (confirm: false). Keep SDK binding
+            // and the pause-only validation intact while advertising the current tool contract.
+            var schema = JsonObject.Create(copy.InputSchema)!;
+            schema["properties"]!["input"]!["properties"]!.AsObject().Remove("confirm");
+            copy.InputSchema = JsonElement.Parse(schema.ToJsonString());
+        }
         copy.Meta ??= new JsonObject();
         copy.Meta[MetadataKey] = new JsonObject
         {

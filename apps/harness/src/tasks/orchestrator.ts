@@ -66,11 +66,11 @@ export class TaskOrchestrator {
     await this.manager.bindTaskDispatch(sessionId, executionId, dispatch);
     await this.store.writeJournal(key, { ...request, applied: true });
   }
-  async prepare(sessionId: string, input: Record<string, unknown>) {
+  async prepare(sessionId: string, input: Record<string, unknown>, agentOrigin = false) {
     const context = await this.context(sessionId), parent = (await this.manager.getSession(sessionId))!;
     await this.send(context, "observe", uuid(input.requestId), {});
     if (input.option !== undefined) {
-      const choice = selection({ kind: "option", ...object(input.option) }), directory = await this.executor.options();
+      const choice = selection({ kind: "option", ...object(input.option) }), directory = await this.executor.options(agentOrigin);
       const option = directory.options.find(o => o.id === choice.id && o.revision === choice.revision);
       if (input.directoryRevision !== directory.revision || !option) return taskError("stale_input", "Read the current executor directory before choosing a saved profile.");
       if (Object.keys(input).some(k => !["requestId", "directoryRevision", "option"].includes(k))) return taskError("invalid_input", "Saved profiles retain their own instructions, skills and model.", 400);
@@ -81,9 +81,10 @@ export class TaskOrchestrator {
       generation: context.binding.rootGeneration, coordinatorEpoch: context.binding.coordinatorEpoch }, parent, input);
     return { selection: configuration.selection, name: configuration.name, rationale: configuration.rationale, provenance: "task_specific" };
   }
-  async delegate(sessionId: string, input: Record<string, unknown>) {
+  async delegate(sessionId: string, input: Record<string, unknown>, agentOrigin = false) {
     const context = await this.context(sessionId), id = uuid(input.requestId), hash = fingerprint({ sessionId, input });
     const chosen = selection(input.selection), scope = writeScope(input.writeScope);
+    if (agentOrigin && chosen.kind === "option") await this.manager.launchAccess.profile({ profileId: chosen.id, profileRevision: chosen.revision });
     if (typeof input.rationale !== "string" || !input.rationale.trim() || input.rationale.length > 2000)
       return taskError("invalid_input", "Explain why this executor fits the child task.", 400);
     const intent = await this.store.transaction(s => {

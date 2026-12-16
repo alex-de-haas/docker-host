@@ -1,3 +1,4 @@
+import { fixtureCapabilities } from "./test-support/provider.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import os from "node:os";
@@ -28,15 +29,15 @@ async function setup(block = false) {
       else { options.onEvent({ type: "assistant_delta", text: "Answer" }); options.onEvent({ type: "assistant_text", text: "Answer" }); options.onEvent({ type: "result", status: "success" }); }
     }, resolveApproval: () => true, resolveQuestion: vi.fn(() => true), setMcpServers: async () => true, interrupt: async () => {}, stop: async () => {}, stopAndWait: async () => { stops++; } };
   } };
-  const connections = { binding: vi.fn(async () => ({ connectionId: "connection", connectionRevision: 1, harnessKind: "claude" })),
-    reserve: async () => { claims++; return () => { claims--; }; }, adapter: async () => adapter, executionHome: async () => home, shutdown: async () => {} } as unknown as AgentConnections;
+  const connections = { binding: vi.fn(async () => ({ connectionId: "connection", connectionRevision: 1, harnessKind: "fixture-engine" })),
+    reserve: async () => { claims++; return () => { claims--; }; }, prepareAdapter: async () => adapter, executionHome: async () => home, shutdown: async () => {} } as unknown as AgentConnections;
   const authority = { admit: vi.fn(async () => ({})), renew: vi.fn(async () => ({})), skills: vi.fn(async () => { throw new Error("A plain request must not require skill-library authority."); }), workspace: vi.fn(async () => ({ state: "released" })) } as unknown as ProviderAuthority;
-  const controller = new ProviderController(store, authority, connections, "claude");
+  const controller = new ProviderController(store, authority, connections, fixtureCapabilities);
   const driver = new NativeExecution(controller, store, authority, connections, new AttachmentStore(path.join(directory, "assets"), provider), directory, () => "http://127.0.0.1:1");
   controller.driver = driver; await driver.initialize(); closers.push(() => controller.close());
   const sessionId = randomUUID(), input = { configuration: { connection: { id: "connection", revision: "1" } } };
   await controller.createSession(sessionId, input, JSON.stringify(input), actor);
-  return { controller, driver, store, authority, sessionId, starts, sent, adapter, counts: () => ({ stops, claims }) };
+  return { controller, driver, store, authority, directory, sessionId, starts, sent, adapter, counts: () => ({ stops, claims }) };
 }
 async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean): Promise<T> {
   const deadline = Date.now() + 5000;
@@ -44,6 +45,50 @@ async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean): 
   throw new Error("Provider state did not reach the expected condition.");
 }
 describe("native execution behind the public lifecycle", () => {
+  it("starts an admitted native turn when the saved limit overrides a zero environment limit", async () => {
+    const f = await setup(), runId = randomUUID();
+    const connections = { ...f.controller.connections, concurrencyLimit: { read: async () => 1, update: vi.fn() } };
+    const controller = new ProviderController(f.store, f.authority, connections, fixtureCapabilities, 0);
+    controller.driver = f.driver;
+    // Admission commits before the production supervisor initializes its private worker.
+    vi.spyOn(f.driver, "start").mockResolvedValueOnce(undefined);
+    const command: AgentRunInput = { expectedSessionRevision: "1", configurationRevision: "1", continuation: "start", input: { text: "Start after raising the limit" } };
+    await controller.startRun(f.sessionId, runId, command, JSON.stringify(command), actor);
+    const driver = new NativeExecution(controller, f.store, f.authority, connections,
+      new AttachmentStore(path.join(f.directory, "assets"), provider), f.directory, () => "http://127.0.0.1:1", undefined, undefined, runId);
+    controller.driver = driver;
+    closers.push(() => controller.close());
+    await driver.initialize();
+    const run = await until(() => controller.snapshot(runId), snapshot => snapshot.stopConfirmed);
+    expect(run.state).toBe("succeeded");
+    expect(f.sent).toEqual(["Start after raising the limit"]);
+  });
+
+  it("releases staged native output only with its public event and cursor, and can retry a failed commit", async () => {
+    const f = await setup(), id = randomUUID();
+    const session = await f.store.load(f.sessionId);
+    session.runs[id] = f.store.makeRun(session, id, actor, "{}");
+    await f.store.save(session);
+    const journal = f.driver.engine.journal;
+    await journal.accept(id, { conversationId: f.sessionId, binding: { connectionId: "connection", connectionRevision: 1, harnessKind: "fixture-engine" },
+      input: "test", selection: { model: null, reasoningEffort: null }, resource: { kind: "conversation", id: f.sessionId }, options: {}, autoAllowedPrefixes: [] });
+    const frame = await journal.append(id, { type: "assistant_delta", text: "pending handoff" });
+    f.store.history.database(db => db.exec("CREATE TRIGGER reject_handoff BEFORE INSERT ON history_facts BEGIN SELECT RAISE(ABORT,'failed handoff'); END"));
+    await expect(f.driver.synchronize(id)).rejects.toMatchObject({ code: "storage_unavailable" });
+    expect((await journal.loadAfter(id, 0)).events).toEqual([frame]);
+    expect((await f.store.run(id)).record.nativeSequence).toBe(0);
+    f.store.history.database(db => db.exec("DROP TRIGGER reject_handoff"));
+
+    await f.driver.synchronize(id);
+    await f.driver.synchronize(id);
+    const { record } = await f.store.run(id);
+    expect(record.nativeSequence).toBe(frame!.sequence);
+    expect((await journal.load(id)).events).toHaveLength(0);
+    const replay = f.store.replayAfter(record, "0", 10).filter(event => event.type === "message.delta");
+    expect(replay).toHaveLength(1);
+    expect(replay[0]?.data.text).toBe("pending handoff");
+  });
+
   it("adds only an explicitly admitted workflow server without selecting a Core MCP target", async () => {
     const f = await setup(), id = randomUUID(), workflow = { executor: { appId: actor.callerAppId, installationId: actor.callerInstallation, key: "workflow" }, sessionId: f.sessionId };
     vi.mocked(f.authority.admit).mockResolvedValue({ ceiling: { workflow } });
@@ -148,12 +193,13 @@ describe("native execution behind the public lifecycle", () => {
     await f.controller.startRun(f.sessionId, nextId, next, JSON.stringify(next), { ...actor, admissionRef: "new-exact-authorization" });
     await until(() => f.controller.snapshot(nextId), snapshot => snapshot.pending.length === 1);
     expect(f.starts).toHaveLength(2); expect(f.starts[1]).toMatchObject({ resumeHarnessSessionId: "native-fixture-session", requireNativeResume: true });
-    expect(f.authority.admit).toHaveBeenCalledWith("new-exact-authorization");
+    expect(f.authority.admit).toHaveBeenCalledWith("new-exact-authorization", (await f.controller.snapshot(nextId)).generation);
   });
   it("does not release an awaiting native callback until cancellation confirms the known execution stop", async () => {
     const f = await setup(true), id = randomUUID(), command: AgentRunInput = { expectedSessionRevision: "1", configurationRevision: "1", continuation: "start", input: { text: "Ask before acting" } };
     await f.controller.startRun(f.sessionId, id, command, JSON.stringify(command), actor);
-    const waiting = await until(() => f.controller.snapshot(id), snapshot => snapshot.pending.length === 1);
+    const waiting = await until(() => f.controller.snapshot(id),
+      snapshot => snapshot.state === "waiting_for_input" && snapshot.pending.some(decision => decision.id === "pending-question"));
     expect(waiting.stopConfirmed).toBe(false); expect(f.counts().claims).toBe(1);
     const cancel = { requestId: randomUUID(), expectedGeneration: waiting.generation, expectedRevision: waiting.revision };
     await f.controller.cancel(id, cancel, JSON.stringify(cancel), actor);

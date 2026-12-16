@@ -311,6 +311,7 @@ it("does not let a late initial GET overwrite a newer streamed state", async () 
 it("keeps the connected Core first and creation above one environment list", async () => {
   environments = [child()]; await render();
   const section = container.querySelector('section[aria-label="Core instances"]')!;
+  expect(section.id).toBe("test-environments");
   expect(section.textContent!.indexOf("Create environment")).toBeLessThan(section.textContent!.indexOf("Hosty Core"));
   expect(section.textContent!.indexOf("Hosty Core")).toBeLessThan(section.textContent!.indexOf("Playback QA"));
   expect(container.textContent).not.toContain("Refresh sandboxes");

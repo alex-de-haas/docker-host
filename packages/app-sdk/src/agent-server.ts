@@ -1,20 +1,23 @@
-import { AgentApiError, AGENT_EVENT_VERSION, type AgentAttachmentChunk, type AgentCancelInput, type AgentCapabilities, type AgentConfiguration,
+import { AgentApiError, AGENT_EVENT_VERSION, AGENT_OUTPUT_MAX_BYTES, AGENT_OUTPUT_MAX_COUNT, isAgentDisplayName, type AgentAttachmentChunk, type AgentCancelInput, type AgentCapabilities, type AgentConfiguration,
   type AgentConfigurationCreate, type AgentControlReceipt, type AgentEvent, type AgentMcpSelection, type AgentOperation,
   type AgentPendingDecision, type AgentProviderRef, type AgentResponseInput, type AgentRunControlInput, type AgentRunInput,
   type AgentRunSnapshot, type AgentSession, type AgentSessionCreate } from "./agent.js";
 
 export const AGENT_COMMAND_MAX_BYTES = 1024 * 1024;
 type ObjectValue = Record<string, unknown>;
-type AgentParsedBase = { method: string; path: string; sessionId?: string; runId?: string; requestId?: string; connectionId?: string; attachmentId?: string; chunkIndex?: number; query: { cursor?: string; limit?: number; after?: string } };
+type AgentParsedBase = { method: string; path: string; sessionId?: string; runId?: string; requestId?: string; connectionId?: string; attachmentId?: string; chunkIndex?: number; outputId?: string; query: { cursor?: string; limit?: number; after?: string } };
 export type AgentParsedRequest = AgentParsedBase & (
   | { operation: "sessions.create"; input: AgentSessionCreate }
   | { operation: "sessions.configure"; input: AgentConfigurationCreate }
   | { operation: "runs.start"; input: AgentRunInput }
   | { operation: "runs.respond"; input: AgentResponseInput }
+  | { operation: "runs.discard"; input: { requestId: string; deleteNativeContext?: true } }
   | { operation: "runs.cancel"; input: AgentCancelInput }
   | { operation: "runs.control"; input: AgentRunControlInput }
   | { operation: "attachments.write"; input: AgentAttachmentChunk }
-  | { operation: Exclude<AgentOperation, "sessions.create" | "sessions.configure" | "runs.start" | "runs.respond" | "runs.cancel" | "runs.control" | "attachments.write">; input: undefined }
+  | { operation: "runs.outputs.read"; runId: string; outputId: string; input: undefined }
+  | { operation: "runs.outputs.ack"; runId: string; outputId: string; input: { sha256: string } }
+  | { operation: Exclude<AgentOperation, "sessions.create" | "sessions.configure" | "runs.start" | "runs.respond" | "runs.cancel" | "runs.discard" | "runs.control" | "attachments.write" | "runs.outputs.read" | "runs.outputs.ack">; input: undefined }
 );
 function fail(message: string, status = 400, code = "invalid_input"): never { throw new AgentApiError(code, message, status); }
 const object = (value: unknown): value is ObjectValue => !!value && typeof value === "object" && !Array.isArray(value);
@@ -32,7 +35,8 @@ function strings(value: unknown, max = 128, width = 256): asserts value is strin
   array(value, max, "string selection"); if (value.some(v => !bounded(v, width)) || new Set(value).size !== value.length) fail("Selections require distinct bounded strings.");
 }
 function provider(value: unknown): asserts value is AgentProviderRef {
-  shape(value, ["appId", "installationId", "key"], "provider reference");
+  shape(value, ["appId", "installationId", "key", "implementationId"], "provider reference");
+  if (value.implementationId != null && !bounded(value.implementationId, 128)) fail("Invalid named implementation ID.");
   if (![value.appId, value.installationId, value.key].every(v => bounded(v))) fail("An installation-qualified provider reference is required.");
 }
 function qualified(value: unknown): void { shape(value, ["provider", "id"], "qualified reference"); provider(value.provider); if (!opaque(value.id)) fail("A bounded resource ID is required."); }
@@ -144,12 +148,12 @@ export function validateAgentCancelInput(value: unknown): asserts value is Agent
   if (value.fenceIfNotAdmitted !== undefined) {
     shape(value.fenceIfNotAdmitted, ["sessionId", "startDigest"], "delayed start fence");
     if (!opaque(value.fenceIfNotAdmitted.sessionId) || !digest(value.fenceIfNotAdmitted.startDigest) || value.expectedRevision !== undefined || value.expectedGeneration !== undefined) fail("A delayed-start fence requires only the exact intended session/digest.");
-  } else controlBase(value);
+  } else if (value.expectedRevision !== undefined || value.expectedGeneration !== undefined) controlBase(value);
 }
 /** This validates an attestation's shape only. Providers must independently confirm actual native exit. */
 export function validateAgentRunControlInput(value: unknown): asserts value is AgentRunControlInput {
   if (!object(value)) fail("An execution control is required.");
-  const fields: Record<string, string[]> = { park: ["decisionId", "decisionRevision", "reason"], barrier: ["barrierId", "kind", "generation", "acknowledgedSequence", "snapshot"], reconcile: ["stopped", "evidence"], liveConfigure: ["mcp"], mcpPolicy: ["mcp"], predictions: ["enabled"] };
+  const fields: Record<string, string[]> = { park: ["decisionId", "decisionRevision", "reason"], barrier: ["barrierId", "kind", "generation", "acknowledgedSequence", "snapshot"], reconcile: ["stopped", "evidence"], retire: [], liveConfigure: ["mcp"], mcpPolicy: ["mcp"], predictions: ["enabled"] };
   if (typeof value.command !== "string" || !fields[value.command]) fail("Unsupported execution control.", 422, "unsupported_capability");
   shape(value, ["requestId", "expectedGeneration", "expectedRevision", "command", ...fields[value.command]!], "execution control"); controlBase(value);
   if (value.command === "park" && (!opaque(value.decisionId) || !decimal(value.decisionRevision) || value.reason !== undefined && !bounded(value.reason, 8192))) fail("Parking requires the exact pending decision.");
@@ -166,10 +170,15 @@ export function validateAgentRequest(method: string, path: string, body: string 
   const url = new URL(path, "http://agent.invalid"), route = url.pathname, query: AgentParsedBase["query"] = {};
   let operation: AgentOperation | undefined, sessionId: string | undefined, runId: string | undefined, requestId: string | undefined, connectionId: string | undefined, attachmentId: string | undefined, chunkIndex: number | undefined;
   const attachment = /^\/attachments\/([A-Za-z0-9_-]{1,256})\/chunks\/(0|[1-9][0-9]?)$/.exec(route);
-  const match = /^\/(sessions|runs|connections)(?:\/([A-Za-z0-9_-]{1,256}))?(?:\/(configurations|runs|events|responses|cancel|controls|models|usage))?(?:\/([A-Za-z0-9_-]{1,256}))?$/.exec(route);
+  const output = /^\/runs\/([a-fA-F0-9-]{36})\/outputs\/([a-f0-9-]{36})(\/ack)?$/.exec(route);
+  const match = /^\/(sessions|runs|connections)(?:\/([A-Za-z0-9_-]{1,256}))?(?:\/(configurations|runs|events|closure|discard|responses|stop|controls|models|usage))?(?:\/([A-Za-z0-9_-]{1,256}))?$/.exec(route);
   if (route === "/capabilities" && method === "GET") operation = "capabilities";
   else if (attachment && method === "PUT") { operation = "attachments.write"; attachmentId = attachment[1]; chunkIndex = Number(attachment[2]); if (!uuid(attachmentId)) fail("An attachment upload UUID is required."); }
-  else if (match) {
+  else if (output && path === route && uuid(output[1]) && uuid(output[2])) {
+    runId = output[1];
+    if (!output[3] && method === "GET") operation = "runs.outputs.read";
+    else if (output[3] && method === "PUT") operation = "runs.outputs.ack";
+  } else if (match) {
     const [, root, id, sub, child] = match;
     if (root === "sessions") {
       sessionId = id;
@@ -181,9 +190,11 @@ export function validateAgentRequest(method: string, path: string, body: string 
     } else if (root === "runs" && id) {
       runId = id;
       if (!sub && method === "GET") operation = "runs.read";
+      else if (sub === "closure" && !child && method === "GET") operation = "runs.closure";
       else if (sub === "events" && !child && method === "GET") operation = "runs.events";
       else if (sub === "responses" && !child && method === "POST") operation = "runs.respond";
-      else if (sub === "cancel" && !child && method === "POST") operation = "runs.cancel";
+      else if (sub === "discard" && !child && method === "PUT") operation = "runs.discard";
+      else if (sub === "stop" && !child && method === "PUT") operation = "runs.cancel";
       else if (sub === "controls" && !child && method === "POST") operation = "runs.control";
       else if (sub === "controls" && child && method === "GET") { operation = "runs.controls.read"; requestId = child; }
     } else if (root === "connections") {
@@ -193,7 +204,7 @@ export function validateAgentRequest(method: string, path: string, body: string 
       else if (id && sub === "usage" && !child && method === "GET") operation = "connections.usage";
     }
   }
-  if (!operation || expectedOperation !== undefined && expectedOperation !== operation) fail("Use a declared agent v1 operation.", 422, "unsupported_operation");
+  if (!operation || expectedOperation !== undefined && expectedOperation !== operation) fail("Use a declared agent v2 operation.", 422, "unsupported_operation");
   const allowed = operation === "runs.events" ? ["after"] : ["sessions.list", "connections.list"].includes(operation) ? ["cursor", "limit"] : [];
   for (const [key, value] of url.searchParams) {
     if (!allowed.includes(key) || url.searchParams.getAll(key).length !== 1) fail("Unsupported or repeated query field.");
@@ -209,11 +220,20 @@ export function validateAgentRequest(method: string, path: string, body: string 
     else if (operation === "sessions.configure") { validateAgentConfigurationCreate(input); if (input.requestId !== requestId) fail("Configuration request ID must equal its path ID."); }
     else if (operation === "runs.start") validateAgentRunInput(input);
     else if (operation === "runs.respond") validateAgentResponseInput(input);
+    else if (operation === "runs.outputs.ack") {
+      shape(input, ["sha256"], "output receipt");
+      if (!digest(input.sha256)) fail("A lowercase output SHA-256 digest is required.");
+    }
+    else if (operation === "runs.discard") {
+      shape(input, ["requestId", "deleteNativeContext"], "delivery discard");
+      if (input.deleteNativeContext !== undefined && input.deleteNativeContext !== true) fail("Native context removal requires explicit confirmation.");
+      if (!uuid(input.requestId)) fail("A discard request UUID is required.");
+    }
     else if (operation === "runs.cancel") validateAgentCancelInput(input);
     else if (operation === "runs.control") validateAgentRunControlInput(input);
     else if (operation === "attachments.write") validateAgentAttachmentChunk(input, chunkIndex);
   }
-  return { operation, method, path, input, sessionId, runId, requestId, connectionId, attachmentId, chunkIndex, query } as AgentParsedRequest;
+  return { operation, method, path, input, sessionId, runId, requestId, connectionId, attachmentId, chunkIndex, outputId: output?.[2], query } as AgentParsedRequest;
 }
 export function agentReplayCursor(after?: string | null, lastEventId?: string | null): string | undefined {
   if (after && lastEventId && after !== lastEventId) fail("Conflicting replay cursors.");
@@ -231,18 +251,63 @@ function finiteJson(value: unknown, depth = 0, seen = new Set<object>()): boolea
 }
 function contextUsage(value: unknown): boolean { return value === null || object(value) && finiteJson(value); }
 function source(value: unknown): void { if (!object(value) || !opaque(value.agentId) || value.parentAgentId !== undefined && !opaque(value.parentAgentId) || value.parentToolCallId !== undefined && (!opaque(value.parentToolCallId) || !opaque(value.parentAgentId))) responseProblem("Invalid execution source."); }
+function validateChildAgent(agent: unknown): void {
+  source(agent);
+  if (!object(agent) || !["queued", "running", "waiting_for_input", "succeeded", "failed", "cancelled", "unknown"].includes(String(agent.state))
+    || agent.displayName !== undefined && !isAgentDisplayName(agent.displayName)
+    || [agent.stopConfirmed, agent.promptTruncated, agent.responseTruncated].some(flag => flag !== undefined && typeof flag !== "boolean")
+    || [agent.prompt, agent.response].some(text => text !== undefined && (typeof text !== "string" || text.length > 65536 && [...text].length > 65536))) responseProblem("Invalid child agent observation.");
+}
 export function validateAgentPendingDecision(value: unknown): asserts value is AgentPendingDecision {
   if (!object(value) || !opaque(value.id) || !decimal(value.revision) || !["approval", "question"].includes(String(value.kind)) || !["continue_run", "next_turn"].includes(String(value.delivery))) responseProblem("Invalid pending decision.");
   if (value.source !== undefined) source(value.source);
   if (value.questions !== undefined) { if (!Array.isArray(value.questions) || value.questions.length > 128) responseProblem("Invalid question schema."); for (const q of value.questions) { if (!object(q) || !opaque(q.id) || !bounded(q.text, 65536) || q.options !== undefined && (!Array.isArray(q.options) || q.options.some(o => !object(o) || !opaque(o.id) || !bounded(o.label, 8192)))) responseProblem("Invalid question schema."); } }
 }
+export function validateAgentRunClosure(value: unknown): asserts value is import("./agent.js").AgentRunClosure {
+  if (!object(value)) responseProblem("Missing execution closure.");
+  qualified(value.ref);
+  if (!opaque(value.sessionId) || !uuid(value.generation) || !decimal(value.revision, true) || typeof value.stopConfirmed !== "boolean"
+    || value.writerScopeClosed !== undefined && (typeof value.writerScopeClosed !== "boolean" || value.writerScopeClosed && !value.stopConfirmed)
+    || !["queued", "running", "waiting_for_input", "succeeded", "failed", "cancelled", "unknown"].includes(String(value.state))
+    || !["preparing", "executing", "waiting", "finalizing", "cancelling", "parked", "interrupted", "terminal"].includes(String(value.phase))
+    || ["succeeded", "failed", "cancelled"].includes(String(value.state)) && !value.stopConfirmed) responseProblem("Invalid execution closure.");
+  if (value.pendingContinuations !== undefined) {
+    array(value.pendingContinuations, 256, "continuation references");
+    for (const item of value.pendingContinuations) {
+      if (!object(item) || !uuid(item.requestId) || !["pending", "awaiting_authorization", "admitted", "superseded"].includes(String(item.state)))
+        responseProblem("Invalid continuation receipt.");
+      qualified(item.run);
+    }
+  }
+}
+function validateOutputs(outputs: unknown): void {
+  if (!Array.isArray(outputs) || outputs.length > AGENT_OUTPUT_MAX_COUNT) responseProblem("Invalid output count.");
+  const seen = new Set<string>();
+  for (const item of outputs) {
+    if (!object(item) || !uuid(item.id) || item.id !== item.id.toLowerCase() || seen.has(item.id)
+      || typeof item.kind !== "string" || !["file", "image", "audio", "video"].includes(item.kind)
+      || typeof item.state !== "string" || !["generating", "ready", "failed", "cancelled", "expired"].includes(item.state)
+      || item.messageId !== undefined && !opaque(item.messageId)
+      || Object.keys(item).some(key => !["id", "kind", "state", "messageId", "name", "mimeType", "sizeBytes", "sha256"].includes(key)))
+      responseProblem("Invalid run output.");
+    seen.add(item.id);
+    const ready = item.state === "ready";
+    if ((ready || item.name !== undefined) && (!bounded(item.name) || /[\\/\r\n\t]/.test(item.name))
+      || (ready || item.mimeType !== undefined) && (!bounded(item.mimeType, 128) || !/^[\w.+-]+\/[\w.+-]+$/.test(item.mimeType))
+      || (ready || item.sizeBytes !== undefined) && !integer(item.sizeBytes, 0, AGENT_OUTPUT_MAX_BYTES)
+      || (ready || item.sha256 !== undefined) && !digest(item.sha256))
+      responseProblem("Invalid output metadata.");
+  }
+}
 export function validateAgentRunSnapshot(value: unknown): asserts value is AgentRunSnapshot {
   if (!object(value)) responseProblem("A run snapshot is required.");
+  if (value.outputs !== undefined) validateOutputs(value.outputs);
   qualified(value.ref);
   if (!opaque(value.sessionId) || !uuid(value.generation) || !decimal(value.revision, true) || !decimal(value.configurationRevision) || !decimal(value.lastSequence, true)
     || !["queued", "running", "waiting_for_input", "succeeded", "failed", "cancelled", "unknown"].includes(String(value.state))
     || !["preparing", "executing", "waiting", "finalizing", "cancelling", "parked", "interrupted", "terminal"].includes(String(value.phase))
-    || typeof value.stopConfirmed !== "boolean" || !["current", "last_known", "unavailable"].includes(String(value.freshness)) || !bounded(value.observedAt) || !Number.isFinite(Date.parse(value.observedAt)) || !bounded(value.cursor, 8192)
+    || typeof value.stopConfirmed !== "boolean"
+    || value.writerScopeClosed !== undefined && (typeof value.writerScopeClosed !== "boolean" || value.writerScopeClosed && !value.stopConfirmed) || !["current", "last_known", "unavailable"].includes(String(value.freshness)) || !bounded(value.observedAt) || !Number.isFinite(Date.parse(value.observedAt)) || !bounded(value.cursor, 8192)
     || !Array.isArray(value.pending) || value.pending.length > 256 || !object(value.effects) || !["known", "unknown"].includes(String(value.effects.certainty))) responseProblem("Invalid atomic run snapshot.");
   for (const decision of value.pending) validateAgentPendingDecision(decision);
   strings(value.effects.unresolvedCallIds, 1024);
@@ -271,7 +336,7 @@ export function validateAgentRunSnapshot(value: unknown): asserts value is Agent
       if (!object(command) || !["completed", "failed", "cancelled", "unknown"].includes(String(command.status)) || command.exitCode !== undefined && !Number.isSafeInteger(command.exitCode) || command.durationMs !== undefined && !integer(command.durationMs, 0) || command.summary !== undefined && !bounded(command.summary, 65536, true)) responseProblem("Invalid retained command result.");
     }
   }
-  if (value.agents !== undefined) { array(value.agents, 1024, "agent inventory"); for (const agent of value.agents) { source(agent); if (!object(agent) || !["queued", "running", "waiting_for_input", "succeeded", "failed", "cancelled", "unknown"].includes(String(agent.state)) || agent.stopConfirmed !== undefined && typeof agent.stopConfirmed !== "boolean") responseProblem("Invalid retained child agent state."); } }
+  if (value.agents !== undefined) { array(value.agents, 1024, "agent inventory"); for (const agent of value.agents) validateChildAgent(agent); }
   if (Buffer.byteLength(JSON.stringify(value)) > AGENT_COMMAND_MAX_BYTES) responseProblem("Snapshot byte allowance exceeded.");
 }
 const eventTypes = ["run.updated", "session.bound", "selection.updated", "message.started", "message.delta", "message.completed", "tool.started", "tool.output", "tool.completed", "decision.requested", "decision.updated", "decision.resolved", "control.updated", "result.available", "usage.updated", "context.updated", "agent.updated", "warning", "extension"];
@@ -291,6 +356,7 @@ export function validateAgentEvent(value: unknown): asserts value is AgentEvent 
   else if (value.type === "session.bound" && !opaque(data.sessionId)) responseProblem("Session events require a public session ID.");
   else if (value.type === "context.updated" && (!Object.hasOwn(data, "usage") || !contextUsage(data.usage))) responseProblem("Context events require nullable JSON observation data.");
   else if (value.type === "extension" && (!bounded(data.namespace, 256) || data.required === true)) responseProblem("Extensions cannot carry required protocol semantics.");
+  if (value.type === "agent.updated" && data.agent !== undefined) validateChildAgent(data.agent);
   if (data.decision !== undefined) validateAgentPendingDecision(data.decision);
   if (data.response !== undefined) { try { decisionResponse(data.response); } catch { responseProblem("Invalid event decision response."); } }
   if (value.type === "usage.updated" && data.execution !== undefined && (!object(data.execution) || !decimal(data.execution.sequence, true) || !integer(data.execution.activeMs, 0) || typeof data.execution.unknown !== "boolean")) responseProblem("Invalid event execution usage.");
@@ -299,7 +365,7 @@ export function validateAgentEvent(value: unknown): asserts value is AgentEvent 
   if (Buffer.byteLength(JSON.stringify(value)) > AGENT_COMMAND_MAX_BYTES) responseProblem("Event byte allowance exceeded.");
 }
 export function validateAgentCapabilities(value: unknown): asserts value is AgentCapabilities {
-  if (!object(value) || value.version !== 1 || !Array.isArray(value.eventVersions) || !value.eventVersions.includes(AGENT_EVENT_VERSION) || !object(value.limits) || !object(value.configuration)) responseProblem("Unsupported agent contract.");
+  if (!object(value) || value.version !== 2 || !Array.isArray(value.eventVersions) || !value.eventVersions.includes(AGENT_EVENT_VERSION) || !object(value.limits) || !object(value.configuration)) responseProblem("Unsupported agent contract.");
   strings(value.capabilities, 128); strings(value.configuration.resumeCompatible, 32);
   if (value.capabilities.some(item => !capabilityName.test(item))) responseProblem("Invalid capability contract key.");
   for (const key of ["maxCommandBytes", "maxEventBytes", "maxSnapshotBytes", "maxReplayBytes", "replayRetentionMs", "maxControls", "maxPageSize"]) if (!integer(value.limits[key])) responseProblem("Invalid agent limits.");

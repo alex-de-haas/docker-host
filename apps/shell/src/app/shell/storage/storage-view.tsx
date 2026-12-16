@@ -7,12 +7,17 @@ import { Frame, FrameHeader, FramePanel } from "@/components/reui/frame";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { useShellActions } from "../shell-context";
-import { getManageAppHref, getSettingsHref } from "../shell-routes";
+import { useShellActions, useShellState } from "../shell-context";
+import { DASHBOARD_ENVIRONMENTS_ANCHOR, getManageAppHref, getSettingsHref, getShellViewHref, getWorkspaceHref } from "../shell-routes";
+import { resolveLaunchGate } from "../surfaces/app-surface-tabs";
 import { Alert, EmptyState, InlineError, PageHeader } from "../ui";
 import { appStorage, formatStorageBytes, largestFirst, STORAGE_CATEGORIES, STORAGE_PARTS, storageCategoryLabel, storageColor, storagePercent } from "./storage-data";
-import type { StorageResource, StorageSize, StorageSnapshot } from "./storage-data";
+import type { StoragePart, StorageResource, StorageSize, StorageSnapshot } from "./storage-data";
 import { useStorage } from "./use-storage";
+import { StoragePolicies } from "./storage-policies";
+import { AppResetAction } from "./app-reset";
+import { CoreArtifactList } from "./core-artifact-list";
+import { CleanupControls, type ReviewedGroup } from "./storage-cleanup";
 
 type Segment = StorageSize & { id: string; label: string; partial?: boolean };
 
@@ -55,7 +60,7 @@ export function StorageBreakdown({ label, segments, total, selected, onSelect }:
 }
 
 function MeasuredAt({ snapshot }: { snapshot: StorageSnapshot }) {
-  return <p className="text-xs text-muted-foreground">Measured <time dateTime={snapshot.measuredAt}>{new Date(snapshot.measuredAt).toLocaleString()}</time>{snapshot.partial && " · Partial measurement"}</p>;
+  return <p className="text-xs text-muted-foreground">Measured at <time dateTime={snapshot.measuredAt}>{new Date(snapshot.measuredAt).toLocaleString()}</time>{snapshot.partial && " · Partial measurement"}</p>;
 }
 
 function MeasurementNotes({ snapshot }: { snapshot: StorageSnapshot }) {
@@ -76,7 +81,7 @@ function ScanControls({ storage }: { storage: ReturnType<typeof useStorage> }) {
     {(storage.error || storage.observationPaused) && <Button variant="outline" onClick={() => void storage.checkStatus()}>Check status</Button>}
     <Button variant="outline" disabled={storage.loading || storage.refreshing || storage.isScanning} onClick={() => void storage.recount()}>
       {storage.refreshing || storage.isScanning ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" /> : <RefreshCw aria-hidden="true" className="size-4" />}
-      {storage.refreshing ? "Starting recount…" : storage.isScanning ? "Recounting…" : storage.retryRecount ? "Retry recount" : "Recount"}
+      {storage.refreshing ? "Starting recount…" : storage.isScanning ? "Recounting…" : storage.retryRecount ? "Retry recount" : "Recount now"}
     </Button>
   </div>;
 }
@@ -84,26 +89,77 @@ function ScanControls({ storage }: { storage: ReturnType<typeof useStorage> }) {
 function ScanFeedback({ storage }: { storage: ReturnType<typeof useStorage> }) {
   return <>
     {storage.error && <InlineError message={storage.error} />}
-    {storage.lastError && <Alert severity="warning" title="The last recount failed" detail={storage.lastError} />}
+    {storage.snapshot && storage.isStale && <p className="text-sm text-muted-foreground">The last measurement is stale.</p>}
+    {storage.lastError && <Alert severity="warning" title={storage.lastError === "storage_cache_write_failed" ? "Could not save the measurement for the next restart" : "The last recount failed"} detail={storage.lastError} />}
     {storage.isScanning && <p role="status" className="text-sm text-muted-foreground">{storage.observationPaused ? "The recount is still running. Check its status to see the result." : storage.snapshot ? "Recounting storage. The previous measurement remains visible until the new one is ready." : "Measuring storage. This may take a little while."}</p>}
   </>;
 }
 
-function ResourceDetails({ resource }: { resource: StorageResource }) {
+function StorageGroupList({ parts, review = [] }: { parts: StoragePart[]; review?: ReviewedGroup[] }) {
+  const groups = largestFirst(parts.filter(part => part.group));
+  if (!groups.length) return null;
+  return <dl className="divide-y">
+    {groups.map(({ id, group, allocatedBytes, backupCoverage }) => {
+      if (!group) return null;
+      const parent = group.withinGroup ? parts.find(part => part.group?.id === group.withinGroup)?.group : undefined;
+      const paths = parent?.paths ?? group.paths;
+      const dataPaths = paths.filter(path => path === "data" || path.startsWith("data/")).length;
+      const measuredCoverage = { included: "Included in app data backups", excluded: "Excluded from backups", partial: "Only declared settings included in backups" };
+      const backup = backupCoverage ? measuredCoverage[backupCoverage] : dataPaths === 0 ? "Excluded from backups" : dataPaths === paths.length ? "Included in app data backups" : "Only data paths included in backups";
+      const eligibility = review.find(candidate => candidate.groupId === group.id && !candidate.source);
+      const kind = { essential: "Essential data", cache: "Cache", recoverable: "Recoverable files", optional: "Optional data" }[group.kind];
+      return <div key={id} className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 py-3 text-sm">
+        <dt className="font-medium">{group.label}</dt>
+        <dd className="tabular-nums">{parent ? `Counted in ${parent.label}` : formatStorageBytes(allocatedBytes)}</dd>
+        <dd className="col-span-2 text-xs text-muted-foreground">{kind} · {backup}</dd>
+        <dd className="col-span-2 text-sm">{group.description} {group.recovery}</dd>
+        <dd className="col-span-2 text-xs text-muted-foreground">{eligibility ? <>Last cleanup review · {eligibility.state.replaceAll("_", " ")}{eligibility.eligibleBytes != null && ` · ${formatStorageBytes(eligibility.eligibleBytes)} eligible`}{eligibility.reason && ` · ${eligibility.reason.replaceAll("_", " ")}`}</> : group.kind === "essential" ? "Protected from cleanup" : "Review cleanup to check current eligibility"}</dd>
+      </div>;
+    })}
+  </dl>;
+}
+
+function ResourceDetails({ resource, showGroups = true, review }: { resource: StorageResource; showGroups?: boolean; review: ReviewedGroup[] }) {
+  const shell = useShellState();
+  const apps = shell.state?.apps ?? [];
+  const owners = resource.relatedAppIds.filter(id => apps.some(app => app.id === id));
+  const workspaceId = resource.workspaceId;
+  // Core filters this inventory by the current user's app access before returning it.
+  const workspaceLinks = workspaceId ? apps.flatMap(app => {
+    if (!app.grantedCorePermissions?.includes("apps.workspaces.read")) return [];
+    const entry = app.navigation?.find(item => item.workspaceReview === true && item.embeddedUrl && resolveLaunchGate(app, item.service).allowed);
+    if (!entry || !entry.path.startsWith("/") || entry.path.startsWith("//") || entry.path.includes("\\")) return [];
+    const origin = "https://workspace.invalid";
+    const destination = new URL(entry.path, origin);
+    if (destination.origin !== origin) return [];
+    destination.searchParams.set("workspace", workspaceId);
+    return [{ appId: app.id, label: app.displayName, href: getWorkspaceHref(app.id, destination.pathname + destination.search + destination.hash) }];
+  }) : [];
   return <div className="space-y-3 rounded-md bg-muted/35 p-3">
     <dl className="grid gap-3 text-xs sm:grid-cols-2">
       <div><dt className="text-muted-foreground">Allocated space</dt><dd className="mt-1 font-medium">{formatStorageBytes(resource.allocatedBytes)}{resource.partial && " (partial)"}</dd></div>
       <div><dt className="text-muted-foreground">Logical file size</dt><dd className="mt-1 font-medium">{formatStorageBytes(resource.logicalBytes)}</dd></div>
       <div className="sm:col-span-2"><dt className="text-muted-foreground">Path inside Hosty</dt><dd className="mt-1 break-all font-mono">{resource.relativePath || "."}</dd></div>
     </dl>
-    {resource.parts.length > 0 && <StorageBreakdown label={`${resource.label} contents`} segments={resource.parts.map(part => ({ ...part, label: STORAGE_PARTS[part.id] ?? part.id }))} total={resource.allocatedBytes} />}
+    {showGroups && <StorageGroupList parts={resource.parts} review={review.filter(g => g.ownerId === resource.appId && g.installationId === resource.installationId)} />}
+    {resource.parts.length > 0 && <StorageBreakdown label={`${resource.label} contents`} segments={resource.parts.filter(part => !part.group?.withinGroup).map(part => ({ ...part, label: part.group?.label ?? STORAGE_PARTS[part.id] ?? part.id }))} total={resource.allocatedBytes} />}
     {resource.appId && <Button asChild variant="outline" size="sm"><Link href={getManageAppHref(resource.appId, "storage")}>Application storage<ChevronRight aria-hidden="true" className="size-3.5" /></Link></Button>}
+    {resource.appId && shell.appSettingsTabs?.some(tab => tab.appId === resource.appId) && <Button asChild variant="outline" size="sm"><Link href={getSettingsHref(resource.appId)}>Application settings</Link></Button>}
     {resource.relatedAppIds.length > 0 && <p className="break-words text-xs text-muted-foreground">Linked applications: {resource.relatedAppIds.join(", ")}. This resource is counted once in {storageCategoryLabel(resource.category)}.</p>}
-    {resource.workspaceId && <p className="break-all text-xs text-muted-foreground">Workspace: {resource.workspaceId}</p>}
+    {owners.map(id => resource.category === "backups" || resource.category === "sources" ? <Button key={id} asChild variant="outline" size="sm"><Link href={getManageAppHref(id, resource.category === "backups" ? "backups" : "source")}>{resource.category === "backups" ? "Manage backups" : "Manage source"} · {id}</Link></Button> : null)}
+    {resource.category === "environments" && (shell.canManageApps
+      ? <Button asChild variant="outline" size="sm"><Link href={getShellViewHref("dashboard") + "#" + DASHBOARD_ENVIRONMENTS_ANCHOR}>Manage test environments</Link></Button>
+      : <p className="text-xs text-muted-foreground">Use Finish in the owning development workspace to release this environment.</p>)}
+    {workspaceId && <p className="break-all text-xs text-muted-foreground">Workspace: {workspaceId}</p>}
+    {workspaceLinks.length > 0 && <div className="flex flex-wrap gap-2">
+      {workspaceLinks.map(link => <Button key={link.appId} asChild variant="outline" size="sm">
+        <Link href={link.href}>Open workspace in {link.label}</Link>
+      </Button>)}
+    </div>}
   </div>;
 }
 
-function ResourceList({ resources, selected, onSelect }: { resources: StorageResource[]; selected: string | null; onSelect: (id: string) => void }) {
+function ResourceList({ resources, selected, onSelect, showGroups = true, review = [] }: { review?: ReviewedGroup[]; resources: StorageResource[]; selected: string | null; onSelect: (id: string) => void; showGroups?: boolean }) {
   const prefix = useId();
   return <ul className="divide-y">{largestFirst(resources).map((resource, index) => {
     const expanded = selected === resource.id;
@@ -116,7 +172,7 @@ function ResourceList({ resources, selected, onSelect }: { resources: StorageRes
         <span className="shrink-0 text-right text-sm tabular-nums">{formatStorageBytes(resource.allocatedBytes)}{resource.partial && <span className="block text-xs text-muted-foreground">Partial</span>}</span>
         <ChevronDown aria-hidden="true" className={cn("size-4 shrink-0 text-muted-foreground transition-transform", expanded && "rotate-180")} />
       </button>
-      <div id={contentId} hidden={!expanded} className="pb-2">{expanded && <ResourceDetails resource={resource} />}</div>
+      <div id={contentId} hidden={!expanded} className="pb-2">{expanded && <ResourceDetails resource={resource} showGroups={showGroups} review={review} />}</div>
     </li>;
   })}</ul>;
 }
@@ -127,6 +183,7 @@ export function StoragePage({ dataRoot, withinSettings = false }: { dataRoot?: s
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
   const [selectedResource, setSelectedResource] = useState<string | null>(null);
   const snapshot = storage.snapshot;
+  const [review, setReview] = useState<ReviewedGroup[]>([]);
   const categories = snapshot ? largestFirst(snapshot.categories) : [];
   const category = categories.find(item => item.id === selectedCategory) ?? categories[0];
   const resources = snapshot?.resources.filter(resource => resource.category === category?.id) ?? [];
@@ -136,8 +193,10 @@ export function StoragePage({ dataRoot, withinSettings = false }: { dataRoot?: s
     {withinSettings ? <div className="flex flex-wrap items-start justify-between gap-3"><div className="space-y-1"><h2 className="text-xl font-semibold leading-7">Storage</h2><p className="text-sm text-muted-foreground">Disk space used by Hosty and the resources Core manages.</p></div><ScanControls storage={storage} /></div>
       : <PageHeader title="Storage" description="Disk space used by Hosty and the resources Core manages." actions={<ScanControls storage={storage} />} />}
     <ScanFeedback storage={storage} />
+    {storage.cleanupVersion === 1 && <CleanupControls key={coreOrigin} onReview={setReview} supportsOptionalCleanup={storage.supportsOptionalCleanup} supportsBackupCleanup={storage.supportsBackupCleanup} afterApply={storage.checkStatus} />}
+    {storage.supportsStoragePolicies && <StoragePolicies key={coreOrigin} />}
     {storage.loading && <EmptyState loading title="Loading storage usage" />}
-    {!storage.loading && !snapshot && <EmptyState loading={storage.isScanning} title={storage.isScanning ? "Measuring storage" : "No storage measurement yet"} description={storage.error ? "Storage usage is unavailable. Check the status to try loading it again." : "Choose Recount to measure the files inside the Hosty data root."} />}
+    {!storage.loading && !snapshot && <EmptyState loading={storage.isScanning} title={storage.isScanning ? "Measuring storage" : "No storage measurement yet"} description={storage.error ? "Storage usage is unavailable. Check the status to try loading it again." : storage.isStale !== undefined ? "Core schedules the first measurement automatically and recounts hourly." : "Choose Recount now to measure the files inside the Hosty data root."} />}
     {snapshot && <>
       <Frame>
         <FrameHeader><h2 className="text-sm font-medium">Hosty storage</h2></FrameHeader>
@@ -159,9 +218,10 @@ export function StoragePage({ dataRoot, withinSettings = false }: { dataRoot?: s
           <FrameHeader><div className="flex flex-wrap items-center justify-between gap-2"><h2 id="storage-category-title" className="text-sm font-medium">{storageCategoryLabel(category.id)}</h2><span className="text-sm tabular-nums">{formatStorageBytes(category.allocatedBytes)}{category.partial && " · Partial"}</span></div></FrameHeader>
           <FramePanel className="space-y-4">
             <p className="text-sm text-muted-foreground">{STORAGE_CATEGORIES[category.id]?.description}</p>
+            {category.id === "core" && <CoreArtifactList key={coreOrigin} coreOrigin={coreOrigin} />}
             {resources.length ? <>
               <StorageBreakdown label={`${storageCategoryLabel(category.id)} resources`} segments={resources.map(resource => ({ ...resource, label: resource.label }))} total={category.allocatedBytes} selected={selectedResource} onSelect={setSelectedResource} />
-              <ResourceList resources={resources} selected={selectedResource} onSelect={setSelectedResource} />
+              <ResourceList resources={resources} review={review} selected={selectedResource} onSelect={setSelectedResource} />
             </> : <p className="py-4 text-sm text-muted-foreground">No resources recorded in this category.</p>}
           </FramePanel>
         </Frame>
@@ -171,34 +231,49 @@ export function StoragePage({ dataRoot, withinSettings = false }: { dataRoot?: s
   </div>;
 }
 
-export function AppStoragePanel({ appId }: { appId: string }) {
+export function AppStoragePanel({ appId, installationId, appLabel = appId, resetSupported = false }: {
+  appId: string;
+  installationId?: string | null;
+  appLabel?: string;
+  resetSupported?: boolean;
+}) {
   const { coreOrigin, sendCsrfJson } = useShellActions();
   const storage = useStorage(coreOrigin, sendCsrfJson);
   const snapshot = storage.snapshot;
-  const app = snapshot ? appStorage(snapshot, appId) : null;
+  const [review, setReview] = useState<ReviewedGroup[]>([]);
+  const shell = useShellState();
+  const app = snapshot ? appStorage(snapshot, appId, installationId) : null;
   const [selectedResource, setSelectedResource] = useState<string | null>(null);
   const [selectedPart, setSelectedPart] = useState<string | null>(null);
-  const parts = app?.own.flatMap(resource => resource.parts.map(part => ({ ...part, id: `${resource.id}:${part.id}`, label: STORAGE_PARTS[part.id] ?? part.id }))) ?? [];
+  const parts = app?.own.flatMap(resource => resource.parts.map(part => ({ ...part, id: `${resource.id}:${part.id}`, label: part.group?.label ?? STORAGE_PARTS[part.id] ?? part.id }))) ?? [];
   return <section aria-label="Application storage" className="space-y-4">
     <div className="flex flex-wrap items-start justify-between gap-3"><div className="space-y-1"><h2 className="text-sm font-medium">Application storage</h2><p className="text-xs text-muted-foreground">Uses the same measurement as the Hosty storage overview.</p></div><ScanControls storage={storage} /></div>
     <ScanFeedback storage={storage} />
+    {storage.cleanupVersion === 1 && installationId && <CleanupControls key={coreOrigin + installationId} onReview={setReview} supportsOptionalCleanup={storage.supportsOptionalCleanup} supportsBackupCleanup={storage.supportsBackupCleanup} appId={appId} installationId={installationId} afterApply={storage.checkStatus} />}
+    {storage.supportsStoragePolicies && installationId && <StoragePolicies key={coreOrigin + installationId} appId={appId} installationId={installationId} />}
     {storage.loading && <EmptyState loading title="Loading application storage" />}
-    {!storage.loading && !snapshot && <EmptyState title="No storage measurement available" description="Recount Hosty storage to measure this application and its related resources." />}
+    {!storage.loading && !snapshot && <EmptyState loading={storage.isScanning} title={storage.isScanning ? "Measuring storage" : "No storage measurement available"} description={storage.isStale !== undefined ? "Core schedules the first measurement automatically and recounts hourly." : "Recount Hosty storage to measure this application and its related resources."} />}
     {snapshot && app && <>
       <Frame><FramePanel className="space-y-4">
         <div className="space-y-1"><p className="text-sm text-muted-foreground">Application files</p><p className="text-2xl font-semibold tabular-nums">{formatStorageBytes(app.allocatedBytes)}</p><MeasuredAt snapshot={snapshot} /></div>
         {app.own.length ? <>
-          <StorageBreakdown label="Application contents" total={app.allocatedBytes} segments={parts.length ? parts : app.own.map(resource => ({ ...resource, label: resource.label }))} selected={selectedPart} onSelect={setSelectedPart} />
+          <StorageGroupList parts={parts} review={review.filter(g => g.ownerId === appId && g.installationId === installationId)} />
+          <StorageBreakdown label="Application contents" total={app.allocatedBytes} segments={parts.length ? parts.filter(part => !part.group?.withinGroup) : app.own.map(resource => ({ ...resource, label: resource.label }))} selected={selectedPart} onSelect={setSelectedPart} />
           {parts.some(part => part.id === selectedPart) && <p className="text-xs text-muted-foreground">Logical file size: {formatStorageBytes(parts.find(part => part.id === selectedPart)!.logicalBytes)}</p>}
-          <ResourceList resources={app.own} selected={selectedResource} onSelect={setSelectedResource} />
+          <ResourceList resources={app.own} showGroups={false} selected={selectedResource} onSelect={setSelectedResource} />
         </> : <p className="text-sm text-muted-foreground">This application is not present in the measurement. Recount to include recent changes.</p>}
       </FramePanel></Frame>
       <Frame><FrameHeader><h3 className="text-sm font-medium">Related resources</h3></FrameHeader><FramePanel className="space-y-3">
         <p className="text-xs leading-relaxed text-muted-foreground">Sources, workspaces, backups and test environments are counted in their own categories. Shared resources are listed here and are excluded from the application files total.</p>
         {app.related.length ? <ResourceList resources={app.related} selected={selectedResource} onSelect={setSelectedResource} /> : <p className="text-sm text-muted-foreground">No related resources in this measurement.</p>}
       </FramePanel></Frame>
+      <div className="flex flex-wrap gap-2"><Button asChild variant="outline" size="sm"><Link href={getManageAppHref(appId, "backups")}>Backup settings</Link></Button>
+      {shell.appSettingsTabs?.some(tab => tab.appId === appId) && <Button asChild variant="outline" size="sm"><Link href={getSettingsHref(appId)}>Application settings</Link></Button>}</div>
       <Button asChild variant="outline" size="sm"><Link href={getSettingsHref("storage")}>Hosty storage overview<ChevronRight aria-hidden="true" className="size-3.5" /></Link></Button>
       <MeasurementNotes snapshot={snapshot} />
     </>}
+    {storage.supportsAppReset && !resetSupported && installationId && <p className="text-xs text-muted-foreground">Reset is unavailable because this installation has no reviewed first-run reset contract.</p>}
+    {storage.supportsAppReset && resetSupported && installationId &&
+      <AppResetAction appId={appId} appLabel={appLabel} installationId={installationId} afterApply={storage.checkStatus} />}
   </section>;
 }

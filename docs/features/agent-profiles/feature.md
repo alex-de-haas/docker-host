@@ -1,7 +1,7 @@
 ---
 created: 2026-10-26
-updated: 2026-11-12
-summary: Shared Harness agent configurations with connection, model, reasoning, role instructions and explicit skills, selectable before a conversation starts.
+updated: 2026-12-10
+summary: Shared Harness profiles configure a new conversation and let its owner hand a completed reply to another executor in the same chat.
 components: [apps/harness]
 ---
 
@@ -36,12 +36,13 @@ Unavailable connections/models produce errors rather than substitutions. Failed 
 saved selections. Profile-list loading is independent of connection discovery.
 
 Connection choices come from the [agent provider directory](../agent-provider-interface/feature.md).
-The selected ID represents an installation-qualified provider interface, provider account ID and
-decimal-string account revision. It is an opaque Harness selection, not a native engine name or
-credential path. Configure accounts and sign-in in the provider application's Settings entry in
-Shell. Harness profiles keep the selected reference and obtain models/efforts through that
-provider's public interface. A provider reinstall or account revision change requires a current
-selection; a matching display name does not restore an old binding.
+A profile stores the logical connection ID for the provider app, interface, optional named
+implementation and account. Configure accounts and sign-in in the provider application's Settings
+entry in Shell. Models and efforts come from its public interface. Harness resolves supported
+older profile references using exact retained selections and a unique current match. Each
+execution binds the current installation and account revision. If an old preference cannot be
+resolved, the operator selects the account explicitly.
+[Provider reinstallation recovery](../provider-reinstallation-recovery/feature.md)
 
 Common instructions remain under Instructions and retention. Role instructions are additional
 standing guidance. Before its first provider configuration, Harness reads and validates
@@ -78,6 +79,31 @@ profile revisions reject stale edits/selections. A failed save keeps form fields
 values requires the explicit Reload saved profile action. Settings load on entry and refresh after
 action or explicit Refresh, without periodic requests that overwrite edits.
 
+## Managing Profiles from Chat
+
+An administrator can ask an agent in an ordinary Harness chat to create or edit a reusable
+profile. For example, “Install the testing skill from our team repository and create a .NET
+reviewer that uses it.” Harness exposes the tools when Core and the chosen provider both support
+the profile-management workflow. **Settings → MCP & tools → Profiles and skills** controls each
+tool's approval policy for the next turn.
+
+| Tool | Result |
+| --- | --- |
+| `profile_list` | Lists approved profiles with names, description previews of up to 240 characters, and revisions. Pass an approved profile ID for details. |
+| `profile_options` | Lists connections approved for direct agent use. Pass an approved connection ID to read its model and reasoning options. |
+| `profile_create` | Saves a new profile with the current directory revision and returns the stored profile. |
+| `profile_edit` | Updates only the supplied fields of an existing profile at the expected directory revision. |
+
+Both writes verify requested skill IDs against the [Core skill library](../agent-skills/feature.md).
+A revision conflict requires a new directory read. A skill installed earlier in the request
+remains available for the retry. The saved profile appears in Settings and can be selected for
+a new conversation. Running conversations retain their profile snapshots.
+
+Core checks the originating operator and admitted provider run. Harness checks the chat owner,
+active administrator identity and selected tool before dispatch. Task runs and delegated child
+chats have their own workflows. [Agent launch access](../agent-launch-access/feature.md) governs
+which connections and profiles chat tools and external clients can use.
+
 ## Conversation Selection And Persistence
 
 A new chat starts with No profile unless the operator explicitly configured a default or supplied a
@@ -96,8 +122,8 @@ on ordinary conversation activity. Once admission locks the profile/provider, ol
 unlock them.
 
 The session stores a copy of the selected profile. At the first admitted message it captures common
-workflow instructions, common operator instructions and role instructions. The profile then remains
-fixed, including after restart. Editing or deleting the source profile does not rewrite the stored
+workflow instructions, common operator instructions and role instructions. The selected profile
+survives restart. Editing or deleting the source profile does not rewrite the stored
 role, instructions or skill selection. Harness sends this configuration through the provider's
 public session API. The provider owns native discovery directories, configuration snapshots and
 native-session identity; Harness does not install a CLI, copy credentials or open a native home.
@@ -112,9 +138,25 @@ deleted. Session ownership, workspace associations and retention keep their exis
 Harness persists the qualified provider selection, public session/run references and replay
 watermark; native continuation and immutable skill snapshots belong to the selected provider.
 Restarting Harness reattaches to the same public run without replaying accepted input. Missing
-native state or an unresolved prior execution blocks a new turn. Legacy pre-extraction
-conversations are rejected by the clean-cutover guard and are not imported or rebound through a
-profile. Planner-to-developer work uses separate conversations and existing workspace association.
+native state blocks resuming that context. The owner can explicitly choose a fresh context
+when pending execution and resource checks permit it. The stored role and instructions carry
+over to the new context. Legacy pre-extraction conversations are rejected by the clean-cutover guard and are not imported or rebound through a
+profile.
+
+### Change executor after a completed reply
+
+The owner can choose a profile or **No profile** in Agent settings and select an available
+connection, model and reasoning effort. Send applies the reviewed settings to that message.
+Changing only the model or effort continues the current native session. A change of connection,
+role instructions or selected skills starts a fresh native session. Its first user input includes
+the previous root agent’s complete final reply as a quotation followed by the operator’s new
+message. The chat preserves the original message rows and records the change of executor.
+
+Harness checks the settings revision, connection identity and final reply again when Send is
+admitted. The previous turn must have succeeded with a confirmed stop and synchronized history.
+The message queue must be empty and outstanding child work must be settled. When the provider
+cannot establish that its native children have stopped, Agent settings shows the reason for
+waiting. Task attempts and delegated assignments retain their assigned executor.
 
 ## Administrator API
 
@@ -132,12 +174,36 @@ protocol or new cross-application identity is introduced.
 | `GET /api/connections/{id}/models` | Existing connection model/effort catalog |
 | `POST /api/sessions` | Optional `profileId` and `profileRevision`; null explicitly selects no profile |
 | `PUT /api/sessions/{id}/profile` | `{ profileId, profileRevision?, expectedRevision }`; applies before first dispatch |
+| `GET /api/sessions/{id}/executor-options` | Owner eligibility, settings revision and final reply sequence |
+| `POST /api/sessions/{id}/messages` | An optional `executorChange` binds the reviewed executor and reply to this owner send and its request ID |
 
 Profile configuration rejects extra resource/authority fields. Profile responses use `no-store`.
 Selecting a profile together with manual connection/skill overrides is rejected. Explicit legacy
 manual connection/skill inputs without a profile bypass the profile default.
 
 ## Verification Evidence
+
+The executor handoff tests run two provider connections through the Harness session manager.
+They check the destination's native session ID, the quoted final reply, the next operator
+message and a follow-up that resumes the new session. Repeating an accepted send after a
+Harness restart preserves its receipt. Component tests cover staged choices, queued work,
+late transcript delivery and a rejected send with attachments.
+
+On 2026-12-10, Edge exercised the handoff in a managed Windows child Core with scripted Codex
+and a loopback Ollama model. The same chat showed both replies and one executor change. The
+providers reported distinct native session IDs. The captured Ollama request contained the
+exact quoted Codex reply and the new instruction. The original user prompt was absent.
+
+On 2026-11-21 the macOS managed acceptance suite exercised the ordinary chat workflow through
+a scripted native Codex provider, the production Harness image, a fixture Git repository and
+a password-authenticated browser. A recommendation left the catalogs intact. Installing one
+of two packages succeeded, a concurrent Settings edit rejected the stale profile save, and
+the agent recovered using the installed ID. Settings showed the selected skill and updated
+instructions. A chat started before the edit retained its profile, and a new chat selected
+the updated revision.
+
+Run `HOSTY_PROFILE_SKILLS_BROWSER=1 npm run test:integration -- agent-providers` to repeat
+this scenario. `HOSTY_PROFILE_PLAYWRIGHT_MODULE` can point to an installed Playwright module.
 
 The following records describe the profile release before independent provider applications.
 References to Worker, native homes and the retired integration command describe those dated
@@ -192,6 +258,8 @@ Verified on macOS, 2026-10-26, for Harness 0.71.0 → 0.72.0:
 
 ## Testing Expectations
 
+- Exercise profile discovery, revision-checked creation and partial edits through the admitted chat workflow. Cover stale revisions, missing skills, revoked authority and per-tool exclusions.
+
 - Preserve one-time initialization without an implicit default, empty collections, explicit defaults and persisted configurations;
   reject malformed storage, duplicate names, unsupported fields and stale concurrent writes.
 - Include platform context with and without a profile, while retaining optional development-skill
@@ -207,7 +275,7 @@ Verified on macOS, 2026-10-26, for Harness 0.71.0 → 0.72.0:
   profile changes after admission, including concurrent send/switch requests.
 - Verify instruction snapshots, native resume and creation replay after profile deletion/restart;
   manual no-profile sessions must not inherit old global skill defaults.
-- Keep provider/account references installation-qualified and account revisions as decimal strings;
+- Keep execution bindings installation-qualified and account revisions as decimal strings;
   reject stale installations and credentials without choosing a provider by name or vendor kind.
 - Verify immutable skill snapshots per public provider configuration: library changes do not
   rewrite an existing pin, and missing/deleted selections or changed snapshot bytes fail closed.

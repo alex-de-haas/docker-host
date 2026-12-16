@@ -5,6 +5,7 @@ export type AgentConnection = {
   /** Legacy consumer metadata; connection authentication belongs to its provider. */
   auth?: string;
   revision: string | number;
+  bindingRevision?: string;
   available: boolean;
   reason?: string;
   provider?: {

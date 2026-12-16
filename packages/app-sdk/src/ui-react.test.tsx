@@ -71,7 +71,7 @@ it("preserves app-owned typography and focus styling after SDK styles load", asy
     const action = element.querySelector<HTMLButtonElement>(".document-action")!;
     action.focus();
     const app = getComputedStyle(action);
-    expect(app.outline).toBe("3px dashed rgb(40,50,60)");
+    expect(app.outline).toBe("3px dashed rgb(40, 50, 60)");
     expect(app.outlineOffset).toBe("4px");
     expect(app.fontFamily).toBe("Georgia"); expect(app.fontSize).toBe("18px");
     expect(app.fontWeight).toBe("600"); expect(app.lineHeight).toBe("28px");

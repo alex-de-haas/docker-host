@@ -2,6 +2,29 @@ namespace Haas.Hosty.Core;
 
 internal sealed partial class CoreAgentExecution
 {
+    internal async Task<WorkspacePreparationResult> McpPrepare(CoreCallerAuthority origin, string userId,
+        WorkspaceOwner actor, WorkspacePrepare input, CancellationToken ct)
+    {
+        var reference = origin.Mcp?.AgentAdmissionRef
+            ?? throw new AppIdentityException("permission_denied", "An admitted execution is required.");
+        return await store.WithWorkspaceLease(reference, async _ =>
+        {
+            var record = await McpLeaseRecord(origin, userId, actor, input.RequestId, input.LeaseId!, ct);
+            var conversation = record.Request.Conversation;
+            var chat = conversation is null ? null : new WorkspaceChatOrigin(
+                new(record.CallerAppId, record.CallerInstallation, record.UserId, conversation.SessionId), conversation,
+                record.Id, record.Request.RunId!, record.Generation);
+            var result = await workspaces.PrepareApplicationAsync(actor, input, ct, chat, nativeExecution: true,
+                recordLeaseIntent: (requestId, leaseId) => RecordMcpLease(origin, userId, actor, requestId, leaseId, null, ct));
+            foreach (var lease in result.Leases)
+            {
+                var tree = result.Worktrees.Single(w => w.Tree.Id == lease.WorktreeId).Tree;
+                await RecordMcpLease(origin, userId, actor, lease.RequestId, lease.LeaseId, tree, ct);
+            }
+            return result;
+        }, ct);
+    }
+
     internal async Task<DevelopmentWorkspace> McpLease(CoreCallerAuthority? origin, string userId, WorkspaceOwner actor,
         string requestId, string leaseId, Func<Task<DevelopmentWorkspace>> acquire, CancellationToken ct)
     {
@@ -56,13 +79,19 @@ internal sealed partial class CoreAgentExecution
         var revision = tree is null ? (long?)null : (await workspaces.ParticipationAsync(tree.WorkspaceId, record.UserId, ct)).Revision;
         await store.RecordLease(record.Id, new(tree?.WorkspaceId ?? "", tree?.Id ?? "", actor.SessionId, leaseId, requestId, Revision: revision), ct);
     }
-    private async Task<CoreAgentWorkspaceResult> ReleaseAll(AppRecord provider, CoreAgentAuthorization record, string? requestId, CancellationToken ct)
+    private async Task<CoreAgentWorkspaceResult> ReleaseAll(AppRecord provider, CoreAgentAuthorization record, CoreAgentWorkspaceInput input, CancellationToken ct)
     {
-        if (!Guid.TryParse(requestId, out _) || record.Request.SessionId is not { } sessionId) throw Invalid("Use a stable cleanup UUID and admitted session.");
+        if (!Guid.TryParse(input.RequestId, out _) || record.Request.SessionId is not { } sessionId) throw Invalid("Use a stable cleanup UUID and admitted session.");
         var actor = new WorkspaceOwner(provider.Id, provider.InstalledAt, record.UserId, sessionId);
-        // Once cleanup is admitted, cancellation must not reopen acquisition after restart.
-        if (!record.WorkspaceLeasesClosed)
-            record = await store.Change(record.Id, current => current with { WorkspaceLeasesClosed = true }, CancellationToken.None);
+        if (record.Generation is not null && input.Generation != record.Generation)
+            throw new CoreProviderException("execution_conflict", "Workspace cleanup belongs to another execution generation.", 409);
+        var proved = input.WriterScopeClosed == true && record.Generation is not null;
+        // Fencing further acquisition and retiring activity claims are independent of the
+        // optional proof that the native writer scope is empty. A later proof only strengthens it.
+        if (!record.WorkspaceLeasesClosed || proved && !record.WriterScopeClosed)
+            record = await store.Change(record.Id, current => current with {
+                WorkspaceLeasesClosed = true, WriterScopeClosed = current.WriterScopeClosed || proved
+            }, CancellationToken.None);
         foreach (var lease in record.Leases ?? [])
         {
             if (lease.Released) continue;

@@ -39,7 +39,8 @@ internal static class ScopedCredentials
             AccessTokenKinds.IsAccessToken(candidate.Kind) &&
             string.Equals(candidate.Audience, audience, StringComparison.Ordinal) &&
             CoreSessionAuthorization.IsSessionLive(candidate, now, lifetimes.IdleFor(candidate.Kind)));
-        if (record is null)
+        if (record is null || (IsFromFullCoreOAuthGrant(record) &&
+            (audience != AccessTokenScopes.CoreAudience || record.Kind != AccessTokenKinds.OAuth || record.GrantId is null)))
         {
             return null;
         }
@@ -51,6 +52,9 @@ internal static class ScopedCredentials
             string.Equals(candidate.Id, record.UserId, StringComparison.Ordinal));
         return user is null || user.Disabled ? null : new ScopedCredentialMatch(record, user);
     }
+
+    internal static bool IsFromFullCoreOAuthGrant(AuthSessionRecord record)
+        => record.FromFullCoreOAuthGrant == true || AccessTokenScopes.HasFull(record.Scopes);
 }
 
 internal sealed record ScopedCredentialMatch(AuthSessionRecord Record, HostUserRecord User);

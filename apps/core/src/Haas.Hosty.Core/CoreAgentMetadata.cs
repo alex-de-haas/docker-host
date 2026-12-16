@@ -15,6 +15,14 @@ internal sealed partial class CoreAgentExecution
             || text.GetString() is not { Length: > 0 } s || s.Length > max || s.Any(char.IsControl))
             throw Invalid("Authorization references must be bounded metadata strings.");
     }
+    private static void ProviderMetadata(JsonElement provider)
+    {
+        Object(provider, "appId", "installationId", "key", "implementationId");
+        Text(provider, "appId"); Text(provider, "installationId"); Text(provider, "key");
+        if (provider.TryGetProperty("implementationId", out var id) && id.ValueKind != JsonValueKind.Null
+            && (id.ValueKind != JsonValueKind.String || !NamedProviderImplementations.ValidId(id.GetString())))
+            throw Invalid("Use a bounded provider implementation ID.");
+    }
     private static void ValidateResources(JsonElement resources)
     {
         if (resources.ValueKind != JsonValueKind.Array || resources.GetArrayLength() > 100) throw Invalid("Use at most 100 resource references.");
@@ -22,7 +30,8 @@ internal sealed partial class CoreAgentExecution
         {
             Object(resource, "kind", "id", "revision", "provider");
             Text(resource, "kind", 64); Text(resource, "id"); Text(resource, "revision");
-            if (resource.TryGetProperty("provider", out var provider) && provider.ValueKind != JsonValueKind.Null) { Object(provider, "appId", "installationId", "key"); Text(provider, "appId"); Text(provider, "installationId"); Text(provider, "key"); }
+            if (resource.TryGetProperty("provider", out var provider) && provider.ValueKind != JsonValueKind.Null)
+                ProviderMetadata(provider);
         }
     }
     private static void ValidateMcpPolicy(JsonElement policy)
@@ -55,20 +64,19 @@ internal sealed partial class CoreAgentExecution
         {
             Object(workflow, "executor", "sessionId", "tools", "policy"); Text(workflow, "sessionId", 200);
             if (workflow.TryGetProperty("tools", out var selectedTools) && selectedTools.ValueKind != JsonValueKind.Null
-                && (selectedTools.ValueKind != JsonValueKind.Array || selectedTools.GetArrayLength() > CoreProviderMediation.SessionWorkflowActions.Length
+                && (selectedTools.ValueKind != JsonValueKind.Array || selectedTools.GetArrayLength() > CoreProviderMediation.AllWorkflowTools.Count
                     || selectedTools.EnumerateArray().Any(t => t.ValueKind != JsonValueKind.String
-                        || !CoreProviderMediation.SessionWorkflowActions.Select(a => a.Replace('-', '_')).Contains(t.GetString(), StringComparer.Ordinal))))
-                throw Invalid("Select only the bounded task workflow tool names.");
+                        || !CoreProviderMediation.AllWorkflowTools.Contains(t.GetString()!))))
+                throw Invalid("Select only the bounded session workflow tool names.");
             if (workflow.TryGetProperty("policy", out var workflowPolicy) && workflowPolicy.ValueKind != JsonValueKind.Null)
             {
                 ValidateMcpPolicy(workflowPolicy);
                 if (workflowPolicy.TryGetProperty("tools", out var rules) && rules.ValueKind == JsonValueKind.Object
-                    && rules.EnumerateObject().Any(t => !CoreProviderMediation.SessionWorkflowActions.Select(a => a.Replace('-', '_')).Contains(t.Name, StringComparer.Ordinal)))
-                    throw Invalid("Task workflow policy applies only to its declared task tools.");
+                    && rules.EnumerateObject().Any(t => !CoreProviderMediation.AllWorkflowTools.Contains(t.Name)))
+                    throw Invalid("Session workflow policy applies only to declared tools.");
             }
             if (!workflow.TryGetProperty("executor", out var executor)) throw Invalid("A workflow executor reference is required.");
-            Object(executor, "appId", "installationId", "key");
-            Text(executor, "appId"); Text(executor, "installationId"); Text(executor, "key");
+            ProviderMetadata(executor);
             if (!Guid.TryParse(workflow.GetProperty("sessionId").GetString(), out _)) throw Invalid("Use a session workflow UUID.");
         }
         if (ceiling.TryGetProperty("resources", out var resources) && resources.ValueKind != JsonValueKind.Null) ValidateResources(resources);

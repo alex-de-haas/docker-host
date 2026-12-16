@@ -1,9 +1,12 @@
+import { ExternalLaunchAuthorizationRejected } from "./core.js";
+import { sameProviderRef } from "../../shared/provider-reference.js";
 import { createHash } from "node:crypto";
 import type {
   AgentCancelInput, AgentConfiguration, AgentConfigurationCreate, AgentControlReceipt, AgentPreparedRequest, AgentResponseInput,
   AgentRunControlInput, AgentRunInput, AgentRunRef, AgentRunSnapshot, AgentSession, AgentSessionCreate, AgentSessionWorkflowBinding, AgentWatchItem,
 } from "@hosty-sdk/app/agent";
-import { AGENT_CAPABILITIES, AgentApiError } from "@hosty-sdk/app/agent";
+import { workflowCapabilities } from "./subagent-workflow.js";
+import { AgentApiError } from "@hosty-sdk/app/agent";
 import {
   AgentClient, prepareAgentCancel, prepareAgentConfiguration, prepareAgentControl, prepareAgentResponse, prepareAgentRun,
   prepareAgentSessionCreate,
@@ -12,6 +15,17 @@ import { validateAgentControlReceipt, validateAgentRequest } from "@hosty-sdk/ap
 import type { AgentConnectionSelection, AgentConsumerAuthority } from "./types.js";
 
 export type AgentClientFactory = (selection: AgentConnectionSelection, authority: AgentConsumerAuthority) => AgentClient;
+export function providerStartWasFenced(snapshot: AgentRunSnapshot): boolean {
+  return snapshot.state === "cancelled" && snapshot.phase === "terminal" && snapshot.stopConfirmed
+    && snapshot.result?.status === "cancelled" && snapshot.result.error?.code === "run_not_admitted";
+}
+
+export function providerStartWasObserved(state: ProviderExecutionState, snapshot: AgentRunSnapshot): boolean {
+  return Object.values(state.settledMutations ?? {}).some(({ request, proof }) => request.operation === "runs.start"
+    && request.sessionId === snapshot.sessionId && request.runId === snapshot.ref.id
+    && proof.generation === snapshot.generation && proof.admissionObserved);
+}
+
 export type ProviderContinuation = {
   requestId: string; sourceRunId: string; run: AgentRunRef;
   state: NonNullable<AgentControlReceipt["continuation"]>["state"];
@@ -21,30 +35,45 @@ export type ProviderContinuation = {
 };
 export type ProviderExecutionState = {
   version: 1;
+  /** Selects this conversation segment's durable outbox after an owner-confirmed context change. */
+  contextId?: string;
+  reconnect?: { requestId: string; expectedSessionRevision: string };
   selection: AgentConnectionSelection;
   sessionId: string;
   session?: AgentSession;
   appliedConfiguration?: { revision: string; digest: string; value: AgentConfiguration };
   runId?: string;
+  /** The provider definitively rejected this exact start because its parallel slots were occupied. */
+  capacityWaitRunId?: string;
   run?: AgentRunSnapshot;
+  historyClock?: import("./history-projection.js").HistoryProjectionClock;
   cursor?: string;
   lastRunInput?: { runId: string; input: AgentRunInput; deadline?: string; workflow?: AgentSessionWorkflowBinding };
   continuations?: Record<string, ProviderContinuation>;
   /** A control acknowledgement does not end its run. Preserve the first cancellation's bytes. */
   cancellations?: Record<string, { request: AgentPreparedRequest<AgentControlReceipt>; receipt?: AgentControlReceipt }>;
-  settledMutations?: Record<string, { request: AgentPreparedRequest; proof: Pick<AgentRunSnapshot, "ref" | "generation" | "revision" | "observedAt"> }>;
+  settledMutations?: Record<string, { request: AgentPreparedRequest;
+    proof: Pick<AgentRunSnapshot, "ref" | "generation" | "revision" | "observedAt"> & { admissionObserved?: true } }>;
   /** Exact non-secret request bytes survive a lost admission response and consumer restart. */
   mutations?: Record<string, AgentPreparedRequest>;
 };
 
 export interface ProviderExecutionPersistence {
   save(state: ProviderExecutionState): Promise<void>;
+  capacityChanged?(): void;
   /** Merge run/cursor into the latest durable sidecar; never overwrite concurrently saved mutations/session. */
-  observe(item: AgentWatchItem, state: ProviderExecutionState): Promise<void>;
+  observe(item: AgentWatchItem, state: ProviderExecutionState, replayed?: boolean): Promise<void>;
 }
 
-type MutationLane = { tail: Promise<unknown>; starting: boolean; configuring: boolean; cancelling: Map<string, Promise<AgentControlReceipt>> };
+type MutationLane = {
+  tail: Promise<unknown>; starting: boolean; configuring: boolean; cancelling: Map<string, Promise<AgentControlReceipt>>;
+  startDispatch?: { key: string; capacityRetry?: string; result: Promise<unknown> };
+};
 const mutationLanes = new WeakMap<ProviderExecutionState, MutationLane>();
+
+export function providerWaitingForCapacity(state: ProviderExecutionState): boolean {
+  return !!state.runId && !state.run && (state.capacityWaitRunId === state.runId || mutationLanes.get(state)?.startDispatch?.capacityRetry === state.runId);
+}
 
 /** The consumer observes and commands public executions; it owns no native process or renewal timer. */
 export class ProviderExecution {
@@ -63,11 +92,46 @@ export class ProviderExecution {
   }
   private key(prepared: AgentPreparedRequest): string { return `${prepared.method}:${prepared.path}:${prepared.bodyHash}`; }
   private async save(next: ProviderExecutionState): Promise<void> {
+    const wasWaiting = providerWaitingForCapacity(this.state);
     const committed = structuredClone(next);
+    if (committed.run || committed.capacityWaitRunId !== committed.runId) delete committed.capacityWaitRunId;
     await this.persistence.save(structuredClone(committed));
-    for (const key of ["session", "appliedConfiguration", "runId", "run", "cursor", "mutations", "lastRunInput", "continuations", "cancellations", "settledMutations"] as const)
+    for (const key of ["session", "appliedConfiguration", "runId", "run", "capacityWaitRunId", "historyClock", "cursor", "mutations", "lastRunInput", "continuations", "cancellations", "settledMutations"] as const)
       if (!(key in committed)) delete this.state[key];
     Object.assign(this.state, committed);
+    if (!this.mutations.startDispatch && wasWaiting !== providerWaitingForCapacity(this.state)) this.persistence.capacityChanged?.();
+  }
+  private dispatch<T>(prepared: AgentPreparedRequest<T>): Promise<T> {
+    if (prepared.operation !== "runs.start" || !prepared.runId) return this.client.execute(prepared);
+    const key = this.key(prepared), runId = prepared.runId, pending = this.mutations.startDispatch;
+    if (pending?.key === key) return pending.result as Promise<T>;
+    if (pending) throw new Error("Another provider start is in progress.");
+    const capacityRetry = this.state.capacityWaitRunId === runId;
+    const send = async () => {
+      try {
+        if (capacityRetry) await this.change(async () => {
+          // A crash after dispatch can lose the response. Persist uncertainty first, while
+          // the live client continues showing the capacity wait during this retry.
+          const next = structuredClone(this.state);
+          delete next.capacityWaitRunId;
+          await this.save(next);
+        });
+        return await this.client.execute(prepared);
+      } catch (error) {
+        if (error instanceof AgentApiError && !(error instanceof ExternalLaunchAuthorizationRejected)
+          && error.status === 409 && error.code === "provider_busy") await this.change(async () => {
+          if (this.state.runId === runId && !this.state.run && this.state.mutations?.[key])
+            await this.save({ ...structuredClone(this.state), capacityWaitRunId: runId });
+        });
+        throw error;
+      } finally {
+        delete this.mutations.startDispatch;
+        if (capacityRetry !== providerWaitingForCapacity(this.state)) this.persistence.capacityChanged?.();
+      }
+    };
+    const result = Promise.resolve().then(send);
+    this.mutations.startDispatch = { key, capacityRetry: capacityRetry ? runId : undefined, result };
+    return result;
   }
   private async execute<T>(prepared: AgentPreparedRequest<T>, stage?: (next: ProviderExecutionState) => void): Promise<T> {
     await this.change(async () => {
@@ -78,7 +142,23 @@ export class ProviderExecution {
       await this.save(next);
     });
     // Keep the admitted/uncertain request until its resource/control receipt is durably projected.
-    return this.client.execute(prepared);
+    try { return await this.dispatch(prepared); }
+    catch (error) {
+      // Only a definitive Core authorization refusal on a fresh operation proves these
+      // bytes never reached the provider. Transport and provider failures stay journaled.
+      if (error instanceof ExternalLaunchAuthorizationRejected) {
+        await this.change(async () => {
+          const next = structuredClone(this.state);
+          delete next.mutations?.[this.key(prepared)];
+          if (prepared.operation === "runs.start" && next.runId === prepared.runId) {
+            delete next.runId;
+            delete next.lastRunInput;
+          }
+          await this.save(next);
+        });
+      }
+      throw error;
+    }
   }
 
   async create(configuration: AgentConfiguration, correlation?: AgentSessionCreate["correlation"]): Promise<AgentSession> {
@@ -119,7 +199,7 @@ export class ProviderExecution {
   }
   private sessionIdentity(session: AgentSession): void {
     const actual = session.ref.provider, selected = this.state.selection.provider;
-    if (session.ref.id !== this.state.sessionId || actual.appId !== selected.appId || actual.installationId !== selected.installationId || actual.key !== selected.key)
+    if (session.ref.id !== this.state.sessionId || !sameProviderRef(actual, selected))
       throw new Error("Provider configuration belongs to another session or installation.");
   }
   async session(): Promise<AgentSession> {
@@ -135,15 +215,19 @@ export class ProviderExecution {
       throw new Error("Reconcile the previous provider execution before starting another turn.");
     this.mutations.starting = true;
     try {
-      const prepared = prepareAgentRun(this.state.sessionId, runId, workflow ? { ...input,
-        requiredCapabilities: [...new Set([...(input.requiredCapabilities ?? []), AGENT_CAPABILITIES.consumerWorkflow])],
-      } : input);
+      const required = new Set(input.requiredCapabilities ?? []);
+      if (input.resources?.some(resource => resource.kind === "worktree") && !required.has("scope.workspace-writers") && !required.has("workspace.edit")) {
+        const { capabilities } = await this.client.capabilities();
+        required.add(capabilities.includes("workspace.edit") ? "workspace.edit" : "scope.workspace-writers");
+      }
+      if (workflow) for (const capability of workflowCapabilities(workflow)) required.add(capability);
+      const prepared = prepareAgentRun(this.state.sessionId, runId, required.size ? { ...input, requiredCapabilities: [...required] } : input);
       this.bindConfiguration(prepared, this.state.session);
       const deadline = originalDeadline ?? (input.limits?.maxDurationMs ? new Date(Date.now() + input.limits.maxDurationMs).toISOString() : undefined);
       if (deadline) prepared.ceiling = { ...prepared.ceiling, deadline };
       if (workflow) prepared.ceiling = { ...prepared.ceiling, workflow: structuredClone(workflow) };
       const snapshot = await this.execute(prepared, next => {
-        next.runId = runId; delete next.run; delete next.cursor;
+        next.runId = runId; delete next.run; delete next.historyClock; delete next.cursor;
         next.lastRunInput = { runId, input: structuredClone(JSON.parse(prepared.body) as AgentRunInput), ...(deadline ? { deadline } : {}), ...(workflow ? { workflow: structuredClone(workflow) } : {}) };
       });
       await this.retain(snapshot);
@@ -151,6 +235,8 @@ export class ProviderExecution {
         const next = structuredClone(this.state); delete next.mutations?.[this.key(prepared)];
         await this.save(next);
       });
+      if (providerStartWasFenced(snapshot))
+        throw new AgentApiError("run_not_admitted", "The original send was stopped before it ran.", 409);
       return snapshot;
     } finally { this.mutations.starting = false; }
   }
@@ -168,7 +254,7 @@ export class ProviderExecution {
   }
 
   /** Retry the exact persisted mutation; transport renewal cannot change its input or identity. */
-  async reconcileMutation(prepared: AgentPreparedRequest): Promise<unknown> {
+  async reconcileMutation(prepared: AgentPreparedRequest, beforeSettlement?: (receipt: AgentControlReceipt) => Promise<void>): Promise<unknown> {
     if (!this.state.mutations?.[this.key(prepared)]) throw new Error("The exact pending request is not retained.");
     if (prepared.operation === "runs.cancel") await this.change(async () => {
       const next = structuredClone(this.state);
@@ -188,7 +274,8 @@ export class ProviderExecution {
     // A previous save may have failed before publication. Retry only its identical durable bytes
     // and confirm persistence before any possible external dispatch.
     await this.change(() => this.persistence.save(structuredClone(this.state)));
-    const result = await this.client.execute(prepared);
+    const result = await this.dispatch(prepared);
+    if (prepared.operation === "runs.respond" && beforeSettlement) await beforeSettlement(result as AgentControlReceipt);
     if (prepared.operation === "runs.start") await this.retain(result as AgentRunSnapshot);
     await this.change(async () => {
       const next = structuredClone(this.state);
@@ -208,18 +295,18 @@ export class ProviderExecution {
     return result;
   }
 
-  async read(project = true): Promise<AgentRunSnapshot> {
+  async read(project: boolean | "replay" = true): Promise<AgentRunSnapshot> {
     if (!this.state.runId) throw new Error("This conversation has no provider run.");
     const snapshot = await this.client.run(this.state.runId);
     this.runIdentity(snapshot);
-    if (project) await this.install(snapshot);
+    if (project) await this.install(snapshot, project === "replay");
     return snapshot;
   }
 
   private runIdentity(snapshot: AgentRunSnapshot): void {
     const actual = snapshot.ref.provider, selected = this.state.selection.provider;
     if (snapshot.ref.id !== this.state.runId || snapshot.sessionId !== this.state.sessionId
-      || actual.appId !== selected.appId || actual.installationId !== selected.installationId || actual.key !== selected.key)
+      || !sameProviderRef(actual, selected))
       throw new AgentApiError("provider_identity_changed", "Provider execution belongs to another session or installation.", 409);
     if (this.state.run?.ref.id === snapshot.ref.id && this.state.run.generation !== snapshot.generation)
       throw new AgentApiError("provider_identity_changed", "The provider execution generation changed; reconcile the original attempt before controlling it.", 409);
@@ -228,6 +315,21 @@ export class ProviderExecution {
   async retain(snapshot: AgentRunSnapshot): Promise<void> {
     this.runIdentity(snapshot);
     await this.change(() => this.save({ ...structuredClone(this.state), run: snapshot }));
+  }
+  /** Settle the start outbox using a read of the original run. Never send the saved body. */
+  async acknowledgeObservedStart(snapshot: AgentRunSnapshot): Promise<void> {
+    await this.change(async () => {
+      this.runIdentity(snapshot);
+      const next = structuredClone(this.state);
+      if (!next.run || BigInt(snapshot.revision) >= BigInt(next.run.revision)) next.run = structuredClone(snapshot);
+      for (const [key, request] of Object.entries(next.mutations ?? {})) {
+        if (request.operation !== "runs.start" || request.runId !== snapshot.ref.id || request.sessionId !== snapshot.sessionId) continue;
+        (next.settledMutations ??= {})[key] = { request, proof: { ref: snapshot.ref, generation: snapshot.generation,
+          revision: snapshot.revision, observedAt: snapshot.observedAt, admissionObserved: true } };
+        delete next.mutations![key];
+      }
+      await this.save(next);
+    });
   }
   /** An authoritative exit/fence settles only commands for that same public attempt. */
   async settleStopped(snapshot: AgentRunSnapshot): Promise<void> {
@@ -245,18 +347,19 @@ export class ProviderExecution {
       await this.save(next);
     });
   }
-  private async install(snapshot: AgentRunSnapshot): Promise<void> {
+  private async install(snapshot: AgentRunSnapshot, replayed = false): Promise<void> {
     this.runIdentity(snapshot);
-    await this.project({ kind: "snapshot", snapshot }, snapshot);
+    await this.project({ kind: "snapshot", snapshot }, snapshot, replayed);
   }
-  private project(item: AgentWatchItem, snapshot?: AgentRunSnapshot): Promise<void> {
+  private project(item: AgentWatchItem, snapshot?: AgentRunSnapshot, replayed = false): Promise<void> {
     const operation = this.projectionTail.catch(() => {}).then(async () => {
       const runId = item.kind === "snapshot" ? item.snapshot.ref.id : item.event.runId;
       if (this.state.runId !== runId) return;
       const cursor = item.kind === "snapshot" ? item.snapshot.cursor : item.cursor;
       const next = { ...structuredClone(this.state), ...(snapshot ? { run: snapshot } : {}), cursor };
+      delete next.capacityWaitRunId;
       // Manager projection may wait on its own control lane. Never hold the mutation lane here.
-      await this.persistence.observe(item, next);
+      await this.persistence.observe(item, next, replayed);
       await this.change(async () => {
         if (this.state.runId !== runId) return;
         // A control caller can project a newer stopped snapshot while this observer
@@ -265,6 +368,7 @@ export class ProviderExecution {
         const current = this.state.run;
         if (current && current.cursor === this.state.cursor && BigInt(current.lastSequence) > BigInt(sequence)) return;
         if (snapshot) this.state.run = snapshot;
+        delete this.state.capacityWaitRunId;
         this.state.cursor = cursor;
       });
     });
@@ -272,7 +376,8 @@ export class ProviderExecution {
     return operation;
   }
 
-  async observe(signal?: AbortSignal, onContinuation?: (continuation: ProviderContinuation) => Promise<void>): Promise<void> {
+  async observe(signal?: AbortSignal, onContinuation?: (continuation: ProviderContinuation) => Promise<void>,
+    recovery?: { observed(): Promise<void>; readOnlySnapshots: boolean }): Promise<void> {
     if (!this.state.runId) throw new Error("This conversation has no provider run.");
     this.observer?.abort();
     const controller = this.observer = new AbortController();
@@ -284,31 +389,20 @@ export class ProviderExecution {
         try {
           for await (const item of this.client.watchRun(observedRunId, { signal: combined, cursor: this.state.cursor })) {
             if (combined.aborted) return;
-            if (item.kind === "snapshot") await this.install(item.snapshot);
-            else {
+            if (item.kind === "snapshot") {
+              await this.install(item.snapshot, recovery?.readOnlySnapshots);
+              // Projection may detach this handle on a confirmed exit. The committed snapshot
+              // still restores contact for that run.
+              await recovery?.observed();
+            } else {
               const snapshot = item.event.type === "run.updated" ? item.event.data.snapshot as AgentRunSnapshot : undefined;
               if (snapshot) this.runIdentity(snapshot);
               await this.project(item, snapshot);
             }
             if (combined.aborted) return;
-            if (item.kind === "event" && item.event.type === "control.updated" && item.event.data.receipt) {
-              const receipt = item.event.data.receipt as AgentControlReceipt;
-              if (receipt.run.id !== item.event.runId || receipt.generation && receipt.generation !== item.event.generation)
-                throw new AgentApiError("provider_identity_changed", "The observed control belongs to another execution.", 409);
-              await this.retainControl(receipt);
-              const continuation = this.state.continuations?.[this.continuationKey(receipt.run.id, receipt.requestId)];
-              if (continuation?.state === "awaiting_authorization") await onContinuation?.(continuation);
-            }
-            const snapshot = item.kind === "snapshot" ? item.snapshot : item.event.type === "run.updated" ? item.event.data.snapshot as AgentRunSnapshot : undefined;
-            for (const pending of snapshot?.pendingContinuations ?? []) {
-              if (pending.state !== "awaiting_authorization") continue;
-              const receipt = await this.client.control(snapshot!.ref.id, pending.requestId);
-              if (receipt.requestId !== pending.requestId || receipt.run.id !== snapshot!.ref.id
-                || receipt.continuation?.run.id !== pending.run.id) throw new AgentApiError("provider_identity_changed", "The provider changed a reserved continuation identity.", 409);
-              await this.retainControl(receipt);
-              const continuation = this.state.continuations?.[this.continuationKey(receipt.run.id, receipt.requestId)];
-              if (continuation?.state === "awaiting_authorization") await onContinuation?.(continuation);
-            }
+            // A reconnect reads existing facts. Only a live receipt can advance an authorized
+            // continuation after a read-only attachment.
+            if (item.kind !== "snapshot" || !recovery?.readOnlySnapshots) await this.observeControls(item, onContinuation);
           }
           return;
         } catch (error) {
@@ -324,12 +418,33 @@ export class ProviderExecution {
     } finally { if (this.observer === controller) this.observer = null; }
   }
 
+  async observeControls(item: AgentWatchItem, onContinuation?: (continuation: ProviderContinuation) => Promise<void>): Promise<void> {
+    if (item.kind === "event" && item.event.type === "control.updated" && item.event.data.receipt) {
+      const receipt = item.event.data.receipt as AgentControlReceipt;
+      if (receipt.run.id !== item.event.runId || receipt.generation && receipt.generation !== item.event.generation)
+        throw new AgentApiError("provider_identity_changed", "The observed control belongs to another execution.", 409);
+      await this.retainControl(receipt);
+      const continuation = this.state.continuations?.[this.continuationKey(receipt.run.id, receipt.requestId)];
+      if (continuation?.state === "awaiting_authorization") await onContinuation?.(continuation);
+    }
+    const snapshot = item.kind === "snapshot" ? item.snapshot : item.event.type === "run.updated" ? item.event.data.snapshot as AgentRunSnapshot : undefined;
+    for (const pending of snapshot?.pendingContinuations ?? []) {
+      if (pending.state !== "awaiting_authorization") continue;
+      const receipt = await this.client.control(snapshot!.ref.id, pending.requestId);
+      if (receipt.requestId !== pending.requestId || receipt.run.id !== snapshot!.ref.id
+        || receipt.continuation?.run.id !== pending.run.id) throw new AgentApiError("provider_identity_changed", "The provider changed a reserved continuation identity.", 409);
+      await this.retainControl(receipt);
+      const continuation = this.state.continuations?.[this.continuationKey(receipt.run.id, receipt.requestId)];
+      if (continuation?.state === "awaiting_authorization") await onContinuation?.(continuation);
+    }
+  }
+
   private continuationKey(sourceRunId: string, requestId: string): string { return JSON.stringify([sourceRunId, requestId]); }
   private rememberContinuation(next: ProviderExecutionState, receipt: AgentControlReceipt, prepared?: AgentPreparedRequest): void {
     if (!receipt.continuation) return;
     validateAgentControlReceipt(receipt);
     const actual = receipt.continuation.run.provider, sourceProvider = receipt.run.provider, selected = next.selection.provider;
-    if ([actual, sourceProvider].some(value => value.appId !== selected.appId || value.installationId !== selected.installationId || value.key !== selected.key))
+    if ([actual, sourceProvider].some(value => !sameProviderRef(value, selected)))
       throw new AgentApiError("provider_identity_changed", "The continuation belongs to another provider installation.", 409);
     if (prepared && (prepared.runId !== receipt.run.id || (JSON.parse(prepared.body) as AgentResponseInput).requestId !== receipt.requestId))
       throw new AgentApiError("provider_identity_changed", "The continuation belongs to another response request.", 409);
@@ -351,7 +466,7 @@ export class ProviderExecution {
   async retainControl(receipt: AgentControlReceipt): Promise<void> {
     validateAgentControlReceipt(receipt);
     const selected = this.state.selection.provider, actual = receipt.run.provider;
-    if (actual.appId !== selected.appId || actual.installationId !== selected.installationId || actual.key !== selected.key)
+    if (!sameProviderRef(actual, selected))
       throw new AgentApiError("provider_identity_changed", "The control belongs to another provider installation.", 409);
     await this.change(async () => {
       const next = structuredClone(this.state);
@@ -369,7 +484,7 @@ export class ProviderExecution {
     });
   }
   /** Observe a retained control receipt without delivering its mutation again. */
-  async readControl(prepared: AgentPreparedRequest): Promise<AgentControlReceipt> {
+  async readControl(prepared: AgentPreparedRequest, beforeSettlement?: (receipt: AgentControlReceipt) => Promise<void>): Promise<AgentControlReceipt> {
     if (!["runs.respond", "runs.cancel", "runs.control"].includes(prepared.operation) || !prepared.runId)
       throw new Error("This request is not a retained run control.");
     const input = JSON.parse(prepared.body) as { requestId: string; expectedGeneration?: string };
@@ -380,6 +495,7 @@ export class ProviderExecution {
       throw new Error("The observed receipt belongs to another control.");
     if (input.expectedGeneration !== undefined && receipt.generation !== input.expectedGeneration)
       throw new AgentApiError("provider_identity_changed", "The observed control belongs to another execution generation.", 409);
+    await beforeSettlement?.(receipt);
     await this.retainControl(receipt);
     return receipt;
   }
@@ -440,8 +556,7 @@ export class ProviderExecution {
     if (receipt) {
       validateAgentControlReceipt(receipt);
       const actual = receipt.run.provider, selected = next.selection.provider;
-      if (receipt.requestId !== input.requestId || receipt.run.id !== runId || actual.appId !== selected.appId
-        || actual.installationId !== selected.installationId || actual.key !== selected.key
+      if (receipt.requestId !== input.requestId || receipt.run.id !== runId || !sameProviderRef(actual, selected)
         || input.expectedGeneration !== undefined && receipt.generation !== undefined && input.expectedGeneration !== receipt.generation
         || next.run?.ref.id === runId && receipt.generation !== undefined && next.run.generation !== receipt.generation)
         throw new AgentApiError("provider_identity_changed", "The cancellation receipt belongs to another execution.", 409);
@@ -473,8 +588,9 @@ export class ProviderExecution {
   detach(): void { this.observer?.abort(); this.observer = null; }
 }
 
-function retryableObservation(error: unknown): boolean {
-  if (error instanceof AgentApiError) return error.retryable;
+export function retryableObservation(error: unknown): boolean {
+  if (error instanceof AgentApiError) return error.retryable || [429, 503, 504].includes(error.status);
+  if (error instanceof Error && error.name === "TimeoutError") return true;
   const code = error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
   // A sealed/corrupt source and a malformed projection require reconciliation, not another append.
   if (code?.startsWith("session_storage_") || code === "resync_required") return false;

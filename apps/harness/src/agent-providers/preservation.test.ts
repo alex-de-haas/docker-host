@@ -22,13 +22,14 @@ async function idle(f: PublicProviderFixture, id: string) {
 
 it("admits the selected profile through the public configuration and pins it across edits and consumer restart", async () => {
   const f = await fixture(), skillId = "c".repeat(64);
+  f.capabilities.capabilities.push("configuration.approval-mode"); // Pre-upgrade provider.
   const settings = new SettingsStore(path.join(f.root, "settings"));
   await settings.update({ systemPrompt: "Original common instructions", workflowPrompt: "Original workflow", skillIds: ["b".repeat(64)] });
   const profiles = new ProfileStore(path.join(f.root, "profiles"), async () => ({ name: "Reviewer", description: "Review changes",
     instructions: "Keep the selected role instructions", connectionId: f.connectionId, model: "model", reasoningEffort: null, skillIds: [skillId] }), async () => [skillId]);
   const directory = await profiles.read(), profile = directory.profiles[0]!;
   const { manager } = f.makeManager({ settings, profiles });
-  const record = await manager.createSession({ createdBy: f.owner, profileId: profile.id, profileRevision: profile.revision, autonomy: "autonomous" });
+  const record = await manager.createSession({ createdBy: f.owner, profileId: profile.id, profileRevision: profile.revision });
   expect(record).toMatchObject({ agentProfile: profile, selection: f.selection, connectionRevision: "1", skillIds: [skillId],
     executionSelection: { model: "model", reasoningEffort: null } });
   await manager.postMessage(record.id, "Review the change", f.credential, [], { actorUserId: f.owner, clientRequestId: randomUUID() });

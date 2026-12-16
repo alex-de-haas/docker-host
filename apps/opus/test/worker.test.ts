@@ -17,6 +17,16 @@ test('cancellation kills inference, waits for its exit, and recovers a clean res
   } finally { await engine.stop(); }
 });
 
+test('model input and output limits remain distinct and suggest shorter sentences', async () => {
+  const engine = worker(); await engine.start();
+  try {
+    for (const [code, status] of [['translation_segment_too_large', 413], ['translation_result_too_large', 502]] as const) {
+      await assert.rejects(engine.translate([code], AbortSignal.timeout(2000)), { code, status, message: /split/i });
+    }
+    await assert.rejects(engine.translate(['translation_unknown'], AbortSignal.timeout(2000)), { code: 'translation_failed', status: 502 });
+  } finally { await engine.stop(); }
+});
+
 test('unexpected worker exit rejects the request and exposes unavailable readiness', async () => {
   const engine = worker(); await engine.start();
   try { await assert.rejects(engine.translate(['exit'], AbortSignal.timeout(2000))); assert.equal(engine.ready, false); }

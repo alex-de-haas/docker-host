@@ -11,9 +11,12 @@ internal static class CoreAppPermissions
     public const string AppLogs = "apps.logs";
     public const string Notifications = "apps.notifications";
     public const string AppLifecycle = "apps.lifecycle";
+    public const string ResetApps = "apps.reset";
     public const string ConfigureApps = "apps.configure";
     public const string ReadCore = "core.read";
     public const string ReadStorage = "core.storage.read";
+    public const string CleanupStorage = "core.storage.cleanup";
+    public const string ManageStoragePolicies = "core.storage.policy.manage";
     public const string UpdateCore = "core.update";
     public const string WorkspaceCore = "core.workspace.activate";
     public const string CoreLifecycle = "core.lifecycle";
@@ -36,6 +39,7 @@ internal static class CoreAppPermissions
     public const string RequestMcpAccess = "apps.mcp.access.request";
     public const string ManageSkills = "skills.manage";
     public const string ReadSkills = "apps.skills.read";
+    public const string TextToSpeechProviders = "providers.text-to-speech";
     public const string SpeechProviders = "providers.speech-to-text";
     public const string TranslationProviders = "providers.translation";
     public const string TaskProviders = "providers.tasks";
@@ -56,8 +60,9 @@ internal static class CoreAppPermissions
     public const string AgentProviders = "providers.agent";
     public const string AgentSessionProviders = "providers.agent-sessions";
     public const string AgentSessionsRead = "core.agent-sessions.read";
+    public const string AgentSessionsStart = "core.agent-sessions.start";
     public const string AgentSessionsControl = "core.agent-sessions.control";
-    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, WorkspaceCore, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ReadCore, ReadStorage, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
+    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, AgentSessionsStart, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, WorkspaceCore, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ResetApps, ReadCore, ReadStorage, CleanupStorage, ManageStoragePolicies, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TextToSpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
 
     // The old name grants exactly the same authority. Other retired permissions remain unsupported.
     public static string Normalize(string permission) => permission == LegacySources ? Sources : permission;
@@ -98,6 +103,7 @@ internal static class CoreAppPermissions
         AgentProviders => "Invoke independently installed agent providers on your behalf",
         AgentSessionProviders => "Discover and use declared agent session providers",
         AgentSessionsRead => "Observe authorized agent sessions and execution runs",
+        AgentSessionsStart => "Start an ordinary agent conversation on behalf of the current user",
         AgentSessionsControl => "Cancel authorized execution runs",
         FeedbackManage => "Read user feedback and screenshots, reassign reports and record agent processing as the initiating administrator",
         Sources => "Access and modify application source code, including code Hosty executes on this host in development mode; create, read, edit and delete all Core workspaces as the initiating user; use separately authorized source-provider connections",
@@ -114,9 +120,12 @@ internal static class CoreAppPermissions
         AppLogs => "Read application logs",
         Notifications => "Read application notifications",
         AppLifecycle => "Start, stop and restart applications; change autostart and select reviewed runtimes and managed dev mode. Other source folder changes require Core confirmation",
+        ResetApps => "Reset one reviewed installation, including its private files, settings and app-owned secrets",
         ConfigureApps => "Read and change application settings, including sensitive values, mounts and backups",
         ReadCore => "Read Core state",
         ReadStorage => "Read host-wide disk usage, resource labels, relative paths and app/workspace associations as the initiating administrator; no file contents or source mutations",
+        CleanupStorage => "Apply a reviewed Storage cleanup as the initiating administrator",
+        ManageStoragePolicies => "Authorize bounded recurring cleanup for reviewed disposable cache groups as the initiating administrator",
         UpdateCore => "Update Core",
         WorkspaceCore => "Activate and Return reviewed workspace Core builds on ordinary host data, including Core interruption and recovery",
         CoreLifecycle => "Restart Core",
@@ -126,6 +135,7 @@ internal static class CoreAppPermissions
         RevokeCredentials => "Request user-confirmed token and device revocation",
         ReadUsers => "Read user-management information",
         ManageUsers => "Manage users and their access",
+        TextToSpeechProviders => "Send text for spoken playback to all current and future text-to-speech providers",
         SpeechProviders => "List and use all current and future speech-to-text providers",
         TranslationProviders => "Send text to all current and future translation providers, using their configured accounts",
         TaskProviders => "Create, read and manage tasks through authorized task providers",

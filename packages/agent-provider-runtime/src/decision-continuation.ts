@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { AgentApiError, type AgentResponseInput } from "@hosty-sdk/app/agent";
-import type { DecisionContinue, DecisionContinuationState, DecisionContinuationReason } from "@hosty-sdk/app/decisions";
+import { AgentApiError, type AgentPendingDecision, type AgentResponseInput } from "@hosty-sdk/app/agent";
+import type { DecisionAnswers, DecisionContinue, DecisionContinuationState, DecisionContinuationReason } from "@hosty-sdk/app/decisions";
 import type { ProviderAuthority } from "./core.js";
 import type { ProviderController } from "./controller.js";
 import type { ProviderStore, RunRecord, SessionRecord } from "./store.js";
@@ -9,15 +9,16 @@ export type DecisionDelivery = { decisionId: string; resolutionRevision: number;
   submitted?: boolean; rejected?: string; done?: boolean; previousInputs?: AgentResponseInput[]; report?: DecisionContinue };
 const uuid = (value: string) => { const h = createHash("sha256").update(value).digest("hex"); return `${h.slice(0,8)}-${h.slice(8,12)}-4${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`; };
 type Progress = { state: DecisionContinuationState; reason?: DecisionContinuationReason };
-function progress(session: SessionRecord, record: RunRecord, delivery: DecisionDelivery): Progress {
+function progress(store: ProviderStore, session: SessionRecord, record: RunRecord, delivery: DecisionDelivery): Progress {
   if (delivery.rejected) return { state: record.decisionsFenced ? "cancelled" : "failed", reason: record.decisionsFenced ? "cancelled" : "stale_input" };
   const control = record.controls[delivery.input.requestId]?.receipt;
+  if (session.retirement?.runId === (control?.continuation?.run.id ?? record.snapshot.ref.id)) return { state: "cancelled", reason: "cancelled" };
   if (!control || control.state === "accepted") return { state: "blocked", reason: "unknown_admission" };
   if (control.state === "unknown") return { state: "blocked", reason: "unknown_admission" };
   if (control.state === "rejected") return { state: "failed", reason: "provider_failed" };
   if (control.state === "superseded" || control.continuation?.state === "superseded") return { state: "cancelled", reason: "cancelled" };
   if (control.continuation?.state === "awaiting_authorization") return { state: "blocked", reason: "missing_authority" };
-  const target = control.continuation ? session.runs[control.continuation.run.id] : record;
+  const target = control.continuation ? store.continuationTarget(session, control.continuation.run.id) : record;
   if (!target) return { state: "blocked", reason: "unknown_admission" };
   if (target.snapshot.state === "queued" || target.snapshot.phase === "preparing") return { state: "admitted" };
   if (target.snapshot.state === "unknown") return { state: "blocked", reason: "unknown_stop" };
@@ -40,7 +41,7 @@ function transition(current: DecisionContinuationState, desired: Progress): Prog
 /** Reports durable local outcomes; retries repeat exact metadata bytes and never repeat SDK delivery. */
 export async function syncDecisionDeliveries(store: ProviderStore, controller: ProviderController, authority: ProviderAuthority, runId: string): Promise<void> {
   // Retire provider-owned questions whose native continuation no longer exists. A
-  // stopped next-turn question remains valid until its explicit cancellation fence.
+  // stopped next-turn question stays valid until cancellation or a definitive Core outcome.
   const retirement = await store.run(runId);
   for (const [publicId, coreId] of Object.entries(retirement.record.decisionLinks ?? {})) {
     if (retirement.record.retiredDecisionIds?.includes(coreId)) continue;
@@ -94,7 +95,7 @@ export async function syncDecisionDeliveries(store: ProviderStore, controller: P
       if (delivery.done) break;
       let input = delivery.report;
       if (!input) {
-        const current = await client.get(id), desired = progress(session, record, delivery), next = transition(current.continuation?.state ?? "received", desired);
+        const current = await client.get(id), desired = progress(store, session, record, delivery), next = transition(current.continuation?.state ?? "received", desired);
         if (!next || current.continuation?.state === "blocked" && next.state === "blocked" && current.continuation.reason === next.reason) break;
         if (!current.continuation) break;
         input = { requestId: uuid(`${delivery.commandId}:${current.continuation.revision}:${next.state}:${next.reason ?? ""}`), commandId: delivery.commandId,
@@ -107,5 +108,83 @@ export async function syncDecisionDeliveries(store: ProviderStore, controller: P
         delete current.report; current.done = ["completed", "failed", "cancelled"].includes(result.continuation?.state ?? ""); await store.save(fresh.session);
       });
     }
+  }
+}
+
+/** Core stores a bounded summary; the public/provider decision retains its original detail. */
+export function coreDecisionTitle(value: string | undefined, fallback: string): string {
+  let title = "";
+  for (const character of (value ?? "").replace(/\p{Cc}/gu, " ").trim()) {
+    if (title.length + character.length > 160) break;
+    title += character;
+  }
+  return title.trim() || fallback;
+}
+export function responseFromDecision(pending: AgentPendingDecision, answers: DecisionAnswers): AgentResponseInput["response"] {
+  if (pending.kind === "approval") return { kind: "approval", decision: answers.approval?.optionIds?.includes("allow") ? "allow" : "deny", ...(answers.approval?.text ? { message: answers.approval.text } : {}) };
+  return { kind: "question", answers: Object.fromEntries((pending.questions ?? []).flatMap(q => {
+    const answer = answers[q.id]; if (!answer) return [];
+    const ids = answer.optionIds ?? [], text = answer.text?.trim();
+    const value = text ? [...ids.map(id => (() => { const option = q.options?.find(option => option.id === id); return option && q.options!.filter(other => other.label === option.label).length > 1 ? `${option.label} [${option.id}]` : option?.label ?? id; })()), text].join(", ")
+      : ids.length === 1 ? ids[0]! : ids;
+    return [[q.id, value]];
+  })) };
+}
+
+/** The same durable exchange serves active attempts and questions awaiting a later turn. */
+export async function maintainDecisions(store: ProviderStore, controller: ProviderController, authority: ProviderAuthority, record: RunRecord): Promise<void> {
+  const id = record.snapshot.ref.id;
+  try {
+    if (record.snapshot.pending.length && !record.decisionsFenced) await readAnswers(store, authority, record);
+  } finally {
+    // A failed read must not strand already committed replies or withdrawals.
+    await syncDecisionDeliveries(store, controller, authority, id);
+  }
+}
+
+async function readAnswers(store: ProviderStore, authority: ProviderAuthority, record: RunRecord): Promise<void> {
+  const client = authority.decisions(record.admissionRef), id = record.snapshot.ref.id;
+  for (const pending of record.snapshot.pending) {
+    let decisionId = record.decisionLinks?.[pending.id];
+    if (!decisionId) {
+      const created = await client.create({ requestId: uuid(`${id}:${pending.id}:decision`), input: { correlationKey: `${id}:${pending.id}`, title: coreDecisionTitle(pending.title, pending.kind === "approval" ? "Allow agent tool execution?" : "Agent needs your answer"),
+        subject: { kind: "agent-run", id, revision: record.snapshot.generation }, waitReference: record.admissionRef,
+        questions: pending.kind === "approval" ? [{ id: "approval", question: pending.toolName ?? "Allow this action?", options: [{ id: "allow", label: "Allow" }, { id: "deny", label: "Deny" }], allowText: true }]
+          : (pending.questions ?? []).map(q => ({ id: q.id, question: q.text, header: q.header, options: q.options, allowText: q.allowText, multiple: q.multiple })) } });
+      decisionId = created.id;
+      await store.exclusive(async () => { const fresh = await store.run(id); (fresh.record.decisionLinks ??= {})[pending.id] = created.id; await store.save(fresh.session); });
+    }
+    if (record.decisionDeliveries?.[decisionId]) continue;
+    const decision = await client.get(decisionId);
+    if (decision.id !== decisionId) continue;
+    const closed = decision.state === "withdrawn" || decision.state === "expired" || decision.state === "stale";
+    if (!closed && (decision.state !== "answered" || !decision.resolution)) continue;
+    await store.exclusive(async () => {
+      const fresh = await store.run(id), run = fresh.record;
+      const current = run.snapshot.pending.find(item => item.id === pending.id && item.revision === pending.revision);
+      if (!current || run.decisionsFenced || run.snapshot.generation !== record.snapshot.generation ||
+          run.decisionLinks?.[pending.id] !== decision.id || run.decisionDeliveries?.[decision.id]) return;
+      if (closed) {
+        // Only Core can settle an unanswered later-turn question. Never synthesize a native response.
+        if (!run.snapshot.stopConfirmed || current.delivery !== "next_turn" ||
+            Object.values(run.controls).some(control => control.decisionId === current.id && !["rejected", "superseded"].includes(control.receipt.state))) return;
+        run.snapshot.pending = run.snapshot.pending.filter(item => item.id !== current.id);
+        (run.retiredDecisionIds ??= []).push(decision.id);
+        store.emit(run, "decision.resolved", { decisionId: current.id, decision: current, state: "superseded" }, current.source);
+        if (run.snapshot.phase === "parked" && !run.snapshot.pending.length &&
+            !run.snapshot.pendingContinuations?.some(item => item.state === "pending" || item.state === "awaiting_authorization")) {
+          run.snapshot.state = "cancelled";
+          run.snapshot.phase = "terminal";
+        }
+        store.lifecycle(run);
+      } else {
+        const { revision, answers } = decision.resolution!;
+        const input: AgentResponseInput = { requestId: uuid(`${decision.id}:${revision}:deliver`), expectedGeneration: run.snapshot.generation,
+          expectedRevision: run.snapshot.revision, decisionId: current.id, decisionRevision: current.revision, response: responseFromDecision(current, answers) };
+        (run.decisionDeliveries ??= {})[decision.id] = { decisionId: decision.id, resolutionRevision: revision, input,
+          commandId: uuid(`${decision.id}:${revision}:continuation`) };
+      }
+      await store.save(fresh.session);
+    });
   }
 }

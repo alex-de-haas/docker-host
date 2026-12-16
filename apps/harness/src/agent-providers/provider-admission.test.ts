@@ -1,3 +1,4 @@
+import { fixtureCapabilities } from "../../../../packages/agent-provider-runtime/src/test-support/provider.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -35,9 +36,9 @@ async function fixture() {
     // Core's nullable optional fields are present in its real JSON invocation response.
     return { ...actor, ...request, provider, admissionRef: token, configurationDigest: request.configurationDigest ?? null } as unknown as VerifiedOperation;
   }), skills: vi.fn(async () => ({ id: "immutable-snapshot", path: directory, digest: "b".repeat(64), skills: [{ skillId, digest: "c".repeat(64) }] })) } as unknown as ProviderAuthority;
-  const connections = { binding: vi.fn(async () => ({ harnessKind: "ollama", connectionRevision: 1 })) } as unknown as AgentConnections;
+  const connections = { binding: vi.fn(async () => ({ harnessKind: "fixture-engine", connectionRevision: 1 })) } as unknown as AgentConnections;
   const store = new ProviderStore(path.join(directory, "sessions"), provider); await store.initialize();
-  const controller = new ProviderController(store, authority, connections, "ollama");
+  const controller = new ProviderController(store, authority, connections, fixtureCapabilities);
   const start = vi.fn(async () => {});
   controller.driver = { start, cancel: vi.fn(async () => {}), respond: vi.fn(async () => {}), control: vi.fn(async () => {}), synchronize: vi.fn(async () => {}), close: vi.fn(async () => {}) };
   const routes = agentRoutes(controller, new AttachmentStore(path.join(directory, "attachments"), provider));
@@ -54,7 +55,7 @@ async function fixture() {
     if (String(url).endsWith("/agent/authorize")) {
       const { provider: _provider, ...request } = JSON.parse(String(init?.body)) as AgentAuthorizationRequest & { provider: unknown };
       authorizations.push(structuredClone(request)); const token = randomUUID(); grants.set(token, request);
-      return Response.json({ provider, baseUrl: origin + "/api/agent/v1", token, expiresAt: new Date(Date.now() + 60000).toISOString() });
+      return Response.json({ provider, baseUrl: origin + "/api/agent/v2", token, expiresAt: new Date(Date.now() + 60000).toISOString() });
     }
     if (init?.body) sent.push({ path: new URL(String(url)).pathname, body: String(init.body) });
     const response = await fetch(url, init);
@@ -74,7 +75,51 @@ async function fixture() {
 }
 
 describe("Harness admission against the actual public provider controller", () => {
-  it("keeps an applied cancellation's exact bytes across repeated Stop and serialized consumer recovery while exit remains unknown", async () => {
+  it("recovers the fifth request after a slot frees and its acceptance response is lost", async () => {
+    const f = await fixture();
+    const occupied: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const session = await f.client.createSession(randomUUID(), { configuration: f.configuration });
+      const run = await f.client.startRun(session.ref.id, randomUUID(), {
+        expectedSessionRevision: session.revision, configurationRevision: session.configurationRevision,
+        continuation: "start", input: { text: "Occupy a slot" },
+      });
+      occupied.push(run.ref.id);
+    }
+
+    const fifth = f.run();
+    cleanup.push(() => fifth.detach());
+    fifth.send("Run when there is room");
+    await expect(fifth.waitForAdmission()).rejects.toMatchObject({ status: 409, code: "provider_busy" });
+    const restored = f.durable();
+    const request = Object.values(restored.mutations!)[0]!;
+    expect(restored.capacityWaitRunId).toBe(request.runId);
+    expect(f.start).toHaveBeenCalledTimes(4);
+    const recovery = new ProviderExecution(f.client, restored, f.persistence);
+    await expect(recovery.reconcileMutation(request)).rejects.toMatchObject({ code: "provider_busy" });
+
+    await f.store.exclusive(async () => {
+      const { record, session } = await f.store.run(occupied[0]!);
+      record.snapshot.state = "succeeded";
+      record.snapshot.phase = "terminal";
+      record.snapshot.stopConfirmed = true;
+      session.session.activeRun = null;
+      f.store.lifecycle(record);
+      await f.store.save(session);
+    });
+    f.loseResponse();
+    await expect(recovery.reconcileMutation(request)).rejects.toThrow("Admission response lost");
+    expect(f.durable().capacityWaitRunId).toBeUndefined();
+    const run = await f.client.run(request.runId!);
+    await recovery.acknowledgeObservedStart(run);
+    expect(f.durable().mutations).toEqual({});
+    expect(f.sent.filter(sent => sent.path.endsWith("/runs/" + run.ref.id)).map(sent => sent.body))
+      .toEqual([request.body, request.body, request.body]);
+    expect(f.start).toHaveBeenCalledTimes(5);
+    expect(f.store.occupiedSlots()).toBe(4);
+  });
+
+  it("keeps an accepted cancellation's exact bytes across repeated Stop and serialized consumer recovery while exit remains unknown", async () => {
     const f = await fixture(), run = f.run(); cleanup.push(() => run.detach());
     f.controller.driver.cancel = vi.fn(async runId => {
       await f.store.exclusive(async () => {
@@ -99,7 +144,7 @@ describe("Harness admission against the actual public provider controller", () =
       await expect(run.stopAndWait()).rejects.toMatchObject({ code: "stop_unconfirmed" });
       const original = f.durable().cancellations![runId]!.request;
       const input = JSON.parse(original.body);
-      await vi.waitFor(async () => expect((await f.client.control(runId, input.requestId)).state).toBe("applied"));
+      expect((await f.client.control(runId, input.requestId)).state).toBe("accepted");
       const controls = vi.spyOn(f.client, "control");
       // The public revision advances independently after command acknowledgement.
       await f.store.exclusive(async () => {
@@ -108,15 +153,15 @@ describe("Harness admission against the actual public provider controller", () =
       });
       await expect(run.stopAndWait()).rejects.toMatchObject({ code: "stop_unconfirmed" });
       expect(controls).toHaveBeenCalledWith(runId, input.requestId);
-      expect(f.durable().mutations).toEqual({});
-      expect(f.durable().cancellations![runId]).toEqual({ request: original, receipt: expect.objectContaining({ state: "applied", requestId: input.requestId }) });
+      expect(Object.values(f.durable().mutations ?? {})).toEqual([original]);
+      expect(f.durable().cancellations![runId]).toEqual({ request: original, receipt: expect.objectContaining({ state: "accepted", requestId: input.requestId }) });
       expect(run.stopProof).toBeNull();
       await run.detach();
       const serialized: ProviderExecutionState = JSON.parse(JSON.stringify(f.durable()));
       const restored = f.run(serialized); cleanup.push(() => restored.detach()); await restored.attach();
       await expect(restored.stopAndWait()).rejects.toMatchObject({ code: "stop_unconfirmed" });
       expect(serialized.cancellations![runId]!.request).toEqual(original);
-      expect(f.sent.filter(request => request.path.endsWith("/cancel"))).toEqual([{ path: `/api/agent/v1/runs/${runId}/cancel`, body: original.body }]);
+      expect(f.sent.filter(request => request.path.endsWith("/stop"))).toEqual([{ path: `/api/agent/v2/runs/${runId}/stop`, body: original.body }]);
       expect(f.controller.driver.cancel).toHaveBeenCalledOnce();
       expect(f.start).toHaveBeenCalledOnce();
       expect(restored.stopProof).toBeNull();
@@ -134,7 +179,9 @@ describe("Harness admission against the actual public provider controller", () =
     expect(f.authorizations.find(request => request.operation === "runs.start")?.configurationDigest).toBe(session.configurationDigest);
     expect(f.state.appliedConfiguration?.digest).toBe(session.configurationDigest);
     expect(f.sent.filter(request => request.path.includes("/configurations/"))).toEqual([]);
-    expect(f.start).toHaveBeenCalledExactlyOnceWith(f.state.sessionId, f.state.runId);
+    const runId = f.state.runId!;
+    const { record } = await f.store.run(runId);
+    expect(f.start).toHaveBeenCalledExactlyOnceWith(f.state.sessionId, runId, record.snapshot.generation);
   });
 
   it("retries a lost admission with its original digest, UUID and exact bytes without a second execution", async () => {
@@ -160,7 +207,8 @@ describe("Harness admission against the actual public provider controller", () =
     await execution.reconcileMutation(prepared);
     expect(f.sent.at(-1)?.body).toBe(prepared.body);
     expect(f.authorizations.at(-1)).toMatchObject({ runId, bodyHash: prepared.bodyHash, configurationDigest: session.configurationDigest });
-    expect(f.start).toHaveBeenCalledExactlyOnceWith(f.state.sessionId, runId);
+    const { record } = await f.store.run(runId);
+    expect(f.start).toHaveBeenCalledExactlyOnceWith(f.state.sessionId, runId, record.snapshot.generation);
   });
 
   it("does not retarget an old unadmitted start after the provider configuration changes", async () => {
@@ -186,7 +234,7 @@ describe("Harness admission against the actual public provider controller", () =
     const key = (request: typeof prepared | typeof cancel) => `${request.method}:${request.path}:${request.bodyHash}`;
     f.state.runId = runId; f.state.mutations = { [key(prepared)]: prepared, [key(cancel)]: cancel }; await f.persistence.save(f.state);
     const restored = f.run(); cleanup.push(() => restored.detach()); await restored.attach();
-    expect(f.sent.slice(1).map(request => request.path)).toEqual([`/api/agent/v1/runs/${runId}/cancel`, `/api/agent/v1/sessions/${f.state.sessionId}/runs/${runId}`]);
+    expect(f.sent.slice(1).map(request => request.path)).toEqual([`/api/agent/v2/runs/${runId}/stop`, `/api/agent/v2/sessions/${f.state.sessionId}/runs/${runId}`]);
     expect(f.state.run).toMatchObject({ ref: { id: runId }, state: "cancelled", stopConfirmed: true });
     expect(f.state.mutations).toEqual({});
     expect(f.start).not.toHaveBeenCalled();

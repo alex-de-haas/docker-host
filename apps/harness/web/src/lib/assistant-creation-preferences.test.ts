@@ -5,7 +5,7 @@ import { loadBrowserAgentDefaults } from "./browser-agent-preferences";
 
 vi.mock("@hosty-sdk/app/browser-auth", () => ({ appFetch: vi.fn(), APP_SESSION_RESTORED: "restored" }));
 vi.mock("./browser-agent-preferences", () => ({ loadBrowserAgentDefaults: vi.fn() }));
-const defaults = { ownerId: "owner", connectionId: "account", models: { account: { model: "model", reasoningEffort: "high" } }, autonomy: "autonomous" as const };
+const defaults = { ownerId: "owner", connectionId: "account", models: { account: { model: "model", reasoningEffort: "high" } } };
 beforeEach(() => {
   vi.mocked(appFetch).mockImplementation(async () => Response.json({ id: "created", createdBy: "owner" }));
   vi.mocked(loadBrowserAgentDefaults).mockResolvedValue(defaults);
@@ -23,8 +23,8 @@ it.each([
 });
 
 it("preserves explicit settings and leaves profile precedence to atomic creation", async () => {
-  await createSession({ profileId: "profile", profileRevision: 4, autonomy: "normal" });
-  expect(JSON.parse(vi.mocked(appFetch).mock.calls[0]![1]!.body as string)).toMatchObject({ profileId: "profile", profileRevision: 4, autonomy: "normal", browserDefaults: defaults });
+  await createSession({ profileId: "profile", profileRevision: 4 });
+  expect(JSON.parse(vi.mocked(appFetch).mock.calls[0]![1]!.body as string)).toMatchObject({ profileId: "profile", profileRevision: 4, browserDefaults: defaults });
 });
 
 it("keeps creation available without browser storage or an authenticated defaults scope", async () => {

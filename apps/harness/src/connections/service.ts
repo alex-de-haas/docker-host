@@ -8,12 +8,13 @@ export interface ConnectionService {
   list(): Promise<ConnectionDirectory>;
   get(id: string): Promise<AgentConnection>;
   binding(id?: unknown): Promise<ConnectionBinding | null>;
+  resolveCurrentBinding?(saved: ConnectionBinding): Promise<ConnectionBinding | null>;
   reserve(binding: ConnectionBinding): Promise<() => void>;
   setDefault(id: unknown): Promise<void>;
   adapter(binding: ConnectionBinding, docker?: boolean): Promise<HarnessAdapter>;
   summary(): Promise<ConnectionHealth>;
   health(binding?: ConnectionBinding | null, docker?: boolean): Promise<ConnectionHealth>;
-  models(id: string): Promise<ConnectionModelCatalog>;
+  models(id: string, bindingRevision?: string): Promise<ConnectionModelCatalog>;
   usage(id: string, refresh?: boolean): Promise<ProviderUsage>;
   shutdown(): Promise<void>;
   /** Deprecated compatibility methods; provider-owned connections reject these operations. */

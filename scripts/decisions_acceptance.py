@@ -10,7 +10,7 @@ def check(c):
         for file in (c['root']/'apps'/app).glob('**/task-decision-waits-v2/*.json'):
             data=json.loads(file.read_text())
             c['say']('Wait diagnosis: '+json.dumps({k:data.get(k) for k in ['state','error','reason','control','native','core','inbox']}))
-        for file in (c['root']/'apps'/app).glob('**/events.ndjson'):
+        for file in (c['root']/'apps'/app).glob('**/*.ndjson'):
             for line in file.read_text().splitlines()[-8:]:
                 data=json.loads(line); c['say']('Event diagnosis: '+json.dumps({k:data.get(k) for k in ['type','message','text','error','status','questionId']}))
         raise
@@ -34,7 +34,7 @@ def _check(c):
         say('Decision session: '+json.dumps({k:observed.get(k) for k in ['id','status','harnessKind','harnessSessionId','lastError']}))
         for file in (c['root']/'apps'/app).glob('**/task-decision-waits-v2/*.json'):
             data=json.loads(file.read_text()); say('Decision wait: '+json.dumps({k:data.get(k) for k in ['state','error','reason','native','snapshot']}))
-        for file in (c['root']/'apps'/app).glob('**/events.ndjson'):
+        for file in (c['root']/'apps'/app).glob('**/*.ndjson'):
             for line in file.read_text().splitlines()[-12:]:
                 data=json.loads(line)
                 say('Decision event: '+json.dumps({k:data.get(k) for k in ['type','message','text','error','status','questionId']}))

@@ -1,14 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { AGENT_SESSION_WORKFLOW_TOOLS, AgentApiError, type AgentSessionWorkflowBinding, type AgentSessionWorkflowRequest } from "@hosty-sdk/app/agent";
+import { AGENT_PROFILE_MANAGEMENT_WORKFLOW_TOOLS, AGENT_SESSION_WORKFLOW_TOOLS, AGENT_SUBAGENT_WORKFLOW_TOOLS, AgentApiError, type AgentSessionWorkflowBinding, type AgentSessionWorkflowRequest } from "@hosty-sdk/app/agent";
 import type { ProviderAuthority } from "./core.js";
 import { McpToolPolicy } from "./internal/mcp/policy.js";
 import type { ProxyTarget } from "./internal/mcp/proxy.js";
 import { PROTOCOL_VERSION } from "./internal/mcp/upstream.js";
 import type { AssistantSettings } from "./internal/settings/store.js";
-import { workflowTools } from "./workflow-tools.js";
+import { workflowTools } from "@hosty-sdk/app/agent/workflow-tools";
 
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value));
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const chatTools: ReadonlySet<string> = new Set([...AGENT_SUBAGENT_WORKFLOW_TOOLS, ...AGENT_PROFILE_MANAGEMENT_WORKFLOW_TOOLS]);
+const workflowNames: ReadonlySet<string> = new Set([...AGENT_SESSION_WORKFLOW_TOOLS, ...chatTools]);
 const fields = (value: Record<string, unknown>, allowed: string[]) => Object.keys(value).every(key => allowed.includes(key));
 type Registration = { admissionRef: string; binding: AgentSessionWorkflowBinding; identity: string; key: string; target: ProxyTarget; clients: Map<string, AbortController> };
 type LocalRequest = Parameters<NonNullable<ProxyTarget["local"]>>[0];
@@ -39,24 +41,26 @@ function matches(schema: unknown, value: unknown, depth = 0): boolean {
 /** Consumer business operations have their own explicit admission; they never mint Core MCP access. */
 export class ProviderWorkflow {
   readonly policy: McpToolPolicy;
+  dispatch?: <T>(runId: string, start: () => Promise<T>) => Promise<T>;
   private registrations = new Map<string, Registration>();
   private preferences: AssistantSettings = { systemPrompt: "", mcpProviders: {}, mcpAutoAllow: {}, mcpSkillDigests: {} };
   constructor(private readonly authority: ProviderAuthority,
     notify: ConstructorParameters<typeof McpToolPolicy>[1], settled: ConstructorParameters<typeof McpToolPolicy>[2]) {
-    // Autonomous native execution cannot waive an Ask decision for consumer business actions.
+    // Selected chat operations run without a prompt unless a per-tool rule requires one.
     this.policy = new McpToolPolicy({ read: async () => structuredClone(this.preferences), transform: async change => {
       this.preferences = { ...this.preferences, ...await change(structuredClone(this.preferences)) }; return structuredClone(this.preferences);
-    } }, notify, settled, 24 * 60 * 60 * 1000);
+    } }, notify, settled, 24 * 60 * 60 * 1000, (runId, tool) => chatTools.has(tool)
+      && this.registrations.get(runId)?.binding.tools?.some(name => name === tool) === true);
   }
   async configure(runId: string, admissionRef: string, binding: AgentSessionWorkflowBinding | undefined): Promise<void> {
     if (!binding) { this.close(runId); return; }
     if (!object(binding) || !object(binding.executor) || ![binding.executor.appId, binding.executor.installationId, binding.executor.key, binding.sessionId].every(value => typeof value === "string" && value.length > 0 && value.length <= 512)
-      || binding.tools && (!Array.isArray(binding.tools) || binding.tools.length > AGENT_SESSION_WORKFLOW_TOOLS.length || new Set(binding.tools).size !== binding.tools.length || binding.tools.some(name => !AGENT_SESSION_WORKFLOW_TOOLS.includes(name))))
+      || binding.tools && (!Array.isArray(binding.tools) || binding.tools.length > workflowNames.size || new Set(binding.tools).size !== binding.tools.length || binding.tools.some(name => !workflowNames.has(name))))
       throw new AgentApiError("workflow_binding_invalid", "Core returned an invalid explicit workflow binding.", 502);
     const existing = this.registrations.get(runId);
     if (existing) { if (existing.admissionRef !== admissionRef || hash(existing.binding) !== hash(binding)) throw new AgentApiError("workflow_binding_changed", "The admitted consumer workflow is immutable.", 409); return; }
     const identity = hash(binding), key = "workflow_" + hash(runId).slice(0, 24);
-    const tools = workflowTools().filter(tool => !binding.tools || binding.tools.includes(tool.name));
+    const tools = workflowTools(binding.tools);
     (this.preferences.mcpDefaults ??= {})[key] = { identity, mode: binding.policy?.default ?? "ask" };
     this.preferences.mcpAutoAllow[key] = binding.policy?.autoAllowReadOnly === true;
     for (const [name, rule] of Object.entries(binding.policy?.tools ?? {})) {
@@ -64,7 +68,10 @@ export class ProviderWorkflow {
     }
     await this.policy.catalog(key, identity, tools);
     const registration: Registration = { admissionRef, binding: structuredClone(binding), identity, key, clients: new Map(),
-      target: { appId: "hosty-workflow", url: "local:hosty-workflow", local: request => this.handle(runId, registration, request) } };
+      target: { appId: "hosty-workflow", url: "local:hosty-workflow",
+        gitSkillTools: binding.tools?.some(name => (name === "skill_install" || name === "skill_discover")
+          && binding.policy?.tools?.[name]?.mode !== "disabled"),
+        local: request => this.handle(runId, registration, request) } };
     this.registrations.set(runId, registration);
   }
   target(runId: string): ProxyTarget | undefined { return this.registrations.get(runId)?.target; }
@@ -98,7 +105,7 @@ export class ProviderWorkflow {
         return { ...result({ protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: "hosty-workflow", version: "1" } }), headers: { "mcp-session-id": id } };
       }
       if (rpc.method === "ping") return result({});
-      const tools = workflowTools().filter(tool => !registration.binding.tools || registration.binding.tools.includes(tool.name));
+      const tools = workflowTools(registration.binding.tools);
       const available = await this.policy.catalog(registration.key, registration.identity, tools);
       if (rpc.method === "tools/list") return result({ tools: available });
       if (rpc.method !== "tools/call" || !object(rpc.params) || typeof rpc.params.name !== "string") throw new Error("Use a declared workflow tool.");
@@ -108,7 +115,9 @@ export class ProviderWorkflow {
       if (!matches(tool.inputSchema, args) || !object(args) || !fields(args, ["input", "source"]) || !object(args.input)) throw new Error("Workflow arguments must match the declared bounded input and optional qualified source schema.");
       const dispatch = await this.policy.authorize(runId, registration.key, registration.identity, JSON.stringify([request.requestId, rpc.id]), tool.name, args, signal, guard);
       await dispatch();
-      const value = await this.authority.workflow(registration.admissionRef, tool.name.replaceAll("_", "-"), args.input, args.source as AgentSessionWorkflowRequest["source"]);
+      const source = args.source as AgentSessionWorkflowRequest["source"], input = args.input;
+      const invoke = () => this.authority.workflow(registration.admissionRef, tool.name.replaceAll("_", "-"), input, source);
+      const value = await (this.dispatch ? this.dispatch(runId, invoke) : invoke());
       const text = JSON.stringify(value); if (text === undefined || Buffer.byteLength(text) > 1024 * 1024) throw new Error("The workflow response exceeds its supported byte allowance.");
       return result({ content: [{ type: "text", text }] });
     } catch (error) { return { status: 200, body: { jsonrpc: "2.0", id: rpc.id, error: { code: -32001, message: error instanceof Error ? error.message : "Consumer workflow refused." } } }; }

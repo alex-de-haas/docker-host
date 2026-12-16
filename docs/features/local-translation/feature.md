@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-11-16
+updated: 2026-12-14
 summary: Independent OPUS-MT Big CPU translation app for English-to-Russian text and protected Markdown, with pinned native dependencies and verified model caching.
 components: [apps/opus]
 ---
@@ -9,7 +9,7 @@ components: [apps/opus]
 
 ## Application And Integration
 
-OPUS Translate (`hosty.opus`, version 0.2.1) is a headless native runtime app in `apps/opus`, with
+OPUS Translate (`hosty.opus`, version 0.2.4) is a headless native runtime app in `apps/opus`, with
 independent version, manifest, main feed and icon. It is the repository’s sole supplied translation app;
 Harness, Codex Provider and Claude Code Provider do not provide translation. It has local and
 development profiles, app-owned cache storage, logs and HTTP health. It has no
@@ -25,9 +25,10 @@ never overwritten. Translation output is not stored by this app.
 
 ## Native Runtime And Model
 
-Source setup requires Node.js 24 and `uv` on the host PATH. It builds the bundled Node HTTP service
-and uses `uv` to install managed Python 3.13 in the Core-provided `HOSTY_APP_CACHE_DIR`. The Python
-packages are pinned with hashes: CTranslate2 4.8.3, SentencePiece 0.2.2, NumPy 2.5.4 and PyYAML 6.0.3.
+Source setup requires Node.js 24 and `uv` on the host PATH. The bundled Node HTTP service provides
+Node's `createRequire` for CommonJS dependencies. Setup uses `uv` to install managed Python 3.13 in
+the Core-provided `HOSTY_APP_CACHE_DIR`. The Python packages are pinned with hashes: CTranslate2
+4.8.3, SentencePiece 0.2.2, NumPy 2.5.4 and PyYAML 6.0.3.
 Python and uv downloads belong to this app's cache, rather than the operator's Python environment.
 
 The resident Python worker loads the OPUS/Tatoeba `eng-zle` transformer-big checkpoint dated
@@ -66,8 +67,9 @@ invocation token on every request before reading document content. Responses dis
 - Markdown accepts up to 128,000 Unicode characters, plain text up to 16,000. Request and output
   bodies are bounded at one MiB; Markdown has at most 8,192 prose fragments.
 - Prose is split into sentences and batches of at most 32 fragments. Every fragment, including its
-  language prefix, must fit 512 model tokens. Overlong fragments and decoding-limit output are
-  refused explicitly; input is not silently truncated.
+  language prefix, must fit 512 model tokens. Overlong input returns `translation_segment_too_large`
+  (413). Output at the decoding limit returns `translation_result_too_large` (502). Both errors
+  suggest splitting the source into shorter sentences.
 - One request owns the worker at a time; concurrent translation receives HTTP 429. Model preparation
   exposes unavailable capabilities; translation receives 503 until ready.
 - Requests have a 600-second deadline. Client disconnection, timeout or cancellation terminates active
@@ -114,7 +116,11 @@ selection, user data or running Core was changed. Linux and Windows native infer
 
 ## Testing Expectations
 
+- Exercise both size errors through the worker protocol and verify the code, status and recovery hint.
+
 - `npm run opus:build`: type check and bundle the shipped entry point.
+- `npm run test:bundle --workspace @haas/hosty-opus`: after building, start the shipped entry point
+  with an isolated cache and check `/healthz` without downloading model weights.
 - `npm run opus:test`: Markdown/real-plan structure, language and size limits, capacity, live authority
   checks at the HTTP boundary, host-interface reachability, process failure, cancellation and credential-free worker environment.
 - `python3 -m unittest discover -s apps/opus/runtime -p 'test_*.py'`: archive traversal/symlinks,
@@ -123,7 +129,7 @@ selection, user data or running Core was changed. Linux and Windows native infer
   cancellation, verified-cache restart and corruption recovery. Requires Node 24 and uv. A dedicated
   `HOSTY_OPUS_TEST_CACHE` reuses test artifacts; otherwise the temporary cache is removed afterward.
 - `dotnet test apps/core/tests/Haas.Hosty.Core.Tests/Haas.Hosty.Core.Tests.csproj --filter FullyQualifiedName~RuntimeAppManifestRepositoryTests`: repository manifests, including OPUS local/dev.
-- `node --test scripts/ci-policy.test.mjs scripts/ci-workflow.test.mjs scripts/test-integration.test.mjs`: component selection,
+- `node --test scripts/ci-pr-graph.test.mjs scripts/ci-pr.test.mjs scripts/ci-workflow.test.mjs scripts/test-integration.test.mjs`: component selection,
   required CI gate and opt-in native suite wiring. CI runs bounded Node and Python checks only.
 - `npm run documents:test` and `npm run documents:build`: existing consumer behavior and generic
   provider diagnostics. These consumer checks do not select a translator or change an installed app.

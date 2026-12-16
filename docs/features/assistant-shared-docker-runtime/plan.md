@@ -1,7 +1,7 @@
 ---
 status: In Progress
 created: 2026-10-20
-updated: 2026-11-12
+updated: 2026-12-08
 summary: Track remaining worker-service acceptance and reconcile its retirement into independently installed local agent providers.
 components: [apps/core, apps/harness, apps/shell]
 ---
@@ -211,7 +211,7 @@ terminal result. Credentials travel separately from retained run/event payloads.
 executable, raw provider stdio tunnel or generic shell endpoint is exposed.
 
 The coordinator owns UI history, user identity and decisions; worker owns execution state and
-native session state. Preserve Normal/Autonomous behavior, supported same-runtime resume,
+native session state. Preserve autonomous native execution, explicit tool rules, supported same-runtime resume,
 translation, attachments, connection setup/renewal and app MCP callbacks. An agent-controlled
 policy field is not new authority. Reject stale/cross-run control responses.
 

@@ -1,6 +1,6 @@
 ---
 created: 2026-08-14
-updated: 2026-10-26
+updated: 2026-12-08
 summary: The umbrella model for Hosty's AI integration, covering component boundaries, execution profiles, token mechanics and the decision log.
 ---
 
@@ -70,18 +70,13 @@ has been verified. The dated evidence and transport distinctions are recorded in
 
 ## Execution Profiles
 
-Harness currently exposes only the administrator operator profile. Its Normal/Autonomous approval
-mode does not create an ordinary-user execution profile. An agent with native shell and filesystem
-access is not constrained by an MCP allowlist or a prompt; its effective execution environment and
-credentials determine its reach.
+Harness exposes an administrator operator profile. A native provider controls its agent process,
+tools, filesystem access and credentials. Its available native commands run without per-command
+confirmation. Hosty MCP calls use the reviewed grants for the acting user and target.
 
-**Operator profile (admin only)** — shipped. A host-resident CLI agent harness supervised by the
-gateway, with shell and filesystem access on the host: it reads live logs and telemetry, diagnoses
-failures, edits app source through the existing dev-mode and source workflows, and calls Core MCP and
-app MCP endpoints like any other client. MCP tools use per-tool Ask / Run unprompted / Disabled;
-native tool policy remains adapter-specific. See
-[ai-gateway](../ai-gateway/feature.md) for the harnesses, the approval mechanics and the Shell
-surface.
+**Operator profile (admin only)** — shipped. Operators use agents to read logs, diagnose failures,
+edit app source in registered workspaces, and call Core and app MCP endpoints. Per-tool Ask,
+Run unprompted and Disabled rules apply to MCP calls. See the [Harness feature](../ai-gateway/feature.md).
 
 **User profile (non-admin)** — absent. Harness rejects ordinary-user sessions and provider handoffs.
 The [isolated user-session plan](../user-agent-sessions/plan.md) owns the deferred design;
@@ -97,9 +92,7 @@ The operator profile is often justified on the grounds that it grants no privile
 does not already have over SSH. **That equivalence does not settle the matter, and the claim is
 recorded here so it is not reconstructed from silence later.** The SSH comparison assumes the
 administrator decides what runs; an operator session's input includes live logs and app data, which
-are untrusted content that can carry instructions. Native approval prompts, where enabled, rely on
-a human reading a proposed command rather than its consequences. Autonomous deliberately removes
-those prompts. A shell call can reach the `hosty` CLI's host-operator authority over the local control
+are untrusted content that can carry instructions. Agents execute available native commands without asking for confirmation. A shell call can reach the `hosty` CLI's host-operator authority over the local control
 channel; Core API grants do not restrict that OS-level path. Restricting the assistant to
 administrators does not move this: the risk lives inside the admin's own session.
 
@@ -193,12 +186,13 @@ expected app id and fails closed when the id or the key is missing.
 
 ## Approval Posture
 
-Harness enforces shared per-tool MCP Ask / Run unprompted / Disabled rules for both adapters,
-including writes. Its authenticated local proxy owns the pause and checks identity/policy again at
-dispatch; app permissions and Core-issued token audience remain independent hard limits. The [chat autonomy selector](../assistant-session-autonomy/feature.md) retains native prompts in Normal
-mode and explicitly allows process-level native command/file access in Autonomous mode; it also
-skips Ask cards for enabled Hosty MCP tools. Disabled and Core authorization checks still apply. See
-[assistant approval rules](../assistant-approval-rules/feature.md).
+Harness enforces Ask, Run unprompted and Disabled for MCP tools, including writes. Its provider
+broker checks tool identity and policy again at dispatch. The receiving app checks the token
+audience and actor permissions. Enabled Core and app tools run automatically by default.
+Operators can require confirmation for a provider or an individual tool. [Assistant MCP rules](../assistant-approval-rules/feature.md)
+
+Native commands and edits execute with the permissions of the selected provider process.
+[Session autonomy](../assistant-session-autonomy/feature.md)
 
 The external facade remains read-only. Internal Core development operations use their separate
 reviewed app permission and revalidated user authority; allowing an MCP tool unprompted does not
@@ -278,7 +272,7 @@ wonder why.
 - **Every write is approval-gated in v1** (2026-08-08), with allowlists deferred to a second
   iteration.
   Superseded for current Harness MCP calls by [per-tool policy](../assistant-approval-rules/feature.md)
-  and explicitly selected [session autonomy](../assistant-session-autonomy/feature.md).
+  and the single native [execution policy](../assistant-session-autonomy/feature.md).
 - **External clients get no write scopes** (2026-08-08) until an audit callback/reporting contract
   exists.
   Later scoped Core operations use Core-side authorization and audit; ordinary app/facade MCP

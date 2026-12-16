@@ -89,11 +89,14 @@ public sealed class DirectEnvironmentHttpTests
         Assert.Equal(SandboxValidation.Hash(previous), actor.Key);
     }
 
-    internal static async Task<JsonElement> Tool(HttpClient client, string name, object arguments)
+    internal static Task<JsonElement> Tool(HttpClient client, string name, object arguments)
+        => Mcp(client, "tools/call", new { name, arguments });
+
+    internal static async Task<JsonElement> Mcp(HttpClient client, string method, object parameters)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/mcp");
         request.Headers.Accept.Add(new("application/json")); request.Headers.Accept.Add(new("text/event-stream"));
-        request.Content = JsonContent.Create(new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name, arguments } });
+        request.Content = JsonContent.Create(new { jsonrpc = "2.0", id = 1, method, @params = parameters });
         using var response = await client.SendAsync(request);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var body = await response.Content.ReadAsStringAsync();

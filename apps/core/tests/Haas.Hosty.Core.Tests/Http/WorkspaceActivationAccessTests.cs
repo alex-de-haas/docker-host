@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using Haas.Hosty.Launch;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Haas.Hosty.Core.Tests.Http;
@@ -65,6 +66,54 @@ public sealed class WorkspaceActivationAccessTests
         await users.UpdateAsync(s => s with { Sessions = s.Sessions.Select(t => t with { RevokedAt = now }).ToArray() });
         await Assert.ThrowsAsync<AppIdentityException>(() => access.ValidateAsync(actor, false, default));
         await Assert.ThrowsAsync<AppIdentityException>(() => access.ValidateAsync(new("actor", "delegated"), false, default));
+    }
+
+    [Fact]
+    public async Task FullGrantRetainsTheOriginatingTokenCeilingAcrossWorkspaceActivation()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        var now = host.Services.GetRequiredService<IClock>().UtcNow;
+        var users = host.Services.GetRequiredService<UserDirectoryStore>();
+        var oauth = host.Services.GetRequiredService<OAuthStore>();
+        var grant = new OAuthGrantRecord("fixture-grant", "fixture-client", "actor", AccessTokenScopes.CoreAudience,
+            [AccessTokenScopes.McpRead, AccessTokenScopes.McpFull], "unused", now, now.AddHours(1));
+        await oauth.UpdateAsync<object?>(state => (state with
+        {
+            Grants = [grant],
+            Clients = [new(grant.ClientId, "Fixture", [], now)],
+        }, null));
+        var fullToken = new AuthSessionRecord("full-bearer", grant.UserId, now, now.AddHours(1), null, now,
+            Kind: AccessTokenKinds.OAuth, Audience: grant.Audience, Scopes: grant.Scopes, GrantId: grant.Id);
+        var appToken = fullToken with { Id = "app-bearer", Scopes =
+            [AccessTokenScopes.McpRead, AccessTokenScopes.McpWorkspaces, AccessTokenScopes.McpLifecycle] };
+        var sourceToken = appToken with { Id = "source-bearer", Scopes =
+            [AccessTokenScopes.McpRead, AccessTokenScopes.McpWorkspaces] };
+        await users.WriteAsync(new(1, [new(grant.UserId, null, "Actor", "host.admin", false, now, now)], [], [],
+            [fullToken, appToken, sourceToken]));
+
+        var authorization = host.Services.GetRequiredService<ExternalWorkspaceMcpAuthorization>();
+        async Task<WorkspaceActivationActor> ActorFor(AuthSessionRecord token)
+        {
+            var http = new DefaultHttpContext();
+            http.Request.Path = "/api/mcp";
+            http.Request.Headers.Authorization = "Bearer " + token.Id;
+            return (await authorization.RequireAsync(http, default)).ActivationActor();
+        }
+
+        var fullActor = await ActorFor(fullToken);
+        var appActor = await ActorFor(appToken);
+        var sourceActor = await ActorFor(sourceToken);
+        var access = host.Services.GetRequiredService<WorkspaceActivationAccess>();
+        Assert.Equal(fullActor.Principal, appActor.Principal);
+        Assert.DoesNotContain(appToken.Id, CoreJson.Text(appActor));
+        await access.ValidateAsync(fullActor, true, default);
+        await access.ValidateAsync(appActor, false, default);
+        await Assert.ThrowsAsync<AppIdentityException>(() => access.ValidateAsync(appActor, true, default));
+        await Assert.ThrowsAsync<AppIdentityException>(() => access.ValidateAsync(sourceActor, false, default));
+
+        await oauth.UpdateAsync<object?>(state => (state with { Grants = [grant with { RevokedAt = now }] }, null));
+        await Assert.ThrowsAsync<AppIdentityException>(() => access.ValidateAsync(fullActor, true, default));
+        await Assert.ThrowsAsync<AppIdentityException>(() => access.ValidateAsync(appActor, false, default));
     }
 
     [Theory]

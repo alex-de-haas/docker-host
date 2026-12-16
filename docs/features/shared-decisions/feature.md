@@ -1,6 +1,6 @@
 ---
 created: 2026-11-03
-updated: 2026-11-12
+updated: 2026-12-11
 summary: Core-owned private questions with immutable answers, source delivery receipts and a shared Harness Decisions view.
 components: [apps/core, apps/harness, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -142,8 +142,15 @@ history. Continuation reports distinguish blocked admission, running work, compl
 cancellation from the fact that an answer was stored.
 
 Nonblocking questions preserve independent work. Codex asynchronous question messages become
-provider-owned next-turn decisions; they have no surviving native callback. Their answer does not
-interrupt an active turn. Claude's native question callback is blocking. Capability/coverage metadata
+provider-owned next-turn decisions. Harness accepts the answer in chat while the source turn
+is running. Once the provider confirms that turn has stopped, Harness resumes the reserved turn
+with the saved answer. If Harness restarts before it can resume, the chat offers **Continue with
+saved answer** for the operator's outstanding reservation. Opening the chat reads its status.
+Choosing to continue retries the same reserved run, including when its acknowledgement was lost.
+If the provider cancels a competing
+reservation, the card retains the submitted answer and shows **Continuation cancelled**.
+For a choice needed in the current turn, Codex uses its blocking question
+callback. Claude's native question callback is blocking. Capability/coverage metadata
 and explicit unsupported-input notices describe the actual adapter rather than promising identical
 native behavior for every engine.
 
@@ -208,7 +215,7 @@ No new ordinary-host cleanup or paid-provider test is established by this docume
   guards, correlated native questions, duplicate labels, free text, secret/nonblocking handling, asynchronous answers in a later turn, durable delivery-before-ack, unknown native
   acceptance/stop, cancellation and parking races without consumer-derived exit claims.
 - Harness tests cover task-input waits, same-attempt continuation, public provider stop checkpoints,
-  shared drafts and uncertain submissions.
+  shared drafts, uncertain submissions and an asynchronous answer submitted before the source stops.
 - Component tests cover the compact closed-question summary, including repeated labels and
   unanswered questions, the folded chat line, its blocked status and the originating-chat link.
 - The optional manual `npm run test:integration -- tasks` follows the

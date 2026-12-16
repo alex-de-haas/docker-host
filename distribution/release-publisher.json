@@ -62,6 +62,9 @@
       "profiles": [
         "docker"
       ],
+      "excludedDevelopmentProfiles": [
+        "sandbox-dev"
+      ],
       "sourceInputs": [
         "apps/demo-app"
       ]
@@ -384,7 +387,7 @@
       "resolveBases": {
         "SDK_IMAGE": {
           "repository": "mcr.microsoft.com/dotnet/sdk",
-          "tag": "10.0"
+          "tag": "11.0"
         },
         "RUNTIME_IMAGE": {
           "repository": "mcr.microsoft.com/dotnet/aspnet",
@@ -434,6 +437,8 @@
       "Directory.Build.props",
       "Directory.Build.targets",
       "global.json",
+      "NuGet.config",
+      "packages/app-sdk-dotnet/HostySdk.App/LanguageTag.cs",
       "scripts/HostyBuildIdentity.cs",
       "distribution-apps.json",
       "distribution/platform-release.json",
@@ -444,9 +449,7 @@
       "skills/hosty-platform",
       "skills/hosty-app-skill",
       ".github/actions/setup-dotnet",
-      ".github/workflows/ready-releases.yml",
-      "scripts/releases/artifacts.mjs",
-      "scripts/releases/evidence.mjs",
+      "scripts/releases/build.mjs",
       "scripts/releases/native-toolchain.mjs"
     ]
   }

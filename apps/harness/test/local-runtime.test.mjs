@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, cp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -25,6 +25,19 @@ it("reuses complete output without installing or building and preserves source f
   expect(await prepare({ ...f.options, buildBundle: () => { throw new Error("must not build"); } })).toBe(first);
   expect(f.builds()).toBe(1);
   expect(await readFile(path.join(f.root, "input"), "utf8")).toBe("first");
+});
+it("keeps an active damaged generation at its original path while publishing the repaired bundle", async () => {
+  const f = await fixture();
+  const first = await prepare(f.options);
+  const { useGeneration } = await import("../../../packages/agent-provider-runtime/scripts/generation-use.mjs");
+  const release = useGeneration(first);
+  try {
+    await writeFile(path.join(first, "api.mjs"), "old generation");
+    const replacement = await prepare(f.options);
+    expect(replacement).not.toBe(first);
+    expect(await prepare(f.options)).toBe(replacement);
+    expect(await readFile(path.join(first, "api.mjs"), "utf8")).toBe("old generation");
+  } finally { release(); }
 });
 it("snapshots public favicons and invalidates cached bundles when public assets change", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "harness-public-")); roots.push(root);
@@ -115,29 +128,28 @@ it("refuses source changes during preparation", async () => {
   expect(await completeBundle(path.join(f.options.store, await fingerprint(f.root, ["input"])), "missing")).toBe(false);
 });
 it("does not pass app identity, settings or loader overrides into build processes", () => {
-  const before = { ...process.env };
   try {
-    process.env.HOSTY_APP_SERVICE_TOKEN = "secret";
-    process.env.NODE_OPTIONS = "--import=unwanted";
-    process.env.HOSTY_HARNESS_WEB_OUTPUT = "/other";
+    vi.stubEnv("HOSTY_APP_SERVICE_TOKEN", "secret");
+    vi.stubEnv("NODE_OPTIONS", "--import=unwanted");
+    vi.stubEnv("HOSTY_HARNESS_WEB_OUTPUT", "/other");
     const env = buildEnvironment();
     expect(env.HOSTY_APP_SERVICE_TOKEN).toBeUndefined();
     expect(env.NODE_OPTIONS).toBeUndefined();
     expect(env.HOSTY_HARNESS_WEB_OUTPUT).toBeUndefined();
     expect(env.NODE_ENV).toBe("production");
-  } finally { process.env = before; }
+  } finally { vi.unstubAllEnvs(); }
 });
 
 it("passes an explicit bounded-build flag without inheriting runtime credentials or loader overrides", async () => {
-  const f = await fixture(), result = path.join(f.root, "build-environment.json"), before = { ...process.env };
+  const f = await fixture(), result = path.join(f.root, "build-environment.json");
   try {
-    process.env.HOSTY_APP_SERVICE_TOKEN = "synthetic-runtime-secret";
-    process.env.NODE_OPTIONS = "--import=must-not-load";
-    process.env.HOSTY_HARNESS_BOUNDED_BUILD = "untrusted-parent-value";
+    vi.stubEnv("HOSTY_APP_SERVICE_TOKEN", "synthetic-runtime-secret");
+    vi.stubEnv("NODE_OPTIONS", "--import=must-not-load");
+    vi.stubEnv("HOSTY_HARNESS_BOUNDED_BUILD", "untrusted-parent-value");
     await run(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({bounded:process.env.HOSTY_HARNESS_BOUNDED_BUILD, identity:process.env.HOSTY_APP_SERVICE_TOKEN, loader:process.env.NODE_OPTIONS}))", result],
       f.root, { boundedBuild: true });
     expect(JSON.parse(await readFile(result, "utf8"))).toEqual({ bounded: "1" });
-  } finally { process.env = before; }
+  } finally { vi.unstubAllEnvs(); }
 });
 
 it.each([false, true])("recovers an interrupted preparer, including interrupted cleanup (%s)", async interruptedCleanup => {

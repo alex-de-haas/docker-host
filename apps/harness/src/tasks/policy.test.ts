@@ -66,19 +66,35 @@ it("reserves four native slots including the manager and releases only proven st
   await policies.observe(root.ref.id, run, { ...receipt, state: "awaiting_input", nativeStopConfirmed: true });
   expect(await policies.reserve(tasks[4]!.ref.id, tasks[4]!.attempts[0]!.executionId)).toBe(true);
 });
-it("keeps cumulative usage through replays, rejects unsupported cost caps and retains uncertain usage", async () => {
+it("reads old time-limited policies and reservations without enforcing their clocks", async () => {
+  const values = { ...defaultTaskLimits, maxDescendants: 1, maxActiveSeconds: 2 };
+  await store.writeJournal("task-settings", { revision: 3, values });
+  const defaults = await policies.defaults();
+  expect(defaults).toEqual({ revision: 3, values: { ...defaultTaskLimits, maxDescendants: 1 } });
+
   const root = await createRoot(), run = root.attempts[0]!.executionId;
   const policy = await policies.get(root.ref.id, "owner");
-  await expect(policies.updateRoot(root.ref.id, "owner", { requestId: randomUUID(), expectedRevision: policy.limitsRevision,
-    values: { ...defaultTaskLimits, maxCost: { currency: "USD", micros: 100 } } })).rejects.toMatchObject({ code: "unsupported_budget" });
-  await policies.updateRoot(root.ref.id, "owner", { requestId: randomUUID(), expectedRevision: policy.limitsRevision, values: { ...defaultTaskLimits, maxActiveSeconds: 2 } });
-  await policies.reserve(root.ref.id, run);
-  await policies.usage(root.ref.id, run, 1, 1000); await policies.usage(root.ref.id, run, 1, 1000);
-  expect(Object.values((await policies.get(root.ref.id, "owner")).reservations)[0]!.activeMs).toBe(1000);
-  await policies.usage(root.ref.id, run, 2, 2200);
-  expect(policies.budgetReason(await policies.get(root.ref.id, "owner"))).toBe("time_budget");
-  await policies.usage(root.ref.id, run, 3, 2200, true);
-  expect(policies.budgetReason(await policies.get(root.ref.id, "owner"))).toBe("usage_unknown");
+  await store.writeJournal("root:" + root.ref.id, { ...policy, limits: values,
+    reservations: { [run]: { taskId: root.ref.id, held: false, sequence: 4, activeMs: 180_000, usageUnknown: true,
+      segments: { native: { sequence: 3, activeMs: 180_000, unknown: true } } } } });
+  expect(await policies.reserve(root.ref.id, run)).toBe(true);
+  const updated = await policies.get(root.ref.id, "owner");
+  expect(updated.limits).toEqual(defaults.values);
+  expect(updated.reservations[run]).toEqual({ held: true, taskId: root.ref.id });
+  await child(root);
+  await expect(child(root)).rejects.toMatchObject({ code: "limit_exceeded" });
+});
+
+it("accepts legacy clients with an unset clock and rejects unsupported caps explicitly", async () => {
+  const defaults = await policies.defaults();
+  const values = { ...defaultTaskLimits, maxActiveSeconds: null };
+  const saved = await policies.updateDefaults("owner", { requestId: randomUUID(), expectedRevision: defaults.revision, values });
+  expect(saved.values).toEqual(defaultTaskLimits);
+  for (const unsupported of [{ ...defaultTaskLimits, maxActiveSeconds: 2 },
+    { ...defaultTaskLimits, maxCost: { currency: "USD" as const, micros: 100 } }]) {
+    await expect(policies.updateDefaults("owner", { requestId: randomUUID(), expectedRevision: saved.revision, values: unsupported }))
+      .rejects.toMatchObject({ code: "unsupported_budget" });
+  }
 });
 it("persists owner pause/stop fences and replays exact control requests", async () => {
   const root = await createRoot(), policy = await policies.get(root.ref.id, "owner"), run = root.attempts[0]!.executionId;

@@ -16,13 +16,13 @@ let dir: string, store: TaskStore, manager: SessionManager, adoptions: TaskAdopt
 let loseReply: boolean;
 const actor = { userId: "owner", appId: null }, provider = { appId: "independent.runner", installationId: "one", key: "default" };
 const resume = vi.fn();
-const command = () => ({ requestId: randomUUID(), title: "Build an app", markdown: "Implement and verify the described app.", resources: [], selectionRevision: 0, contextRevision: 0, autonomyRevision: 0 });
+const command = () => ({ requestId: randomUUID(), title: "Build an app", markdown: "Implement and verify the described app.", resources: [], selectionRevision: 0, contextRevision: 0 });
 beforeEach(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), "task-adoptions-")); store = new TaskStore(dir, provider); loseReply = false; resume.mockReset();
   const policies = new TaskPolicies(store);
   store.afterCreate = (state, task) => { if (task.assignee?.kind === "app") policies.ensure(state, task, task.assignee.executor); };
   store.beforeAttempt = (state, task) => policies.attempt(state, task);
-  session = { id: "original-chat", createdBy: "owner", harnessSessionId: "original-native-context", harnessKind: "codex", autonomy: "normal",
+  session = { id: "original-chat", createdBy: "owner", harnessSessionId: "original-native-context", harnessKind: "codex",
     title: "Original chat", context: null, lastEventSeq: 4, status: "running", appIds: [], instructionSnapshot: "Existing instructions", skillIds: [], createdAt: "now", updatedAt: "now",
     workerRun: { id: "original-run", sequence: 4 } } as SessionRecord;
   const core = async (_session: string, action: string, input: Record<string, unknown>) => {
@@ -44,7 +44,7 @@ beforeEach(async () => {
     serialize: async (_id: string, fn: () => Promise<unknown>) => fn(), requireLive: async () => ({ record: session }),
     store: { saveRecord: vi.fn(async () => {}) },
   } as unknown as SessionManager;
-  adoptions = new TaskAdoptions(store, manager, (task, requestId) => store.action(task.ref.id, actor, { requestId, expectedRevision: task.revision, action: "ready" }));
+  adoptions = new TaskAdoptions(store, manager);
 });
 afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 async function adopted(id: string) { return (await store.readJournal<TaskAdoption>("adoption:" + id))!; }
@@ -59,59 +59,48 @@ it("recovers a lost root-create reply and repeated adoption without duplicate ro
   const input = command(); loseReply = true;
   await expect(adoptions.adopt(session.id, input)).rejects.toThrow("Reply lost");
   const result = await adoptions.adopt(session.id, input);
-  expect(result).toMatchObject({ state: "awaiting_consent" });
+  expect(result).toMatchObject({ state: "awaiting_boundary" });
   await adoptions.adopt(session.id, input); await adoptions.reconcile();
   expect(await store.all()).toHaveLength(1); expect((await store.all())[0]!.attempts).toHaveLength(0);
-  expect(session.autonomy).toBe("normal"); expect(resume).not.toHaveBeenCalled();
-  expect(await adoptions.projections("another-owner")).toEqual([]);
-});
-it("applies owner consent only at the original parked checkpoint and keeps the profile-free session", async () => {
-  const input = command(); await adoptions.adopt(session.id, input);
-  const value = await adopted(input.requestId), answer = { requestId: randomUUID(), expectedRevision: value.revision, choice: "approve" as const };
-  await expect(adoptions.consent(value.id, "another-owner", answer, "credential")).rejects.toMatchObject({ code: "task_not_found" });
-  await adoptions.consent(value.id, "owner", answer, "credential");
-  expect(session.autonomy).toBe("normal"); expect((await store.all())[0]!.attempts).toHaveLength(0);
-  park(); await adoptions.reconcile(); expect(await bind(value.id)).toBe(true); expect(await bind(value.id)).toBe(true);
-  expect(session.autonomy).toBe("autonomous"); expect(session.autonomyRevision).toBe(1);
+  expect(resume).not.toHaveBeenCalled(); expect(await adoptions.projections("owner")).toEqual([]);
+  park(); await adoptions.reconcile(); expect(await bind(input.requestId)).toBe(true); expect(await bind(input.requestId)).toBe(true);
   expect(session.id).toBe("original-chat"); expect(session.harnessSessionId).toBe("original-native-context");
   expect(session.agentProfile).toBeUndefined(); expect(session.taskContext?.executor.name).toBe("Chat configuration");
   expect(session.taskBarrier!.snapshot).toBe(decisionSnapshot(session));
-  await adoptions.consent(value.id, "owner", answer, "credential");
   expect((await store.all())[0]!.attempts).toHaveLength(1);
 });
-it("rejects stale consent and a manual mode reversal after approval", async () => {
+
+it("rejects a configuration change at the original parked checkpoint", async () => {
   const input = command(); await adoptions.adopt(session.id, input);
-  let value = await adopted(input.requestId);
-  session.selectionRevision = 1;
-  await expect(adoptions.consent(value.id, "owner", { requestId: randomUUID(), expectedRevision: value.revision, choice: "approve" }, "credential")).rejects.toMatchObject({ code: "stale_input" });
-  session.selectionRevision = 0;
-  await adoptions.consent(value.id, "owner", { requestId: randomUUID(), expectedRevision: value.revision, choice: "approve" }, "credential");
-  park(); await adoptions.reconcile(); session.autonomyRevision = 2; session.autonomy = "normal";
-  await expect(bind(value.id)).rejects.toMatchObject({ code: "stale_input" });
-  expect(session.taskExecutionId).toBeUndefined(); expect(session.autonomy).toBe("normal");
+  park(); await adoptions.reconcile(); session.selectionRevision = 1;
+  await expect(bind(input.requestId)).rejects.toMatchObject({ code: "stale_input" });
+  expect(session.taskExecutionId).toBeUndefined();
 });
-it("leaves a declined root unstarted and reuses it for a fresh proposal", async () => {
-  const input = command(); await adoptions.adopt(session.id, input); const value = await adopted(input.requestId);
-  await adoptions.consent(value.id, "owner", { requestId: randomUUID(), expectedRevision: value.revision, choice: "decline" }, "credential");
+
+it("keeps a legacy adoption stale after the owner changed its reviewed configuration", async () => {
+  const input = command(); await adoptions.adopt(session.id, input);
+  const old = await adopted(input.requestId);
+  await store.writeJournal("adoption:" + old.id, { ...old, approved: true, autonomyRevision: 1,
+    configurationSnapshot: decisionSnapshot(session, "normal") });
+  session.autonomyRevision = 2; session.autonomy = "normal";
+  park(); await adoptions.reconcile();
+  expect((await adopted(input.requestId)).state).toBe("stale");
+  expect((await store.all())[0]!.attempts).toHaveLength(0);
+});
+
+it("releases a legacy pending consent without dispatching it and reuses its draft on fresh adoption", async () => {
+  const input = command(); await adoptions.adopt(session.id, input);
+  const old = await adopted(input.requestId);
+  await store.writeJournal("adoption:" + old.id, { ...old, state: "awaiting_consent", approved: false });
   park(); await adoptions.reconcile(); await adoptions.reconcile();
-  expect(resume).toHaveBeenCalledTimes(1); expect(session.autonomy).toBe("normal");
+  expect(resume).toHaveBeenCalledTimes(1); expect((await store.all())[0]!.attempts).toHaveLength(0);
+  delete session.taskBarrier;
   session.workerRun = { id: "continued-chat", sequence: 1 };
   const again = command(); await adoptions.adopt(session.id, again);
   expect(await store.all()).toHaveLength(1);
-  expect((await adopted(again.requestId)).root!.ref).toEqual(value.root!.ref);
-  expect((await store.all())[0]!.attempts).toHaveLength(0);
-  // An old declined proposal must never resume a new proposal's checkpoint.
-  session.taskBarrier = { ...session.taskBarrier!, id: again.requestId, state: "parked" };
-  await adoptions.reconcile();
+  expect((await adopted(again.requestId)).root!.ref).toEqual(old.root!.ref);
+  park(); await adoptions.reconcile(); expect(await bind(again.requestId)).toBe(true);
   expect(resume).toHaveBeenCalledTimes(1);
-  expect(session.taskBarrier.state).toBe("parked");
-  expect((await adopted(again.requestId)).state).toBe("awaiting_consent");
-});
-it("does not ask again when the conversation already runs autonomously", async () => {
-  session.autonomy = "autonomous"; const input = command(); await adoptions.adopt(session.id, input);
-  expect(await adoptions.projections("owner")).toEqual([]);
-  expect((await store.all())[0]!.attempts).toHaveLength(0);
-  park(); await adoptions.reconcile(); await bind(input.requestId); expect(session.autonomyRevision).toBe(0);
 });
 
 it("adopts and starts a new root while retaining pre-tree version-one records", async () => {

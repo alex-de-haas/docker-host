@@ -55,8 +55,10 @@ public sealed class JsonStorageTests
             File.GetUnixFileMode(Path.Combine(root, "auth")));
     }
 
-    [Fact]
-    public async Task WriteOwnerFileAsync_RestrictsTheFileButLeavesTheDirectoryTraversable()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WriteOwnerFileAsync_RestrictsTheFileButLeavesTheDirectoryTraversable(bool durable)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -74,7 +76,8 @@ public sealed class JsonStorageTests
         var reference = Path.Combine(root, "reference");
         Directory.CreateDirectory(reference);
 
-        await JsonStorage.WriteOwnerFileAsync(path, CreateSampleRecord(1, "secret"));
+        if (durable) await JsonStorage.WriteDurableOwnerFileAsync(path, CreateSampleRecord(1, "secret"), default);
+        else await JsonStorage.WriteOwnerFileAsync(path, CreateSampleRecord(1, "secret"));
 
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
         Assert.Equal(File.GetUnixFileMode(reference), File.GetUnixFileMode(directory));

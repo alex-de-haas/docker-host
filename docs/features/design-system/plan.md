@@ -1,7 +1,7 @@
 ---
 status: In Progress
 created: 2026-10-12
-updated: 2026-11-12
+updated: 2026-12-08
 summary: Remaining Hosty design implementation, acceptance gates and separately reviewed Core/SDK contracts, with stable deliverable IDs.
 components: [apps/shell, apps/shell-swift, packages/app-sdk, apps/core, apps/harness, assets/hosty-brand, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, apps/marketplace]
 ---
@@ -1713,8 +1713,7 @@ column; the header's workspace toggle hides and shows it.
   new standing grant beyond today's one-time allow or deny, so it stays out until the open question
   below is settled.
 - The composer keeps attachments, app mentions and speech dictation; its bottom row holds the
-  provider and model and the Normal / Autonomous switch. Keep mode explanations in that menu and
-  remove the duplicate footer description. The compact circular Context indicator sits immediately
+  provider and model. The compact circular Context indicator sits immediately
   after the provider selector in both full-page and embedded chat, with used/maximum tokens,
   percentage and observation details in a shared keyboard-accessible tooltip. Preserve the provider
   measurements, unavailable/missing-limit states, replay and session isolation from

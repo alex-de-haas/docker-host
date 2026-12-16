@@ -1,5 +1,7 @@
 using System.ComponentModel;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.DependencyInjection;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
 namespace Haas.Hosty.Core;
@@ -159,8 +161,19 @@ internal static class McpEndpoints
                             statusCode: StatusCodes.Status403Forbidden);
                     }
 
+                    var oauth = http.RequestServices.GetRequiredService<OAuthStore>();
+                    if (ScopedCredentials.IsFromFullCoreOAuthGrant(scoped.Record))
+                    {
+                        var grant = scoped.Record.GrantId is { } grantId
+                            ? await oauth.ReadLiveCoreGrantAsync(grantId, scoped.User.Id, http.RequestAborted)
+                            : null;
+                        if (grant is null || !AccessTokenScopes.IsSubset(scoped.Record.Scopes, grant.Value.Grant.Scopes))
+                            return CoreJson.Json(new ErrorResponse("scope_required", "The current Core OAuth grant is unavailable."),
+                                statusCode: StatusCodes.Status403Forbidden);
+                    }
+
                     await CoreSessionAuthorization.TouchSessionAsync(
-                        users, scoped.Record, clock.UtcNow, http.RequestAborted, http.RequestServices.GetRequiredService<OAuthStore>());
+                        users, scoped.Record, clock.UtcNow, http.RequestAborted, oauth);
 
                     // What this credential may do beyond reading is exactly what it says: the gate
                     // stops being all-or-nothing the moment mutation tools exist, and the scope is
@@ -403,34 +416,54 @@ internal sealed class HostyCoreTools
         "Searches the host's audit log: who did what to this host and whether it worked. Distinct from tail_app_logs, " +
         "which is an app's own output — this records actions taken *on* apps and on the host's own credentials, " +
         "users and backups. Lifecycle actions from HTTP clients, local control and MCP are recorded, including " +
-        "refusals and settled background update outcomes. Read the returned window before drawing conclusions.")]
-    public static async Task<string> SearchAuditAsync(
+        "refusals and settled background update outcomes. Check window.truncated and any warning before treating " +
+        "missing entries as evidence.")]
+    public static async Task<CallToolResult> SearchAuditAsync(
         AuditStore audit,
         IClock clock,
+        ILogger<HostyCoreTools> logger,
         CancellationToken cancellationToken,
         [Description("Only entries about this resource, e.g. an app id from list_apps. Omit for all.")] string? resourceId = null,
         [Description("Only actions starting with this, e.g. 'app.lifecycle' or 'auth'. Omit for all.")] string? actionPrefix = null,
         [Description("Only this outcome: succeeded, failed, refused, accepted, cancelled, reported. Omit for all.")] string? outcome = null,
-        [Description("How far back to look, in seconds (60 to 30 days, default 86400).")] int rangeSeconds = 86_400,
-        [Description("How many entries to return (1-200, default 50).")] int limit = 50)
+        [Description("How far back to look, in seconds (60 to 30 days, default 86400).")] long rangeSeconds = 86_400,
+        [Description("Maximum entries to return (1-200, default 50).")] long limit = 50)
     {
-        var result = await audit.SearchAsync(
-            new AuditQuery(resourceId, actionPrefix, outcome, rangeSeconds, limit),
-            clock.UtcNow,
-            cancellationToken: cancellationToken);
+        try
+        {
+            var result = await audit.SearchAsync(
+                new AuditQuery(resourceId, actionPrefix, outcome, int.CreateSaturating(rangeSeconds), int.CreateSaturating(limit)),
+                clock.UtcNow,
+                cancellationToken: cancellationToken);
+            McpAuditDiagnostic? warning = null;
+            if (result.Window.SkippedInvalidRecords > 0)
+            {
+                warning = new("audit_record_invalid", "Some stored audit records could not be decoded and were skipped.",
+                    Guid.NewGuid().ToString("N"));
+                logger.LogWarning("Audit search {DiagnosticId} skipped {Count} records ({Code})",
+                    warning.DiagnosticId, result.Window.SkippedInvalidRecords, warning.Code);
+            }
 
-        return CoreJson.Text(new McpAuditSearch(
-            result.Entries.Select(entry => new McpAuditEntry(
-                entry.CreatedAt,
-                entry.Action,
-                entry.ResourceType,
-                entry.ResourceId,
-                entry.Outcome,
-                // Who authorized it is the whole point of this record: an audit entry without an actor
-                // answers "something happened" rather than the question anyone asks of an audit.
-                entry.ActorUserId,
-                entry.Details)).ToArray(),
-            result.Window));
+            var search = new McpAuditSearch(
+                result.Entries.Select(entry => new McpAuditEntry(entry.CreatedAt, entry.Action,
+                    entry.ResourceType, entry.ResourceId, entry.Outcome, entry.ActorUserId, entry.Details)).ToArray(),
+                result.Window, warning);
+            return new CallToolResult { Content = [new TextContentBlock { Text = CoreJson.Text(search) }] };
+        }
+        catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+        {
+            var diagnosticId = Guid.NewGuid().ToString("N");
+            var failure = ex switch
+            {
+                IOException or UnauthorizedAccessException => new McpAuditDiagnostic("audit_read_failed", "Core could not read the audit log.", diagnosticId),
+                _ => new McpAuditDiagnostic("audit_search_failed", "Core could not complete the audit search.", diagnosticId),
+            };
+            logger.LogWarning("Audit search {DiagnosticId} failed with {Code} ({ExceptionType})",
+                diagnosticId, failure.Code, ex.GetType().Name);
+            var response = CoreCapabilityResults.Success(failure);
+            response.IsError = true;
+            return response;
+        }
     }
 
     // --- Lifecycle mutations (docs/features/core-mcp/feature.md) ----------------------------------
@@ -528,7 +561,8 @@ internal sealed class HostyCoreTools
                 // the second would have an agent announce an app is up to date on the strength of a
                 // question that was never asked.
                 plan.SourceConfigured,
-                plan.Error));
+                plan.Error,
+                plan.BackupCoverage));
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -757,7 +791,8 @@ internal sealed record McpUpdatePlan(
     bool WillCreatePreUpdateBackup,
     IReadOnlyList<string> Changes,
     bool SourceConfigured,
-    string? Error);
+    string? Error,
+    AppBackupScope? BackupCoverage = null);
 
 internal sealed record McpAppList(IReadOnlyList<McpAppSummary> Apps);
 
@@ -800,7 +835,11 @@ internal sealed record McpLogTail(string AppId, int Lines, string? Text, string?
 /// "nothing in the newest fifty", which is a false statement about the host rather than a report
 /// about the query.
 /// </remarks>
-internal sealed record McpAuditSearch(IReadOnlyList<McpAuditEntry> Entries, AuditWindow Window);
+internal sealed record McpAuditSearch(
+    IReadOnlyList<McpAuditEntry> Entries,
+    AuditWindow Window,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] McpAuditDiagnostic? Warning);
+internal sealed record McpAuditDiagnostic(string Code, string Message, string DiagnosticId);
 
 internal sealed record McpAuditEntry(
     DateTimeOffset At,

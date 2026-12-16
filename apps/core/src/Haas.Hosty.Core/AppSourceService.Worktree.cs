@@ -12,6 +12,7 @@ internal sealed partial class AppSourceService
     // and browser parsing: decoded characters for Git patches, bytes for untracked contents.
     private const int MaxDiffOutput = 4 * 1024 * 1024;
     private const long MaxDiscardFileBytes = 4 * 1024 * 1024;
+    private static readonly string[] WorktreeDiffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--relative", "--ignore-cr-at-eol"];
     private readonly ConcurrentDictionary<string, DiscardReview> discardReviews = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> sourceLocks = new(StringComparer.Ordinal);
 
@@ -106,14 +107,16 @@ internal sealed partial class AppSourceService
             return new(file.Path, binary ? "New binary file" : tooLarge ? "" : Encoding.UTF8.GetString(buffer, 0, count),
                 "", tooLarge, status.Head, NewFile: true, Binary: binary, ContentKind: "text");
         }
-        string[] common = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--relative"];
-        var combined = await WorktreeGitAsync(scope, [.. common, .. status.Head is null ? Array.Empty<string>() : new[] { status.Head }, "--", file.Path], cancellationToken, limit: MaxDiffOutput, indexPath: indexPath);
-        var staged = await WorktreeGitAsync(scope, [.. common, "--cached", "--", file.Path], cancellationToken, limit: MaxDiffOutput, indexPath: indexPath);
-        var truncated = combined.StandardOutput.Length > MaxDiffOutput || staged.StandardOutput.Length > MaxDiffOutput;
+        var combined = await WorktreeGitAsync(scope, [.. WorktreeDiffArgs, .. status.Head is null ? Array.Empty<string>() : new[] { status.Head }, "--", file.Path], cancellationToken, limit: MaxDiffOutput, indexPath: indexPath);
+        // A temporary index represents the comparison base and contains no user staging information.
+        var staged = indexPath is null
+            ? (await WorktreeGitAsync(scope, [.. WorktreeDiffArgs, "--cached", "--", file.Path], cancellationToken, limit: MaxDiffOutput)).StandardOutput
+            : "";
+        var truncated = combined.StandardOutput.Length > MaxDiffOutput || staged.Length > MaxDiffOutput;
         return new(file.Path, truncated ? "" : combined.StandardOutput,
-            truncated ? "" : staged.StandardOutput,
+            truncated ? "" : staged,
             truncated, status.Head, file.NewFile,
-            Binary: IsBinaryPatch(combined.StandardOutput) || IsBinaryPatch(staged.StandardOutput));
+            Binary: IsBinaryPatch(combined.StandardOutput) || IsBinaryPatch(staged));
     }
 
     public async Task<AppSourceDiscardPlan> PlanDiscardAsync(string appId, AppSourceDiscardRequest request, CancellationToken cancellationToken = default)

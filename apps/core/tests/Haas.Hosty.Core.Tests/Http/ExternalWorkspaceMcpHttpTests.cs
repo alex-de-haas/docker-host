@@ -32,7 +32,9 @@ public sealed class ExternalWorkspaceMcpHttpTests
             Guid.NewGuid().ToString(), "Improve source behavior", "main");
         using var response = await client.PostAsJsonAsync("/api/workspaces/v1/prepare", input);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var tree = (await response.Content.ReadFromJsonAsync<DevelopmentWorkspace>())!;
+        var prepared = await ReadJsonAsync(response);
+        Assert.False(prepared.TryGetProperty("preparation", out _));
+        var tree = prepared.Deserialize<DevelopmentWorkspace>(JsonSerializerOptions.Web)!;
         Assert.Equal(clientApp.Id, tree.Owner.AppId);
         Assert.Equal(input.TaskId, tree.Owner.SessionId);
         Assert.Null(tree.SessionPath);
@@ -47,6 +49,174 @@ public sealed class ExternalWorkspaceMcpHttpTests
         await apps.UpsertAppAsync(clientApp with { GrantedCorePermissions = [] });
         Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/workspaces/v1/query", new CoreWorkspaceQuery())).StatusCode);
         Assert.True(Directory.Exists(tree.Path));
+    }
+
+    [Fact]
+    public async Task CanonicalWorkspaceApi_PreparesAllNamedSourcesAndPreservesReplacedCheckout()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        await SeedAdminAsync(host);
+        var backendOrigin = await SeedSourceAsync(host);
+        await GitAsync(backendOrigin, "branch", "integration");
+        var webOrigin = await CreateSourceRepositoryAsync(
+            Path.Combine(host.Services.GetRequiredService<CoreDataPaths>().CoreRoot, "web-source"), "trunk");
+        await SetNamedSourceManifestAsync(host, backendOrigin, webOrigin);
+
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", await IssueAsync(host, WorkspaceScopes));
+        var input = new CanonicalWorkspacePrepare(Guid.NewGuid().ToString(), "edit-api", SourceApp,
+            Guid.NewGuid().ToString(), "Improve API service", "integration");
+        var first = await PrepareNamedSourcesAsync(client, input);
+
+        Assert.True(first.Preparation.Complete);
+        Assert.Empty(first.Preparation.Failures);
+        Assert.Equal(2, first.Preparation.Worktrees.Length);
+        var backend = Assert.Single(first.Preparation.Worktrees, tree => tree.Id == first.RepresentativeId);
+        var web = Assert.Single(first.Preparation.Worktrees, tree => tree.Id != backend.Id);
+        Assert.Equal("integration", backend.TargetBranch);
+        Assert.Equal("trunk", web.TargetBranch);
+        Assert.Equal(new[] { "api", "jobs" }, Assert.Single(backend.ServiceSources!).ServiceKeys);
+        Assert.Equal("web", Assert.Single(Assert.Single(web.ServiceSources!).ServiceKeys));
+        Assert.Equal(2, first.Preparation.Leases.Select(lease => lease.LeaseId).Distinct().Count());
+        Assert.All(first.Preparation.Worktrees, tree =>
+        {
+            Assert.Equal(first.WorkspaceId, tree.WorkspaceId);
+            Assert.True(Directory.Exists(tree.Path));
+            Assert.Contains(Assert.Single(first.Preparation.Leases, lease => lease.WorktreeId == tree.Id).LeaseId, tree.Leases);
+        });
+        await File.WriteAllTextAsync(Path.Combine(backend.Path, "README.md"), "unfinished backend edit");
+        await File.WriteAllTextAsync(Path.Combine(web.Path, "README.md"), "unfinished frontend edit");
+
+        var reopened = await PrepareNamedSourcesAsync(client, input);
+        Assert.True(reopened.Preparation.Complete);
+        Assert.Equal(first.Preparation.Leases, reopened.Preparation.Leases);
+        Assert.Equal(first.Preparation.Worktrees.Select(tree => (tree.Id, tree.Path)),
+            reopened.Preparation.Worktrees.Select(tree => (tree.Id, tree.Path)));
+
+        var replacementOrigin = await CreateSourceRepositoryAsync(
+            Path.Combine(host.Services.GetRequiredService<CoreDataPaths>().CoreRoot, "replacement-web-source"), "next");
+        await SetNamedSourceManifestAsync(host, backendOrigin, replacementOrigin);
+
+        using var stale = await client.PostAsJsonAsync("/api/workspaces/v1/prepare", input);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        var replacement = input with { RequestId = Guid.NewGuid().ToString(), LeaseId = Guid.NewGuid().ToString() };
+        var current = await PrepareNamedSourcesAsync(client, replacement);
+
+        Assert.True(current.Preparation.Complete);
+        Assert.Equal(first.WorkspaceId, current.WorkspaceId);
+        Assert.Equal(backend.Id, current.RepresentativeId);
+        Assert.Equal(2, current.Preparation.Worktrees.Length);
+        var newWeb = Assert.Single(current.Preparation.Worktrees, tree => tree.Id != backend.Id);
+        Assert.NotEqual(web.Id, newWeb.Id);
+        Assert.Equal("next", newWeb.TargetBranch);
+        Assert.Equal("unfinished backend edit", await File.ReadAllTextAsync(Path.Combine(backend.Path, "README.md")));
+        Assert.Equal("unfinished frontend edit", await File.ReadAllTextAsync(Path.Combine(web.Path, "README.md")));
+        Assert.Equal("source\n", await File.ReadAllTextAsync(Path.Combine(newWeb.Path, "README.md")));
+        Assert.Equal("source\n", await File.ReadAllTextAsync(Path.Combine(backendOrigin, "README.md")));
+        Assert.Equal("source\n", await File.ReadAllTextAsync(Path.Combine(webOrigin, "README.md")));
+
+        var audit = await host.Services.GetRequiredService<AuditStore>().ReadRecentAsync();
+        var preparations = audit.Where(entry => entry.Action == "development.workspace.prepare").ToArray();
+        Assert.All(preparations, entry =>
+        {
+            Assert.Equal("succeeded", entry.Outcome);
+            Assert.Equal(SourceApp, entry.Details["appId"]);
+        });
+        var original = preparations.Where(entry => entry.Details["requestId"] == input.RequestId).ToArray();
+        Assert.Equal(4, original.Length);
+        Assert.All(original, entry => Assert.Equal("created", entry.Details["disposition"]));
+        Assert.Equal(2, original.Count(entry => entry.ResourceId == backend.Id));
+        Assert.Equal(2, original.Count(entry => entry.ResourceId == web.Id));
+        var changes = preparations.Where(entry => entry.Details["requestId"] == replacement.RequestId).ToArray();
+        Assert.Equal(2, changes.Length);
+        Assert.Equal("reused", Assert.Single(changes, entry => entry.ResourceId == backend.Id).Details["disposition"]);
+        Assert.Equal("created", Assert.Single(changes, entry => entry.ResourceId == newWeb.Id).Details["disposition"]);
+
+        using var previousResponse = await client.GetAsync($"/api/workspaces/v1/{web.Id}");
+        Assert.Equal(HttpStatusCode.OK, previousResponse.StatusCode);
+        var previous = (await previousResponse.Content.ReadFromJsonAsync<DevelopmentWorkspace>())!;
+        Assert.Equal(web.Path, previous.Path);
+        Assert.True(Assert.Single(previous.ServiceSources!).Previous);
+    }
+
+    [Fact]
+    public async Task CanonicalWorkspaceApi_RetriesMissingNamedBranchWithoutLosingPreparedEdits()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        await SeedAdminAsync(host);
+        var backendOrigin = await SeedSourceAsync(host);
+        var webOrigin = await CreateSourceRepositoryAsync(
+            Path.Combine(host.Services.GetRequiredService<CoreDataPaths>().CoreRoot, "web-delayed"), "trunk");
+        await SetNamedSourceManifestAsync(host, backendOrigin, webOrigin, "ready-for-work");
+
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", await IssueAsync(host, WorkspaceScopes));
+        var input = new CanonicalWorkspacePrepare(Guid.NewGuid().ToString(), "retry-web", SourceApp,
+            Guid.NewGuid().ToString(), "Prepare both source repositories");
+        var partial = await PrepareNamedSourcesAsync(client, input);
+
+        Assert.False(partial.Preparation.Complete);
+        Assert.Equal("web", Assert.Single(Assert.Single(partial.Preparation.Failures).SourceIds));
+        var backend = Assert.Single(partial.Preparation.Worktrees);
+        var originalLease = Assert.Single(partial.Preparation.Leases);
+        Assert.Equal(backend.Id, originalLease.WorktreeId);
+        await File.WriteAllTextAsync(Path.Combine(backend.Path, "README.md"), "preserved partial workspace edit");
+
+        await GitAsync(webOrigin, "branch", "ready-for-work");
+        var releaseCommit = (await GitAsync(backendOrigin, "rev-parse", "HEAD")).Trim();
+        await SetNamedSourceManifestAsync(host, backendOrigin, webOrigin, "ready-for-work", releaseCommit, "v1.1.0");
+        var retried = await PrepareNamedSourcesAsync(client, input);
+
+        Assert.True(retried.Preparation.Complete);
+        Assert.Empty(retried.Preparation.Failures);
+        Assert.Equal(partial.WorkspaceId, retried.WorkspaceId);
+        Assert.Equal(backend.Id, retried.RepresentativeId);
+        Assert.Equal(2, retried.Preparation.Worktrees.Length);
+        Assert.Equal(backend.Path, Assert.Single(retried.Preparation.Worktrees, tree => tree.Id == backend.Id).Path);
+        Assert.Equal("ready-for-work", Assert.Single(retried.Preparation.Worktrees, tree => tree.Id != backend.Id).TargetBranch);
+        Assert.Contains(originalLease, retried.Preparation.Leases);
+        Assert.Equal("preserved partial workspace edit", await File.ReadAllTextAsync(Path.Combine(backend.Path, "README.md")));
+    }
+
+    private sealed record NamedSourcePreparation(bool Complete, DevelopmentWorkspace[] Worktrees,
+        WorkspacePreparationFailure[] Failures, WorkspacePreparationLease[] Leases);
+
+    private static async Task<(string WorkspaceId, string RepresentativeId, NamedSourcePreparation Preparation)> PrepareNamedSourcesAsync(
+        HttpClient client, CanonicalWorkspacePrepare input)
+    {
+        using var response = await client.PostAsJsonAsync("/api/workspaces/v1/prepare", input);
+        var content = await ReadJsonAsync(response);
+        Assert.True(response.StatusCode == HttpStatusCode.OK, content.GetRawText());
+        return (content.GetProperty("workspaceId").GetString()!, content.GetProperty("id").GetString()!,
+            content.GetProperty("preparation").Deserialize<NamedSourcePreparation>(JsonSerializerOptions.Web)!);
+    }
+
+    internal static async Task SetNamedSourceManifestAsync(CoreHttpHarness host, string backend, string web, string? webBranch = null,
+        string? commit = null, string? tag = null)
+    {
+        var manifest = Path.Combine(host.Services.GetRequiredService<CoreDataPaths>().CoreRoot, "installed-named-source.json");
+        await File.WriteAllTextAsync(manifest, JsonSerializer.Serialize(new
+        {
+            schemaVersion = "app.0.1",
+            id = SourceApp,
+            name = "Named source fixture",
+            version = "1.0.0",
+            primarySource = "backend",
+            sources = new
+            {
+                backend = new { type = "git", repository = backend, branch = "main", commit, tag },
+                web = new { type = "git", repository = web, branch = webBranch },
+            },
+            runtimeProfiles = new[] { new { key = "docker", type = "docker" } },
+            services = new[] { "api", "jobs", "web" }.Select(key => new
+            {
+                key,
+                sourceRef = key == "web" ? "web" : "backend",
+                runtimes = new { docker = new { type = "docker", image = "example/service:1.0.0" } },
+            }),
+        }));
+        await host.Services.GetRequiredService<AppRegistryStore>().UpdateAppAsync(SourceApp,
+            app => app with { ManifestPath = manifest, InstallManifestPath = manifest });
     }
 
     [Theory]
@@ -303,8 +473,31 @@ public sealed class ExternalWorkspaceMcpHttpTests
         Assert.NotEqual(id, secondTask.GetProperty("id").GetString());
         var listed = await ToolAsync(client, token, "list_workspaces", new { });
         Assert.Equal(2, listed.GetProperty("workspaces").GetArrayLength());
+        Assert.All(listed.GetProperty("workspaces").EnumerateArray(), row =>
+        {
+            Assert.Equal("in-progress", row.GetProperty("workflowState").GetString());
+            Assert.False(row.TryGetProperty("completedAt", out _));
+        });
         var filtered = await ToolAsync(client, token, "list_workspaces", new { taskId = "first-task" });
         Assert.Equal(id, Assert.Single(filtered.GetProperty("workspaces").EnumerateArray()).GetProperty("id").GetString());
+        var service = host.Services.GetRequiredService<DevelopmentWorkspaceService>();
+        var tree = await service.Read(id, null, default);
+        await service.CommandAsync(id, tree.Owner, "release-lease", new(Guid.NewGuid().ToString(), LeaseId: arguments.leaseId), default);
+        var completion = await service.ChangeWorkflowAsync(tree.Owner, tree.Owner.UserId, "complete",
+            new(Guid.NewGuid().ToString(), 0), new Dictionary<string, string>(), default);
+        var completed = await ToolAsync(client, token, "list_workspaces", new { workflowState = "completed" });
+        var completedRow = Assert.Single(completed.GetProperty("workspaces").EnumerateArray());
+        Assert.Equal(id, completedRow.GetProperty("id").GetString());
+        Assert.Equal("active", completedRow.GetProperty("state").GetString());
+        Assert.Equal("completed", completedRow.GetProperty("workflowState").GetString());
+        Assert.Equal(completion.CompletedAt, completedRow.GetProperty("completedAt").GetDateTimeOffset());
+        var active = await ToolAsync(client, token, "list_workspaces", new { workflowState = "in-progress" });
+        Assert.Equal(secondTask.GetProperty("id").GetString(),
+            Assert.Single(active.GetProperty("workspaces").EnumerateArray()).GetProperty("id").GetString());
+        var excluded = await ToolAsync(client, token, "list_workspaces", new { taskId = "second-task", workflowState = "completed" });
+        Assert.Empty(excluded.GetProperty("workspaces").EnumerateArray());
+        await service.ChangeWorkflowAsync(tree.Owner, tree.Owner.UserId, "resume",
+            new(Guid.NewGuid().ToString(), completion.Revision), new Dictionary<string, string>(), default);
         var other = await IssueAsync(host, WorkspaceScopes);
         Assert.NotEmpty((await ToolAsync(client, other, "list_workspaces", new { })).GetProperty("workspaces").EnumerateArray());
         var refused = await ToolAsync(client, other, "get_workspace", new { workspaceId = id });
@@ -312,6 +505,46 @@ public sealed class ExternalWorkspaceMcpHttpTests
         await File.WriteAllTextAsync(Path.Combine(first.GetProperty("path").GetString()!, "README.md"), "continued by a new credential");
         var diffRefused = await ToolAsync(client, other, "get_workspace_diff", new { workspaceId = id, path = "README.md" });
         Assert.True(diffRefused.TryGetProperty("combined", out _));
+    }
+
+    [Fact]
+    public async Task WorkspaceListingKeepsAuthorizedRowsWhenWorkflowRecordIsMalformed()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        await SeedAdminAsync(host);
+        await SeedSourceAsync(host);
+        using var client = host.CreateClient();
+        var token = await IssueAsync(host, WorkspaceScopes);
+        var arguments = new { requestId = Guid.NewGuid().ToString(), taskId = "malformed-workflow", appId = SourceApp,
+            leaseId = Guid.NewGuid().ToString(), name = "Source with unreadable workflow", targetBranch = "main" };
+        var malformed = await ToolAsync(client, token, "prepare_workspace", arguments);
+        var healthy = await ToolAsync(client, token, "prepare_workspace", arguments with
+        {
+            requestId = Guid.NewGuid().ToString(), taskId = "healthy-workflow", leaseId = Guid.NewGuid().ToString(),
+            name = "Source with readable workflow",
+        });
+        var malformedId = malformed.GetProperty("id").GetString()!;
+        var healthyId = healthy.GetProperty("id").GetString()!;
+        var service = host.Services.GetRequiredService<DevelopmentWorkspaceService>();
+        var tree = await service.Read(malformedId, null, default);
+        var paths = host.Services.GetRequiredService<CoreDataPaths>();
+        var directory = Path.Combine(paths.CoreRoot, "development", "workflows");
+        Directory.CreateDirectory(directory);
+        await File.WriteAllTextAsync(Path.Combine(directory, DevelopmentWorkspaceService.Hash(DevelopmentWorkspaceService.OwnerIdentity(tree.Owner)) + ".json"), "{");
+
+        var listed = await ToolAsync(client, token, "list_workspaces", new { });
+        var rows = listed.GetProperty("workspaces").EnumerateArray();
+        Assert.Equal(2, rows.Count());
+        var malformedRow = Assert.Single(rows, row => row.GetProperty("id").GetString() == malformedId);
+        Assert.Equal("active", malformedRow.GetProperty("state").GetString());
+        Assert.False(malformedRow.TryGetProperty("workflowState", out _));
+        Assert.False(malformedRow.TryGetProperty("completedAt", out _));
+        Assert.Equal("in-progress", Assert.Single(rows, row => row.GetProperty("id").GetString() == healthyId)
+            .GetProperty("workflowState").GetString());
+
+        var filtered = await ToolAsync(client, token, "list_workspaces", new { workflowState = "in-progress" });
+        Assert.Equal(healthyId, Assert.Single(filtered.GetProperty("workspaces").EnumerateArray())
+            .GetProperty("id").GetString());
     }
 
     [Theory]
@@ -414,6 +647,36 @@ public sealed class ExternalWorkspaceMcpHttpTests
         var replay = await ToolAsync(client, other, "delete_workspace", new { workspaceId = workspace.GetProperty("workspaceId").GetString(), requestId });
         Assert.Equal("removed", replay.GetProperty("state").GetString());
 
+    }
+
+    [Fact]
+    public async Task FullOAuthGrantCanPrepareAWorkspaceAndRevocationStopsItsNarrowedToken()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        await SeedAdminAsync(host);
+        await SeedSourceAsync(host);
+        using var client = host.CreateClient();
+        string[] full = ["mcp:read", "mcp:full"];
+        var (clientId, tokens) = await OAuthTokensAsync(host, client, selectedScopes: full, requestedScopes: full);
+        var workspace = await ToolAsync(client, tokens.GetProperty("access_token").GetString()!, "prepare_workspace",
+            new { requestId = Guid.NewGuid().ToString(), taskId = "full-grant-test", appId = SourceApp,
+                name = "Review workspace changes", leaseId = Guid.NewGuid().ToString() });
+        var id = workspace.GetProperty("id").GetString();
+        using var refreshed = await client.PostAsync("/api/auth/oauth/token", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["grant_type"] = "refresh_token", ["client_id"] = clientId, ["refresh_token"] = tokens.GetProperty("refresh_token").GetString()!,
+            ["scope"] = "mcp:read mcp:workspaces",
+        }));
+        Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+        var access = (await ReadJsonAsync(refreshed)).GetProperty("access_token").GetString()!;
+        Assert.Equal(id, (await ToolAsync(client, access, "get_workspace", new { workspaceId = id })).GetProperty("id").GetString());
+
+        // The narrowed access token is still live locally during the grant's revocation cascade.
+        var oauth = host.Services.GetRequiredService<OAuthStore>();
+        await oauth.UpdateAsync<object?>(state => (state with
+        { Grants = [Assert.Single(state.Grants) with { RevokedAt = DateTimeOffset.UtcNow }] }, null));
+        using var refused = await McpAsync(client, access, "tools/list", new { });
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
     }
 
     [Fact]
@@ -585,20 +848,26 @@ public sealed class ExternalWorkspaceMcpHttpTests
             host.Services.GetRequiredService<IClock>(), host.Services.GetRequiredService<AuthLifetimes>(), default,
             audience: scopes is null ? null : AccessTokenScopes.CoreAudience, scopes: scopes)).Id;
 
-    internal static async Task<string> SeedSourceAsync(CoreHttpHarness host)
+    internal static async Task<string> SeedSourceAsync(CoreHttpHarness host, string appId = SourceApp)
     {
         var paths = host.Services.GetRequiredService<CoreDataPaths>();
-        var origin = Path.Combine(paths.CoreRoot, "external-source");
-        Directory.CreateDirectory(origin);
-        await GitAsync(origin, "init", "--initial-branch=main");
-        await File.WriteAllTextAsync(Path.Combine(origin, "README.md"), "source\n");
-        await GitAsync(origin, "add", "README.md");
-        await GitAsync(origin, "-c", "user.name=Test Author", "-c", "user.email=author@example.test", "commit", "-m", "initial");
+        var origin = await CreateSourceRepositoryAsync(
+            Path.Combine(paths.CoreRoot, appId == SourceApp ? "external-source" : appId), "main");
         var now = host.Services.GetRequiredService<IClock>().UtcNow;
-        await host.Services.GetRequiredService<AppRegistryStore>().UpsertAppAsync(new AppRecord(SourceApp, "Source", null,
+        await host.Services.GetRequiredService<AppRegistryStore>().UpsertAppAsync(new AppRecord(appId, "Source", null,
             "1.0.0", "runtime", false, "installed", null, null, "docker", "installed", "stopped", null, null, [],
             new Dictionary<string, AppSettingValue>(), [], [], [], now, now)
             { SourceState = new("git", origin, "main", null, origin, null, now) });
+        return origin;
+    }
+
+    private static async Task<string> CreateSourceRepositoryAsync(string origin, string branch)
+    {
+        Directory.CreateDirectory(origin);
+        await GitAsync(origin, "init", "--initial-branch=" + branch);
+        await File.WriteAllTextAsync(Path.Combine(origin, "README.md"), "source\n");
+        await GitAsync(origin, "add", "README.md");
+        await GitAsync(origin, "-c", "user.name=Test Author", "-c", "user.email=author@example.test", "commit", "-m", "initial");
         return origin;
     }
 
@@ -617,7 +886,7 @@ public sealed class ExternalWorkspaceMcpHttpTests
     }
 
     private static async Task<(string ClientId, JsonElement Tokens)> OAuthTokensAsync(CoreHttpHarness host, HttpClient client,
-        string? existingClientId = null, string[]? selectedScopes = null)
+        string? existingClientId = null, string[]? selectedScopes = null, string[]? requestedScopes = null)
     {
         const string redirect = "http://127.0.0.1:9993/callback";
         var clientId = existingClientId ?? "external_client_" + Guid.NewGuid().ToString("N");
@@ -629,7 +898,7 @@ public sealed class ExternalWorkspaceMcpHttpTests
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
         using var authorization = await client.GetAsync($"/api/auth/oauth/authorize?client_id={clientId}&redirect_uri={Uri.EscapeDataString(redirect)}" +
             $"&response_type=code&code_challenge={challenge}&code_challenge_method=S256&resource={Uri.EscapeDataString("http://localhost:7070/api/mcp")}" +
-            $"&scope={Uri.EscapeDataString(string.Join(' ', WorkspaceScopes))}");
+            $"&scope={Uri.EscapeDataString(string.Join(' ', requestedScopes ?? WorkspaceScopes))}");
         Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
         var requestId = authorization.Headers.Location!.ToString().Split("request=")[1];
         using var consent = new HttpRequestMessage(HttpMethod.Post, $"/api/auth/oauth/requests/{requestId}/decide")

@@ -4,7 +4,9 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Haas.Hosty.Core;
+using Haas.Hosty.Launch;
 using HostySdk.App;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Haas.Hosty.Core.Tests.Http;
@@ -86,6 +88,176 @@ public sealed class CoreProviderMediationHttpTests
         await host.Services.GetRequiredService<AppRegistryStore>().UpsertAppAsync(provider with { RuntimeState = "stopped" });
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.PostAsJsonAsync("/api/tasks/v1/list", new CoreTaskQuery(reference))).StatusCode);
         Assert.False(Assert.Single((await client.GetFromJsonAsync<ProviderDirectory>("/api/tasks/v1/providers"))!.Providers).Available);
+    }
+
+    [Fact]
+    public async Task NarrowedFullGrantKeepsItsOwnScopesAndRequiresACurrentAdministrator()
+    {
+        using var transport = new ProviderTransport();
+        await using var host = await Start(transport);
+        var provider = await AddProvider(host, "independent.oauth-tasks", "tasks", []);
+        var reference = new HostyProviderRef(provider.Id, PanelIdentity.Installation(provider), "custom");
+        var now = host.Services.GetRequiredService<IClock>().UtcNow;
+        var oauth = host.Services.GetRequiredService<OAuthStore>();
+        var grant = new OAuthGrantRecord("fixture-grant", "fixture-client", "admin", AccessTokenScopes.CoreAudience,
+            [AccessTokenScopes.McpRead, AccessTokenScopes.McpFull], "unused", now, now.AddHours(1));
+        await oauth.UpdateAsync<object?>(state => (state with
+        {
+            Grants = [grant],
+            Clients = [new(grant.ClientId, "Fixture", [], now)],
+        }, null));
+        var users = host.Services.GetRequiredService<UserDirectoryStore>();
+        var credential = await AccessTokenEndpoints.IssueAsync(grant.UserId, AccessTokenKinds.OAuth, "Fixture", users,
+            host.Services.GetRequiredService<IClock>(), host.Services.GetRequiredService<AuthLifetimes>(), default,
+            audience: grant.Audience, scopes: [AccessTokenScopes.McpRead, AccessTokenScopes.McpTasksRead], grantId: grant.Id);
+        var http = new DefaultHttpContext();
+        http.Request.Headers.Authorization = "Bearer " + credential.Id;
+        var authorization = host.Services.GetRequiredService<CoreCapabilityAuthorization>();
+        Task<CoreCapabilityCaller> Admit() => authorization.RequireAsync(http.Request,
+            [AccessTokenScopes.McpTasksRead], [], default, administrator: false);
+
+        var caller = await Admit();
+        Task<CoreCapabilityCaller> Revalidate() => authorization.RevalidateAsync(caller.Authority!, caller.User.Id,
+            caller.PrincipalId, "tasks", reference, "task_list", default, retainedTask: true);
+        var retained = await Revalidate();
+        retained.Require(AccessTokenScopes.McpTasksRead, "");
+        Assert.Equal("scope_required", Assert.Throws<AppIdentityException>(() => retained.Require(AccessTokenScopes.McpTasksWrite, "")).Code);
+
+        await users.UpdateAsync(state => state with
+        { Users = state.Users.Select(user => user with { Role = "host.user" }).ToArray() });
+        Assert.Equal("admin_required", (await Assert.ThrowsAsync<AppIdentityException>(Admit)).Code);
+        Assert.Equal("permission_denied", (await Assert.ThrowsAsync<AppIdentityException>(Revalidate)).Code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DirectTaskMcpIsOverriddenOnlyByATaskWorkflow(bool withTaskWorkflow)
+    {
+        using var transport = new ProviderTransport();
+        await using var host = await Start(transport);
+        var source = await AddProvider(host, "independent.source", "tasks", []);
+        var native = await AddProvider(host, "independent.native", "agent", ["workflow.subagents"]);
+        var chat = await AddProvider(host, "independent.chat", "agent-sessions", ["session.subagents"]);
+        var permissions = new List<string> { CoreAppPermissions.AgentProviders, CoreAppPermissions.TaskProviders, CoreAppPermissions.TasksRead };
+        if (withTaskWorkflow)
+        {
+            permissions.Add(CoreAppPermissions.TaskExecutors);
+            chat = chat with { ConfirmedRoles = ["agent-sessions", "task-executor"], Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>>(chat.Interfaces!) {
+                ["task-executor"] = [new("custom", "api", "/v1", 1, ["session-workflow"])] } };
+        }
+        chat = chat with { GrantedCorePermissions = permissions.ToArray() };
+        await host.Services.GetRequiredService<AppRegistryStore>().UpsertAppAsync(chat);
+        var credential = await BrowserAuthorityFixture.Grant(host, chat.Id, "admin");
+        await host.Services.GetRequiredService<AgentPolicyStore>().ChangeAsync(AgentMcpDirectory.CoreId,
+            new(null, true, new Dictionary<string, string>(), new Dictionary<string, AssistantTargetGrant> { [chat.Id] = new(chat.InstalledAt, "reviewed") }));
+        var sessionId = Guid.NewGuid().ToString(); var runId = Guid.NewGuid().ToString();
+        string[] tools = ["task_list", "task_get"];
+        var workflow = new CoreTaskSessionWorkflowBinding(new(chat.Id, PanelIdentity.Installation(chat), "custom"), sessionId,
+            withTaskWorkflow ? ["subagent_wait", .. tools] : ["subagent_wait"],
+            withTaskWorkflow ? JsonSerializer.SerializeToElement(new { @default = "ask", tools = new { task_get = new { mode = "disabled" } } }) : null);
+        var ceiling = JsonSerializer.SerializeToElement(new { workflow, mcp = new { targets = new[] { new { target = new { kind = "core" }, tools } } } }, JsonSerializerOptions.Web);
+        var agents = host.Services.GetRequiredService<CoreAgentExecution>();
+        var grant = await agents.Authorize(chat, credential.AccessToken, new(new(native.Id, PanelIdentity.Installation(native), "custom"),
+            "runs.start", "PUT", $"/sessions/{sessionId}/runs/{runId}", new string('c', 64), SessionId: sessionId, RunId: runId,
+            Ceiling: ceiling, Conversation: new(sessionId, "/chats/" + sessionId, "Parent")), default);
+        await agents.Admit(native, grant.AdmissionRef, default);
+        var token = await agents.McpToken(native, new(grant.AdmissionRef, new("core")), default);
+        using var client = host.CreateClient(); client.DefaultRequestHeaders.Authorization = new("Bearer", token.Token);
+        transport.Services = host.Services; transport.Provider = source;
+        var reference = new HostyTaskProviderRef(source.Id, PanelIdentity.Installation(source), "custom");
+        var task = Task(reference);
+        transport.Reply = JsonSerializer.SerializeToElement(new HostyTaskPage([task], null), JsonSerializerOptions.Web);
+        var list = await DirectEnvironmentHttpTests.Tool(client, "task_list", new { input = new CoreTaskQuery(reference) });
+        transport.Reply = JsonSerializer.SerializeToElement(task, JsonSerializerOptions.Web);
+        var get = await DirectEnvironmentHttpTests.Tool(client, "task_get", new { input = new CoreTaskGet(task.Ref) });
+        if (withTaskWorkflow)
+        {
+            Assert.Contains("current selected task provider", list.ToString());
+            Assert.Contains("disabled by its admitted selection or policy", get.ToString());
+            Assert.Empty(transport.Operations);
+        }
+        else
+        {
+            Assert.Equal(task.Ref.Id, list.GetProperty("structuredContent").GetProperty("tasks")[0].GetProperty("ref").GetProperty("id").GetString());
+            Assert.Equal(task.Ref.Id, get.GetProperty("structuredContent").GetProperty("ref").GetProperty("id").GetString());
+            Assert.Equal(["list", "get"], transport.Operations);
+        }
+    }
+
+    [Theory]
+    [InlineData("tasks", "task_providers", AccessTokenScopes.McpTasksRead)]
+    [InlineData("agent-sessions", "agent_session_providers", AccessTokenScopes.McpAgentSessionsRead)]
+    [InlineData("conversation-history", "history_providers", AccessTokenScopes.McpHistoryRead)]
+    public async Task McpDirectoriesRequireExplicitNamedDiscovery(string kind, string tool, string scope)
+    {
+        using var transport = new ProviderTransport();
+        await using var host = await Start(transport);
+        var provider = await AddProvider(host, "independent.publisher", kind, [NamedProviderImplementations.Capability]);
+        await host.Services.GetRequiredService<AppRegistryStore>().PublishImplementationsAsync(provider, kind,
+            new("custom", 1, [new("personal", "Personal", true)]), default);
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", await Issue(host, [AccessTokenScopes.McpRead, scope]));
+        var legacy = await DirectEnvironmentHttpTests.Tool(client, tool, new { });
+        Assert.Empty(legacy.GetProperty("structuredContent").GetProperty("providers").EnumerateArray());
+        var selected = await DirectEnvironmentHttpTests.Tool(client, tool, new { named = true });
+        var item = Assert.Single(selected.GetProperty("structuredContent").GetProperty("providers").EnumerateArray());
+        Assert.Equal("personal", item.GetProperty("implementationId").GetString());
+    }
+
+    [Fact]
+    public async Task TaskOptionsReturnsNamedExecutorsOnlyWhenRequestedOverHttpOrMcp()
+    {
+        using var transport = new ProviderTransport();
+        await using var host = await Start(transport);
+        transport.Services = host.Services;
+        transport.Provider = await AddProvider(host, "independent.tasks", "tasks", []);
+        transport.Reply = JsonSerializer.SerializeToElement(new { version = 1 });
+        var executor = await AddProvider(host, "independent.executor", "task-executor", [NamedProviderImplementations.Capability]);
+        await host.Services.GetRequiredService<AppRegistryStore>().PublishImplementationsAsync(executor, "task-executor",
+            new("custom", 1, [new("personal", "Personal", true)]), default);
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", await Issue(host, [AccessTokenScopes.McpRead, AccessTokenScopes.McpTasksRead]));
+        var input = new CoreTaskOptions(new(transport.Provider.Id, PanelIdentity.Installation(transport.Provider), "custom"));
+        foreach (var named in new[] { false, true })
+        {
+            using var http = await client.PostAsJsonAsync("/api/tasks/v1/options" + (named ? "?named=true" : ""), input);
+            http.EnsureSuccessStatusCode();
+            var api = await http.Content.ReadFromJsonAsync<JsonElement>();
+            var mcp = await DirectEnvironmentHttpTests.Tool(client, "task_options", named ? (object)new { input, named } : new { input });
+            var implementations = api.GetProperty("executors").GetProperty("providers").EnumerateArray().Select(p => p.GetProperty("implementationId").GetString()).ToArray();
+            Assert.Equal(named ? ["personal"] : Array.Empty<string>(), implementations);
+            Assert.Equal(api.GetProperty("executors").GetRawText(), mcp.GetProperty("structuredContent").GetProperty("executors").GetRawText());
+        }
+    }
+
+    [Fact]
+    public async Task NamedTaskDirectoryAndMediatedInvocationUseTheSameImplementation()
+    {
+        using var transport = new ProviderTransport();
+        await using var host = await Start(transport);
+        var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        var provider = await AddProvider(host, "other.tasks", "tasks", [NamedProviderImplementations.Capability]);
+        await apps.PublishImplementationsAsync(provider, "tasks", new("custom", 1, [new("first", "Home", true), new("second", "Work", true)]), default);
+        transport.Provider = (await apps.GetAppAsync(provider.Id))!;
+        transport.Services = host.Services;
+        transport.Reply = JsonSerializer.SerializeToElement(new HostyTaskPage([], null), JsonSerializerOptions.Web);
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", await Issue(host, [AccessTokenScopes.McpRead, AccessTokenScopes.McpTasksRead]));
+        var legacy = await client.GetFromJsonAsync<ProviderDirectory>("/api/tasks/v1/providers");
+        Assert.Empty(legacy!.Providers);
+        var directory = await client.GetFromJsonAsync<ProviderDirectory>("/api/tasks/v1/providers?named=true");
+        Assert.Equal(["first", "second"], directory!.Providers.Select(p => p.ImplementationId));
+        Assert.All(directory.Providers, p => Assert.Null(p.Url));
+        var selected = new HostyTaskProviderRef(provider.Id, PanelIdentity.Installation(provider), "custom") { ImplementationId = "second" };
+        using var result = await client.PostAsJsonAsync("/api/tasks/v1/list", new CoreTaskQuery(selected));
+        result.EnsureSuccessStatusCode();
+        Assert.Equal("second", transport.Invocation!.ImplementationId);
+        Assert.Equal("list", transport.Invocation.Operation);
+        Assert.Equal("admin", transport.Invocation.UserId);
+        await apps.PublishImplementationsAsync(provider, "tasks", new("custom", 2, [new("first", "Home", true)]), default);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.PostAsJsonAsync("/api/tasks/v1/list", new CoreTaskQuery(selected))).StatusCode);
+        Assert.Equal(1, transport.Calls);
     }
 
     [Fact]
@@ -573,14 +745,20 @@ public sealed class CoreProviderMediationHttpTests
         var pendingRun = Guid.NewGuid().ToString(); // No native admission is needed to fence these exact retained start bytes.
         var cancelBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { requestId = Guid.NewGuid().ToString(),
             fenceIfNotAdmitted = new { sessionId, startDigest = request.BodyHash } }));
-        var stop = request with { Operation = "runs.cancel", Method = "POST", Path = $"/runs/{pendingRun}/cancel", RunId = pendingRun,
+        var stop = request with { Operation = "runs.cancel", Method = "PUT", Path = $"/runs/{pendingRun}/stop", RunId = pendingRun,
             BodyHash = CoreProviderMediation.Hash(cancelBytes), Ceiling = null };
+        var output = stop with { Operation = "runs.outputs.read", Method = "GET", Path = $"/runs/{pendingRun}/outputs/{Guid.NewGuid():D}",
+            SessionId = null, BodyHash = CoreProviderMediation.Hash([]) };
+        var receipt = output with { Operation = "runs.outputs.ack", Method = "PUT", Path = output.Path + "/ack",
+            BodyHash = CoreProviderMediation.Hash(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { sha256 = new string('a', 64) }))) };
         CoreAgentBinding? lastStop = null;
-        foreach (var current in new[] { cancelled, cancelled with { Status = "Cancelled", Attempts = [cancelled.Attempts[0] with {
+        foreach (var current in new[] { task with { Status = "Done" },
+            task with { Attempts = [task.Attempts[0] with { Receipt = new(executionId, 2, "succeeded", true, "now", "now") }] },
+            cancelled, cancelled with { Status = "Cancelled", Attempts = [cancelled.Attempts[0] with {
             Receipt = new(executionId, 2, "cancelled", true, "now", "now") }] } })
         {
             transport.Reply = JsonSerializer.SerializeToElement(current, JsonSerializerOptions.Web);
-            foreach (var operation in new[] { stop,
+            foreach (var operation in new[] { stop, output, receipt,
                 stop with { Operation = "runs.read", Method = "GET", Path = $"/runs/{pendingRun}", SessionId = null, BodyHash = CoreProviderMediation.Hash([]) },
                 stop with { Operation = "runs.events", Method = "GET", Path = $"/runs/{pendingRun}/events", SessionId = null, BodyHash = CoreProviderMediation.Hash([]) },
                 stop with { Operation = "runs.controls.read", Method = "GET", Path = $"/runs/{pendingRun}/controls/" + Guid.NewGuid(), SessionId = null, BodyHash = CoreProviderMediation.Hash([]) } })
@@ -600,8 +778,8 @@ public sealed class CoreProviderMediationHttpTests
                 }
             }
             foreach (var denied in new[] { request,
-                stop with { Operation = "runs.respond", Path = $"/runs/{pendingRun}/responses" },
-                stop with { Operation = "runs.control", Path = $"/runs/{pendingRun}/controls" },
+                stop with { Operation = "runs.respond", Method = "POST", Path = $"/runs/{pendingRun}/responses" },
+                stop with { Operation = "runs.control", Method = "POST", Path = $"/runs/{pendingRun}/controls" },
                 stop with { Operation = "sessions.create", Method = "PUT", Path = "/sessions/" + sessionId, RunId = null } })
                 Assert.Equal(HttpStatusCode.Forbidden, (await consumerClient.PostAsJsonAsync(authorizeRoute, denied)).StatusCode);
             await Assert.ThrowsAsync<AppIdentityException>(() => agent.Admit(native, grant.AdmissionRef, default));
@@ -616,11 +794,285 @@ public sealed class CoreProviderMediationHttpTests
         {
             transport.Reply = JsonSerializer.SerializeToElement(stale, JsonSerializerOptions.Web);
             Assert.Equal(HttpStatusCode.Forbidden, (await consumerClient.PostAsJsonAsync(authorizeRoute, stop)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await consumerClient.PostAsJsonAsync(authorizeRoute, output)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await consumerClient.PostAsJsonAsync(authorizeRoute, receipt)).StatusCode);
             await Assert.ThrowsAsync<AppIdentityException>(() => agent.Introspect(native,
                 new(lastStop!.Token, stop.Operation, stop.Method, stop.Path, stop.BodyHash), default));
         }
         transport.Reply = JsonSerializer.SerializeToElement(cancelled, JsonSerializerOptions.Web);
         await Assert.ThrowsAsync<AppIdentityException>(() => agent.Authorize(consumer with { InstalledAt = consumer.InstalledAt.AddSeconds(1) }, "", stop, default));
+    }
+
+    [Fact]
+    public void StorageCleanupRequiresReviewedMatchingGroupAndOwnerInterface()
+    {
+        var group = new StorageGroupDeclaration("thumbnails", "Thumbnails", "cache", "Derived images.", ["cache/images"], CleanupInterface: "custom");
+        var binding = new RuntimeAppInterfaceManifest { Key = "custom", Version = 1, Path = "/api/private/maintenance",
+            Endpoint = "api", Capabilities = ["preview", "apply"] };
+        RuntimeAppManifest Manifest(StorageGroupDeclaration declared, RuntimeAppInterfaceManifest owner)
+            => new()
+            {
+                Provides = [AppStorageCleanupContract.Kind],
+                StorageGroups = new(1, [declared]),
+                Endpoints = [new() { Key = "api", Protocol = "http" }],
+                Interfaces = new Dictionary<string, IReadOnlyList<RuntimeAppInterfaceManifest>> { [AppStorageCleanupContract.Kind] = [owner] },
+            };
+
+        var current = Manifest(group, binding);
+        List<AppManifestValidationError> errors = [];
+        AppStorageCleanupContract.ValidateManifest(current, errors);
+        Assert.Empty(errors);
+        foreach (var invalid in new[]
+        {
+            Manifest(group, binding with { Key = "unrelated" }),
+            Manifest(group, binding with { Path = "//untrusted" }),
+            Manifest(group, binding with { Version = 2 }),
+            Manifest(group, binding with { Endpoint = "wrong" }),
+            Manifest(group, binding with { Capabilities = ["preview"] }),
+        })
+        {
+            errors.Clear();
+            AppStorageCleanupContract.ValidateManifest(invalid, errors);
+            Assert.Equal("app_manifest_storage_maintenance_invalid", Assert.Single(errors).Code);
+            Assert.True(AppStorageCleanupContract.Changed(current, invalid));
+        }
+        Assert.Null(new StorageGroupLayout(1, [group]).ValidationError());
+        Assert.NotNull(new StorageGroupLayout(1, [group with { Kind = "essential" }]).ValidationError());
+        Assert.True(AppStorageCleanupContract.Changed(current, Manifest(group with { Paths = ["cache/other"] }, binding)));
+        Assert.False(AppStorageCleanupContract.Changed(current, Manifest(group, binding)));
+    }
+
+    [Fact]
+    public async Task StorageCleanupBindsCurrentOwnerModeAndInstallationAndReplaysTheExactRequest()
+    {
+        const string groupId = "compiled-views";
+        const string ownerDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        using var transport = new ProviderTransport();
+        await using var host = await Start(transport);
+        using var client = host.CreateClient();
+        var users = host.Services.GetRequiredService<UserDirectoryStore>();
+        var now = host.Services.GetRequiredService<IClock>().UtcNow;
+        await users.UpdateAsync(state => state with { Sessions = [new("storage-session", "admin", now, now.AddHours(1), null, now)] });
+        client.DefaultRequestHeaders.Add("Cookie", $"{CoreSessionAuthorization.SessionCookieName}=storage-session");
+        const string appId = "acme.independent.derived-views";
+        var route = $"/api/storage/apps/{appId}/cleanup/";
+        var missing = new AppStorageCleanupPreviewInput("not-installed", groupId, "cache");
+        Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync(route + "preview", missing)).StatusCode);
+        client.DefaultRequestHeaders.Remove("Cookie");
+        client.DefaultRequestHeaders.Add("Cookie", $"{CoreSessionAuthorization.SessionCookieName}=storage-session; {CoreSessionAuthorization.CsrfCookieName}=csrf");
+        client.DefaultRequestHeaders.Add(CoreSessionAuthorization.CsrfHeaderName, "csrf");
+        Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsJsonAsync(route + "preview", missing)).StatusCode);
+        Assert.Equal(0, transport.Calls);
+
+        var registry = host.Services.GetRequiredService<AppRegistryStore>();
+        var provider = await AddProvider(host, appId, AppStorageCleanupContract.Kind, ["preview", "apply"]);
+        provider = provider with
+        {
+            PermissionRevision = "first-review",
+            StorageGroups = new(1, [
+                new(groupId, "Compiled views", "cache", "Derived from durable sources.", ["cache/views"], CleanupInterface: "custom"),
+                new("originals", "Originals", "essential", "Original inputs.", ["data/originals"]),
+            ]),
+        };
+        await registry.UpsertAppAsync(provider);
+        transport.Provider = provider;
+        transport.Services = host.Services;
+        transport.Reply = JsonSerializer.SerializeToElement(new { groupId, planDigest = ownerDigest, eligibleBytes = 100, eligibleFiles = 2 });
+        var input = new AppStorageCleanupPreviewInput(PanelIdentity.Installation(provider), groupId, "cache");
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(route + "preview", input with { GroupId = "originals" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(route + "preview", missing)).StatusCode);
+        if (!OperatingSystem.IsWindows())
+        {
+            var paths = host.Services.GetRequiredService<CoreDataPaths>();
+            var outside = Directory.CreateDirectory(Path.Combine(paths.DataRoot, "outside-app")).FullName;
+            var cache = Directory.CreateDirectory(Path.Combine(paths.AppsRoot, appId, "cache")).FullName;
+            var linked = Path.Combine(cache, "views");
+            Directory.CreateSymbolicLink(linked, outside);
+            Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(route + "preview", input)).StatusCode);
+            Directory.Delete(linked);
+        }
+        using var previewResponse = await client.PostAsJsonAsync(route + "preview", input);
+        previewResponse.EnsureSuccessStatusCode();
+        var preview = await previewResponse.Content.ReadFromJsonAsync<AppStorageCleanupPreview>();
+        Assert.NotNull(preview);
+        Assert.Equal(100, preview.EligibleBytes);
+        Assert.Equal(2, preview.EligibleFiles);
+        Assert.Equal("preview", transport.Invocation!.Operation);
+        Assert.Equal("admin", transport.Invocation.UserId);
+        Assert.Equal(groupId, transport.Invocation.ResourceIds[0]);
+        Assert.Equal("cache", transport.Invocation.ResourceIds[1]);
+        Assert.StartsWith(ownerDigest + ".", preview.PlanDigest);
+        var requestId = Guid.NewGuid().ToString("D");
+        var apply = new AppStorageCleanupApplyInput(input.InstallationId, groupId, input.Mode, preview.PlanDigest, requestId);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(route + "apply", apply with { Mode = "recoverable" })).StatusCode);
+        Assert.Equal(1, transport.Calls);
+        transport.Reply = JsonSerializer.SerializeToElement(new { groupId, requestId, removedBytes = 60, removedFiles = 1, skippedFiles = -1 });
+        Assert.Equal(HttpStatusCode.BadGateway, (await client.PostAsJsonAsync(route + "apply", apply)).StatusCode);
+        transport.Reply = JsonSerializer.SerializeToElement(new { groupId, requestId, removedBytes = 60, removedFiles = 1, skippedFiles = 1 });
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var applyResponse = await client.PostAsJsonAsync(route + "apply", apply);
+            applyResponse.EnsureSuccessStatusCode();
+            var result = await applyResponse.Content.ReadFromJsonAsync<AppStorageCleanupResult>();
+            Assert.Equal(new AppStorageCleanupResult(groupId, requestId, 60, 1, 1), result);
+            Assert.Equal(ownerDigest, transport.LastStoragePlanDigest);
+        }
+        Assert.All(transport.RequestIds, id => Assert.Equal(requestId, id));
+        Assert.Equal(4, transport.Calls);
+
+        const string batchRoute = "/api/storage/cleanup/";
+        var scope = new StorageCleanupBatchPreviewInput("cache", appId, input.InstallationId);
+        transport.Reply = JsonSerializer.SerializeToElement(new { groupId, planDigest = ownerDigest, eligibleBytes = 100, eligibleFiles = 2 });
+        using var batchPreviewResponse = await client.PostAsJsonAsync(batchRoute + "preview", scope);
+        batchPreviewResponse.EnsureSuccessStatusCode();
+        var batchPreview = await batchPreviewResponse.Content.ReadFromJsonAsync<StorageCleanupBatchPreview>();
+        Assert.NotNull(batchPreview);
+        Assert.Equal("protected", Assert.Single(batchPreview.Groups, group => group.GroupId == "originals").State);
+        var selected = Assert.Single(batchPreview.Groups, group => group.State == "eligible");
+        Assert.Equal(appId, selected.OwnerId);
+        Assert.Equal(input.InstallationId, selected.InstallationId);
+        Assert.Equal(groupId, selected.GroupId);
+        var batchRequestId = Guid.NewGuid();
+        var batch = new StorageCleanupBatchApplyInput(scope.Mode, batchRequestId,
+            [new(selected.OwnerId, selected.InstallationId, selected.GroupId, selected.PlanDigest!)], appId, input.InstallationId);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(batchRoute + "apply", batch with { Mode = "recoverable" })).StatusCode);
+        transport.StorageApplyFromRequest = true;
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var batchResponse = await client.PostAsJsonAsync(batchRoute + "apply", batch);
+            batchResponse.EnsureSuccessStatusCode();
+            var receipt = await batchResponse.Content.ReadFromJsonAsync<StorageCleanupBatchResult>();
+            Assert.NotNull(receipt);
+            Assert.Equal(batchRequestId, receipt.RequestId);
+            Assert.Equal(new StorageCleanupBatchResultItem(appId, groupId, "completed", 60), Assert.Single(receipt.Results));
+            Assert.Equal(6, transport.Calls);
+            Assert.NotEqual(batchRequestId.ToString("D"), transport.RequestIds.Last());
+        }
+
+        await VerifyHostBatchContinuesAfterOwnerDenial(host, client, transport, appId, groupId);
+        await registry.UpsertAppAsync(provider with { PermissionRevision = "second-review" });
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(route + "apply", apply)).StatusCode);
+        await registry.UpsertAppAsync(provider with { RuntimeState = "stopped" });
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.PostAsJsonAsync(route + "preview", input)).StatusCode);
+        Assert.Equal(8, transport.Calls);
+        await host.Services.GetRequiredService<StorageUsageService>().WaitForScanAsync();
+    }
+
+    [Fact]
+    public async Task StorageCleanupHostPreviewRunsOneGroupPerInstallationAndOverlapsIndependentOwners()
+    {
+        const string digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        var active = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>();
+        var firstPreviews = 0;
+        var bothOwners = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var transport = new StoragePreviewTransport(async (request, ct) =>
+        {
+            Assert.Equal("/v1/preview", request.RequestUri!.AbsolutePath);
+            var owner = request.RequestUri.Host;
+            var input = (await request.Content!.ReadFromJsonAsync<AppStorageCleanupPreviewInput>(ct))!;
+            if (!active.TryAdd(owner, 0))
+            {
+                bothOwners.TrySetResult();
+                return new(HttpStatusCode.TooManyRequests) { Content = JsonContent.Create(new { code = "storage_busy", message = "Owner storage is locked." }) };
+            }
+            try
+            {
+                if (input.GroupId != "catalog" && Interlocked.Increment(ref firstPreviews) == 2)
+                    bothOwners.TrySetResult();
+                await bothOwners.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(new
+                    { groupId = input.GroupId, planDigest = digest, eligibleBytes = 10, eligibleFiles = 1 }) };
+            }
+            finally { active.TryRemove(owner, out _); }
+        });
+        await using var host = await Start(transport);
+        using var client = host.CreateClient();
+        var now = host.Services.GetRequiredService<IClock>().UtcNow;
+        await host.Services.GetRequiredService<UserDirectoryStore>().UpdateAsync(state =>
+            state with { Sessions = [new("storage-preview", "admin", now, now.AddHours(1), null, now)] });
+        client.DefaultRequestHeaders.Add("Cookie", $"{CoreSessionAuthorization.SessionCookieName}=storage-preview; {CoreSessionAuthorization.CsrfCookieName}=csrf");
+        client.DefaultRequestHeaders.Add(CoreSessionAuthorization.CsrfHeaderName, "csrf");
+        var registry = host.Services.GetRequiredService<AppRegistryStore>();
+        var first = await AddProvider(host, "example.preview.first", AppStorageCleanupContract.Kind, ["preview", "apply"]);
+        await registry.UpsertAppAsync(first with
+        {
+            Endpoints = [new("api", "http", "http://first.provider.invalid", true)],
+            StorageGroups = new(1, [
+                new("root", "Roots", "cache", "Regenerable roots.", ["cache/shared"], CleanupInterface: "custom"),
+                new("catalog", "Catalog", "cache", "Regenerable subset.", [], CleanupInterface: "custom", WithinGroup: "root"),
+            ]),
+        });
+        var peer = await AddProvider(host, "example.preview.peer", AppStorageCleanupContract.Kind, ["preview", "apply"]);
+        await registry.UpsertAppAsync(peer with
+        {
+            Endpoints = [new("api", "http", "http://peer.provider.invalid", true)],
+            StorageGroups = new(1, [
+                new("peer", "Peer", "cache", "Regenerable files of another app.", ["cache/peer"], CleanupInterface: "custom"),
+            ]),
+        });
+
+        using var response = await client.PostAsJsonAsync("/api/storage/cleanup/preview", new StorageCleanupBatchPreviewInput("cache"));
+        response.EnsureSuccessStatusCode();
+        var preview = (await response.Content.ReadFromJsonAsync<StorageCleanupBatchPreview>())!;
+        Assert.False(preview.Partial);
+        var appGroups = preview.Groups.Where(group => group.OwnerId == first.Id || group.OwnerId == peer.Id).ToArray();
+        Assert.Equal(3, appGroups.Length);
+        Assert.All(appGroups, group =>
+        {
+            Assert.Equal("eligible", group.State);
+            Assert.NotNull(group.PlanDigest);
+        });
+    }
+
+    private static async Task VerifyHostBatchContinuesAfterOwnerDenial(CoreHttpHarness host, HttpClient client,
+        ProviderTransport transport, string appId, string groupId)
+    {
+        var paths = host.Services.GetRequiredService<CoreDataPaths>();
+        var id = Guid.NewGuid().ToString("N");
+        var generation = Directory.CreateDirectory(Path.Combine(paths.CoreRoot, "builds", id)).FullName;
+        File.WriteAllText(Path.Combine(generation, "runner"), "stale output");
+        CoreLaunchFiles.Write(Path.Combine(generation, CoreBuildRetention.Marker),
+            new CoreBuildGeneration(id, "runner", DateTimeOffset.UtcNow, -1, default),
+            CoreLaunchJson.Default.CoreBuildGeneration);
+        using var previewResponse = await client.PostAsJsonAsync("/api/storage/cleanup/preview", new StorageCleanupBatchPreviewInput("cache"));
+        previewResponse.EnsureSuccessStatusCode();
+        var preview = await previewResponse.Content.ReadFromJsonAsync<StorageCleanupBatchPreview>();
+        Assert.NotNull(preview);
+        var groups = preview.Groups.Where(g => g.State == "eligible" && (g.GroupId == "generations" || g.GroupId == groupId))
+            .Select(g => new StorageCleanupBatchPick(g.OwnerId, g.InstallationId, g.GroupId, g.PlanDigest!)).ToArray();
+        Assert.Equal(2, groups.Length);
+        transport.StorageApplyFromRequest = false;
+        transport.Status = HttpStatusCode.Forbidden;
+        transport.Reply = JsonSerializer.SerializeToElement(new { error = new { code = "example-owner-restriction", message = "Owner-specific restriction." } });
+        var request = new StorageCleanupBatchApplyInput("cache", Guid.NewGuid(), groups);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var apply = await client.PostAsJsonAsync("/api/storage/cleanup/apply", request);
+            apply.EnsureSuccessStatusCode();
+            var result = await apply.Content.ReadFromJsonAsync<StorageCleanupBatchResult>();
+            Assert.NotNull(result);
+            Assert.Equal(new StorageCleanupBatchResultItem(appId, groupId, "failed", null, "storage_owner_denied"), result.Results[0]);
+            Assert.Equal("hosty:core", result.Results[1].OwnerId);
+            Assert.Equal("completed", result.Results[1].State);
+            Assert.False(Directory.Exists(generation));
+            Assert.Equal(8, transport.Calls);
+        }
+    }
+
+    [Fact]
+    public async Task StorageCleanupRequiresSeparateApplyAuthorityForDelegatedOperators()
+    {
+        using var transport = new ProviderTransport();
+        await using var host = await Start(transport);
+        const string route = "/api/storage/apps/org.independent.derived-views/cleanup/";
+        using var caller = await AppManagementHttpTests.CreateAppClient(host, "net.vendor.reporting",
+            [CoreAppPermissions.ReadCore, CoreAppPermissions.ReadStorage]);
+        var preview = new AppStorageCleanupPreviewInput("not-installed", "compiled-views", "cache");
+        var apply = new AppStorageCleanupApplyInput(preview.InstallationId, preview.GroupId, preview.Mode, "unissued", Guid.NewGuid().ToString("D"));
+
+        Assert.Equal(HttpStatusCode.NotFound, (await caller.PostAsJsonAsync(route + "preview", preview)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await caller.PostAsJsonAsync(route + "apply", apply)).StatusCode);
+        Assert.Equal(0, transport.Calls);
     }
 
     private static HostyTaskRecord Task(HostyTaskProviderRef provider)
@@ -629,7 +1081,7 @@ public sealed class CoreProviderMediationHttpTests
         return new(reference, "T-1", 1, 1, "Draft", "Private title", "Private body", null, new("none"), [], new("admin", null), new("admin", null),
             DateTimeOffset.UtcNow.ToString("O"), DateTimeOffset.UtcNow.ToString("O"), false, [], reference, null, [], 0, 1, 1, false, []);
     }
-    private static async Task<CoreHttpHarness> Start(ProviderTransport transport)
+    private static async Task<CoreHttpHarness> Start(IHttpClientFactory transport)
     {
         var host = await CoreHttpHarness.StartAsync(configure: s => s.AddSingleton<IHttpClientFactory>(transport));
         var now = host.Services.GetRequiredService<IClock>().UtcNow;
@@ -643,7 +1095,7 @@ public sealed class CoreProviderMediationHttpTests
             "local", "installed", "running", null, null, [], new Dictionary<string, AppSettingValue>(), [], [], [], now, now)
         {
             ConfirmedRoles = [kind], Endpoints = [new("api", "http", "http://provider.invalid", true)],
-            Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { [kind] = [new("custom", "api", "/v1", 1, capabilities)] },
+            Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { [kind] = [new("custom", "api", "/v1", kind == "agent" ? 2 : 1, capabilities)] },
         };
         await host.Services.GetRequiredService<AppRegistryStore>().UpsertAppAsync(app); return app;
     }
@@ -652,6 +1104,13 @@ public sealed class CoreProviderMediationHttpTests
             host.Services.GetRequiredService<IClock>(), host.Services.GetRequiredService<AuthLifetimes>(), default, audience: AccessTokenScopes.CoreAudience, scopes: scopes)).Id;
     private static Task Scope(CoreHttpHarness host, string token, string[] scopes) => host.Services.GetRequiredService<UserDirectoryStore>().UpdateAsync(s => s with
         { Sessions = s.Sessions.Select(r => r.Id == token ? r with { Scopes = scopes } : r).ToArray() });
+    private sealed class StoragePreviewTransport(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
+        : HttpMessageHandler, IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(this, false);
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request, ct);
+    }
+
     private sealed class ProviderTransport : HttpMessageHandler, IHttpClientFactory
     {
         internal IServiceProvider Services = null!;
@@ -659,10 +1118,13 @@ public sealed class CoreProviderMediationHttpTests
         internal AppRecord? Executor;
         internal CoreProviderInvocation? Invocation;
         internal JsonElement Reply;
+        internal HttpStatusCode Status = HttpStatusCode.OK;
         internal int Calls;
         internal string ActionOperation = "action";
         internal bool PublicOptions;
         internal JsonElement? LastAction;
+        internal string? LastStoragePlanDigest;
+        internal bool StorageApplyFromRequest;
         internal List<string> Operations = [];
         internal List<string> RequestIds = [];
         // Source services also construct typed clients; every actual request is still confined below.
@@ -675,21 +1137,29 @@ public sealed class CoreProviderMediationHttpTests
             var body = request.Content is null ? [] : await request.Content.ReadAsByteArrayAsync(ct);
             var operation = route == "/capabilities" ? "options" : route.StartsWith("/tasks?", StringComparison.Ordinal) ? "list"
                 : route == "/tasks" ? "create" : route.EndsWith("/actions", StringComparison.Ordinal) ? ActionOperation : request.Method.Method == "PATCH" ? "edit" : "get";
+            var storage = route is "/preview" or "/apply" && Provider.ConfirmedRoles?.Contains(AppStorageCleanupContract.Kind) == true;
+            if (storage) operation = route[1..];
             var workflow = route.StartsWith("/sessions/", StringComparison.Ordinal) && route.EndsWith("/workflow", StringComparison.Ordinal);
             var child = workflow || route.StartsWith("/executions/", StringComparison.Ordinal) || route == "/options";
             if (child) operation = workflow ? "session.workflow" : route == "/options" ? PublicOptions ? "options" : "dispatch.options" : route.EndsWith("/cancel", StringComparison.Ordinal) ? "dispatch.cancel" : request.Method.Method == "PUT" ? "dispatch.accept" : "dispatch.get";
             Invocation = await Services.GetRequiredService<CoreProviderMediation>().IntrospectAsync(child ? Executor! : Provider,
-                new(request.Headers.Authorization!.Parameter!, child ? "task-executor" : "tasks", "custom", operation, request.Method.Method, route, CoreProviderMediation.Hash(body)), ct);
+                new(request.Headers.Authorization!.Parameter!, child ? "task-executor" : storage ? AppStorageCleanupContract.Kind : "tasks", "custom", operation, request.Method.Method, route, CoreProviderMediation.Hash(body)), ct);
             Operations.Add(operation);
             if (body.Length > 0)
             {
                 using var doc = JsonDocument.Parse(body);
+                if (storage && doc.RootElement.TryGetProperty("planDigest", out var digest)) LastStoragePlanDigest = digest.GetString();
                 if (route.EndsWith("/actions", StringComparison.Ordinal)) LastAction = doc.RootElement.Clone();
                 if (doc.RootElement.TryGetProperty("requestId", out var id)) { Assert.True(Guid.TryParseExact(id.GetString(), "D", out _)); RequestIds.Add(id.GetString()!); }
             }
+            if (storage && operation == "apply" && StorageApplyFromRequest)
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(new
+                {
+                    groupId = Invocation.ResourceIds[0], requestId = RequestIds.Last(), removedBytes = 60, removedFiles = 1, skippedFiles = 0,
+                }) };
             if (workflow) return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { recorded = true }) };
             if (route == "/options") return new(HttpStatusCode.OK) { Content = JsonContent.Create(new HostyTaskExecutorOptions(1, 2, [new("opaque-default", 7, "Independent executor", "Opaque option", ["markdown"], new("available"))], "opaque-default")) };
-            return new(HttpStatusCode.OK) { Content = child
+            return new(Status) { Content = child
                 ? JsonContent.Create(new HostyTaskExecutionReceipt(route.Split('/')[2], 1, "accepted", false, "now", "now"))
                 : JsonContent.Create(Reply) };
         }

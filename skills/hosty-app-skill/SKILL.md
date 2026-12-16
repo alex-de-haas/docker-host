@@ -48,7 +48,9 @@ authentication. Read only the additional references needed for the task:
 
 Run affected builds and tests in the registered worktree. For runtime, identity and embedding
 acceptance, use a Core-managed child Core with separate data, normal setup/password login
-and advertised preview URLs. A standalone app, a direct diagnostic identity token or an agent
+and advertised preview URLs. For your own test, complete the installation review as the
+submitting child administrator and verify the app yourself, following the `preview` topic.
+A standalone app, a direct diagnostic identity token or an agent
 worker's local server does not prove browser authentication or Shell embedding works.
 
 Follow the running guide's `preview`, `checks` and `finish` topics and the

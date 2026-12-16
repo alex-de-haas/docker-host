@@ -25,9 +25,8 @@ export interface HarnessCapabilities {
    */
   appMcp: boolean;
   /**
-   * Configuration changes can be applied to a running session. The Claude SDK exposes
-   * setMcpServers/toggleMcpServer/reconnectMcpServer. Codex has no mid-turn equivalent;
-   * its adapter can instead prepare a resumed process between turns.
+   * Configuration changes can be applied to a running session. Adapters that cannot apply
+   * changes mid-turn can prepare a resumed process between turns instead.
    */
   liveReconfigure: boolean;
   /**
@@ -44,9 +43,8 @@ export interface HarnessCapabilities {
   denyReason: boolean;
 }
 
-// One question the harness wants answered. Mirrors the Claude SDK's AskUserQuestionInput shape
-// (verified against the shipped types, not assumed) so nothing is lost in translation: 1-4
-// questions, each with 2-4 options carrying a label and a description.
+// One normalized question the harness wants answered. Each adapter validates its native
+// input before projecting stable question and option identities into this interface.
 export interface HarnessQuestion {
   /** Stable within the native request; absent only in legacy persisted events. */
   id?: string;
@@ -69,11 +67,12 @@ export function readHarnessEventSource(value: unknown): HarnessEventSource | und
 }
 export const nativeEventIdentity = (source: HarnessEventSource | undefined, id: string): string => source && source.agentId !== "root" ? JSON.stringify(["agent", source.agentId, id]) : id;
 export type HarnessEvent = (
+  | { type: "output"; output: import("@hosty-sdk/app/agent").AgentOutput }
   | import("./prompt-suggestion.js").PromptSuggestion
   | { type: "answer_complete" }
   /** Private execution evidence used only for task barriers, never transcript display. */
   | { type: "native_effect"; id: string; state: "started" | "settled" | "unknown" }
-  | { type: "agent_status"; agentId: string; parentAgentId?: string; parentToolCallId?: string; state: "running" | "waiting_for_input" | "succeeded" | "failed" | "cancelled" | "unknown"; stopConfirmed?: boolean }
+  | { type: "agent_status"; agentId: string; parentAgentId?: string; parentToolCallId?: string; state: "running" | "waiting_for_input" | "succeeded" | "failed" | "cancelled" | "unknown"; stopConfirmed?: boolean; displayName?: string; prompt?: string; response?: string; promptTruncated?: boolean; responseTruncated?: boolean }
   | { type: "execution_parked"; runId: string; barrier?: import("../worker/contracts.js").WorkerBarrier }
   | { type: "provider_usage"; usage: import("./provider-usage.js").ProviderUsage }
   | { type: "context_usage"; usage: import("./context-usage.js").ContextUsage | null }
@@ -112,8 +111,8 @@ export type HarnessEvent = (
    * approval: approving the act of being asked a question is nonsense, and the resolution carries
    * answers rather than a verdict.
    *
-   * `delivery: "message"` marks a question whose native request already returned (Codex
-   * request_user_input_async): there is no callback to answer, and the saved answer starts a later
+   * `delivery: "message"` marks a question whose native request already returned:
+   * there is no callback to answer, and the saved answer starts a later
    * turn in the same native thread instead.
    */
   | { type: "question_request"; questionId: string; questions: HarnessQuestion[]; blocking?: boolean; delivery?: "message"; native?: { threadId?: string; turnId?: string; itemId?: string } }
@@ -134,9 +133,13 @@ export type HarnessEvent = (
   | { type: "error"; message: string }) & { source?: HarnessEventSource };
 
 /** Registry-owned durable history, separate from credential cache and per-run skill discovery. */
-export interface NativeHistoryHome { home: string; projects: string }
+export interface NativeHistoryHome { home: string; directories: Readonly<Record<string, string>> }
 
+export interface NativeObservationCheckpoint { read(): unknown; write(value: unknown): void; flush?(): Promise<void> }
 export interface HarnessStartOptions {
+  /** The host cannot contain arbitrary commands or write-capable descendants. */
+  restrictedHost?: true;
+  nativeObservations?: NativeObservationCheckpoint;
   nativeTools?: "provider_default" | "none";
   nativeConfigHome?: string;
   subagents?: { enabled: boolean; maxConcurrency?: number };
@@ -145,16 +148,16 @@ export interface HarnessStartOptions {
   skillExportId?: string;
   /** Worker-owned isolated discovery home; never supplied by an API caller. */
   nativeHome?: string;
+  /** Canonical skill snapshot root chosen by the provider, never by an API caller. */
+  nativeSkillRoot?: string;
   nativeHistoryHome?: NativeHistoryHome;
   workerRunId?: string;
-  onWorkerUsage?: (runId: string, usage: NonNullable<import("../worker/contracts.js").WorkerReceipt["usage"]>) => void | Promise<void>;
   onWorkerEvent?: (frame: import("../worker/contracts.js").WorkerEvent) => Promise<void>;
   onWorkerPending?: (events: import("../worker/contracts.js").WorkerEvent[]) => Promise<void>;
   model?: string | null;
   reasoningEffort?: string | null;
   resource?: import("../worker/contracts.js").ResourceReference;
   processTransport?: import("../runtime/transport.js").AgentProcessTransport;
-  autonomy?: "normal" | "autonomous";
   sessionId: string;
   cwd: string;
   /** Operator-authored instructions, appended to the harness's own sources — never replacing them. */
@@ -201,8 +204,32 @@ export interface HarnessRun {
   stop(): Promise<void>;
   /** Confirm native execution exit before a queued ordinary-runtime transition releases source. */
   stopAndWait?(): Promise<void>;
+  /** Confirm the root of an explicit Stop while still draining known observations. */
+  stopForCancellation?(): Promise<{ drained: Promise<void> }>;
   /** Stop observing a remote run without cancelling it. */
   detach?(): Promise<void>;
+}
+
+type HarnessRunLifecycle = Pick<HarnessRun, "stop" | "stopAndWait" | "stopForCancellation">;
+
+/** Keep adapter methods bound to their original receiver while wrapping ownership of shutdown. */
+export function withRunLifecycle(run: HarnessRun, lifecycle: HarnessRunLifecycle): HarnessRun {
+  const bound = {
+    waitForAdmission: run.waitForAdmission?.bind(run),
+    finishSuggestions: run.finishSuggestions?.bind(run),
+    disableSuggestions: run.disableSuggestions?.bind(run),
+    readUsage: run.readUsage?.bind(run),
+    send: run.send.bind(run),
+    resolveApproval: run.resolveApproval.bind(run),
+    resolveQuestion: run.resolveQuestion.bind(run),
+    setMcpServers: run.setMcpServers.bind(run),
+    interrupt: run.interrupt.bind(run),
+    stop: lifecycle.stop,
+    stopAndWait: lifecycle.stopAndWait,
+    stopForCancellation: lifecycle.stopForCancellation,
+    detach: run.detach?.bind(run),
+  } satisfies Record<keyof HarnessRun, unknown>;
+  return bound;
 }
 
 export interface HarnessAdapter {

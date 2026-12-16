@@ -1,10 +1,13 @@
 "use client";
 
+import type { ReactNode } from "react";
+import { Volume2 } from "lucide-react";
 import ReactMarkdown, { type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { remarkSoftBreaks, transformChatUrl } from "@/lib/markdown";
 import { cn } from "@/lib/utils";
 import { ChatCodeBlock } from "@/components/chat-code-block";
+import { MermaidDiagram } from "@/components/mermaid-diagram";
 import { markdownCodeProps } from "@/components/reui/code-block/code-block-highlight";
 
 // User and assistant prose, rendered the way Marketplace renders an app description
@@ -31,12 +34,34 @@ const PROSE_CLASS = [
   "[&_td]:border-b [&_td]:border-muted-foreground/15 [&_td]:px-2 [&_td]:py-1",
 ].join(" ");
 
-export function Markdown({ text, className, streaming = false, rehypePlugins }: {
+function MarkdownBlock({ children }: { children?: ReactNode }) {
+  const props = markdownCodeProps({ children });
+  return props.language?.toLowerCase() === "mermaid"
+    ? <MermaidDiagram key={props.code} code={props.code} />
+    : <ChatCodeBlock {...props} />;
+}
+
+function StreamingBlock({ children }: { children?: ReactNode }) {
+  return <ChatCodeBlock {...markdownCodeProps({ children })} streaming />;
+}
+
+export function Markdown({ text, className, streaming = false, rehypePlugins, onReadSection }: {
   text: string;
   className?: string;
   streaming?: boolean;
   rehypePlugins?: Options["rehypePlugins"];
+  onReadSection?: (heading: HTMLElement) => void;
 }) {
+  function heading(level: number, Heading: "h4" | "h5" | "h6", children: ReactNode) {
+    return <Heading className="group/heading" data-speech-level={onReadSection ? level : undefined}>
+      {children}
+      {onReadSection && <button type="button" aria-label="Read section aloud" title="Read section aloud"
+        className="ml-1 inline-flex size-6 items-center justify-center rounded align-middle text-muted-foreground hover:text-foreground [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/heading:opacity-100 [@media(hover:hover)]:group-focus-within/heading:opacity-100"
+        onClick={e => onReadSection(e.currentTarget.parentElement!)}>
+        <Volume2 aria-hidden className="size-3.5" />
+      </button>}
+    </Heading>;
+  }
   return (
     <div className={cn(PROSE_CLASS, className)}>
       <ReactMarkdown
@@ -46,12 +71,15 @@ export function Markdown({ text, className, streaming = false, rehypePlugins }: 
         rehypePlugins={rehypePlugins}
         urlTransform={transformChatUrl}
         components={{
-          pre: ({ children }) => <ChatCodeBlock {...markdownCodeProps({ children })} streaming={streaming} />,
+          pre: streaming ? StreamingBlock : MarkdownBlock,
           // A document heading inside a chat bubble is a size, not a rank: the panel's own headings
           // outrank anything the assistant writes, so h1-h3 land where they read as emphasis.
-          h1: ({ children }) => <h4>{children}</h4>,
-          h2: ({ children }) => <h4>{children}</h4>,
-          h3: ({ children }) => <h5>{children}</h5>,
+          h1: ({ children }) => heading(1, "h4", children),
+          h2: ({ children }) => heading(2, "h4", children),
+          h3: ({ children }) => heading(3, "h5", children),
+          h4: ({ children }) => heading(4, "h4", children),
+          h5: ({ children }) => heading(5, "h5", children),
+          h6: ({ children }) => heading(6, "h6", children),
           a: ({ href, children }) =>
             href ? (
               // The panel is embedded in Shell; a link that replaced it would take the operator's
@@ -71,7 +99,7 @@ export function Markdown({ text, className, streaming = false, rehypePlugins }: 
           // wrapping every cell into an unreadable column.
           table: ({ children }) => (
             <div className="my-2 max-w-full overflow-x-auto">
-              <table>{children}</table>
+              <table className="wrap-normal">{children}</table>
             </div>
           ),
           // Shown as a link rather than fetched. Marketplace loads images because a catalog it

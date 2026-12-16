@@ -52,6 +52,32 @@ public sealed class CoreHistoryHttpTests
             Assert.DoesNotContain("Public needle", await File.ReadAllTextAsync(file));
     }
 
+    [Theory]
+    [InlineData("timeout", HttpStatusCode.ServiceUnavailable, "response_headers", "timeout")]
+    [InlineData("body", HttpStatusCode.ServiceUnavailable, "response_body", "transport")]
+    [InlineData("json", HttpStatusCode.ServiceUnavailable, "response_json", "invalid_json")]
+    [InlineData("contract", HttpStatusCode.BadGateway, "response_validation", "response_rejected")]
+    [InlineData("capabilities_contract", HttpStatusCode.BadGateway, "response_validation", "response_rejected")]
+    [InlineData("capabilities_shape", HttpStatusCode.BadGateway, "response_validation", "invalid_response")]
+    public async Task ReadDistinguishesProviderFailuresByStage(
+        string problem, HttpStatusCode status, string stage, string failure)
+    {
+        using var source = new Source { ReadProblem = problem };
+        await using var host = await Start(source);
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", await Token(host, AccessTokenScopes.McpRead, AccessTokenScopes.McpHistoryRead));
+        using var response = await client.PostAsJsonAsync("/api/history/v1/entries/query", new CoreHistoryQuery(source.Conversation.Ref, Limit: 1));
+        Assert.Equal(status, response.StatusCode);
+        var error = (await response.Content.ReadFromJsonAsync<CoreProviderFailure>())!.Error;
+        var diagnostic = Assert.IsType<CoreProviderDiagnostic>(error.Diagnostic);
+        Assert.True(Guid.TryParseExact(diagnostic.Id, "N", out _));
+        Assert.Equal(source.ReadDiagnosticId, diagnostic.Id);
+        Assert.Equal(stage, diagnostic.Stage);
+        Assert.Equal(failure, diagnostic.Failure);
+        Assert.True(diagnostic.ElapsedMs >= 0);
+        Assert.Equal(problem.StartsWith("capabilities_", StringComparison.Ordinal) ? 1 : 2, source.Calls);
+    }
+
     [Fact]
     public async Task RichProviderRequiresDeclaredBoundedInertExtensionsAndExactRevision()
     {
@@ -159,6 +185,46 @@ public sealed class CoreHistoryHttpTests
         Assert.Equal("purged", purged.State); Assert.Null(purged.Corpus);
         var data = host.Services.GetRequiredService<CoreDataPaths>().CoreRoot;
         foreach (var file in Directory.GetFiles(Path.Combine(data, "history-exports"), "*.json")) Assert.DoesNotContain("Public needle", await File.ReadAllTextAsync(file));
+    }
+
+    [Fact]
+    public async Task HistoryExportCanApproveTwoNamedSourcesOnOneKeyWithoutAuthorizingOtherImplementations()
+    {
+        using var source = new Source();
+        await using var host = await Start(source);
+        var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        var declared = source.App.Interfaces!["conversation-history"].Single();
+        source.App = source.App with { Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> {
+            ["conversation-history"] = [declared with { Capabilities = [.. declared.Capabilities!, NamedProviderImplementations.Capability] }] } };
+        await apps.UpsertAppAsync(source.App);
+        await apps.PublishImplementationsAsync(source.App, "conversation-history", new("archive", 1,
+            [new("team", "Team", true), new("personal", "Personal", true), new("excluded", "Excluded", true)]), default);
+        source.App = (await apps.GetAppAsync(source.App.Id))!;
+        var consumer = source.App with { Id = "independent.indexer", DisplayName = "Test indexer", ConfirmedRoles = [], Interfaces = null,
+            GrantedCorePermissions = [CoreAppPermissions.HistoryProviders, CoreAppPermissions.HistoryRead, CoreAppPermissions.HistoryExport] };
+        await apps.UpsertAppAsync(consumer);
+        var team = source.Reference with { ImplementationId = "team" };
+        var personal = source.Reference with { ImplementationId = "personal" };
+        using var owner = host.CreateClient();
+        owner.DefaultRequestHeaders.Authorization = new("Bearer", await Token(host, AccessTokenScopes.McpRead, AccessTokenScopes.McpHistoryRead, AccessTokenScopes.McpHistoryExport));
+        var grant = await Post<HostyHistoryExportGrant>(owner, "/api/history/v1/exports/create", new CoreHistoryExportCreate(Guid.NewGuid().ToString(),
+            new("app", consumer.Id, PanelIdentity.Installation(consumer)), new("all-owned", Providers: [team, personal], IncludeFutureConversations: true), "Named sources"));
+        await Approve(host, grant);
+        using var indexer = host.CreateClient();
+        indexer.DefaultRequestHeaders.Authorization = new("Bearer", host.Services.GetRequiredService<AppServiceTokenService>().CreateToken(consumer.Id));
+        var route = $"/api/internal/apps/{consumer.Id}/history-exports/snapshot";
+        foreach (var selected in new[] { team, personal })
+        {
+            var conversation = source.Conversation.Ref with { Provider = selected };
+            source.Entry = source.Entry with { Ref = source.Entry.Ref with { Conversation = conversation } };
+            var snapshot = await Post<HostyHistoryExportSnapshot>(indexer, route, new CoreHistoryExportQuery(grant.Id, selected));
+            Assert.Equal(selected, Assert.Single(snapshot.Entries).Ref.Conversation.Provider);
+            Assert.Equal(selected.ImplementationId, source.Invocation!.ImplementationId);
+        }
+        var calls = source.Calls;
+        Assert.Equal(HttpStatusCode.Forbidden, (await indexer.PostAsJsonAsync(route,
+            new CoreHistoryExportQuery(grant.Id, team with { ImplementationId = "excluded" }))).StatusCode);
+        Assert.Equal(calls, source.Calls);
     }
 
     [Fact]
@@ -327,6 +393,7 @@ public sealed class CoreHistoryHttpTests
         internal Dictionary<string, (AppRecord App, HostyConversation[] Items)>? ConversationSources;
         internal Dictionary<string, List<int>> ConversationLimits = new(); internal string? ChangedConversation;
         internal CoreProviderInvocation? Invocation; internal int Calls; internal bool DenyEntry, StaleHit, HoldNotifications;
+        internal string? ReadProblem, ReadDiagnosticId;
         public HttpClient CreateClient(string name) { Assert.Equal(CoreProviderMediation.ClientName, name); return new(this, false); }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -335,6 +402,22 @@ public sealed class CoreHistoryHttpTests
             var collection = ConversationSources?.GetValueOrDefault(request.RequestUri.Host);
             Invocation = await Services.GetRequiredService<CoreProviderMediation>().IntrospectAsync(collection?.App ?? App,
                 new(request.Headers.Authorization!.Parameter!, "conversation-history", "archive", operation, request.Method.Method, path, CoreProviderMediation.Hash(bytes)), ct);
+            if (ReadProblem is { } problem && path == (problem.StartsWith("capabilities_", StringComparison.Ordinal) ? "/capabilities" : "/entries/query"))
+            {
+                ReadDiagnosticId = request.Headers.GetValues("X-Hosty-History-Diagnostic").Single();
+                if (problem == "timeout") throw new TaskCanceledException("Synthetic provider timeout.");
+                return new(HttpStatusCode.OK)
+                {
+                    Content = problem switch
+                    {
+                        "body" => new StreamContent(new IncompleteResponseStream()),
+                        "json" => new StringContent("{"),
+                        "capabilities_contract" => JsonContent.Create(Capabilities with { Version = 2 }),
+                        "capabilities_shape" => new StringContent("""{"version":"invalid"}"""),
+                        _ => new StringContent("{}"),
+                    },
+                };
+            }
             if (collection is { } selected && (path is "/conversations/query" or "/conversations/get"))
             {
                 using var input = JsonDocument.Parse(bytes); object pagedResult;
@@ -381,5 +464,11 @@ public sealed class CoreHistoryHttpTests
             };
             return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(result, result.GetType(), JsonSerializerOptions.Web), System.Text.Encoding.UTF8, "application/json") };
         }
+    }
+
+    private sealed class IncompleteResponseStream : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => throw new HttpIOException(HttpRequestError.ResponseEnded, "Synthetic incomplete provider response.");
     }
 }

@@ -5,11 +5,15 @@ import { appFetch, APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
 import { openEventStream } from "./event-stream";
 import { loadBrowserAgentDefaults, type BrowserAgentDefaults } from "./browser-agent-preferences";
 import type { QuestionAnswers } from "../../../src/agent-providers/decision-identity";
+import type { SessionSubagent } from "../../../src/subagents/types";
+import type { ExecutorChoice } from "../../../shared/executor-choice";
 
 // App-local requests carry this document's app grant or same-origin cookie.
 // MCP delegation requires separate authority on the server.
 
 export type AssistantEvent = {
+  child?: SessionSubagent;
+  subagents?: SessionSubagent[];
   seq: number;
   ts: string;
   type: string;
@@ -27,11 +31,20 @@ export type AssistantQuestion = {
 };
 
 export type AssistantSession = {
+  recoverableQuestionIds?: string[];
+  parentSessionId?: string;
+  waitingForProviderCapacity?: true;
+  subagents?: SessionSubagent[];
+  providerStatusContact?: { runId: string; observedAt: string; reason: "unavailable" | "denied" | "invalid" };
+  providerHistoryContact?: { runId: string; observedAt: string; reason: "denied" | "invalid" | "unavailable" };
   workerRun?: { id: string; sequence: number; generation?: string };
   workerRecovery?: { state: "pending" | "completed" };
+  stopUnconfirmed?: true;
   storageRecovery?: { state: "required"; code: string; message: string };
-  sourceAdmission?: { clientRequestId?: string; runId?: string; state: "preparing" | "dispatching" };
+  sourceAdmission?: { needsAuthority?: true; clientRequestId?: string; runId?: string; state: "preparing" | "dispatching" };
+  sourceAdmissionInFlight?: true;
   agentProfile?: import("../../../src/profiles/types").AgentProfile | null;
+  skillIds?: string[];
   profileLocked?: boolean;
   taskExecutionId?: string;
   workspaceAssociation?: { id: string; revision: number } | null;
@@ -40,18 +53,19 @@ export type AssistantSession = {
   selectionRevision?: number;
   appCreations?: { input: Record<string, unknown>; state: "pending" | "observed" | "rejected"; prompt?: string }[];
   executionMode?: "native" | "docker";
-  autonomy?: "normal" | "autonomous";
   handoffDraft?: { text: string; attachments: StoredAttachment[] };
   handoffDispatch?: { id: string; state: string; error?: string };
   id: string;
   connectionId?: string;
   connectionRevision?: string | number;
+  connectionIdentity?: string;
   harnessKind?: "agent" | "claude" | "codex" | "ollama";
   providerLocked?: boolean;
   title: string | null;
   status: string;
   createdAt: string;
   updatedAt?: string;
+  lastUserPromptAt?: string | null;
   lastEventSeq?: number;
   createdBy?: string;
   appIds?: string[];
@@ -98,9 +112,9 @@ async function call(path: string, init: RequestInit = {}): Promise<Response> {
   return response;
 }
 
-export async function getHealth(sessionId?: string): Promise<HarnessHealth> {
+export async function getHealth(sessionId?: string, signal?: AbortSignal): Promise<HarnessHealth> {
   // The route answers an envelope; the harness is the part that matters here.
-  const body = (await (await call(sessionId ? `/health?sessionId=${encodeURIComponent(sessionId)}` : "/health")).json()) as { harness: HarnessHealth };
+  const body = (await (await call(sessionId ? `/health?sessionId=${encodeURIComponent(sessionId)}` : "/health", { signal })).json()) as { harness: HarnessHealth };
   return body.harness;
 }
 
@@ -110,8 +124,8 @@ export async function listAppNames(): Promise<Record<string, string>> {
   return Object.fromEntries((body.apps ?? []).map((app) => [app.server, app.displayName]));
 }
 
-export async function listSessions(): Promise<AssistantSession[]> {
-  const body = (await (await call("/sessions")).json()) as { sessions?: AssistantSession[] };
+export async function listSessions(signal?: AbortSignal): Promise<AssistantSession[]> {
+  const body = (await (await call("/sessions", { cache: "no-store", signal })).json()) as { sessions?: AssistantSession[] };
   return body.sessions ?? [];
 }
 
@@ -141,8 +155,11 @@ export async function getStorageRecovery(signal?: AbortSignal): Promise<StorageR
 export async function createWorkspaceSession(input: { workspaceId: string; requestId: string; expectedRevision: number }): Promise<AssistantSession> {
   return (await call("/workspace-sessions", { method: "POST", body: JSON.stringify({ ...input, browserDefaults: await loadBrowserAgentDefaults() }) })).json();
 }
+export async function refreshProviderHistory(id: string): Promise<void> {
+  await call(`/sessions/${encodeURIComponent(id)}/history/refresh`, { method: "POST" });
+}
 export async function createSession(input: { profileId?: string | null; profileRevision?: number; connectionId?: string; title?: string; context?: Record<string, string>; appIds?: string[]; clientRequestId?: string;
-  executionSelection?: NonNullable<AssistantSession["executionSelection"]>; autonomy?: "normal" | "autonomous"; browserDefaults?: BrowserAgentDefaults } = {}): Promise<AssistantSession> {
+  executionSelection?: NonNullable<AssistantSession["executionSelection"]>; browserDefaults?: BrowserAgentDefaults } = {}): Promise<AssistantSession> {
   return (await call("/sessions", { method: "POST", body: JSON.stringify({ ...input, browserDefaults: input.browserDefaults ?? await loadBrowserAgentDefaults() }) })).json() as Promise<AssistantSession>;
 }
 
@@ -157,12 +174,12 @@ export async function renameSession(sessionId: string, title: string): Promise<A
 }
 
 /** Deletes a session and everything it kept: its record, its transcript, and any run still going. */
-export async function deleteSession(sessionId: string): Promise<void> {
-  await call(`/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+export async function deleteSession(sessionId: string, signal?: AbortSignal): Promise<void> {
+  await call(`/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE", signal });
 }
 
-export async function getSession(sessionId: string): Promise<AssistantSession> {
-  return (await call(`/sessions/${encodeURIComponent(sessionId)}`)).json() as Promise<AssistantSession>;
+export async function getSession(sessionId: string, signal?: AbortSignal): Promise<AssistantSession> {
+  return (await call(`/sessions/${encodeURIComponent(sessionId)}`, { cache: "no-store", signal })).json() as Promise<AssistantSession>;
 }
 
 export type MessageReceipt = { clientRequestId: string; state: "accepted" | "unknown" | "rejected"; eventSeq?: number; error?: { code: string; message: string } };
@@ -175,10 +192,10 @@ function readMessageReceipt(value: unknown, requestId: string): MessageReceipt {
 export async function getMessageReceipt(sessionId: string, requestId: string): Promise<MessageReceipt> {
   return readMessageReceipt(await (await call(`/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(requestId)}`, { cache: "no-store" })).json(), requestId);
 }
-export async function postMessage(sessionId: string, text: string, attachments: string[] = [], appContextRevision = 0, withoutAppDetails = false, selectionRevision = 0, clientRequestId?: string, promptSuggestions?: boolean): Promise<MessageReceipt | void> {
+export async function postMessage(sessionId: string, text: string, attachments: string[] = [], appContextRevision = 0, withoutAppDetails = false, selectionRevision = 0, clientRequestId?: string, promptSuggestions?: boolean, executorChange?: ExecutorChoice): Promise<MessageReceipt | void> {
   const response = await call(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
     method: "POST",
-    body: JSON.stringify({ text, attachments, appContextRevision, withoutAppDetails, selectionRevision, ...(promptSuggestions === true ? { promptSuggestions: true } : {}), ...(clientRequestId ? { clientRequestId } : {}) }),
+    body: JSON.stringify({ text, attachments, appContextRevision, withoutAppDetails, selectionRevision, ...(promptSuggestions === true ? { promptSuggestions: true } : {}), ...(clientRequestId ? { clientRequestId } : {}), ...(executorChange ? { executorChange } : {}) }),
   });
   if (clientRequestId) return readMessageReceipt(await response.json(), clientRequestId);
 }
@@ -243,6 +260,12 @@ export async function resolveQuestion(
   });
 }
 
+export async function resumeSavedQuestion(sessionId: string, questionId: string): Promise<void> {
+  await call(`/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(questionId)}`, {
+    method: "POST", body: JSON.stringify({ resumeSaved: true }),
+  });
+}
+
 export async function cancelSession(sessionId: string): Promise<void> {
   await call(`/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: "POST", body: JSON.stringify({}) });
 }
@@ -256,13 +279,31 @@ export async function cancelSession(sessionId: string): Promise<void> {
  */
 export type StreamConnection = "connecting" | "connected" | "reconnecting" | "disconnected";
 
+export type ConversationHistoryPage = { events: AssistantEvent[]; before: number | null };
+
+export async function getConversationHistoryPage(sessionId: string, before: number, signal: AbortSignal): Promise<ConversationHistoryPage> {
+  const search = new URLSearchParams({ before: String(before), limit: "100" });
+  return (await call("/sessions/" + encodeURIComponent(sessionId) + "/history-page?" + search, { signal })).json();
+}
+
+const TRANSIENT_CONVERSATION_EVENTS = new Set([
+  "conversation_history_window", "session_activity", "session_suggestion", "session_message_queue", "assistant_delta",
+]);
+
+export function conversationEventCursor(event: AssistantEvent): number {
+  if (event.transient === true || TRANSIENT_CONVERSATION_EVENTS.has(event.type)) return 0;
+  const cursor = event.type === "session_status" && typeof event.replayAfter === "number" ? event.replayAfter : event.seq;
+  return Number.isSafeInteger(cursor) && cursor > 0 ? cursor : 0;
+}
+
 export async function streamEvents(
   sessionId: string,
   onEvent: (event: AssistantEvent) => void,
   signal: AbortSignal,
   onConnection?: (state: StreamConnection) => void,
+  history?: { after: number; recent: number | "turn" },
 ): Promise<void> {
-  let lastSeq = 0;
+  let lastSeq = history?.after ?? 0;
   let identityRevision = 0;
   let expiredRevision: number | undefined;
   const identity = typeof window === "undefined" ? undefined : window;
@@ -307,8 +348,10 @@ export async function streamEvents(
       const cancelReader = () => cancellation ??= reader?.cancel().catch(() => {}) ?? Promise.resolve();
       const cancelRead = () => { void cancelReader(); };
       try {
+        const search = new URLSearchParams({ after: String(lastSeq) });
+        if (lastSeq === 0 && history) search.set("recent", String(history.recent));
         response = await openEventStream(
-          `/api/sessions/${encodeURIComponent(sessionId)}/events?after=${lastSeq}`,
+          "/api/sessions/" + encodeURIComponent(sessionId) + "/events?" + search,
           { signal: current.signal },
         );
         if (current.signal.aborted || signal.aborted || !visible()) continue;
@@ -337,6 +380,8 @@ export async function streamEvents(
         if (current.signal.aborted) cancelRead();
         const decoder = new TextDecoder();
         let buffer = "";
+        let windowStart = 0;
+        const openingContext: AssistantEvent[] = [];
         while (!current.signal.aborted) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -352,8 +397,19 @@ export async function streamEvents(
             if (!data) continue;
             try {
               const event = JSON.parse(data) as AssistantEvent;
-              if (typeof event.seq === "number" && event.seq > lastSeq) lastSeq = event.seq;
+              if (event.type === "conversation_history_window") windowStart = Number(event.before) || 0;
+              else if (windowStart && event.seq > 0 && event.seq < windowStart) {
+                // Earlier pending decisions/context precede the contiguous opening window. Resuming
+                // from one of them would replay the intervening older turns after a disconnect.
+                openingContext.push(event);
+                continue;
+              } else if (windowStart) {
+                for (const context of openingContext) onEvent(context);
+                openingContext.length = 0;
+                windowStart = 0;
+              }
               onEvent(event);
+              lastSeq = Math.max(lastSeq, conversationEventCursor(event));
               // Replay is historical until the server reports its authoritative current status.
               if (event.type === "session_status" && event.historical !== true) onConnection?.("connected");
               if (event.type === "session_deleted") { onConnection?.("disconnected"); return; }
@@ -386,9 +442,13 @@ export async function streamEvents(
 export async function listAgentConnections(): Promise<{ connections: AgentConnection[]; defaultId: string | null }> {
   return (await call("/connections")).json();
 }
-export async function setSessionProvider(id: string, connectionId: string, confirmLegacy = false): Promise<AssistantSession> {
-  return (await call(`/sessions/${encodeURIComponent(id)}/provider`, { method: "PUT", body: JSON.stringify({ connectionId, confirmLegacy }) })).json();
+export async function setSessionProvider(id: string, connectionId: string, confirmLegacy = false, expectedRevision?: number): Promise<AssistantSession> {
+  return (await call(`/sessions/${encodeURIComponent(id)}/provider`, { method: "PUT", body: JSON.stringify({ connectionId, confirmLegacy, expectedRevision }) })).json();
 }
+export async function authorizePendingMessage(id: string, clientRequestId: string): Promise<void> {
+  await call("/sessions/" + encodeURIComponent(id) + "/authorize-pending", { method: "POST", body: JSON.stringify({ clientRequestId }) });
+}
+
 export async function stopSession(id: string): Promise<void> {
   await call(`/sessions/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 }
@@ -423,10 +483,6 @@ export interface Publication {
   operations: { id: string; kind: string; state: string; error?: string }[];
 }
 
-export async function setSessionAutonomy(id: string, autonomy: "normal" | "autonomous"): Promise<AssistantSession> {
-  return (await call(`/sessions/${encodeURIComponent(id)}/autonomy`, { method: "PUT", body: JSON.stringify({ autonomy }) })).json();
-}
-
 export async function dispatchAppCreation(sessionId: string, requestId: string, prompt: string): Promise<AssistantSession> {
   return (await call("/sessions/" + encodeURIComponent(sessionId) + "/app-creations/dispatch", {
     method: "POST", body: JSON.stringify({ requestId, prompt }),
@@ -434,18 +490,29 @@ export async function dispatchAppCreation(sessionId: string, requestId: string, 
 }
 
 export type ModelCatalog = { revision: string; defaultModel?: string; models: { id: string; label: string; unavailableReason?: string; defaultEffort?: string; efforts: { id: string; label: string }[] }[] };
+export type SessionContextOptions = {
+  connections: { id: string; name: string; available?: boolean; reason?: string; canResume?: boolean; bindingRevision?: string }[];
+  currentConnectionId: string | null;
+  selectionRevision: number;
+  blockedReason?: string;
+};
+export type SessionContextRequest = {
+  requestId: string; expectedRevision: number; connectionId: string; expectedBinding: string;
+  model: string | null; reasoningEffort: string | null; mode: "fresh" | "resume";
+};
+export type ExecutorOptions = { blockedReason: string | null; selectionRevision: number; replySeq?: number };
+export async function getExecutorOptions(id: string): Promise<ExecutorOptions> {
+  return (await call(`/sessions/${encodeURIComponent(id)}/executor-options`, { cache: "no-store" })).json();
+}
+export async function getSessionContextOptions(id: string): Promise<SessionContextOptions> {
+  return (await call(`/sessions/${encodeURIComponent(id)}/context-options`, { cache: "no-store" })).json();
+}
+export async function changeSessionContext(id: string, input: SessionContextRequest): Promise<AssistantSession> {
+  return (await call(`/sessions/${encodeURIComponent(id)}/context`, { method: "POST", body: JSON.stringify(input) })).json();
+}
 export async function getSessionModels(id: string): Promise<ModelCatalog> {
-  return (await call(`/sessions/${encodeURIComponent(id)}/models`)).json() as Promise<ModelCatalog>;
+  return (await call(`/sessions/${encodeURIComponent(id)}/models`, { cache: "no-store" })).json() as Promise<ModelCatalog>;
 }
 export async function setSessionModel(id: string, selection: NonNullable<AssistantSession["executionSelection"]>, expectedRevision: number): Promise<AssistantSession> {
   return (await call(`/sessions/${encodeURIComponent(id)}/model`, { method: "PUT", body: JSON.stringify({ selection, expectedRevision }) })).json() as Promise<AssistantSession>;
-}
-
-export type ExecutionRecoveryRequest = { requestId: string; runId: string; generation: string; expectedRevision: string | number; consumerExitConfirmed: true };
-export type ExecutionRecoveryReview = { runId: string; generation: string; expectedRevision: string | number; recoverable: boolean; sourceOnly?: boolean; pending?: ExecutionRecoveryRequest };
-export async function getExecutionRecovery(id: string): Promise<ExecutionRecoveryReview | null> {
-  return (await call(`/sessions/${encodeURIComponent(id)}/execution-recovery`)).json();
-}
-export async function recoverExecution(id: string, input: ExecutionRecoveryRequest): Promise<void> {
-  await call(`/sessions/${encodeURIComponent(id)}/execution-recovery`, { method: "POST", body: JSON.stringify(input) });
 }

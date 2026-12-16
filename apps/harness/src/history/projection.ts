@@ -1,10 +1,12 @@
 import { shouldRetainToolOutput } from "../harness/tool-result.js";
+import { sanitizeCommandResult } from "../harness/command-result.js";
 import { createHash } from "node:crypto";
 import type { HistoryData, HistoryEntry, HistoryPart, ProviderRef } from "@hosty-sdk/app/history";
 import type { SessionRecord, StoredEvent } from "../sessions/store.js";
 import { historicalSuggestions } from "../sessions/suggestion-history.js";
 
 export const PROMPT_SUGGESTION_EXTENSION = "hosty.harness/prompt-suggestion";
+export const COMMAND_RESULT_EXTENSION = "hosty.harness/command-result";
 export const fingerprint = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const fold = (value: string): string => value.normalize("NFKC").toLowerCase().replaceAll("ß", "ss").replaceAll("ς", "σ");
 export function searchable(entry: HistoryEntry): string {
@@ -16,9 +18,12 @@ export type ProjectedEntry = Omit<HistoryEntry, "revision" | "sequence">;
 export function project(record: SessionRecord, events: StoredEvent[], provider: ProviderRef): ProjectedEntry[] {
   const entries: ProjectedEntry[] = [];
   const suggestions = historicalSuggestions(events);
+  const attachments = new Map<string, StoredEvent>();
   const add = (event: StoredEvent, data: HistoryData, actor: HistoryEntry["actor"]) => entries.push({
     ref: { conversation: { provider, id: record.id }, id: `event-${event.seq}` }, createdAt: event.ts,
     updatedAt: event.ts, actor, data,
+    ...(record.externalStart && (event.providerSource as { runId?: unknown } | undefined)?.runId === record.id
+      ? { run: { provider, id: record.id } } : {}),
   });
   let assistant: ProjectedEntry | undefined;
   const finish = (state: "complete" | "interrupted") => {
@@ -26,14 +31,16 @@ export function project(record: SessionRecord, events: StoredEvent[], provider: 
     assistant = undefined;
   };
   for (const event of events) {
-    if (event.type === "user_message" && typeof event.text === "string") {
+    if (event.type === "attachment_added" && typeof event.name === "string" && !attachments.has(event.name)) {
+      attachments.set(event.name, event);
+    } else if (event.type === "user_message" && typeof event.text === "string") {
       finish("interrupted");
       const parts: HistoryPart[] = [{ type: "text", text: event.text, format: "plain" }];
       const displayNames = event.attachmentDisplayNames && typeof event.attachmentDisplayNames === "object" && !Array.isArray(event.attachmentDisplayNames)
         ? event.attachmentDisplayNames as Record<string, unknown> : {};
       for (const name of Array.isArray(event.attachments) ? event.attachments : []) {
         if (typeof name !== "string" || !name || /[\\/\u0000-\u001f]/.test(name) || name.startsWith(".")) continue;
-        const added = events.find(e => e.type === "attachment_added" && e.name === name && e.seq <= event.seq);
+        const added = attachments.get(name);
         const displayName = displayNames[name];
         const label = typeof displayName === "string" && displayName.length > 0 && displayName.length <= 255 && !/[\\/\u0000-\u001f\u007f]/u.test(displayName) ? displayName : name;
         parts.push({ type: "attachment", attachmentId: name, name: label, revision: String(added?.seq ?? event.seq), mediaType: "application/octet-stream",
@@ -67,12 +74,24 @@ export function project(record: SessionRecord, events: StoredEvent[], provider: 
       add(event, { kind: "tool_result", callId: event.toolUseId, parts: [{ type: "text", text: event.output, format: "plain" }], outcome,
         disclosure: event.truncated === true ? "truncated" : "complete",
         ...(typeof event.durationMs === "number" && Number.isFinite(event.durationMs) && event.durationMs >= 0 ? { durationMs: event.durationMs } : {}) }, { kind: "tool" });
+    } else if (event.type === "command_result") {
+      const command = sanitizeCommandResult(event);
+      if (!command) continue;
+      finish("complete");
+      const { toolUseId, status, exitCode, durationMs, summary } = command;
+      add(event, { kind: "extension", name: COMMAND_RESULT_EXTENSION, version: 1,
+        payload: { callId: toolUseId, status, ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}), ...(summary ? { summary } : {}) },
+        fallbackText: `Command ${status}${exitCode === undefined ? "" : ` (exit code ${exitCode})`}`,
+        disclosure: "complete" }, { kind: "tool" });
     } else if (event.type === "result" || event.type === "error") {
       finish(event.type === "result" && event.status === "success" ? "complete" : "interrupted");
       if (event.type === "result" && event.usage && typeof event.usage === "object") {
         const counts = event.usage as Record<string, unknown>;
         const count = (key: string) => typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && Number(counts[key]) >= 0 ? Number(counts[key]) : undefined;
-        add(event, { kind: "usage", scope: "turn", source: "provider-reported", inputTokens: count("inputTokens"), outputTokens: count("outputTokens"), estimated: false }, { kind: "system" });
+        const inputTokens = count("inputTokens"), outputTokens = count("outputTokens");
+        add(event, { kind: "usage", scope: "turn", source: "provider-reported", estimated: false,
+          ...(inputTokens === undefined ? {} : { inputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) }, { kind: "system" });
       }
     }
   }

@@ -1,3 +1,4 @@
+import { fixtureCapabilities } from "./test-support/provider.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -26,6 +27,40 @@ async function fixture() {
   return { store, session, record, append: (event: HarnessEvent) => projectEvent(store, session, record, { runId: record.snapshot.ref.id, generation: "native-generation", sequence: ++sequence, event }) };
 }
 describe("bounded public native projection", () => {
+  it.each(["cancelled", "failed", "completed"] as const)("closes pending output cards on native exit (%s)", async state => {
+    const f = await fixture(), id = randomUUID();
+    f.append({ type: "output", output: { id, kind: "image", state: "generating" } });
+    const receipt: WorkerReceipt = { runId: f.record.snapshot.ref.id, conversationId: f.session.id, generation: "native", state, revision: 2,
+      selection: { model: null, reasoningEffort: null }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), exitConfirmed: true, effects: {} };
+    projectReceipt(f.store, f.session, f.record, receipt);
+    expect(f.record.snapshot.outputs).toEqual([{ id, kind: "image", state: state === "cancelled" ? "cancelled" : "failed" }]);
+    expect(f.record.events[0]?.data.snapshot).toMatchObject({ outputs: [{ id, state: "generating" }] });
+    for (const event of f.record.events) validateAgentEvent(event);
+  });
+
+  it("retains a child's assignment and response across status-only updates, bounding snapshot and journal independently", async () => {
+    const f = await fixture();
+    const status = { type: "agent_status", ...child, source: child } as const;
+    f.append({ ...status, state: "running", displayName: "Fixture reviewer", prompt: "Inspect fixtures" });
+    f.append({ ...status, state: "succeeded", response: "Fixtures passed" });
+    f.append({ ...status, state: "succeeded", stopConfirmed: true });
+    expect(f.record.snapshot.agents?.[0]).toMatchObject({ displayName: "Fixture reviewer", prompt: "Inspect fixtures", response: "Fixtures passed", state: "succeeded", stopConfirmed: true });
+    expect(f.record.events.at(-1)?.data.agent).toMatchObject({ displayName: "Fixture reviewer", stopConfirmed: true });
+    const response = "🌷".repeat(20_000);
+    for (let i = 0; i < 4; i++) {
+      const source = { agentId: "child-" + i, parentAgentId: "root" };
+      f.append({ type: "agent_status", ...source, source, state: "succeeded", response });
+      const agent = f.record.events.at(-1)?.data.agent as { response: string; responseTruncated: boolean };
+      expect(agent.responseTruncated).toBe(true);
+      expect(Buffer.byteLength(agent.response)).toBe(64 * 1024);
+      expect(agent.response).not.toContain("�");
+    }
+    expect(f.record.snapshot.agents?.at(-1)).toMatchObject({ responseTruncated: true });
+    expect(f.record.snapshot.agents?.at(-1)).not.toHaveProperty("response");
+    f.store.lifecycle(f.record);
+    validateAgentEvent(f.record.events.at(-1)!);
+  });
+
   it("retains only root context observations and explicit clears at their original public sequence", async () => {
     const f = await fixture(), usage = { usedTokens: 107, maxTokens: 32768, estimated: false, observedAt: new Date().toISOString() };
     f.append({ type: "context_usage", usage });
@@ -49,15 +84,16 @@ describe("bounded public native projection", () => {
   it("keeps the latest context across replay expiry and leaves old records without an observation unchanged", async () => {
     const f = await fixture();
     await f.store.save(f.session);
-    const file = path.join(f.store.directory, f.session.id+".json"), before = await readFile(file, "utf8");
+    const before = f.store.history.database(db => db.prepare("SELECT revision FROM execution_sessions WHERE id=?").get(f.session.id));
     const legacy = new ProviderStore(f.store.directory, provider); await legacy.initialize();
     expect((await legacy.run(f.record.snapshot.ref.id)).record.snapshot).not.toHaveProperty("latestContext");
-    expect(await readFile(file, "utf8")).toBe(before);
+    expect(legacy.history.database(db => db.prepare("SELECT revision FROM execution_sessions WHERE id=?").get(f.session.id))).toEqual(before);
     f.append({ type: "context_usage", usage: { usedTokens: 109, maxTokens: 32768, estimated: false, observedAt: new Date().toISOString() } });
     const observation = structuredClone(f.record.snapshot.latestContext);
     f.record.snapshot.state = "succeeded"; f.record.snapshot.phase = "terminal"; f.record.snapshot.stopConfirmed = true;
     f.record.completedAt = new Date(0).toISOString(); f.store.lifecycle(f.record); await f.store.save(f.session);
     const expired = new ProviderStore(f.store.directory, provider, 1024 * 1024, 0); await expired.initialize();
+    await expired.pruneReplay(f.record.snapshot.ref.id);
     const restored = (await expired.run(f.record.snapshot.ref.id)).record;
     expect(restored.events).toEqual([]); expect(restored.snapshot.latestContext).toEqual(observation);
     validateAgentRunSnapshot(restored.snapshot);
@@ -86,6 +122,18 @@ describe("bounded public native projection", () => {
     expect(f.record.snapshot.effects.unresolvedCallIds).toEqual([f.record.snapshot.tools?.[0]?.id]);
     expect(f.record.snapshot.tools?.[0]?.id).not.toBe(publicToolId(id)); validateAgentRunSnapshot(f.record.snapshot);
   });
+  it("streams the command outcome even when there are no exit, duration or output details", async () => {
+    const f = await fixture(), id = "background-command";
+    f.append({ type: "tool_use", toolUseId: id, toolName: "Bash", input: {}, source: child });
+    f.append({ type: "command_result", toolUseId: id, status: "completed", source: child });
+
+    const terminal = f.record.events.at(-1)!;
+    expect(terminal).toMatchObject({ type: "tool.completed", source: publicSource(child),
+      data: { toolCallId: publicToolId(id, publicSource(child).agentId), state: "completed", command: { status: "completed" } } });
+    expect(terminal.data).not.toHaveProperty("output");
+    expect(f.record.snapshot.tools?.[0]?.command).toEqual(terminal.data.command);
+    validateAgentEvent(terminal);
+  });
   it("warns before pruning bounded messages, keeps UTF-8 valid, and exposes incomplete coverage", async () => {
     const f = await fixture();
     for (let index = 0; index < 34; index++) f.append({ type: "assistant_text", text: "界".repeat(10000) });
@@ -96,14 +144,15 @@ describe("bounded public native projection", () => {
     const warning = f.record.events.findIndex(event => event.type === "warning" && event.data.code === "snapshot_truncated");
     expect(warning).toBeGreaterThanOrEqual(0); expect(f.record.events[warning + 1]?.type).toBe("message.completed");
   });
-  it("emits monotonic durable usage without changing the control revision", async () => {
+  it("ignores legacy active-time samples while projecting a running receipt", async () => {
     const f = await fixture(), snapshot = f.record.snapshot;
-    const receipt: WorkerReceipt = { runId: snapshot.ref.id, conversationId: f.session.id, generation: "native", state: "accepted", revision: 0, selection: { model: null, reasoningEffort: null }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), usage: { sequence: 1, activeMs: 123, unknown: false } };
-    projectReceipt(f.store, f.session, f.record, receipt); const revision = snapshot.revision;
-    projectReceipt(f.store, f.session, f.record, { ...receipt, usage: { sequence: 2, activeMs: 245, unknown: true } });
+    const receipt = { runId: snapshot.ref.id, conversationId: f.session.id, generation: "native", state: "running" as const, revision: 1,
+      selection: { model: null, reasoningEffort: null }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      usage: { sequence: 2, activeMs: 245, unknown: true } };
     projectReceipt(f.store, f.session, f.record, receipt);
-    expect(snapshot.executionUsage).toEqual({ sequence: "2", activeMs: 245, unknown: true }); expect(snapshot.revision).toBe(revision);
-    expect(f.record.events.filter(event => event.type === "usage.updated")).toHaveLength(2);
+    expect(snapshot.state).toBe("running");
+    expect(snapshot).not.toHaveProperty("executionUsage");
+    expect(f.record.events.some(event => event.type === "usage.updated")).toBe(false);
   });
   it("retains answered decision cards and reserved continuation discovery across reload", async () => {
     const f = await fixture(), decisionId = randomUUID(), requestId = randomUUID(), nextRunId = randomUUID();
@@ -123,7 +172,7 @@ describe("bounded public native projection", () => {
     f.record.snapshot.pending = []; f.record.snapshot.decisions![0]!.state = "unknown";
     f.record.controls[requestId] = { hash: "retained-command", decisionId: decision.id, decision, response, receipt: { requestId, run: f.record.snapshot.ref, revision: "1", state: "applied" } };
     await f.store.save(f.session);
-    const controller = new ProviderController(f.store, {} as never, {} as never, "claude"); controller.driver = { synchronize: async () => {} } as never;
+    const controller = new ProviderController(f.store, {} as never, {} as never, fixtureCapabilities); controller.driver = { synchronize: async () => {} } as never;
     const before = f.record.events.length;
     await expect(controller.snapshot(f.record.snapshot.ref.id, { ...actor, callerInstallation: "wrong-installation" })).rejects.toMatchObject({ status: 404 });
     expect((await f.store.run(f.record.snapshot.ref.id)).record.events).toHaveLength(before);
@@ -174,4 +223,43 @@ it("marks explicitly incomplete native child tool coverage without changing stop
   expect(f.record.snapshot.coverage?.tools).toBe("truncated");
   expect(f.record.snapshot.stopConfirmed).toBe(false);
   expect(f.record.snapshot.result).toBeUndefined();
+});
+
+
+it("releases the attempt after physical closure and preserves unresolved outcomes", async () => {
+  const f = await fixture();
+  f.session.session.activeRun = f.record.snapshot.ref;
+  const receipt: WorkerReceipt = { runId: f.record.snapshot.ref.id, conversationId: f.session.id, generation: "native", state: "completed", revision: 2,
+    selection: { model: null, reasoningEffort: null }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    exitConfirmed: true, effects: { [nativeEventIdentity(child, "last-call")]: "started" } };
+  projectReceipt(f.store, f.session, f.record, receipt);
+  expect(f.record.snapshot).toMatchObject({ state: "succeeded", phase: "terminal", stopConfirmed: true, freshness: "current", effects: { certainty: "unknown" } });
+  expect(f.session.session.activeRun).toBeNull();
+  const warnings = () => f.record.events.filter(event => event.type === "warning" && event.data.code === "native_effect_outcomes_unresolved");
+  expect(warnings()).toHaveLength(1);
+  expect(warnings()[0]!.data.message).toContain("native process has stopped");
+  projectReceipt(f.store, f.session, f.record, receipt);
+  expect(warnings()).toHaveLength(1);
+  projectReceipt(f.store, f.session, f.record, { ...receipt, revision: 3, effects: {} });
+  expect(f.record.snapshot).toMatchObject({ state: "succeeded", stopConfirmed: true });
+  expect(f.session.session.activeRun).toBeNull();
+  for (const event of f.record.events) validateAgentEvent(event);
+});
+
+
+it.each(["completed", "cancelled"] as const)("shares confirmed whole-tree stop with observed children without inventing success: %s", async state => {
+  const f = await fixture();
+  f.append({ type: "agent_status", ...child, state: "running", stopConfirmed: false, source: child });
+  f.append({ type: "agent_status", agentId: "finished", parentAgentId: "root", state: "succeeded", stopConfirmed: false,
+    source: { agentId: "finished", parentAgentId: "root" } });
+  const receipt: WorkerReceipt = { runId: f.record.snapshot.ref.id, conversationId: f.session.id, generation: "native", state, revision: 2,
+    selection: { model: null, reasoningEffort: null }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), exitConfirmed: true, effects: {} };
+  projectReceipt(f.store, f.session, f.record, { ...receipt, effects: { outstanding: "started" } });
+  expect(f.record.snapshot.agents!.every(agent => agent.stopConfirmed === false)).toBe(true);
+  projectReceipt(f.store, f.session, f.record, { ...receipt, writerScopeClosed: true });
+  expect(f.record.snapshot.agents).toMatchObject([{ state: "unknown", stopConfirmed: true }, { state: "succeeded", stopConfirmed: true }]);
+  const count = f.record.events.length;
+  projectReceipt(f.store, f.session, f.record, receipt);
+  expect(f.record.events).toHaveLength(count);
+  for (const event of f.record.events) validateAgentEvent(event);
 });

@@ -19,9 +19,19 @@ const localQueue = vi.hoisted(() => ({ rows: [] as OutboxEntry[], sequence: 0 })
 vi.mock("@/lib/message-queue-api", async original => ({ ...await original<object>(), getMessageQueue: vi.fn(), commandMessageQueue: vi.fn(), uploadQueueAttachment: vi.fn() }));
 vi.mock("@/lib/message-outbox", async original => ({ ...await original<object>(),
   listOutbox: async (scope: string) => localQueue.rows.filter(row => row.scope === scope),
+  readComposerStorage: async (scope: string) => ({ rows: localQueue.rows.filter(row => row.scope === scope), files: [] }),
+  confirmComposerDraft: async (entry: OutboxEntry) => {
+    localQueue.rows = localQueue.rows.map(row => row.id === entry.id && row.scope === entry.scope ? { ...entry, accepted: true } : row);
+    return false;
+  },
+  saveEditedComposerFiles: async () => {},
   stageOutbox: async (entry: Omit<OutboxEntry, "sequence">) => { const row = { ...entry, sequence: ++localQueue.sequence }; localQueue.rows.push(row); return row; },
   saveOutbox: async (entry: OutboxEntry) => { localQueue.rows = localQueue.rows.map(row => row.id === entry.id && row.scope === entry.scope ? entry : row); },
   removeOutbox: async (scope: string, id: string) => { localQueue.rows = localQueue.rows.filter(row => row.scope !== scope || row.id !== id); },
+  retireComposerDraft: async (scope: string, id: string) => {
+    localQueue.rows = localQueue.rows.filter(row => row.scope !== scope || row.id !== id || !row.accepted);
+  },
+  listPreservedDrafts: async () => [],
   readEditDraft: async () => undefined,
   recordOutboxAttempt: async () => true,
 }));
@@ -30,7 +40,7 @@ vi.mock("@hosty-sdk/app/ui/react", () => ({ useHostyUi: () => ui }));
 vi.mock("@/lib/assistant-api", async original => ({
   ...await original<typeof api>(),
   workspaceAction: vi.fn().mockResolvedValue({}), getSuggestionPreference: vi.fn(), setSuggestionPreference: vi.fn(), resolvePromptSuggestion: vi.fn(), getPromptSuggestions: vi.fn(), getHealth: vi.fn(), listSessions: vi.fn(), getSession: vi.fn(), createSession: vi.fn(), deleteSession: vi.fn(),
-  listAppNames: vi.fn(), listContextApps: vi.fn(), setSessionApps: vi.fn(), postMessage: vi.fn(), stopSession: vi.fn(), streamEvents: vi.fn(), setSessionAutonomy: vi.fn(), listAgentConnections: vi.fn(), getSessionModels: vi.fn(), renameSession: vi.fn(),
+  listAppNames: vi.fn(), listContextApps: vi.fn(), setSessionApps: vi.fn(), postMessage: vi.fn(), stopSession: vi.fn(), streamEvents: vi.fn(), listAgentConnections: vi.fn(), getSessionModels: vi.fn(), renameSession: vi.fn(),
   getStorageRecovery: vi.fn(),
 }));
 vi.mock("@/lib/profiles-api", () => ({ listProfiles: vi.fn(), selectSessionProfile: vi.fn() }));
@@ -63,6 +73,7 @@ const acceptQueueCommand = async (id: string, input: queueApi.QueueCommandInput)
 };
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("indexedDB", {});
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   localStorage.clear();
   queues = new Map(); localQueue.rows = []; localQueue.sequence = 0;
@@ -100,7 +111,7 @@ const openSettings = async () => {
 };
 const currentProfile = () => document.querySelector('[aria-label="Current agent profile"]') ?? button("Agent profile");
 const currentProvider = () => document.querySelector('[aria-label="Current provider"]') ?? document.querySelector('[aria-label^="Provider:"]');
-const effortLabel = () => document.querySelector('[aria-label="Selected reasoning effort"]');
+const effortLabel = () => button("Reasoning effort");
 const input = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
 const type = (text: string) => act(async () => {
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input(), text);
@@ -115,7 +126,7 @@ const submit = () => act(async () => {
   container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 });
 const expectQueued = (text: string, attachments: string[] = []) => {
-  expect(queueApi.commandMessageQueue).toHaveBeenCalledWith(record.id, expect.objectContaining({ requestId: expect.stringMatching(/^[0-9a-f-]{36}$/), command: expect.objectContaining({ type: "enqueue", text, attachments }) }));
+  expect(queueApi.commandMessageQueue).toHaveBeenCalledWith(record.id, expect.objectContaining({ requestId: expect.stringMatching(/^[0-9a-f-]{36}$/), command: expect.objectContaining({ type: "enqueue", text, attachments }) }), expect.any(AbortSignal));
   expect(api.postMessage).not.toHaveBeenCalled();
 };
 
@@ -191,6 +202,24 @@ it.each(["running", "awaiting_approval", "awaiting_question"])("queues new text 
   expectQueued("A later draft");
 });
 
+it("can stop the active turn while the next draft is awaiting queue acknowledgement", async () => {
+  record.status = "running";
+  let confirm!: () => Promise<void>;
+  vi.mocked(queueApi.commandMessageQueue).mockImplementationOnce((id, request) => new Promise(resolve => {
+    confirm = async () => { resolve(await acceptQueueCommand(id, request)); };
+  }));
+  await render(); await type("Prompt for the next turn");
+  await act(async () => button("Send")!.click());
+  expect(input().disabled).toBe(true);
+  expect(input().value).toBe("Prompt for the next turn");
+  await act(async () => button("Stop")!.click());
+  expect(api.stopSession).toHaveBeenCalledExactlyOnceWith(record.id);
+  expect(input().value).toBe("Prompt for the next turn");
+  await act(async () => confirm());
+  expect(input().disabled).toBe(false);
+  expect(input().value).toBe("");
+});
+
 it("keeps the composer available after queue acceptance before execution SSE arrives", async () => {
   await render();
   expect(button("Stop")).toBeNull();
@@ -211,23 +240,26 @@ it("preserves the draft after a failed stop and permits retry", async () => {
   vi.mocked(api.stopSession).mockRejectedValueOnce(new Error("Connection lost"));
   await render(); await type("Keep this draft");
   await act(async () => button("Stop")!.click());
-  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Connection lost");
+  const notice = container.querySelector('[role="status"][aria-label="Execution status"]');
+  expect(notice?.textContent).toContain("Connection lost");
+  expect(notice?.textContent).toContain("Dismiss");
   expect(input().value).toBe("Keep this draft");
   expect(button("Stop")?.disabled).toBe(false);
   await act(async () => button("Stop")!.click());
   expect(api.stopSession).toHaveBeenCalledTimes(2);
 });
 
-it("retains a failed enqueue on its own row and keeps the composer editable", async () => {
+it("retains a failed enqueue in the editable composer and retries through Send", async () => {
   vi.mocked(queueApi.commandMessageQueue).mockRejectedValueOnce(new Error("Queue acknowledgement lost"));
   await render(); await type("Try again");
   await act(async () => button("Send")!.click());
-  expect(button("Send")?.disabled).toBe(true);
+  expect(button("Send")?.disabled).toBe(false);
   expect(button("Stop")).toBeNull();
-  expect(input().value).toBe(""); expect(input().disabled).toBe(false);
-  expect(container.querySelector('[aria-label="Message saving to queue"]')?.textContent).toContain("Try again");
-  expect([...container.querySelectorAll("button")].some(item => item.textContent === "Retry")).toBe(true);
-  expectQueued("Try again");
+  expect(input().value).toBe("Try again"); expect(input().disabled).toBe(false);
+  expect(container.querySelector('[aria-label="Message composer"] [role="alert"]')?.textContent).toContain("Queue acknowledgement lost");
+  expect(container.querySelector('[aria-label="Message saved in this browser"]')).toBeNull();
+  await act(async () => button("Send")!.click());
+  expectQueued("Try again"); expect(input().value).toBe("");
 });
 
 it("accepts fast completion before enqueue acknowledgement without getting stuck on Stop", async () => {
@@ -494,6 +526,7 @@ const renderDeletion = async () => {
   await act(async () => root.render(<AssistantConversation fullPage />));
   await type("My retained draft");
 };
+const deletionToast = () => container.querySelector('[data-slot="session-deletion-toast"]');
 it("detaches on a local deletion event even if the HTTP response is lost", async () => {
   let reject!: (reason: Error) => void;
   vi.mocked(api.deleteSession).mockImplementation(() => new Promise((_, no) => { reject = no; }));
@@ -503,20 +536,57 @@ it("detaches on a local deletion event even if the HTTP response is lost", async
   expect(localStorage.getItem("hosty.assistant.draft.session-one")).toBeNull();
   expect(window.location.search).toBe("");
   expect(button("Delete Conversation")).toBeNull();
-  await act(async () => reject(new Error("Lost HTTP response")));
   expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(vi.mocked(api.deleteSession).mock.lastCall?.[1]?.aborted).toBe(true);
+  await act(async () => reject(new Error("Lost HTTP response")));
   expect(container.textContent).not.toContain("Lost HTTP response");
-  expect(container.textContent).not.toContain("deleted in another window");
+  expect(container.querySelector('main [role="alert"]')).toBeNull();
   expect(api.createSession).not.toHaveBeenCalled();
 });
-it("preserves an active conversation and draft when deletion is not confirmed", async () => {
-  vi.mocked(api.deleteSession).mockRejectedValue(new Error("Workspace is unfinished"));
-  await renderDeletion(); await openDelete();
+it.each([
+  ["stop_unconfirmed", "Provider execution has not confirmed native exit."],
+  ["exit_unconfirmed", "Native exit is unconfirmed"],
+  ["retirement_pending", "Retry Delete session to finish the original request"],
+])("shows %s once in a dismissible toast without waiting for another session read", async (code, message) => {
+  vi.mocked(api.deleteSession).mockRejectedValue(new api.AssistantApiError(code, message, 503));
+  await renderDeletion();
+  vi.mocked(api.getSession).mockClear().mockImplementation(() => new Promise(() => {}));
+  await openDelete();
+  expect(api.getSession).not.toHaveBeenCalled();
   expect(input().value).toBe("My retained draft");
   expect(localStorage.getItem(WORK_SELECTION_STORAGE_KEY)).toBe(JSON.stringify({ sessionId: record.id }));
   expect(localStorage.getItem("hosty.assistant.draft.session-one")).toBe("My retained draft");
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Workspace is unfinished");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(deletionToast()?.textContent).toContain(message);
+  expect(container.querySelector('nav[aria-label="Sessions"]')?.textContent).not.toContain(message);
+  expect(container.querySelector("main")?.textContent).not.toContain(message);
+  expect(button("Delete Conversation")).not.toBeNull();
   expect(window.location.search).toBe("?session=session-one");
+  await act(async () => button("Dismiss notification")!.click());
+  expect(deletionToast()).toBeNull();
+});
+it("unlocks deletion and keeps the draft when both the request and session lookup stall", async () => {
+  await renderDeletion();
+  vi.useFakeTimers();
+  try {
+    vi.mocked(api.deleteSession).mockImplementation(() => new Promise(() => {}));
+    vi.mocked(api.getSession).mockImplementation(() => new Promise(() => {}));
+    await openDelete();
+    const navigation = container.querySelector('nav[aria-label="Sessions"]')!;
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(navigation.querySelector('button[disabled] [role="status"]')?.textContent).toContain("Deleting…");
+    expect(button("Delete Conversation")).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(deletionToast()?.textContent).toContain("Deletion could not be confirmed in time");
+    expect(navigation.querySelector('[role="alert"]')).toBeNull();
+    expect(button("Delete Conversation")).not.toBeNull();
+    expect(vi.mocked(api.deleteSession).mock.lastCall?.[1]?.aborted).toBe(true);
+    expect(vi.mocked(api.getSession).mock.calls.some(([, signal]) => signal?.aborted)).toBe(true);
+    expect(localStorage.getItem("hosty.assistant.draft.session-one")).toBe("My retained draft");
+    expect(window.location.search).toBe("?session=session-one");
+    await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+    expect(deletionToast()).toBeNull();
+  } finally { vi.useRealTimers(); }
 });
 it("ignores a late terminal event after HTTP deletion has already detached the session", async () => {
   vi.mocked(api.deleteSession).mockResolvedValue(undefined);
@@ -524,30 +594,50 @@ it("ignores a late terminal event after HTTP deletion has already detached the s
   await act(async () => previousEmit({ type: "session_deleted", seq: 2, ts: "" }));
   expect(localStorage.getItem("hosty.assistant.session")).toBeNull();
   expect(window.location.search).toBe("");
-  expect(container.textContent).not.toContain("deleted in another window");
+  expect(container.querySelector('main [role="alert"]')).toBeNull();
   expect(api.createSession).not.toHaveBeenCalled();
 });
-it("reports deletion from another window while detaching the active session", async () => {
+it("shows the empty session screen when the active session is deleted in another window", async () => {
   await renderDeletion();
   await act(async () => emit({ type: "session_deleted", seq: 2, ts: "" }));
-  expect(localStorage.getItem("hosty.assistant.session")).toBeNull();
+  expect(localStorage.getItem(WORK_SELECTION_STORAGE_KEY)).toBe("{}");
   expect(localStorage.getItem("hosty.assistant.draft.session-one")).toBeNull();
-  expect(container.textContent).toContain("deleted in another window");
+  expect(window.location.search).toBe("");
+  expect(container.querySelector("#workspace-chat")).toBeNull();
+  expect(button("Delete Conversation")).toBeNull();
+  const center = container.querySelector('[aria-label="Workspace center"]');
+  expect(center?.querySelector("button")?.textContent).toBe("New session");
+  expect(container.querySelector('main [role="alert"]')).toBeNull();
+  expect(deletionToast()).toBeNull();
   expect(api.deleteSession).not.toHaveBeenCalled();
+  expect(api.createSession).not.toHaveBeenCalled();
 });
 
-it.each(["deleted", "retained", "unavailable"])("reconciles a lost non-active deletion response with %s inventory", async outcome => {
+it("clears a failed deletion notice once the same session is deleted in another window", async () => {
+  vi.mocked(api.deleteSession).mockRejectedValue(new api.AssistantApiError("stop_unconfirmed", "Provider stop was not confirmed.", 503));
+  await renderDeletion();
+  await openDelete();
+  expect(deletionToast()?.textContent).toContain("Provider stop was not confirmed.");
+  await act(async () => emit({ type: "session_deleted", seq: 2, ts: "" }));
+  expect(deletionToast()).toBeNull();
+});
+
+it.each(["deleted", "retained", "unavailable", "route missing"])("reconciles a lost non-active deletion response with a %s target session", async outcome => {
   const other = { ...record, id: "other-session", title: "Other conversation" };
   vi.mocked(api.listSessions).mockResolvedValue([record, other]);
   vi.mocked(api.deleteSession).mockRejectedValue(new Error("Lost deletion response"));
   localStorage.setItem("hosty.assistant.draft.other-session", "Other retained draft");
   await renderDeletion();
   expect(api.streamEvents).toHaveBeenCalledTimes(1);
-  expect(api.streamEvents).toHaveBeenCalledWith(record.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function));
-  if (outcome === "deleted") vi.mocked(api.listSessions).mockResolvedValue([record]);
-  if (outcome === "unavailable") vi.mocked(api.listSessions).mockRejectedValue(new Error("Inventory unavailable"));
+  expect(api.streamEvents).toHaveBeenCalledWith(record.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function), { after: 0, recent: "turn" });
+  const missing = new api.AssistantApiError("session_not_found", "Session not found.", 404);
+  vi.mocked(api.getSession).mockResolvedValue(other);
+  if (outcome === "deleted") vi.mocked(api.getSession).mockRejectedValue(missing);
+  if (outcome === "unavailable") vi.mocked(api.getSession).mockRejectedValue(new Error("Session lookup unavailable"));
+  if (outcome === "route missing") vi.mocked(api.getSession).mockRejectedValue(new api.AssistantApiError("not_found", "Unknown route.", 404));
   await openDelete("Other conversation");
-  expect(api.listSessions).toHaveBeenCalledTimes(2);
+  expect(api.getSession).toHaveBeenCalledWith(other.id, expect.any(AbortSignal));
+  expect(api.listSessions).toHaveBeenCalledTimes(1);
   expect(input().value).toBe("My retained draft");
   expect(localStorage.getItem(WORK_SELECTION_STORAGE_KEY)).toBe(JSON.stringify({ sessionId: record.id }));
   expect(window.location.search).toBe("?session=session-one");
@@ -559,17 +649,81 @@ it.each(["deleted", "retained", "unavailable"])("reconciles a lost non-active de
   } else {
     expect(button("Delete Other conversation")).not.toBeNull();
     expect(localStorage.getItem("hosty.assistant.draft.other-session")).toBe("Other retained draft");
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Lost deletion response");
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(deletionToast()?.textContent).toContain("Lost deletion response");
+    expect(container.querySelector('nav[aria-label="Sessions"] [role="alert"]')).toBeNull();
     vi.mocked(api.deleteSession).mockRejectedValue(new Error("Request failed (404)."));
-    vi.mocked(api.listSessions).mockResolvedValue([record]);
-    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === "Delete session")!.click());
+    vi.mocked(api.getSession).mockRejectedValue(missing);
+    await openDelete("Other conversation");
     expect(button("Delete Other conversation")).toBeNull();
+    expect(deletionToast()).toBeNull();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(input().value).toBe("My retained draft");
   }
 });
 
 const navigationTitles = () => [...container.querySelectorAll('nav[aria-label="Sessions"] button span.block[title]')].map(node => node.textContent);
+
+it.each(["empty", "populated"])("waits for the initial Sessions response before showing the %s list", async outcome => {
+  const listing = Promise.withResolvers<api.AssistantSession[]>();
+  vi.mocked(api.listSessions).mockReturnValueOnce(listing.promise);
+  window.history.replaceState({}, "", "/chats");
+  await act(async () => root.render(<ChatsPage />));
+
+  const navigation = container.querySelector('nav[aria-label="Sessions"]')!;
+  const emptyMessage = "Start a new session or create an app.";
+  expect(navigation.querySelector('[role="status"]')?.textContent).toContain("Loading sessions");
+  expect(navigation.textContent).not.toContain(emptyMessage);
+  expect(navigation.querySelector("h1")?.textContent).not.toContain("0");
+
+  const rows = outcome === "empty" ? [] : [record];
+  await act(async () => listing.resolve(rows));
+  expect(navigation.textContent).not.toContain("Loading sessions");
+  expect(navigation.querySelector("h1")?.textContent).toContain(String(rows.length));
+  expect(navigationTitles()).toEqual(rows.map(row => row.title));
+  expect(navigation.textContent?.includes(emptyMessage)).toBe(outcome === "empty");
+});
+
+it("keeps a failed initial Sessions request distinct from an empty response on recovery", async () => {
+  const visible = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  try {
+    vi.mocked(api.listSessions).mockRejectedValue(new Error("Session directory unavailable"));
+    window.history.replaceState({}, "", "/chats");
+    await act(async () => root.render(<ChatsPage />));
+    const navigation = container.querySelector('nav[aria-label="Sessions"]')!;
+    expect(navigation.textContent).not.toContain("Loading sessions");
+    expect(navigation.textContent).not.toContain("Start a new session or create an app.");
+
+    vi.mocked(api.listSessions).mockResolvedValue([]);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(navigation.textContent).toContain("Start a new session or create an app.");
+  } finally { visible.mockRestore(); }
+});
+
+it.each(["cached", "unavailable"])("opens compact history while refreshing a previously %s list", async previous => {
+  localStorage.setItem("hosty.assistant.session", record.id);
+  if (previous === "unavailable") vi.mocked(api.listSessions).mockRejectedValueOnce(new Error("Offline"));
+  await render();
+
+  const refresh = Promise.withResolvers<api.AssistantSession[]>();
+  const refreshList = vi.fn(() => refresh.promise);
+  vi.mocked(api.listSessions).mockImplementation(refreshList);
+  await act(async () => button("Session history")!.click());
+  expect(container.textContent).not.toContain("No sessions yet");
+  if (previous === "cached") expect(button("Rename Conversation")).not.toBeNull();
+  else expect([...container.querySelectorAll('[role="status"]')].some(node => node.textContent?.includes("Loading sessions"))).toBe(true);
+
+  await act(async () => button("Back to conversation")!.click());
+  await act(async () => button("Session history")!.click());
+  expect(refreshList).toHaveBeenCalledOnce();
+  expect(container.textContent).not.toContain("No sessions yet");
+
+  await act(async () => refresh.resolve([]));
+  expect(container.textContent).toContain("No sessions yet");
+  expect(container.textContent).not.toContain("Loading sessions");
+  expect(button("Rename Conversation")).toBeNull();
+});
+
 it("updates an untitled chat header from the first live message without reopening the conversation", async () => {
   record = { ...record, title: null, lastEventSeq: 0, updatedAt: "2026-11-13T10:00:00Z" };
   vi.mocked(api.listSessions).mockResolvedValue([record]);
@@ -657,55 +811,74 @@ it("preserves a newer inventory title against a delayed local rename and later s
   } finally { visible.mockRestore(); }
 });
 
-const renderActivityOrder = async () => {
-  record = { ...record, appIds: ["one"], appContextRevision: 1, updatedAt: "2026-10-18T10:00:00Z" };
-  const newer = { ...record, id: "newer", title: "Newer conversation", updatedAt: "2026-10-18T11:00:00Z" };
+const renderPromptOrder = async () => {
+  record = { ...record, appIds: ["one"], appContextRevision: 1, updatedAt: "2026-10-18T10:00:00Z", lastUserPromptAt: "2026-10-18T10:00:00Z" };
+  const newer = { ...record, id: "newer", title: "Newer conversation", updatedAt: "2026-10-18T11:00:00Z", lastUserPromptAt: "2026-10-18T11:00:00Z" };
   vi.mocked(api.listSessions).mockResolvedValue([record, newer]);
   vi.mocked(api.getSession).mockImplementation(async id => id === newer.id ? newer : record);
   await renderDeletion();
   expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
 };
-it("orders a locally changed autonomy immediately and retains its activity after switching chats", async () => {
-  await renderActivityOrder();
-  vi.mocked(api.setSessionAutonomy).mockResolvedValue({ ...record, autonomy: "autonomous", updatedAt: "2026-10-18T12:00:00Z" });
-  await act(async () => button("Autonomy: Normal")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
-  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(item => item.textContent?.startsWith("Autonomous"))!.click());
-  expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
+it("keeps prompt order when switching chats", async () => {
+  await renderPromptOrder();
+  expect(container.querySelector('button[aria-label^="Autonomy:"]')).toBeNull();
   await act(async () => [...container.querySelectorAll<HTMLButtonElement>('nav button')].find(item => item.textContent?.startsWith("Newer conversation"))!.click());
-  expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
+  expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
 });
-it.each(["session_autonomy_changed", "session_provider_changed", "app_context_changed"])("orders %s activity without allowing replay or late responses to move it backwards", async type => {
-  await renderActivityOrder();
-  vi.mocked(api.getSession).mockResolvedValue({ ...record, autonomy: "autonomous", updatedAt: "2026-10-18T12:00:00Z" });
+it.each(["session_provider_changed", "app_context_changed"])("keeps prompt order during %s and replay", async type => {
+  await renderPromptOrder();
+  vi.mocked(api.getSession).mockResolvedValue({ ...record, updatedAt: "2026-10-18T12:00:00Z" });
   await act(async () => emit({ type, seq: 3, ts: "2026-10-18T12:00:00Z", appIds: ["one"], appContextRevision: 2 }));
-  expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
+  expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
   vi.mocked(api.getSession).mockResolvedValue({ ...record, updatedAt: "2026-10-18T10:30:00Z" });
   await act(async () => emit({ type, seq: 1, ts: "2026-10-18T10:30:00Z", appIds: ["one"], appContextRevision: 1 }));
-  expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
-  if (type !== "app_context_changed") expect(button("Autonomy: Autonomous")).not.toBeNull();
+  expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
 });
 
-it.each(["session_autonomy_changed", "session_provider_changed"])("uses %s activity when the record refresh fails", async type => {
-  await renderActivityOrder();
+it("uses provider change activity when the record refresh fails", async () => {
+  const type = "session_provider_changed";
+  await renderPromptOrder();
   vi.mocked(api.getSession).mockRejectedValue(new Error("Record refresh unavailable"));
-  const settings = type === "session_autonomy_changed" ? { autonomy: "autonomous" }
-    : { connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false };
+  const settings = { connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false };
   await act(async () => emit({ type, seq: 3, ts: "2026-10-18T12:00:00Z", ...settings }));
-  expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
+  expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
   await openSettings();
-  expect(type === "session_autonomy_changed" ? button("Autonomy: Autonomous") : button("Provider: claude")).not.toBeNull();
-  await act(async () => emit({ type, seq: 1, ts: "2026-10-18T10:30:00Z", autonomy: "normal", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
+  expect(button("Provider: claude")).not.toBeNull();
+  await act(async () => emit({ type, seq: 1, ts: "2026-10-18T10:30:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
   await openSettings();
-  expect(type === "session_autonomy_changed" ? button("Autonomy: Autonomous") : button("Provider: claude")).not.toBeNull();
+  expect(button("Provider: claude")).not.toBeNull();
   expect(input().value).toBe("My retained draft");
+});
+
+it.each(["user_message", "session_message_queue"])("promotes a chat only when %s carries a newer prompt timestamp", async type => {
+  await renderPromptOrder();
+  await act(async () => emit({ type, seq: 2, ts: "2026-10-18T13:00:00Z", text: "Saved continuation" }));
+  await act(async () => emit({ type, seq: 3, ts: "2026-10-18T13:01:00Z", lastUserPromptAt: "2026-10-18T10:30:00Z", text: "Earlier queued prompt" }));
+  expect(navigationTitles()).toEqual(["Newer conversation", "Conversation"]);
+  await act(async () => emit({ type, seq: 4, ts: "2026-10-18T13:02:00Z", lastUserPromptAt: "2026-10-18T12:00:00Z", text: "New prompt" }));
+  expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
+  vi.mocked(api.getSession).mockResolvedValue({ ...record, lastEventSeq: 5, updatedAt: "2026-10-18T13:03:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false });
+  await act(async () => emit({ type: "session_provider_changed", seq: 5, ts: "2026-10-18T13:03:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false }));
+  await act(async () => emit({ type, seq: 3, ts: "2026-10-18T13:01:00Z", lastUserPromptAt: "2026-10-18T10:30:00Z", text: "Earlier queued prompt" }));
+  expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
+});
+
+it("retains a prompt observed on the stream when switching to a stale session detail", async () => {
+  await renderPromptOrder();
+  await act(async () => emit({ type: "user_message", seq: 2, ts: "2026-10-18T12:00:00Z", lastUserPromptAt: "2026-10-18T12:00:00Z", text: "New prompt" }));
+  expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
+  const pick = (title: string) => act(async () => [...container.querySelectorAll<HTMLButtonElement>('nav button')].find(item => item.textContent?.startsWith(title))!.click());
+  await pick("Newer conversation");
+  await pick("Conversation");
+  expect(navigationTitles()).toEqual(["Conversation", "Newer conversation"]);
 });
 
 it("refreshes non-selected running sessions through waiting and completion without losing the selected draft", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const visible = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   try {
-    record = { ...record, appIds: ["one"], updatedAt: "2026-10-18T11:00:00Z" };
-    const other = { ...record, id: "background", title: "Background work", status: "running", updatedAt: "2026-10-18T10:00:00Z" };
+    record = { ...record, appIds: ["one"], updatedAt: "2026-10-18T11:00:00Z", lastUserPromptAt: "2026-10-18T11:00:00Z" };
+    const other = { ...record, id: "background", title: "Background work", status: "running", updatedAt: "2026-10-18T10:00:00Z", lastUserPromptAt: "2026-10-18T10:00:00Z" };
     vi.mocked(api.listSessions).mockResolvedValue([record, other]);
     await renderDeletion();
     expect(navigationTitles()).toEqual(["Conversation", "Background work"]);
@@ -714,7 +887,7 @@ it("refreshes non-selected running sessions through waiting and completion witho
     await act(async () => { vi.advanceTimersByTime(5000); });
     await act(async () => emit({ type: "session_status", seq: 2, ts: "2026-10-18T11:30:00Z", status: "running" }));
     await act(async () => refresh([record, { ...other, status: "awaiting_approval", updatedAt: "2026-10-18T12:00:00Z" }]));
-    expect(navigationTitles()).toEqual(["Background work", "Conversation"]);
+    expect(navigationTitles()).toEqual(["Conversation", "Background work"]);
     expect(container.querySelector('[aria-label="Needs attention"]')).not.toBeNull();
     vi.mocked(api.listSessions).mockResolvedValue([record, { ...other, status: "idle", updatedAt: "2026-10-18T13:00:00Z" }]);
     await act(async () => { vi.advanceTimersByTime(5000); });
@@ -726,8 +899,11 @@ it("refreshes non-selected running sessions through waiting and completion witho
     await act(async () => { vi.advanceTimersByTime(15000); });
     expect(api.listSessions).toHaveBeenCalledTimes(calls + 1);
     expect(container.querySelector('[aria-label="Working"]')).not.toBeNull();
+    expect(navigationTitles()).toEqual(["Conversation", "Background work"]);
+    vi.mocked(api.listSessions).mockResolvedValue([record, { ...other, status: "running", updatedAt: "2026-10-18T14:00:00Z", lastUserPromptAt: "2026-10-18T14:05:00Z" }]);
     await act(async () => { vi.advanceTimersByTime(5000); });
     expect(api.listSessions).toHaveBeenCalledTimes(calls + 2);
+    expect(navigationTitles()).toEqual(["Background work", "Conversation"]);
     expect(input().value).toBe("My retained draft");
     expect(window.location.search).toBe("?session=session-one");
   } finally { visible.mockRestore(); vi.useRealTimers(); }
@@ -763,14 +939,15 @@ it("pauses hidden list refreshes and rejects a snapshot overtaken by session del
 });
 
 it("ignores a settings fetch overtaken by a later event even when both share a timestamp", async () => {
-  await renderActivityOrder();
+  await renderPromptOrder();
   let oldReply!: (value: api.AssistantSession) => void;
   vi.mocked(api.getSession).mockImplementationOnce(() => new Promise(resolve => { oldReply = resolve; }));
-  await act(async () => emit({ type: "session_autonomy_changed", seq: 2, ts: "2026-10-18T12:00:00Z", autonomy: "normal" }));
-  vi.mocked(api.getSession).mockResolvedValue({ ...record, updatedAt: "2026-10-18T12:00:00Z", autonomy: "autonomous" });
-  await act(async () => emit({ type: "session_autonomy_changed", seq: 3, ts: "2026-10-18T12:00:00Z", autonomy: "autonomous" }));
-  await act(async () => oldReply({ ...record, updatedAt: "2026-10-18T12:00:00Z", autonomy: "normal" }));
-  expect(button("Autonomy: Autonomous")).not.toBeNull();
+  await act(async () => emit({ type: "session_provider_changed", seq: 2, ts: "2026-10-18T12:00:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
+  vi.mocked(api.getSession).mockResolvedValue({ ...record, updatedAt: "2026-10-18T12:00:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false });
+  await act(async () => emit({ type: "session_provider_changed", seq: 3, ts: "2026-10-18T12:00:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false }));
+  await act(async () => oldReply({ ...record, updatedAt: "2026-10-18T12:00:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
+  await openSettings();
+  expect(button("Provider: claude")).not.toBeNull();
 });
 
 it("does not let a late rename response overwrite settings at the same timestamp", async () => {
@@ -782,13 +959,15 @@ it("does not let a late rename response overwrite settings at the same timestamp
   vi.mocked(api.renameSession).mockImplementation(() => new Promise(resolve => { renameReply = resolve; }));
   await act(async () => container.querySelector<HTMLInputElement>('input[placeholder="Name this session…"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
   vi.mocked(api.getSession).mockRejectedValue(new Error("Refresh unavailable"));
-  await act(async () => emit({ type: "session_autonomy_changed", seq: 3, ts: "2026-10-18T12:00:00Z", autonomy: "autonomous" }));
-  await act(async () => renameReply({ ...record, title: "Renamed", lastEventSeq: 2, updatedAt: "2026-10-18T12:00:00Z", autonomy: "normal" }));
+  await act(async () => emit({ type: "session_provider_changed", seq: 3, ts: "2026-10-18T12:00:00Z", connectionId: "new-provider", connectionRevision: 2, harnessKind: "claude", providerLocked: false }));
+  await act(async () => renameReply({ ...record, title: "Renamed", lastEventSeq: 2, updatedAt: "2026-10-18T12:00:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
   expect(button("Rename Renamed")).not.toBeNull();
   await act(async () => button("Back to conversation")!.click());
-  expect(button("Autonomy: Autonomous")).not.toBeNull();
-  await act(async () => emit({ type: "session_autonomy_changed", seq: 2, ts: "2026-10-18T12:00:00Z", autonomy: "normal" }));
-  expect(button("Autonomy: Autonomous")).not.toBeNull();
+  await openSettings();
+  expect(button("Provider: claude")).not.toBeNull();
+  await act(async () => emit({ type: "session_provider_changed", seq: 2, ts: "2026-10-18T12:00:00Z", connectionId: "old-provider", connectionRevision: 1, harnessKind: "codex", providerLocked: false }));
+  await openSettings();
+  expect(button("Provider: claude")).not.toBeNull();
 });
 
 it("retains a status event sequence against a late same-time rename after switching away", async () => {
@@ -868,7 +1047,7 @@ it("keeps one set of execution controls when creating consecutive profile-enable
     expect(container.querySelectorAll('button[aria-label="Model"], button[aria-label="Agent profile"]')).toHaveLength(0);
     await openSettings();
     expect(document.querySelectorAll('button[aria-label="Model"]')).toHaveLength(1);
-    expect(document.querySelectorAll('[aria-label="Chat provider"]')).toHaveLength(1);
+    expect(document.querySelectorAll('button[aria-label^="Provider:"], [aria-label="Current provider"]')).toHaveLength(1);
   }
 });
 
@@ -897,7 +1076,7 @@ it("applies a profile refresh whose saved timestamp precedes its notification", 
 });
 
 
-it.each(["before", "after"])("retains the newer model when a delayed profile snapshot arrives %s its replacement", async order => {
+it("retains the newer model while one replacement waits for a delayed profile read", async () => {
   record.profileLocked = false;
   record.connectionId = "codex";
   record.selectionRevision = 0;
@@ -921,9 +1100,10 @@ it.each(["before", "after"])("retains the newer model when a delayed profile sna
   await act(async () => emit({ type: "model_selection_changed", revision: 2, selection: latest.executionSelection, seq: 3, ts: latest.updatedAt }));
   await openSettings();
   expect(button("Model")?.textContent).toBe("New model");
-  if (order === "before") await act(async () => releaseStale(stale));
-  await act(async () => releaseLatest?.(latest));
-  if (order === "after") await act(async () => releaseStale(stale));
+  expect(releaseLatest).toBeUndefined();
+  await act(async () => releaseStale(stale));
+  expect(releaseLatest).toBeDefined();
+  await act(async () => releaseLatest!(latest));
   await openSettings();
   expect(button("Model")?.textContent).toBe("New model");
   expect(effortLabel()?.textContent).toBe("High");
@@ -999,10 +1179,10 @@ it.each(["session_status", "app_context_changed"])("refreshes complete settings 
   const refreshed = { ...snapshot, lastEventSeq: 5, updatedAt: "2026-10-26T12:00:04.000Z",
     ...(eventType === "session_status" ? { status: "running", profileLocked: true, providerLocked: true }
       : { appIds: ["notes"], appContextRevision: 1 }) };
-  // All requests started before the overtaking event carry the obsolete lifecycle/context snapshot.
-  const currentRead = responses.length > 2 ? responses.pop() : undefined;
-  await act(async () => { for (const resolve of responses) resolve(snapshot); });
-  await act(async () => currentRead?.(refreshed));
+  expect(responses).toHaveLength(1);
+  await act(async () => responses[0]!(snapshot));
+  expect(responses).toHaveLength(2);
+  await act(async () => responses[1]!(refreshed));
   await openSettings();
   expect(currentProfile()?.textContent).toBe("Reviewer");
   expect(currentProvider()).not.toBeNull();
@@ -1173,6 +1353,52 @@ it("keeps compact selection separate and exposes all creation actions before a w
   expect(api.postMessage).not.toHaveBeenCalled();
 });
 
+it("shows new session creation immediately, blocks duplicate clicks, and clears feedback when creation settles", async () => {
+  window.history.replaceState({}, "", "/chats");
+  let reject!: (error: Error) => void;
+  let finish!: (value: api.AssistantSession) => void;
+  vi.mocked(api.createSession)
+    .mockImplementationOnce(() => new Promise((_resolve, rejectCreation) => { reject = rejectCreation; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => root.render(<ChatsPage />));
+
+  const sidebar = button("New session")!;
+  const navigationPane = sidebar.closest("nav")!.parentElement!;
+  const center = container.querySelector<HTMLButtonElement>('[aria-label="Workspace center"] button')!;
+  await act(async () => {
+    sidebar.click();
+    center.click();
+  });
+  expect(api.createSession).toHaveBeenCalledOnce();
+  expect(sidebar.disabled).toBe(true);
+  expect(sidebar.getAttribute("aria-busy")).toBe("true");
+  expect(sidebar.querySelector('[class*="animate-spin"]')).not.toBeNull();
+  expect(center.disabled).toBe(true);
+  expect(center.getAttribute("aria-busy")).toBe("true");
+  expect(center.textContent).toBe("Creating session…");
+  expect(navigationPane.classList.contains("hidden")).toBe(false);
+  expect(container.querySelector("#workspace-chat")).toBeNull();
+
+  await act(async () => reject(new Error("Could not create session")));
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Could not create session");
+  expect(sidebar.disabled).toBe(false);
+  expect(sidebar.getAttribute("aria-busy")).not.toBe("true");
+  expect(center.disabled).toBe(false);
+  expect(center.getAttribute("aria-busy")).not.toBe("true");
+  expect(center.textContent).toBe("New session");
+
+  await act(async () => center.click());
+  expect(api.createSession).toHaveBeenCalledTimes(2);
+  expect(center.getAttribute("aria-busy")).toBe("true");
+  await act(async () => finish({ ...record, id: "created-session", title: "Created session" }));
+  expect(container.querySelector("#workspace-chat")?.getAttribute("aria-label")).toBe("Created session");
+  expect(window.location.search).toBe("?session=created-session");
+  expect(sidebar.disabled).toBe(false);
+  expect(sidebar.getAttribute("aria-busy")).not.toBe("true");
+  expect(navigationPane.classList.contains("hidden")).toBe(true);
+  expect(api.postMessage).not.toHaveBeenCalled();
+});
+
 it.each([
   { path: "/chats", key: "hosty.harness.chats.session", Page: ChatsPage },
   { path: "/development", key: "hosty.harness.workspaces.session", Page: DevelopmentPage },
@@ -1238,7 +1464,7 @@ it.each(["/chats", "/development"])("preserves the compact assistant's independe
   window.history.replaceState({}, "", "/assistant");
   await render();
   expect(input().value).toBe("Compact retained draft");
-  expect(api.streamEvents).toHaveBeenLastCalledWith(compact.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function));
+  expect(api.streamEvents).toHaveBeenLastCalledWith(compact.id, expect.any(Function), expect.any(AbortSignal), expect.any(Function), { after: 0, recent: "turn" });
   expect(api.createSession).not.toHaveBeenCalled(); expect(api.postMessage).not.toHaveBeenCalled();
 });
 

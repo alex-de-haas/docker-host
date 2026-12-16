@@ -22,27 +22,46 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
         try { return await inspectionRecords.ReadAsync<PublicationRecord>(FilePath(id), ct); }
         catch (Exception ex) when (ex is JsonException or IOException) { return null; }
     }
+    internal async Task<bool> CanInspectRecordAsync(PublicationRecord record, DevelopmentWorkspace tree, string userId, CancellationToken ct)
+    {
+        if (!record.MatchesWorktree(tree, userId)) return false;
+        if (record.PermissionSource is null) return true;
+        try { await RequireOwner(record.Owner, ct, record.PermissionSource); }
+        catch (PublicationException) { return false; }
+        return true;
+    }
     private Task<PublicationRecord?> Read(string id, CancellationToken ct) => JsonStorage.ReadAsync<PublicationRecord>(FilePath(id), ct);
     private async Task<T> Locked<T>(Func<Task<T>> action, CancellationToken ct)
     {
         await gate.WaitAsync(ct);
         try { return await action(); } finally { gate.Release(); }
     }
-    internal async Task RequireOwner(WorkspaceOwner owner, CancellationToken ct)
+    internal async Task RequireOwner(WorkspaceOwner owner, CancellationToken ct, CoreAppPermissionSource? permissionSource = null)
     {
-        var app = await apps.GetAppAsync(owner.AppId, ct);
         var user = (await users.ReadAsync(ct)).Users.FirstOrDefault(u => u.Id == owner.UserId && !u.Disabled);
-        if ((!owner.IsExternal && (app?.InstalledAt != owner.Installation || app.GrantedCorePermissions?.Contains(CoreAppPermissions.Sources) != true)) || user is null || !AppAccessPolicy.IsAdmin(user))
-            throw new PublicationException("forbidden", "The assistant installation or administrator publication grant is no longer valid.");
+        if (user is null || !AppAccessPolicy.IsAdmin(user))
+            throw new PublicationException("forbidden", "Publication requires a current administrator.");
+        if (owner.IsExternal) return;
+        var app = await apps.GetAppAsync(owner.AppId, ct);
+        if (app is null || app.InstalledAt != owner.Installation)
+            throw new PublicationException("forbidden", "The session's application installation changed.");
+        if (permissionSource is not null)
+        {
+            app = await apps.GetAppAsync(permissionSource.AppId, ct);
+            if (app is null || app.InstalledAt != permissionSource.Installation || !AppManagementAuthorization.HasPermission(app, CoreAppPermissions.AgentProviders))
+                throw new PublicationException("forbidden", "The originating consumer installation or its reviewed agent access changed.");
+        }
+        if (!AppManagementAuthorization.HasPermission(app, CoreAppPermissions.Sources))
+            throw new PublicationException("forbidden", "The application providing publication authority requires reviewed apps.sources.full access.");
     }
-    public async Task<PublicationConnections> ConnectionsAsync(WorkspaceOwner owner, CancellationToken ct)
+    public async Task<PublicationConnections> ConnectionsAsync(WorkspaceOwner owner, CancellationToken ct, CoreAppPermissionSource? permissionSource = null)
     {
-        await RequireOwner(owner, ct);
+        await RequireOwner(owner, ct, permissionSource);
         return new((await connections.ProfileAsync(owner.UserId, ct)).Connections.Where(c => connections.Providers.Contains(c.Provider) && connections.Providers.Resolve(c.Provider).Publication is not null).ToArray());
     }
-    public Task<PublicationList> ListAsync(WorkspaceOwner? owner, CancellationToken ct, bool canonical = false) => Locked(async () =>
+    public Task<PublicationList> ListAsync(WorkspaceOwner? owner, CancellationToken ct, bool canonical = false, CoreAppPermissionSource? permissionSource = null) => Locked(async () =>
     {
-        if (owner is not null) await RequireOwner(owner, ct);
+        if (owner is not null) await RequireOwner(owner, ct, permissionSource);
         var list = new List<PublicationRecord>();
         if (Directory.Exists(Root)) foreach (var file in Directory.EnumerateFiles(Root, "*.json"))
         {
@@ -75,27 +94,34 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
         // A pause may have been admitted during the provider request.
         await CleanupAsync(id, ct, background: true);
     }
-    public Task<PublicationRecord> ObserveAsync(string id, WorkspaceOwner? owner, CancellationToken ct, bool canonical = false) => Locked(async () =>
+    public async Task<PublicationRecord> ObserveAsync(string id, WorkspaceOwner? owner, CancellationToken ct, bool canonical = false, CoreAppPermissionSource? permissionSource = null) =>
+        await ObserveIfConfiguredAsync(id, owner, ct, canonical, permissionSource) ?? throw new PublicationException("not_found", "Publication not found.");
+    internal Task<PublicationRecord?> ObserveIfConfiguredAsync(string id, WorkspaceOwner? owner, CancellationToken ct, bool canonical = false, CoreAppPermissionSource? permissionSource = null) => Locked<PublicationRecord?>(async () =>
     {
-        var r = await Read(id, ct) ?? throw new PublicationException("not_found", "Publication not found.");
+        if (owner is not null) await workspaces.Read(id, owner, ct);
+        var r = await Read(id, ct);
+        if (r is null)
+        {
+            if (owner is not null) await RequireOwner(owner, ct, permissionSource);
+            return null;
+        }
         if (owner is not null)
         {
-            await workspaces.Read(id, owner, ct);
             if (r.Owner.UserId != owner.UserId || !canonical && (r.Owner.AppId != owner.AppId || r.Owner.Installation != owner.Installation))
                 throw new PublicationException("connection_required", "This publication uses another user's private connection.");
         }
-        var result = await Observe(r, ct, canonical ? owner : null);
+        var result = await Observe(r, ct, canonical ? owner : null, permissionSource);
         return owner is null ? result : ProjectSession(result, owner);
     }, ct);
     private static PublicationRecord ProjectSession(PublicationRecord record, WorkspaceOwner actor)
         => record with { Operations = record.Operations.Where(o => o.Actor?.SameIdentity(actor) == true || o.Actor is null && record.Owner.SameIdentity(actor)).ToArray() };
 
-    private async Task<PublicationRecord> Observe(PublicationRecord r, CancellationToken ct, WorkspaceOwner? actor = null)
+    private async Task<PublicationRecord> Observe(PublicationRecord r, CancellationToken ct, WorkspaceOwner? actor = null, CoreAppPermissionSource? permissionSource = null)
     {
         if (!await workspaces.CanObservePublicationAsync(r.WorkspaceId, ct)) return r;
         try
         {
-            await RequireOwner(actor ?? r.Owner, ct);
+            await RequireOwner(actor ?? r.Owner, ct, actor is null ? r.PermissionSource : permissionSource);
             await workspaces.RequireParticipationSourceAsync(await workspaces.Read(r.WorkspaceId, null, ct), r.Owner.UserId, ct);
             r = await connections.UseForSourceAsync(r.Owner.UserId, r.ConnectionId, async c =>
             {
@@ -174,14 +200,14 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
         }
         await Dependencies(current, ct, input.Outcome == "merged");
     }
-    public Task<PublicationRecord> CommandAsync(string id, WorkspaceOwner owner, string kind, PublicationCommand input, CancellationToken ct, bool canonical = false, Func<CancellationToken, Task>? validateCaller = null)
+    public Task<PublicationRecord> CommandAsync(string id, WorkspaceOwner owner, string kind, PublicationCommand input, CancellationToken ct, bool canonical = false, Func<CancellationToken, Task>? validateCaller = null, CoreAppPermissionSource? permissionSource = null)
         => Locked(async () =>
     {
         if (!Guid.TryParse(input.RequestId, out _) || kind is not ("resolve-review" or "commit" or "configure" or "push" or "publish" or "link" or "ready" or "merge" or "complete" or "corrective"))
             throw new PublicationException("request_invalid", "Supply a UUID requestId and a supported publication operation.");
         if (input.PolicyAmendment is not null && kind != "configure")
             throw new PublicationException("policy_amendment_invalid", "Policy amendments belong to configure only.");
-        await RequireOwner(owner, ct);
+        await RequireOwner(owner, ct, permissionSource);
         var w = await workspaces.ObserveAsync(id, owner, ct);
         var remote = await workspaces.PublicationRemoteAsync(w, ct, validateGrant: owner.UserId == w.Owner.UserId);
         var r = await Read(id, ct);
@@ -200,13 +226,30 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
             if (r!.Url is not null) await workspaces.AddPublicationReferenceAsync(id, owner, r.Url, ct);
             return ProjectSession(r, owner);
         }
+        if (r is not null)
+        {
+            // An older Core may have journaled the commit failure only in the workspace.
+            var failedCommit = r.Operations.FirstOrDefault(o =>
+                o is { Kind: "commit", State: "pending" } && HasFailedWorkspaceCommit(w, r.Owner, o));
+            if (failedCommit is not null)
+            {
+                if (validateCaller is not null) await validateCaller(ct);
+                var diagnostic = CommitFailed();
+                var settled = failedCommit with { State = "failed", Error = diagnostic.Message, ErrorCode = diagnostic.Code };
+                r = r with { Operations = r.Operations.Select(o => o.Id == settled.Id ? settled : o).ToArray() };
+                await Save(r);
+                if (previous?.Id == settled.Id) previous = settled;
+            }
+            if (previous is { Kind: "commit", State: "failed" } && HasFailedWorkspaceCommit(w, r.Owner, previous))
+                throw CommitFailed();
+        }
         if (r?.Operations.Any(o => o.Id != input.RequestId && o.State == "pending") == true) throw new PublicationException("operation_pending", "Recover the previous operation with its original request ID first.");
         if (r is null)
         {
             if (kind != "configure" || string.IsNullOrWhiteSpace(input.ConnectionId)) throw new PublicationException("connection_required", "Configure a concrete user source connection before publication.");
             var sourceProvider = connections.Providers.ForUrl(remote?.Repository ?? w.Repository);
             var repository = Publication(sourceProvider.Descriptor.Id).NormalizeRepository(remote?.Repository ?? w.Repository);
-            r = new PublicationRecord { Provider = sourceProvider.Descriptor.Id, WorkspaceId = id, Owner = owner, Repository = repository, HeadRepository = repository,
+            r = new PublicationRecord { Provider = sourceProvider.Descriptor.Id, WorkspaceId = id, Owner = owner, PermissionSource = permissionSource, Repository = repository, HeadRepository = repository,
                 ConnectionId = input.ConnectionId, Branch = w.Branch, TargetBranch = remote?.TargetBranch ?? w.TargetBranch };
         }
         if (remote is not null && remote.Grant.ConnectionId != r.ConnectionId)
@@ -286,16 +329,15 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
                 var contributors = input.Contributors ?? [];
                 if (contributors.Length > 20 || contributors.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 300 || v.Any(char.IsControl) || !v.Contains('<') || !v.EndsWith('>')))
                     throw new PublicationException("attribution_invalid", "Supply recorded contributor names and no-reply emails.");
-                var message = input.Message ?? "";
-                foreach (var contributor in contributors)
-                    if (!message.Split('\n').Any(line => line.Trim().Equals("Co-Authored-By: " + contributor, StringComparison.OrdinalIgnoreCase)))
-                        message += "\n\nCo-Authored-By: " + contributor;
+                op = op with { Author = identity };
                 record = record with { Contributors = record.Contributors.Concat(contributors).Distinct().ToArray(),
-                    Operations = record.Operations.Select(o => o.Id == input.RequestId ? o with { Author = identity } : o).ToArray() };
+                    Operations = record.Operations.Select(o => o.Id == input.RequestId ? op : o).ToArray() };
                 await Save(record);
-                var committed = await workspaces.CommandAsync(id, owner, "commit", new(input.RequestId, input.ExpectedHead, message, input.Paths, identity.Name, identity.Email, ReviewId: input.ReviewId), ct);
+                var committed = await workspaces.CommandAsync(id, owner, "commit", CommitCommand(input, identity), ct);
                 if (committed.Operations.LastOrDefault(o => o.Id == input.RequestId)?.State != "succeeded")
-                    throw new PublicationException("commit_uncertain", "Inspect the workspace commit operation before retrying.");
+                    throw HasFailedWorkspaceCommit(committed, record.Owner, op)
+                        ? CommitFailed()
+                        : new PublicationException("commit_uncertain", "Inspect the workspace commit operation before retrying.");
             }
             else if (kind == "push")
             {
@@ -401,7 +443,7 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
                         !await workspaces.CanObservePublicationAsync(id, ct))
                         throw new PublicationException("workspace_closed", "Resume retained workspace source before amending publication policy.");
                     if (validateCaller is not null) await validateCaller(ct);
-                    await RequireOwner(owner, ct);
+                    await RequireOwner(owner, ct, permissionSource);
                     await Save(record);
                 }, ct);
             else await Save(record);
@@ -415,6 +457,12 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
             // Preserve pending intent: an HTTP error may follow a successful push, fork or PR mutation.
             var definiteFailure = ex is PublicationException pe && pe.Code is not ("publication_provider_unavailable" or "publication_push_uncertain" or "publication_merge_uncertain" or "publication_fork_unavailable" or "publication_commit_uncertain");
             var diagnostic = ex as PublicationException;
+            if (kind == "commit" && ex is AppLifecycleException &&
+                await HasFailedWorkspaceCommitAsync(id, owner, record, input.RequestId))
+            {
+                definiteFailure = true;
+                diagnostic = CommitFailed();
+            }
             record = record with { Operations = record.Operations.Select(o => o.Id == input.RequestId ? o with {
                 State = definiteFailure ? "failed" : "pending",
                 ErrorCode = diagnostic?.SafeDiagnostic == true ? diagnostic.Code : null,
@@ -425,10 +473,45 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
         if (record.Url is not null) await workspaces.AddPublicationReferenceAsync(id, owner, record.Url, ct);
         await audit.AppendAsync(new("audit_" + Guid.NewGuid().ToString("N"), "development.publication." + kind, "workspace", id, "succeeded", owner.UserId, clock.UtcNow,
             new Dictionary<string, string> { ["requestId"] = input.RequestId }), ct);
-        var observed = await Observe(record, ct, canonical ? owner : null);
+        var observed = await Observe(record, ct, canonical ? owner : null, permissionSource);
         if (validateCaller is not null) await validateCaller(ct);
         return ProjectSession(observed, owner);
     }, ct);
+    private static WorkspaceCommand CommitCommand(PublicationCommand input, PublicationIdentity identity)
+    {
+        var message = input.Message ?? "";
+        foreach (var contributor in input.Contributors ?? [])
+            if (!message.Split('\n').Any(line => line.Trim().Equals("Co-Authored-By: " + contributor, StringComparison.OrdinalIgnoreCase)))
+                message += "\n\nCo-Authored-By: " + contributor;
+        return new(input.RequestId, input.ExpectedHead, message, input.Paths, identity.Name, identity.Email, ReviewId: input.ReviewId);
+    }
+
+    private static bool HasFailedWorkspaceCommit(DevelopmentWorkspace workspace, WorkspaceOwner publicationOwner, PublicationOperation operation)
+    {
+        var receipt = workspace.Operations.FirstOrDefault(o => o.Id == operation.Id);
+        return receipt is { Kind: "commit", State: "failed", ResultHead: null, Actor: { } actor } &&
+            actor.SameIdentity(operation.Actor ?? publicationOwner) &&
+            operation.Author is { } author &&
+            receipt.Fingerprint == DevelopmentWorkspaceService.Hash(CoreJson.Text(CommitCommand(operation.Input, author)));
+    }
+
+    private async Task<bool> HasFailedWorkspaceCommitAsync(string id, WorkspaceOwner actor, PublicationRecord record, string requestId)
+    {
+        try
+        {
+            var operation = record.Operations.First(o => o.Id == requestId);
+            return HasFailedWorkspaceCommit(await workspaces.Read(id, actor, CancellationToken.None), record.Owner, operation);
+        }
+        catch (Exception ex) when (ex is AppLifecycleException or IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Unavailable evidence cannot settle an operation or replace its original error.
+            return false;
+        }
+    }
+
+    private static PublicationException CommitFailed() => new("commit_failed",
+        "The workspace commit failed. Inspect its receipt and use a new request ID after addressing the failure.", safeDiagnostic: true);
+
     private static void RequireHead(DevelopmentWorkspace w, PublicationCommand input)
     {
         if (w.State != "active" || w.Observation is not { State: "ok", Conflict: false, Local: { Files.Count: 0, Truncated: false } } || string.IsNullOrEmpty(input.ExpectedHead) || w.Observation.Head != input.ExpectedHead)
@@ -441,7 +524,7 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
             if (background && !await workspaces.CanObserveInBackgroundAsync(id, ct)) return false;
             var r = await Read(id, ct);
             if (r is null || !r.CleanupRequested || r.Outcome is null || !await workspaces.CanObservePublicationAsync(id, ct)) return false;
-            await RequireOwner(r.Owner, ct);
+            await RequireOwner(r.Owner, ct, r.PermissionSource);
             r = await Observe(r, ct);
             if (r.Observation is { State: "unavailable" }) return false;
             if (r.Observation?.Head != r.PublishedHead) return false;
