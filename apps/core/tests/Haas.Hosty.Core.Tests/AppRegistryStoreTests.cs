@@ -218,7 +218,9 @@ public sealed class AppRegistryStoreTests
                 "entrypoint": { "endpoint": "http", "path": "/" },
                 "navigation": [
                   { "label": "Notes", "path": "/" },
-                  { "label": "Settings", "path": "/settings" }
+                  { "label": "Settings", "path": "/settings" },
+                  { "label": "Review", "path": "/review?view=worktrees#details", "workspaceReview": true },
+                  { "label": "Unresolved", "path": "/unresolved", "endpoint": "internal", "workspaceReview": true }
                 ]
               }
             }
@@ -244,12 +246,25 @@ public sealed class AppRegistryStoreTests
             {
                 Assert.Equal("Notes", item.Label);
                 Assert.Equal("http://acom-dexample-dnotesz.hosty.localhost:3100/", item.EmbeddedUrl);
+                Assert.False(item.WorkspaceReview);
             },
             item =>
             {
                 Assert.Equal("Settings", item.Label);
                 Assert.Equal("/settings", item.Path);
                 Assert.Equal("http://acom-dexample-dnotesz.hosty.localhost:3100/settings", item.EmbeddedUrl);
+                Assert.False(item.WorkspaceReview);
+            },
+            item =>
+            {
+                Assert.Equal("/review?view=worktrees#details", item.Path);
+                Assert.Equal("http://acom-dexample-dnotesz.hosty.localhost:3100/review?view=worktrees#details", item.EmbeddedUrl);
+                Assert.True(item.WorkspaceReview);
+            },
+            item =>
+            {
+                Assert.Equal("Unresolved", item.Label);
+                Assert.False(item.WorkspaceReview);
             });
     }
 

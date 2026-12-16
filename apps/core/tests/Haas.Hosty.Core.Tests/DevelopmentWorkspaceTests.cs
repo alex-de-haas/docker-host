@@ -213,7 +213,7 @@ public sealed partial class CoreLifecycleServiceTests
     [Fact]
     public async Task Workspace_ExplicitMergeReportsConflictsAndAbortRestoresHead()
     {
-        var (f, origin) = await SourceFixtureAsync();
+        var (f, origin) = await SourceFixtureAsync(shortPaths: true);
         var service = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock);
         var owner = WorkspaceTestOwner(f);
         var w = await service.PrepareAsync(owner, WorkspaceRequest(), default);
@@ -223,22 +223,30 @@ public sealed partial class CoreLifecycleServiceTests
         await RunGitAsync(origin, ["add", "."]); await RunGitAsync(origin, ["-c", "user.name=Test Agent", "-c", "user.email=agent@example.test", "commit", "-m", "target"]);
         var head = w.Observation!.Head;
         w = await service.CommandAsync(w.Id, owner, "merge", WorkspaceCommit(head!, "Merge main"), default);
-        Assert.Equal("conflict", w.Operations.Last().State);
+        var merge = Assert.Single(w.Operations, operation => operation.Kind == "merge");
+        Assert.Equal("conflict", merge.State);
+        Assert.Equal(new[] { "README.md" }, merge.MergeConflict!.Paths);
+        Assert.False(merge.MergeConflict.Truncated);
         Assert.True(w.Observation!.Conflict);
         w = await service.CommandAsync(w.Id, owner, "abort-merge", new(Guid.NewGuid().ToString(), head), default);
         Assert.False(w.Observation!.Conflict);
         Assert.Equal(head, w.Observation.Head);
         Assert.Empty(w.Observation.Local!.Files);
         Assert.DoesNotContain(w.Operations, operation => operation.State is "pending" or "unknown" or "conflict");
-        Assert.Contains(w.Operations, operation => operation.Kind == "merge" && operation.State == "failed");
+        var aborted = Assert.Single(w.Operations, operation => operation.Kind == "merge");
+        Assert.Equal(merge.Id, aborted.Id);
+        Assert.Equal("failed", aborted.State);
+        Assert.Equal(new[] { "README.md" }, aborted.MergeConflict!.Paths);
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Workspace_NativeMergeResolutionReconcilesOnlyProvenAncestry(bool complete)
+    [InlineData(true, null)]
+    [InlineData(false, null)]
+    [InlineData(true, "pending")]
+    [InlineData(true, "conflict")]
+    public async Task Workspace_NativeMergeResolutionReconcilesOnlyProvenAncestry(bool complete, string? oldState)
     {
-        var (f, origin) = await SourceFixtureAsync();
+        var (f, origin) = await SourceFixtureAsync(shortPaths: true);
         var service = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock);
         var owner = WorkspaceTestOwner(f);
         var tree = await service.PrepareAsync(owner, WorkspaceRequest() with { SessionPath = null }, default);
@@ -251,6 +259,19 @@ public sealed partial class CoreLifecycleServiceTests
         tree = await service.CommandAsync(tree.Id, owner, "merge", input, default);
         var pending = tree.Operations.Last();
         Assert.Equal("conflict", pending.State);
+        Assert.Equal(new[] { "README.md" }, pending.MergeConflict!.Paths);
+        if (oldState is not null)
+        {
+            var retained = tree with { Operations = [.. tree.Operations[..^1], pending with { State = oldState, MergeConflict = null }] };
+            await JsonStorage.WriteAsync(Path.Combine(f.Paths.CoreRoot, "development/workspaces", tree.Id + ".json"), retained);
+            service = new(f.Paths, f.Apps, f.Clock);
+            if (oldState == "pending")
+            {
+                tree = await service.CommandAsync(tree.Id, owner, "merge", input, default);
+                Assert.Equal("conflict", tree.Operations.Last().State);
+                Assert.Equal(new[] { "README.md" }, tree.Operations.Last().MergeConflict!.Paths);
+            }
+        }
         if (complete)
         {
             await File.WriteAllTextAsync(Path.Combine(tree.Path, "README.md"), "resolved change\n");
@@ -268,7 +289,9 @@ public sealed partial class CoreLifecycleServiceTests
         var head = tree.Observation.Head;
         tree = await service.CommandAsync(tree.Id, owner, "merge", input, default);
         Assert.Equal(head, tree.Observation!.Head);
-        Assert.Equal(pending.Fingerprint, tree.Operations.Last().Fingerprint);
+        var resolved = Assert.Single(tree.Operations, operation => operation.Id == input.RequestId);
+        Assert.Equal(pending.Fingerprint, resolved.Fingerprint);
+        Assert.Equal(oldState == "conflict" ? null : new[] { "README.md" }, resolved.MergeConflict!.Paths);
         if (complete) Assert.Equal("preserve this\n", await File.ReadAllTextAsync(Path.Combine(tree.Path, "later.txt")));
     }
 

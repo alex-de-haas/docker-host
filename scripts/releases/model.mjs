@@ -14,7 +14,12 @@ export function validatePublisher(config) {
   for (const app of config.apps ?? []) {
     if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(app.id ?? '') || apps.has(app.id)) throw new Error('Invalid or duplicate app target.');
     apps.add(app.id); relativePath(app.manifest);
+    if (app.sourceIgnoreOptionalPeers !== undefined && typeof app.sourceIgnoreOptionalPeers !== 'boolean') throw new Error('Source optional-peer projection must be boolean.');
     if (!app.profiles?.length) throw new Error('Every app needs production profiles.');
+    const excluded = app.excludedDevelopmentProfiles;
+    if (excluded !== undefined && (!Array.isArray(excluded) || new Set(excluded).size !== excluded.length
+      || excluded.some(key => typeof key !== 'string' || !key.trim() || app.profiles.includes(key))))
+      throw new Error(`Invalid excluded development profiles for ${app.id}.`);
   }
   const images = new Set();
   for (const image of config.images ?? []) {
@@ -25,14 +30,47 @@ export function validatePublisher(config) {
   return config;
 }
 
-export function appRelease({ manifest, app, sourceCommit, sourceFingerprint, artifacts, previous, files = [] }) {
+export function releaseProfileKeys(manifest, app) {
+  const excluded = new Set(app.excludedDevelopmentProfiles);
+  for (const key of app.profiles)
+    if (!manifest.runtimeProfiles.some(profile => profile.key === key && !profile.development))
+      throw new Error(`Missing production profile ${key}.`);
+  for (const key of excluded)
+    if (!manifest.runtimeProfiles.some(profile => profile.key === key && profile.development))
+      throw new Error(`Excluded profile ${key} is not a development profile of ${app.id}.`);
+  const keep = new Set(manifest.runtimeProfiles
+    .filter(profile => app.profiles.includes(profile.key) || (profile.development && !excluded.has(profile.key)))
+    .map(profile => profile.key));
+  if (manifest.defaultRuntime && !keep.has(manifest.defaultRuntime))
+    throw new Error(`Default runtime ${manifest.defaultRuntime} is excluded from publication for ${app.id}.`);
+  return keep;
+}
+
+export function artifactIdentity({ sourceEvidence: _evidence, ...artifact }) { return artifact; }
+
+export function appRelease({ manifest, app, repository, sourceCommit, sourceFingerprint, artifacts, previous, files = [] }) {
   if (!fullCommit(sourceCommit)) throw new Error('A qualified full source commit is required.');
   if (manifest.id !== app.id) throw new Error('Manifest identity differs from its publication target.');
-  const emitted = structuredClone(manifest); emitted.schemaVersion = 'app.0.2';
-  if (emitted.source) emitted.source.manifestPath = app.manifest;
-  const keep = new Set(emitted.runtimeProfiles.filter(p => p.development || app.profiles.includes(p.key)).map(p => p.key));
-  for (const profile of app.profiles) if (!emitted.runtimeProfiles.some(p => p.key === profile && !p.development)) throw new Error(`Missing production profile ${profile}.`);
-  emitted.runtimeProfiles = emitted.runtimeProfiles.filter(p => keep.has(p.key));
+  const emitted = structuredClone(manifest);
+  emitted.schemaVersion = manifest.schemaVersion === 'app.0.3' ? 'app.0.3' : 'app.0.2';
+  const namedPrimary = emitted.sources && typeof emitted.primarySource === 'string' && Object.hasOwn(emitted.sources, emitted.primarySource)
+    ? emitted.sources[emitted.primarySource] : undefined;
+  if (namedPrimary && repository) {
+    const url = URL.parse(namedPrimary.repository);
+    const name = url?.pathname.replace(/\/+$/, '').replace(/\.git$/i, '').slice(1).toLowerCase();
+    if (url?.origin !== 'https://github.com' || url.username || url.password || url.search || url.hash || name !== repository.toLowerCase())
+      throw new Error('The primary source repository must match the qualified publication checkout.');
+  }
+  const releaseSource = namedPrimary ?? emitted.source;
+  if (releaseSource) releaseSource.manifestPath = app.manifest;
+  const keep = releaseProfileKeys(manifest, app);
+  const omitted = new Set(emitted.runtimeProfiles.filter(profile => !keep.has(profile.key)).map(profile => profile.key));
+  emitted.runtimeProfiles = emitted.runtimeProfiles.filter(profile => keep.has(profile.key));
+  const retainedTypes = new Set(emitted.runtimeProfiles.map(profile => profile.type));
+  // Storage runtime selectors can also match a runtime type on a retained profile.
+  for (const storage of [emitted.data, emitted.cache])
+    if (storage?.targets)
+      storage.targets = storage.targets.filter(target => !omitted.has(target.runtime) || retainedTypes.has(target.runtime));
   const identities = [];
   let hasSource = false;
   for (const service of emitted.services) {
@@ -47,14 +85,17 @@ export function appRelease({ manifest, app, sourceCommit, sourceFingerprint, art
     }
   }
   if (hasSource) {
+    if (emitted.sources != null && !namedPrimary)
+      throw new Error('Publishing localCommand profiles with named sources requires a declared primarySource.');
     const prior = previous?.source;
     const pin = app.sourceReusable === true && prior?.inputFingerprint === sourceFingerprint && fullCommit(prior.commit) ? prior.commit : sourceCommit;
-    emitted.source = { ...emitted.source, commit: pin };
+    if (releaseSource) releaseSource.commit = pin;
+    else emitted.source = { commit: pin };
     identities.push({ type: 'source', commit: pin, inputFingerprint: sourceFingerprint, fingerprintFormat: 'hosty-source-inputs.0.1' });
   }
-  identities.sort((a,b) => canonical(a).localeCompare(canonical(b), 'en'));
-  // Source HEAD, validation-run identity and publication time do not manufacture a new release.
-  const releaseId = identity({ manifest: emitted, artifacts: identities, files });
+  identities.sort((a,b) => canonical(artifactIdentity(a)).localeCompare(canonical(artifactIdentity(b)), 'en'));
+  // Publishing attempts and source HEAD do not manufacture a new release.
+  const releaseId = identity({ manifest: emitted, artifacts: identities.map(artifactIdentity), files });
   return { manifest: emitted, descriptor: { schemaVersion: 'app-release.0.1', releaseId, appId: app.id,
     version: emitted.version, sourceCommit, manifestSha256: sha256(canonical(emitted) + '\n'), profiles: app.profiles,
     artifacts: identities, files, ...(hasSource ? { source: identities.find(a => a.type === 'source') } : {}) } };
@@ -70,7 +111,7 @@ export function platformRelease({ version, sourceCommit, assets, repository, rid
   }
   // URLs contain the release ID and are deliberately excluded from its canonical input.
   const identityAssets = sorted.map(({ url: _url, ...a }) => a);
-  const releaseId = identity({ version, sourceCommit, assets: identityAssets });
+  const releaseId = identity({ version, sourceCommit, assets: identityAssets.map(artifactIdentity) });
   const tag = `platform-v${version}-${releaseId}`;
   return { tag, descriptor: { schemaVersion: 'hosty-platform-release.0.1', releaseId, version, sourceCommit,
     assets: identityAssets.map(a => ({ ...a, url: `https://github.com/${repository}/releases/download/${tag}/${a.fileName}` })) } };
@@ -93,6 +134,9 @@ export function promotionDecision({ config, feedId, kind, releaseId, current, ex
   if (kind === 'manual' && (typeof evidence !== 'string' || !evidence.trim())) throw new Error('Manual promotion needs stabilization evidence.');
   if (current === releaseId) return false;
   if (kind === 'manual' && expected !== (current ?? 'first')) throw new Error('The reviewed feed pointer changed; select again.');
-  if (currentSource && sourceCommit !== currentSource && !isAncestor(currentSource, sourceCommit)) throw new Error('Promotion would regress or diverge from the selected feed.');
+  if (currentSource && sourceCommit !== currentSource && !isAncestor(currentSource, sourceCommit)) {
+    if (kind === 'automatic' && isAncestor(sourceCommit, currentSource)) return false;
+    throw new Error('Promotion would regress or diverge from the selected feed.');
+  }
   return true;
 }

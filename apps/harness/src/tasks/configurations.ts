@@ -13,7 +13,7 @@ export type TaskConfiguration = {
   version: 1; selection: TaskSelection; scope: TaskConfigurationScope; createdAt: string;
   name: string; rationale: string; directoryRevision: number; requestHash: string;
   launchMode: "new" | "adopt"; sessionId?: string;
-  adoption?: { id: string; before: string; configurationSnapshot: string; autonomyRevision: number; cancellationGeneration: number; approved: boolean };
+  adoption?: { id: string; configurationSnapshot: string; cancellationGeneration: number; approved?: boolean; autonomyRevision?: number };
   /** An immutable role snapshot, never inserted into the saved profile directory. */
   profile: AgentProfile;
   binding: Pick<SessionRecord, "connectionId" | "connectionRevision" | "connectionIdentity" | "harnessKind">;

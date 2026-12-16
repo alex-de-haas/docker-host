@@ -17,7 +17,9 @@ describe("application-owned catalog settings", () => {
     updateMarketplaceSettings("https://custom.example/catalog.json", "https://legacy.example/catalog.json");
     vi.stubEnv("HOSTY_MARKETPLACE_SOURCE_URL", "https://changed-environment.example/catalog.json"); reset();
     expect(getRuntime().options.sourceUrl).toBe("https://custom.example/catalog.json");
-    expect(statSync(join(directory, "settings.json")).mode & 0o777).toBe(0o600);
+    // Windows exposes the writable bit uniformly; owner-only mode is a POSIX assertion.
+    const mode = statSync(join(directory, "settings.json")).mode;
+    expect(mode & (process.platform === "win32" ? 0o600 : 0o777)).toBe(0o600);
   });
   it("rejects stale edits and credential-bearing URLs without changing the file or catalog", () => {
     const original = getRuntime(); const bytes = readFileSync(join(directory, "settings.json"), "utf8");

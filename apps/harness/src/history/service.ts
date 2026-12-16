@@ -1,6 +1,8 @@
+import { sameProviderRef } from "../../shared/provider-reference.js";
 import { readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { MediatedProviderInvocation } from "@hosty-sdk/app/providers";
 import type { Conversation, SourceConversationQuery, HistoryCapabilities, HistoryEntry, HistoryEntryGet, HistoryQuery, HistorySearch,
   HistoryShare, HistoryShareCreate, HistoryShareRevoke, ProviderRef, ConversationRef, HistoryCoverage } from "@hosty-sdk/app/history";
@@ -10,50 +12,68 @@ import type { HistoryChange, HistoryChangePage, HistoryExportSnapshot } from "@h
 import { attachmentFile } from "./attachments.js";
 import { ProviderError } from "@hosty-sdk/app/providers";
 import { SessionStore } from "../sessions/store.js";
-import { fingerprint, fold, project, searchable, PROMPT_SUGGESTION_EXTENSION } from "./projection.js";
+import { COMMAND_RESULT_EXTENSION, fingerprint, fold, project, searchable, PROMPT_SUGGESTION_EXTENSION } from "./projection.js";
 import { fail, missing, uuid, revision, id, HistoryStorage, type HistoryState, type Snapshot, type SourceConversation } from "./storage.js";
 
 export type HistoryActor = Pick<MediatedProviderInvocation, "userId" | "principalId" | "hostRole">;
+type DeliveryGuard = {
+  acls: Record<string, number>;
+  disclosures: Record<string, string>;
+  entries: Array<{ conversation: string; id: string; revision: string }>;
+  scope?: string;
+};
 const features = ["history.read", "history.search.text", "history.sharing", "history.attachments", "history.changes", "history.tool-events", "history.usage"];
 const coverage = (changed = false, unavailable = false): HistoryCoverage => ({ state: "partial", reasons: ["Only public Harness transcript fields are represented; native state and tool inputs are omitted.", ...(changed ? ["Source content or current access changed during enumeration."] : []), ...(unavailable ? ["Some source history requires storage recovery and is omitted."] : [])] });
-const referenceKey = (ref: ProviderRef) => `${ref.appId}\0${ref.installationId}\0${ref.key}`;
 const byteSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 /** Provider-owned projection and ACLs. Core receives qualified results, never this storage path. */
 export class HistoryService {
   readonly storage: HistoryStorage;
   private readonly exportCursors: ExportCursors;
-  private readonly deliveryGuards = new WeakMap<object, { acls: Record<string, number>; disclosures: Record<string, string>; entries: Array<{ conversation: string; id: string; revision: string }> }>();
+  private readonly deliveryGuards = new WeakMap<object, DeliveryGuard>();
   private readonly waiters = new Map<string, Set<() => void>>();
+  // Small source/commit identities only. Attachments have an independent filesystem generation.
+  private readonly projectedSources = new Map<string, { generation: string; fields: string; fingerprint: string }>();
   private readonly unsubscribe: () => void;
   readonly capabilities: HistoryCapabilities = { version: 1, entryKinds: ["message", "tool_call", "tool_result", "usage", "extension"],
     extensions: [{ name: PROMPT_SUGGESTION_EXTENSION, version: 1, schema: { type: "object", required: ["suggestionId", "text", "state"], properties: {
       suggestionId: { type: "string" }, answerSeq: { type: "integer" }, text: { type: "string" },
       state: { enum: ["available", "selected-for-draft", "dismissed", "superseded"] }, resolvedAt: { type: "string" },
+    } } }, { name: COMMAND_RESULT_EXTENSION, version: 1, schema: { type: "object", required: ["callId", "status"], properties: {
+      callId: { type: "string" }, status: { enum: ["completed", "failed", "cancelled", "unknown"] },
+      exitCode: { type: "integer" }, durationMs: { type: "integer", minimum: 0 }, summary: { type: "string" },
     } } }], maxPageSize: 200, snapshotLifetimeSeconds: 900, changeRetentionSeconds: 604800 };
   constructor(readonly sessions: SessionStore, readonly provider: ProviderRef, private readonly now: () => number = Date.now) {
-    this.storage = new HistoryStorage(sessions.dataDir);
+    this.storage = new HistoryStorage(sessions.dataDir, sessions.workspaceRoot);
     this.exportCursors = new ExportCursors(this.storage.root);
-    this.unsubscribe = sessions.observeChanges(id => this.storage.locked(async () => { await this.sync(id); }));
+    // The derived projection trails source writes and coalesces bursts of records into one pass per chat.
+    this.unsubscribe = sessions.observeChanges(id => this.storage.locked(async () => { await this.sync(id); }), { delayMs: 500 });
   }
-  close(): void { this.unsubscribe(); for (const waiting of this.waiters.values()) for (const wake of waiting) wake(); this.waiters.clear(); }
+  close(): void {
+    this.unsubscribe();
+    for (const waiting of this.waiters.values()) for (const wake of waiting) wake();
+    this.waiters.clear();
+    void this.storage.locked(async () => this.storage.close());
+  }
   private check(actor: HistoryActor): void {
     if (!actor.userId || !actor.principalId || actor.hostRole !== "host.admin") fail("permission_denied", "Harness history requires a current administrator and source access.", 403);
   }
   private ref(ref: ConversationRef): string {
-    if (!ref || !ref.provider || referenceKey(ref.provider) !== referenceKey(this.provider)) return missing();
+    if (!ref || !ref.provider || !sameProviderRef(ref.provider, this.provider)) return missing();
     const value = id(ref.id); if (!/^[a-zA-Z0-9-]+$/.test(value)) return missing(); return value;
   }
-  private async synchronized<T>(actor: HistoryActor, read: (state: HistoryState) => Promise<T> | T): Promise<T> {
+  private async synchronized<T>(actor: HistoryActor, read: (state: HistoryState) => Promise<T> | T, scope?: string): Promise<T> {
     this.check(actor);
     return this.storage.locked(async () => {
-      const state = await this.sync(); const result = await read(state);
-      if (result && typeof result === "object" && !this.deliveryGuards.has(result)) this.deliveryGuards.set(result, this.deliveryGuard(state, result, actor));
+      const state = await this.sync(scope);
+      const result = await read(state);
+      if (result && typeof result === "object" && !this.deliveryGuards.has(result))
+        this.deliveryGuards.set(result, this.deliveryGuard(state, result, actor, scope));
       return result;
     });
   }
-  private deliveryGuard(state: HistoryState, value: object, actor: HistoryActor) {
-    const conversations = new Set<string>(), entries: Array<{ conversation: string; id: string; revision: string }> = [];
+  private deliveryGuard(state: HistoryState, value: object, actor: HistoryActor, scope?: string): DeliveryGuard {
+    const conversations = new Set<string>(scope === undefined ? [] : [scope]), entries: DeliveryGuard["entries"] = [];
     const inspect = (value: unknown): void => {
       if (!value || typeof value !== "object") return;
       if (Array.isArray(value)) { for (const item of value) inspect(item); return; }
@@ -74,7 +94,7 @@ export class HistoryService {
     };
     inspect(value);
     return { acls: Object.fromEntries([...conversations].map(id => [id, state.conversations[id]?.acl ?? -1])),
-      disclosures: Object.fromEntries([...conversations].map(id => [id, this.disclosure(state, id, actor)])), entries };
+      disclosures: Object.fromEntries([...conversations].map(id => [id, this.disclosure(state, id, actor)])), entries, scope };
   }
   /** Perform the final local ACL check and synchronous response write under the source gate. */
   async deliver(actor: HistoryActor, value: object, write: () => void): Promise<void> {
@@ -82,7 +102,7 @@ export class HistoryService {
     const guard = this.deliveryGuards.get(value);
     if (!guard) { write(); return; } // Capabilities contain no conversation content.
     await this.storage.locked(async () => {
-      const state = await this.sync();
+      const state = await this.sync(guard.scope);
       for (const [key, acl] of Object.entries(guard.acls)) {
         if (state.unavailable?.includes(key) && (state.partitions?.[key]?.owner === actor.userId || this.grants(state, key, actor).length))
           fail("history_recovery_required", "This conversation history requires storage recovery.", 503);
@@ -105,18 +125,26 @@ export class HistoryService {
     const sequence = String(++state.sequence); state.changes.push({ ...value, sequence, at: new Date(this.now()).toISOString() }); return sequence;
   }
   private async sync(changedId?: string): Promise<HistoryState> {
-    const state = await this.storage.read();
+    const cutoff = this.now() - 604800000;
+    const state = await this.storage.read(changedId, changedId ? cutoff : undefined);
+    const dirty = new Map<string, Set<string> | "all">();
+    let sharesChanged = false;
     const inventory = changedId ? await (async () => {
       try { const record = await this.sessions.readRecord(changedId); return { records: record ? [record] : [], unavailableIds: record?.storageRecovery ? [changedId] : [] }; }
       catch (error) { if ((error as { code?: string }).code?.startsWith("session_storage_")) return { records: [], unavailableIds: [changedId] }; throw error; }
     })() : await this.sessions.listRecordInventory();
     const unavailable = new Set([...state.unavailable ?? [], ...inventory.unavailableIds]);
-    const seen = new Set(inventory.unavailableIds), removed = new Set<string>(); let dirty = false;
+    const seen = new Set(inventory.unavailableIds), removed = new Set<string>();
     for (const record of inventory.records) {
       seen.add(record.id);
       // An unreadable committed partition cannot be rebuilt with reset revisions or ACLs.
       if (unavailable.has(record.id)) continue;
       const previous = state.conversations[record.id];
+      const generation = this.sessions.transcriptGeneration(record);
+      const fields = fingerprint([record.title, record.createdBy, record.createdAt, !!record.externalStart,
+        ["cancelled", "abandoned", "failed"].includes(record.status)]);
+      const checked = this.projectedSources.get(record.id);
+      if (checked && generation === checked.generation && fields === checked.fields && previous?.fingerprint === checked.fingerprint) continue;
       let events;
       try { events = await this.sessions.readEvents(record.id); }
       catch (error) {
@@ -124,10 +152,13 @@ export class HistoryService {
         unavailable.add(record.id); continue;
       }
       const projected = project(record, events, this.provider);
-      let attachmentUnavailable = false;
+      let hasAttachments = false, attachmentUnavailable = false;
+      let sourceById: Map<string, typeof events[number]> | undefined;
       for (const entry of projected) if ("parts" in entry.data) for (const part of entry.data.parts) if (part.type === "attachment") {
         try {
-          const source = events.find(event => `event-${event.seq}` === entry.ref.id);
+          hasAttachments = true;
+          sourceById ??= new Map(events.map(event => [`event-${event.seq}`, event]));
+          const source = sourceById.get(entry.ref.id);
           const identities = source?.attachmentDigests as Record<string, string> | undefined;
           const identity = identities?.[part.attachmentId];
           const file = await attachmentFile(this.sessions, record.id, part.attachmentId, undefined, identity, record);
@@ -138,28 +169,44 @@ export class HistoryService {
         }
       }
       if (attachmentUnavailable) { unavailable.add(record.id); continue; }
-      const stamp = fingerprint({ title: record.title, owner: record.createdBy, createdAt: record.createdAt, projected });
-      if (stamp === previous?.fingerprint) continue;
-      const ownershipChanged = previous && previous.metadata.ownerUserId !== record.createdBy;
+      const ownershipChanged = previous !== undefined && previous.metadata.ownerUserId !== record.createdBy;
       if (ownershipChanged) {
         this.change(state, { type: "access_reset", owner: previous.metadata.ownerUserId, conversation: record.id, revision: String(BigInt(previous.metadata.revision) + 1n), reason: "ownership" });
+        sharesChanged ||= state.shares.some(g => g.ref.id === record.id);
         state.shares = state.shares.filter(g => g.ref.id !== record.id); removed.add(`${record.id}\0*`);
       }
+      const oldEntries = new Map(previous?.entries.map(entry => [entry.ref.id, entry]));
+      const changed = new Set<string>();
       const entries = projected.map(entry => {
-        const old = previous?.entries.find(e => e.ref.id === entry.ref.id);
-        const { revision: _revision, sequence: _sequence, ...oldContent } = old ?? { revision: "0", sequence: "0" };
-        if (old && !ownershipChanged && fingerprint(oldContent) === fingerprint(entry)) return old;
+        const old = oldEntries.get(entry.ref.id);
+        oldEntries.delete(entry.ref.id);
+        if (old && !ownershipChanged) {
+          const { revision: _, sequence: __, ...content } = old;
+          if (isDeepStrictEqual(content, entry)) return old;
+        }
+        changed.add(entry.ref.id);
         const version = String(BigInt(old?.revision ?? "0") + 1n);
         this.change(state, { type: "upsert", owner: record.createdBy, conversation: record.id, entry: entry.ref.id, revision: version });
         return { ...entry, revision: version, sequence: old?.sequence ?? entry.ref.id.slice("event-".length) };
       });
-      for (const old of previous?.entries ?? []) if (!entries.some(e => e.ref.id === old.ref.id)) {
+      for (const old of oldEntries.values()) {
+        changed.add(old.ref.id);
         removed.add(`${record.id}\0${old.ref.id}`);
         this.change(state, { type: "delete", owner: previous!.metadata.ownerUserId, conversation: record.id, entry: old.ref.id, revision: String(BigInt(old.revision) + 1n) });
       }
-      const metadata: Conversation = { ref: { provider: this.provider, id: record.id }, revision: String(BigInt(previous?.metadata.revision ?? "0") + 1n), title: record.title,
-        ownerUserId: record.createdBy, createdAt: record.createdAt, updatedAt: new Date(this.now()).toISOString(), capabilities: features };
-      state.conversations[record.id] = { metadata, entries, fingerprint: stamp, acl: (previous?.acl ?? 0) + (ownershipChanged ? 1 : 0) }; dirty = true;
+      const reordered = previous && !changed.size && entries.some((entry, index) => entry.ref.id !== previous.entries[index]?.ref.id);
+      if (!previous || changed.size || reordered || ownershipChanged || previous.metadata.title !== record.title || previous.metadata.createdAt !== record.createdAt) {
+        const metadata: Conversation = { ref: { provider: this.provider, id: record.id }, revision: String(BigInt(previous?.metadata.revision ?? "0") + 1n), title: record.title,
+          ownerUserId: record.createdBy, createdAt: record.createdAt, updatedAt: new Date(this.now()).toISOString(), capabilities: features };
+        // This opaque commit identity also accepts the 64-hex content fingerprint from older stores.
+        state.conversations[record.id] = { metadata, entries, fingerprint: randomBytes(32).toString("hex"), acl: (previous?.acl ?? 0) + (ownershipChanged ? 1 : 0) };
+        dirty.set(record.id, previous && !reordered ? changed : "all");
+      }
+      if (!hasAttachments && generation && this.sessions.transcriptGeneration(events) === generation) {
+        this.projectedSources.delete(record.id);
+        this.projectedSources.set(record.id, { generation, fields, fingerprint: state.conversations[record.id]!.fingerprint });
+        if (this.projectedSources.size > 256) this.projectedSources.delete(this.projectedSources.keys().next().value!);
+      } else this.projectedSources.delete(record.id);
     }
     const known = new Set([...Object.keys(state.conversations), ...Object.keys(state.partitions ?? {})]);
     for (const key of known) if ((!changedId || changedId === key) && !seen.has(key)) {
@@ -171,15 +218,18 @@ export class HistoryService {
       }
       this.change(state, { type: "access_reset", owner, conversation: key, revision: String(BigInt(conversation?.metadata.revision ?? state.partitions?.[key]?.revision ?? "0") + 1n) });
       delete state.conversations[key]; delete state.partitions?.[key]; unavailable.delete(key);
-      state.shares = state.shares.filter(g => g.ref.id !== key); dirty = true;
+      sharesChanged ||= state.shares.some(g => g.ref.id === key);
+      state.shares = state.shares.filter(g => g.ref.id !== key);
+      this.projectedSources.delete(key); dirty.set(key, "all");
     }
     // Preserve authority pointers but never serve an old projection when its source is unreadable.
     state.unavailable = [...unavailable];
     for (const key of unavailable) delete state.conversations[key];
-    const cutoff = this.now() - 604800000;
-    while (state.changes.length && Date.parse(state.changes[0]!.at) < cutoff) { state.floor = Number(state.changes.shift()!.sequence); dirty = true; }
+    let expired = 0;
+    while (expired < state.changes.length && Date.parse(state.changes[expired]!.at) < cutoff) expired++;
+    if (expired) { state.floor = Number(state.changes[expired - 1]!.sequence); state.changes.splice(0, expired); }
     if (removed.size) await this.purgeSnapshots(removed);
-    if (dirty) await this.storage.write(state);
+    if (dirty.size || expired) await this.storage.write(state, { conversations: dirty, shares: sharesChanged });
     return state;
   }
   private grants(state: HistoryState, conversation: string, actor: HistoryActor): HistoryShare[] {
@@ -217,7 +267,8 @@ export class HistoryService {
       ownerUserId: source.metadata.ownerUserId, createdAt: times[0] ?? "1970-01-01T00:00:00.000Z", updatedAt: times.at(-1) ?? "1970-01-01T00:00:00.000Z", capabilities: ["history.read", "history.search.text"] };
   }
   async conversation(actor: HistoryActor, reference: ConversationRef): Promise<Conversation> {
-    const conversation = this.ref(reference); return this.synchronized(actor, state => this.metadata(state, this.visible(state, conversation, actor), actor));
+    const conversation = this.ref(reference);
+    return this.synchronized(actor, state => this.metadata(state, this.visible(state, conversation, actor), actor), conversation);
   }
   async get(actor: HistoryActor, input: HistoryEntryGet): Promise<HistoryEntry> {
     const key = this.ref(input.entry?.conversation); id(input.entry?.id);
@@ -227,7 +278,7 @@ export class HistoryService {
       if (input.expectedRevision != null && revision(input.expectedRevision) !== result.revision) fail("revision_conflict", "The source entry changed.", 409);
       if (byteSize(result) > 256 * 1024) fail("budget_exceeded", "The source entry exceeds the common history envelope.", 429);
       return result;
-    });
+    }, key);
   }
   async attachment(actor: HistoryActor, input: { entry: HistoryEntryGet["entry"]; attachmentId: string; revision: string; offset?: number; length?: number }, content = false) {
     const entry = await this.get(actor, { entry: input.entry });
@@ -239,7 +290,7 @@ export class HistoryService {
     this.deliveryGuards.set(result, this.deliveryGuards.get(entry)!); return result;
   }
   async list(actor: HistoryActor, input: SourceConversationQuery) {
-    if (!input.provider || referenceKey(input.provider) !== referenceKey(this.provider)) return missing();
+    if (!input.provider || !sameProviderRef(input.provider, this.provider)) return missing();
     if (input.title != null && (typeof input.title !== "string" || input.title.length > 512)) fail("invalid_input", "Title filters are bounded strings.");
     return this.synchronized(actor, async state => {
       const items: Snapshot["items"] = [];
@@ -257,13 +308,18 @@ export class HistoryService {
     const key = this.ref(input.conversation); this.kinds(input.kinds);
     return this.synchronized(actor, async state => {
       const source = this.visible(state, key, actor);
-      const items = source.entries.map(e => this.entry(state, source, e, actor)).filter((e): e is HistoryEntry => e !== null && (!input.kinds || input.kinds.includes(e.data.kind))).map(entry => ({ conversation: key, entry }));
+      const items = input.cursor ? [] : source.entries
+        .filter(entry => !input.kinds || input.kinds.includes(entry.data.kind))
+        .flatMap(raw => {
+          const entry = this.entry(state, source, raw, actor);
+          return entry ? [{ conversation: key, entry }] : [];
+        });
       const page = await this.page(state, actor, "entries", input, items);
       return { entries: page.items.map(i => i.entry!), ...page.rest };
-    });
+    }, key);
   }
   async search(actor: HistoryActor, input: Omit<HistorySearch, "providers"> & { provider: ProviderRef }) {
-    if (!input.provider || referenceKey(input.provider) !== referenceKey(this.provider)) return missing();
+    if (!input.provider || !sameProviderRef(input.provider, this.provider)) return missing();
     if (typeof input.q !== "string" || input.q.length > 512 || (input.conversations?.length ?? 0) > 100) fail("invalid_input", "Use a bounded search query and corpus.");
     const terms = [...new Set(fold(input.q).split(/\s+/u).filter(Boolean))];
     if (!terms.length || terms.length > 16) fail("invalid_input", "Use 1–16 literal terms.");
@@ -294,7 +350,10 @@ export class HistoryService {
     if (input.cursor) {
       const match = /^([a-f0-9]{32})\.([0-9]{1,9})$/.exec(input.cursor);
       if (!match) return fail("cursor_expired", "Start a new history query.", 410);
-      const saved = await this.loadSnapshot(`snapshot-${match[1]}.json`);
+      const name = `snapshot-${match[1]}.json`;
+      let saved = await this.loadSnapshot(path.join(this.storage.snapshotRoot, name));
+      if (!saved && this.storage.root !== this.storage.snapshotRoot)
+        saved = await this.loadSnapshot(path.join(this.storage.root, name));
       if (!saved) return fail("cursor_expired", "This snapshot is unavailable.", 410);
       snapshot = saved;
       if (snapshot.user !== actor.userId || snapshot.principal !== actor.principalId || snapshot.query !== query || snapshot.expires <= this.now()) fail("cursor_expired", "The caller, query or snapshot lifetime changed.", 410);
@@ -304,7 +363,7 @@ export class HistoryService {
       const files = await this.snapshots(); let count = 0;
       for (const file of files) {
         const old = await this.loadSnapshot(file);
-        if (!old || old.expires <= this.now()) await rm(path.join(this.storage.root, file), { force: true }); else if (old.user === actor.userId) count++;
+        if (!old || old.expires <= this.now()) await rm(file, { force: true }); else if (old.user === actor.userId) count++;
       }
       if (count >= 256 || byteSize(items) > 64 * 1024 * 1024) fail("budget_exceeded", "The history snapshot budget is exhausted.", 429);
       snapshot = { id: randomUUID().replaceAll("-", ""), user: actor.userId, principal: actor.principalId, query, expires: this.now() + 900000,
@@ -329,17 +388,24 @@ export class HistoryService {
     return { items: page, rest: { nextCursor: offset < snapshot.items.length ? `${snapshot.id}.${offset}` : null, snapshotId: snapshot.id, highWater: snapshot.highWater, coverage: coverage(changed, !!state.unavailable?.length) } };
   }
   private async snapshots(): Promise<string[]> {
-    try { return (await readdir(this.storage.root)).filter(n => /^snapshot-[a-f0-9]{32}\.json$/.test(n)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+    const files: string[] = [];
+    // Older pages drain in place using the same expiry and source-deletion rules as new pages.
+    for (const root of new Set([this.storage.snapshotRoot, this.storage.root])) {
+      try {
+        for (const file of await readdir(root, { withFileTypes: true }))
+          if (file.isFile() && /^snapshot-[a-f0-9]{32}\.json$/.test(file.name)) files.push(path.join(root, file.name));
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    return files;
   }
-  private async loadSnapshot(name: string): Promise<Snapshot | null> {
+  private async loadSnapshot(file: string): Promise<Snapshot | null> {
     try {
-      const raw = await readFile(path.join(this.storage.root, name));
+      const raw = await readFile(file);
       if (raw.length > 64 * 1024 * 1024) return null;
       const envelope = JSON.parse(raw.toString("utf8")) as { version?: number; checksum?: string; data?: Snapshot };
       if (envelope.version !== 1 || !envelope.data || envelope.checksum !== fingerprint(envelope.data)) return null;
       const value = envelope.data;
-      return value && typeof value.id === "string" && typeof value.user === "string" && typeof value.principal === "string"
+      return value && path.basename(file) === `snapshot-${value.id}.json` && typeof value.user === "string" && typeof value.principal === "string"
         && typeof value.query === "string" && Number.isFinite(value.expires) && typeof value.highWater === "string"
         && value.acls && typeof value.acls === "object" && Array.isArray(value.items)
         && value.items.every(item => item && typeof item.conversation === "string" && (!item.entry || item.entry.ref && typeof item.entry.ref.id === "string")) ? value : null;
@@ -348,14 +414,14 @@ export class HistoryService {
   private async purgeSnapshots(removed: Set<string>): Promise<void> {
     for (const name of await this.snapshots()) {
       const snapshot = await this.loadSnapshot(name);
-      if (!snapshot) { await rm(path.join(this.storage.root, name), { force: true }); continue; }
+      if (!snapshot) { await rm(name, { force: true }); continue; }
       // Preserve offsets without preserving deleted bytes: invalidate the affected snapshot entirely.
-      if (snapshot.expires <= this.now() || snapshot.items.some(i => removed.has(`${i.conversation}\0*`) || i.entry && removed.has(`${i.conversation}\0${i.entry.ref.id}`))) await rm(path.join(this.storage.root, name));
+      if (snapshot.expires <= this.now() || snapshot.items.some(i => removed.has(`${i.conversation}\0*`) || i.entry && removed.has(`${i.conversation}\0${i.entry.ref.id}`))) await rm(name, { force: true });
     }
   }
   async export(actor: ExportInvocation, input: { scope: NonNullable<ExportInvocation["export"]>; cursor?: string; limit?: number }, changes: boolean): Promise<HistoryExportSnapshot | HistoryChangePage> {
     const scope = actor.export;
-    if (!scope || !input.scope || scope.ownerUserId !== actor.userId || referenceKey(scope.provider) !== referenceKey(this.provider)
+    if (!scope || !input.scope || scope.ownerUserId !== actor.userId || !sameProviderRef(scope.provider, this.provider)
       || fingerprint(scope) !== fingerprint(input.scope)) fail("permission_denied", "An exact current Core-approved export partition is required.", 403);
     const binding = { grant: scope!.grantId, owner: actor.userId, principal: actor.principalId, provider: this.provider, conversations: scope!.conversationIds };
     const stamp = fingerprint(binding), selected = scope!.conversationIds;
@@ -476,7 +542,7 @@ export class HistoryService {
       this.change(state, { type: "access_reset", owner: actor.userId, conversation: key, revision: source.metadata.revision, reason: "sharing" });
       const result = { requestId, grant, conversationRevision: source.metadata.revision };
       state.receipts.push({ user: actor.userId, principal: actor.principalId, requestId, fingerprint: stamp, result });
-      await this.storage.write(state); return result;
+      await this.storage.write(state, { conversations: new Map([[key, new Set<string>()]]), shares: true, receipts: true }); return result;
     });
   }
 }

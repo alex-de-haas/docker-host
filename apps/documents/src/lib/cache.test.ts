@@ -1,12 +1,47 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as fs from "node:fs/promises";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { blobSha, DocumentCache } from "./cache";
+vi.mock("node:fs/promises", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, readdir: vi.fn(actual.readdir), stat: vi.fn(actual.stat) };
+});
 const directories: string[] = [];
 async function create(maxBytes?: number) { const directory = await mkdtemp(path.join(tmpdir(), "hosty-documents-cache-")); directories.push(directory); return { directory, cache: new DocumentCache(directory, maxBytes) }; }
 afterEach(async () => { await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true }))); });
 describe("blob cache", () => {
+  it("indexes a batch once and keeps filesystem work linear as the cache grows", async () => {
+    const { cache } = await create();
+    const scans = vi.mocked(fs.readdir).mockClear(), stats = vi.mocked(fs.stat).mockClear();
+    for (let i = 1; i <= 40; i++) {
+      const content = "# Title " + i;
+      await cache.write(blobSha(content), "docs/root.md", content);
+      if (i === 20 || i === 40) {
+        expect(scans).toHaveBeenCalledTimes(1);
+        expect(stats.mock.calls.length).toBeLessThanOrEqual(2 * i);
+      }
+    }
+  });
+  it("rebuilds the LRU after restart and disk changes, counting rewrites only once", async () => {
+    const { directory, cache } = await create();
+    const file = (text: string) => path.join(directory, blobSha(text) + ".json");
+    const write = (target: DocumentCache, text: string) => target.write(blobSha(text), "docs/root.md", text);
+    await write(cache, "one");
+    await write(cache, "two");
+    const next = new DocumentCache(directory, 2 * (await stat(file("one"))).size);
+    await write(next, "two");
+    expect(await readdir(directory)).toHaveLength(2);
+    await next.read(blobSha("one"), "docs/root.md");
+    await write(next, "new");
+    expect(await readdir(directory)).toEqual(expect.arrayContaining([blobSha("one") + ".json", blobSha("new") + ".json"]));
+    await rm(file("one"));
+    expect(await next.read(blobSha("one"), "docs/root.md")).toBeNull();
+    await write(next, "end");
+    expect(await readdir(directory)).toHaveLength(2);
+    expect((await next.read(blobSha("new"), "docs/root.md"))?.content).toBe("new");
+  });
   it("stores syntax and content under the actual Git blob SHA and preserves UTF-8 BOM bytes", async () => {
     const { directory, cache } = await create();
     const content = "\uFEFF# Text\nHello";

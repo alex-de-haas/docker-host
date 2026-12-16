@@ -1,6 +1,6 @@
 ---
 created: 2026-06-04
-updated: 2026-11-09
+updated: 2026-12-14
 summary: Reviewed update plans and their apply behavior, including permission changes and routine updates.
 components: [apps/core, apps/shell]
 ---
@@ -91,6 +91,12 @@ and sweep pruning removes snapshots for apps that are no longer targets. A concu
 plan is identified separately so consuming an older plan cannot delete it.
 
 The one-hour plan TTL starts at the original check and is not renewed by reading or restarting.
+
+The queue and synchronous apply path use the same local checks for the installed version,
+runtime, manifest, permission revision, private sources and planned backup coverage. A queued
+request repeats the check under the application lock. Expiry and post-read validation evict by
+cache ID to preserve a replacement review for the same installed base. The pre-install checkpoint
+requires a confirmed stop and keeps the previous selection available for recovery if copying is busy.
 An expired plan is removed from the snapshot while its last-known verdict remains visible; applying
 requires a fresh review. Missing, malformed, or incompatible snapshots are ignored and a later
 check replaces them. Snapshot restoration never applies an update. Boot recovery clears the snapshot of an interrupted

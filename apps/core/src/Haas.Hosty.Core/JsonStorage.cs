@@ -99,6 +99,42 @@ internal static class JsonStorage
     public static Task WriteOwnerFileAsync<T>(string path, T value, CancellationToken cancellationToken = default)
         => WriteCoreAsync(path, value, restrictFile: true, restrictDirectory: false, cancellationToken);
 
+    internal static Task WriteDurablePrivateAsync<T>(string file, T journal, CancellationToken ct)
+        => WriteDurableAsync(file, (stream, token) => JsonSerializer.SerializeAsync(stream, journal, CoreJson.TypeInfo<T>(), token),
+            restrictFile: true, restrictDirectory: true, ct);
+
+    internal static Task WriteDurableOwnerFileAsync<T>(string file, T value, CancellationToken ct)
+        => WriteDurableAsync(file, (stream, token) => JsonSerializer.SerializeAsync(stream, value, CoreJson.TypeInfo<T>(), token),
+            restrictFile: true, restrictDirectory: false, ct);
+
+    internal static Task WriteDurableTextAsync(string file, string content, CancellationToken ct)
+        => WriteDurableAsync(file, (stream, token) => stream.WriteAsync(Encoding.UTF8.GetBytes(content), token).AsTask(),
+            restrictFile: false, restrictDirectory: false, ct);
+
+    private static async Task WriteDurableAsync(string file, Func<FileStream, CancellationToken, Task> write,
+        bool restrictFile, bool restrictDirectory, CancellationToken ct)
+    {
+        var directory = Path.GetDirectoryName(file)!;
+        if (restrictDirectory) SecureFileSystem.EnsurePrivateDirectory(directory);
+        else Directory.CreateDirectory(directory);
+        var temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var publishing = false;
+        try
+        {
+            await using (var output = restrictFile
+                ? SecureFileSystem.CreatePrivateFile(temp, FileMode.CreateNew)
+                : new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await write(output, ct);
+                output.Flush(flushToDisk: true);
+            }
+            publishing = true;
+            CoreLaunchFiles.PublishTemporaryFile(temp, file);
+            StorageFileSystem.FlushMigrationDirectory(directory);
+        }
+        finally { if (!publishing) File.Delete(temp); }
+    }
+
     public static Task WriteAsync<T>(string path, T value, bool restrictToOwner, CancellationToken cancellationToken = default)
         => WriteCoreAsync(path, value, restrictFile: restrictToOwner, restrictDirectory: restrictToOwner, cancellationToken);
 

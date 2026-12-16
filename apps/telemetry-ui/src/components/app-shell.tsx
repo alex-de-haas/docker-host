@@ -5,7 +5,7 @@ import { appFetch } from "@hosty-sdk/app/browser-auth";
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { CircleAlert, LineChart, ScrollText, Waypoints } from "lucide-react";
+import { CircleAlert, Settings, LineChart, ScrollText, Waypoints } from "lucide-react";
 import { HostyNavigationBoundary } from "@hosty-sdk/app/react";
 import { cn } from "@/lib/utils";
 import type { TelemetryApp } from "@/lib/types";
@@ -27,6 +27,7 @@ const TABS = [
   { href: "/metrics", label: "Metrics", icon: LineChart },
   { href: "/logs", label: "Structured logs", icon: ScrollText },
   { href: "/traces", label: "Traces", icon: Waypoints },
+  { href: "/retention", label: "Retention", icon: Settings },
 ] as const;
 
 // Persistent app frame: the header + tab bar (client-side routing, so switching pages never reloads the
@@ -113,7 +114,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 }}>Try again</Button>
               </div>
             )}
-            {!state.error && children}
+            {(!state.error || pathname === "/retention") && children}
           </AppsContext.Provider>
         )}
       </main>

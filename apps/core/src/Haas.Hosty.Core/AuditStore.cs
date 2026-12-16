@@ -148,6 +148,7 @@ internal sealed class AuditStore(CoreDataPaths paths)
 
         var matches = new List<AuditRecord>();
         var scanned = 0;
+        var skippedInvalidRecords = 0;
 
         await foreach (var line in ReadLinesNewestFirstAsync(cancellationToken))
         {
@@ -157,8 +158,20 @@ internal sealed class AuditStore(CoreDataPaths paths)
             }
 
             scanned += 1;
-            if (JsonSerializer.Deserialize(line, CoreJsonSerializerContext.Default.AuditRecord) is not { } record)
+            AuditRecord? record;
+            try
             {
+                record = JsonSerializer.Deserialize(line, CoreJsonSerializerContext.Default.AuditRecord);
+            }
+            catch (JsonException)
+            {
+                record = null;
+            }
+
+            if (record is not { Action.Length: > 0, ResourceType.Length: > 0, Outcome.Length: > 0 } ||
+                record.CreatedAt == default)
+            {
+                skippedInvalidRecords += 1;
                 continue;
             }
 
@@ -190,9 +203,9 @@ internal sealed class AuditStore(CoreDataPaths paths)
                 limit,
                 limit != query.Limit,
                 matches.Count,
-                // Conservative completeness: limits, the scan ceiling and discarded generations
-                // can all hide matches. Timestamps cannot prove that unseen records are older.
-                matches.Count >= limit ||
+                skippedInvalidRecords,
+                // Invalid records have unknown timestamps and may have matched the query.
+                matches.Count >= limit || skippedInvalidRecords > 0 ||
                 scanned >= scanCeiling || File.Exists(HistoryDiscardedMarkerPath)));
     }
 
@@ -392,6 +405,7 @@ internal sealed record AuditWindow(
     int Limit,
     bool LimitClamped,
     int Returned,
+    int SkippedInvalidRecords,
     bool Truncated);
 
 internal sealed record AuditRecord(

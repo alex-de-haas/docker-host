@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { call } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { ActionButton, useActionToast } from "@/components/action-feedback";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -14,13 +15,36 @@ type Skill = { id: string; name: string; description: string; sourceKind: string
   repository?: string; ref?: string; path: string; commit?: string; fileCount: number; bytes: number };
 type Candidate = { path: string; name: string; description: string; fileCount: number; bytes: number };
 type Discovery = { repository: string; ref: string; commit: string; skills: Candidate[] };
-type Update = { id: string; availableCommit?: string; removed: boolean; error?: string };
+type Update = { id: string; currentCommit: string | null; availableCommit: string | null; removed: boolean; error?: string | null };
 type Connection = { id: string; label: string; provider: string };
+type Catalog = { skills: Skill[] };
+
+function skillCount(count: number) {
+  return `${count} skill${count === 1 ? "" : "s"}`;
+}
+
+function updateSummary(results: Update[], requested: number, applied: boolean) {
+  const failed = results.filter(item => item.error).length;
+  const removed = results.filter(item => !item.error && item.removed).length;
+  const changed = results.filter(item => !item.error && !item.removed && item.currentCommit !== item.availableCommit).length;
+  const unchanged = results.length - failed - removed - changed;
+  const missing = requested - results.length;
+  const parts: string[] = [];
+  if (changed) parts.push(applied ? `Updated ${skillCount(changed)}.` : `${changed} update${changed === 1 ? "" : "s"} available.`);
+  if (removed) parts.push(applied ? `Removed ${skillCount(removed)}.` : `${skillCount(removed)} removed upstream.`);
+  if (unchanged) parts.push(`${skillCount(unchanged)} already up to date.`);
+  if (failed) parts.push(`Could not ${applied ? "update" : "check"} ${skillCount(failed)}. See the skill details.`);
+  if (missing > 0) parts.push(`${skillCount(missing)} no longer in the library.`);
+  if (applied && changed + removed > 0) parts.push("Native clients pick up changes on reload.");
+  return parts.join(" ");
+}
+
 async function json<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   return (await call(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })).json();
 }
 
 export function SkillLibrary() {
+  const notify = useActionToast();
   const fieldId = useId();
   const [addOpen, setAddOpen] = useState(false);
   const [addStep, setAddStep] = useState<"source" | "skills">("source");
@@ -35,6 +59,7 @@ export function SkillLibrary() {
   const [reference, setReference] = useState("HEAD");
   const [directory, setDirectory] = useState("");
   const [connections, setConnections] = useState<Connection[]>([]);
+  const [connectionsError, setConnectionsError] = useState("");
   const [connectionId, setConnectionId] = useState("");
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [discoverySource, setDiscoverySource] = useState<unknown>(null);
@@ -42,31 +67,40 @@ export function SkillLibrary() {
   const [chosen, setChosen] = useState<string[]>([]);
   const [updates, setUpdates] = useState<Update[]>([]);
   const [preview, setPreview] = useState<{ id: string; name: string; path: string; text: string; files: string[] } | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<string | null>(null);
+  const acting = useRef(false);
+  const busy = pending !== null;
   const [loaded, setLoaded] = useState(false);
+  const catalogReceived = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [formError, setFormError] = useState("");
 
-  const refresh = useCallback(async () => {
-    const catalog = await json<{ skills: Skill[] }>("/skills");
+  function showCatalog(catalog: Catalog) {
+    catalogReceived.current = true;
     setSkills(catalog.skills);
+    setPreview(current => current && catalog.skills.some(item => item.id === current.id) ? current : null);
     setLoaded(true);
-  }, []);
+    setError(null);
+  }
   useEffect(() => {
     let active = true;
-    void json<{ skills: Skill[] }>("/skills").then(catalog => {
-      if (!active) return;
-      setSkills(catalog.skills); setLoaded(true);
-    }).catch(reason => { if (active) setError(reason instanceof Error ? reason.message : "Could not load skills."); });
-    void json<{ connections: Connection[] }>("/source-connections").then(value => { if (active) setConnections(value.connections); }).catch(reason => { if (active) setError(reason instanceof Error ? reason.message : "Could not load Source connections."); });
+    void json<Catalog>("/skills").then(catalog => {
+      if (active && !catalogReceived.current) showCatalog(catalog);
+    }).catch(reason => { if (active && !catalogReceived.current) setError(reason instanceof Error ? reason.message : "Could not load skills."); });
+    void json<{ connections: Connection[] }>("/source-connections").then(value => { if (active) setConnections(value.connections); }).catch(reason => { if (active) setConnectionsError(reason instanceof Error ? reason.message : "Could not load Source connections."); });
     return () => { active = false; };
   }, []);
 
-  async function action(work: () => Promise<void>) {
-    setBusy(true); setError(null); setNotice(null);
+  async function action(id: string, failure: string, work: () => Promise<void>) {
+    if (acting.current) return;
+    acting.current = true;
+    setPending(id); setFormError("");
     try { await work(); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "The skill operation failed."); }
-    finally { setBusy(false); }
+    catch (reason) {
+      const message = reason instanceof Error ? `${failure} ${reason.message}` : failure;
+      if (addOpen) setFormError(message);
+      notify(message, "error");
+    } finally { acting.current = false; setPending(null); }
   }
   async function read(id: string, name: string, file = "SKILL.md") {
     const content = await json<{ content: string; files: string[] }>(`/skills/${id}/content?path=${encodeURIComponent(file)}`);
@@ -76,10 +110,22 @@ export function SkillLibrary() {
     catch { text = "Binary file; use the native package export to access this file."; }
     setPreview({ id, name, path: file, text, files: content.files });
   }
-  async function update(ids: string[]) {
-    await json("/skills/update", "POST", { skillIds: ids });
-    await refresh(); setUpdates(current => current.filter(item => !ids.includes(item.id)));
-    setNotice("Installed skills updated. Native clients pick up the current files when they reload them.");
+  async function update(ids: string[], name?: string) {
+    const result = await json<{ skills: Update[] }>("/skills/update", "POST", { skillIds: ids });
+    const summary = (name ? name + " · " : "Git skill update complete. ") + updateSummary(result.skills, ids.length, true);
+    setUpdates(current => current.filter(item => !ids.includes(item.id)));
+    try { showCatalog(await json<Catalog>("/skills")); }
+    catch {
+      notify(`${summary} Could not reload the library. Use Refresh to see the current list.`, "error");
+      return;
+    }
+    notify(summary);
+  }
+  async function checkUpdates() {
+    const result = await json<{ skills: Update[] }>("/skills/check-updates", "POST", { skillIds: gitIds });
+    setUpdates(result.skills);
+    const summary = "Git skill check complete. " + updateSummary(result.skills, gitIds.length, false);
+    notify(summary, result.skills.some(item => item.error) ? "error" : "success");
   }
   const gitIds = skills.filter(skill => skill.sourceKind === "git").map(skill => skill.id);
   const visible = skills.filter(skill => `${skill.name} ${skill.description} ${skill.sourceKind} ${skill.coreVersion ?? ""} ${skill.repository ?? skill.appId ?? ""}`.toLowerCase().includes(filter.toLowerCase()));
@@ -88,7 +134,7 @@ export function SkillLibrary() {
   const visibleCandidates = discovery?.skills.filter(skill =>
     skill.name.toLowerCase().includes(discoveryQuery) || skill.description.toLowerCase().includes(discoveryQuery)) ?? [];
 
-  return <Dialog open={addOpen} onOpenChange={open => { if (!busy) { setAddOpen(open); if (open) setError(null); } }}>
+  return <Dialog open={addOpen} onOpenChange={open => { if (!busy) { setAddOpen(open); setFormError(""); } }}>
   <section className="flex flex-col gap-6" aria-label="Shared skill library">
     <div className="flex flex-wrap items-start justify-between gap-4">
       <div className="flex min-w-0 flex-1 flex-col gap-2">
@@ -98,15 +144,14 @@ export function SkillLibrary() {
       <DialogTrigger asChild><Button disabled={busy}>Add skills</Button></DialogTrigger>
     </div>
     {error && !addOpen && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
-    {notice && <p role="status" className="text-sm">{notice}</p>}
     <div className="flex flex-wrap gap-2">
       <Input aria-label="Filter skills" placeholder="Filter by name, description or source" value={filter} onChange={event => setFilter(event.target.value)} className="max-w-lg" />
-      <Button variant="outline" disabled={busy} onClick={() => void action(refresh)}>Refresh</Button>
-      <Button variant="outline" disabled={busy || !gitIds.length} onClick={() => void action(async () => {
-        setUpdates((await json<{ skills: Update[] }>("/skills/check-updates", "POST", { skillIds: gitIds })).skills);
-        setNotice("Update check complete. Installed files have not changed.");
-      })}>Check updates</Button>
-      <Button variant="outline" disabled={busy || !gitIds.length} onClick={() => void action(() => update(gitIds))}>Update all Git skills</Button>
+      <ActionButton variant="outline" disabled={busy} busy={pending === "refresh"} busyLabel="Refreshing…" onClick={() => void action("refresh", "Could not refresh the skill library.", async () => {
+        const catalog = await json<Catalog>("/skills");
+        showCatalog(catalog); notify(`Skill library refreshed. ${skillCount(catalog.skills.length)} installed.`);
+      })}>Refresh</ActionButton>
+      <ActionButton variant="outline" disabled={busy || !gitIds.length} busy={pending === "check"} busyLabel="Checking…" onClick={() => void action("check", "Could not check for skill updates.", checkUpdates)}>Check updates</ActionButton>
+      <ActionButton variant="outline" disabled={busy || !gitIds.length} busy={pending === "update-all"} busyLabel="Updating skills…" onClick={() => void action("update-all", "Could not update Git skills.", () => update(gitIds))}>Update all Git skills</ActionButton>
     </div>
     {!loaded && !error && <p role="status">Loading skills…</p>}
     {loaded && !skills.length && <p className="rounded-md border border-dashed p-6 text-sm text-muted-foreground">No skills installed. Choose Add skills to import from Git, or install an app that supplies skills.</p>}
@@ -127,12 +172,13 @@ export function SkillLibrary() {
             </div>
           </div>
           <div className="flex gap-2">
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void action(() => read(skill.id, skill.name))}>Read</Button>
+            <ActionButton size="sm" variant="outline" disabled={busy} busy={pending === "read-" + skill.id} busyLabel="Reading…" onClick={() => void action("read-" + skill.id, `Could not read ${skill.name}.`, () => read(skill.id, skill.name))}>Read</ActionButton>
             {skill.sourceKind === "git" && <>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void action(() => update([skill.id]))}>Update</Button>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void action(async () => {
-                await json(`/skills/${skill.id}`, "DELETE"); await refresh(); setNotice("Skill removed from the shared library and native exports.");
-              })}>Remove</Button>
+              <ActionButton size="sm" variant="outline" disabled={busy} busy={pending === "update-" + skill.id} busyLabel="Updating…" onClick={() => void action("update-" + skill.id, `Could not update ${skill.name}.`, () => update([skill.id], skill.name))}>Update</ActionButton>
+              <ActionButton size="sm" variant="outline" disabled={busy} busy={pending === "remove-" + skill.id} busyLabel="Removing…" onClick={() => void action("remove-" + skill.id, `Could not remove ${skill.name}.`, async () => {
+                showCatalog(await json<Catalog>(`/skills/${skill.id}`, "DELETE"));
+                notify(`Removed ${skill.name} from the shared library.`);
+              })}>Remove</ActionButton>
             </>}
           </div>
         </article>;
@@ -140,9 +186,9 @@ export function SkillLibrary() {
     </div>}
     {preview && <section className="space-y-2" aria-label="Skill content">
       <div className="flex items-center justify-between"><h3 className="font-medium">{preview.name} / {preview.path}</h3><Button size="sm" variant="ghost" onClick={() => setPreview(null)}>Close</Button></div>
-      <label className="block text-sm">Package file<select aria-label="Package file" className="ml-2 rounded-md border bg-background p-2" disabled={busy} value={preview.path} onChange={event => void action(() => read(preview.id, preview.name, event.target.value))}>
+      <label className="block text-sm">Package file<select aria-label="Package file" aria-busy={pending === "read-file"} className="ml-2 rounded-md border bg-background p-2" disabled={busy} value={preview.path} onChange={event => void action("read-file", "Could not read the skill file.", () => read(preview.id, preview.name, event.target.value))}>
         {preview.files.map(file => <option key={file} value={file}>{file}</option>)}
-      </select></label>
+      </select>{pending === "read-file" && <span role="status" className="ml-2">Reading…</span>}</label>
       <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border p-4 text-sm">{preview.text}</pre>
     </section>}
   </section>
@@ -154,8 +200,9 @@ export function SkillLibrary() {
         ? "Step 1 of 2 · Choose a Git repository to discover its skill packages."
         : "Step 2 of 2 · Select the skills to add to the shared library."}</DialogDescription>
     </DialogHeader>
-    {error && <Alert className="shrink-0" variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+    {formError && <Alert className="shrink-0" variant="destructive"><AlertDescription>{formError}</AlertDescription></Alert>}
     {addStep === "source" ? <div className="flex min-h-0 flex-col gap-4 overflow-y-auto">
+      {connectionsError && <Alert variant="destructive"><AlertDescription>{connectionsError}</AlertDescription></Alert>}
       <FieldGroup className="grid gap-4 sm:grid-cols-2">
         <Field>
           <FieldLabel htmlFor={`${fieldId}-repository`}>Repository URL</FieldLabel>
@@ -198,18 +245,19 @@ export function SkillLibrary() {
       </div>
     </>}
     <DialogFooter className="shrink-0 flex-row flex-wrap border-t pt-4">
-      {addStep === "skills" && <Button className="mr-auto" variant="outline" disabled={busy} onClick={() => { setAddStep("source"); setError(null); }}>Back</Button>}
+      {addStep === "skills" && <Button className="mr-auto" variant="outline" disabled={busy} onClick={() => { setAddStep("source"); setFormError(""); }}>Back</Button>}
       <DialogClose asChild><Button variant="outline" disabled={busy}>Cancel</Button></DialogClose>
-      {addStep === "source" ? <Button disabled={busy || !repository.trim()} onClick={() => void action(async () => {
+      {addStep === "source" ? <ActionButton disabled={busy || !repository.trim()} busy={pending === "discover"} busyLabel="Discovering…" onClick={() => void action("discover", "Could not discover skills.", async () => {
         const source = { repository: repository.trim(), ref: reference.trim() || "HEAD", path: directory.trim(), ...(connectionId ? { connectionId } : {}) };
         const result = await json<Discovery>("/skills/discover", "POST", source);
         const unchanged = discovery?.commit === result.commit && JSON.stringify(discoverySource) === JSON.stringify(source);
         setChosen(current => unchanged ? current.filter(path => result.skills.some(skill => skill.path === path)) : []);
         setDiscovery(result); setDiscoverySource(source); setDiscoveryFilter(""); setAddStep("skills");
-      })}>{busy ? "Discovering…" : "Discover skills"}</Button> : <Button disabled={busy || !chosen.length} onClick={() => void action(async () => {
-        await json("/skills/install", "POST", { source: discoverySource, commit: discovery!.commit, paths: chosen });
-        await refresh(); setDiscovery(null); setChosen([]); setAddOpen(false); setAddStep("source"); setNotice("Skills installed. Select the ones your agents should use.");
-      })}>{busy ? "Installing…" : `Install selected (${chosen.length})`}</Button>}
+      })}>Discover skills</ActionButton> : <ActionButton disabled={busy || !chosen.length} busy={pending === "install"} busyLabel="Installing…" onClick={() => void action("install", "Could not install selected skills.", async () => {
+        const catalog = await json<Catalog>("/skills/install", "POST", { source: discoverySource, commit: discovery!.commit, paths: chosen });
+        showCatalog(catalog); setDiscovery(null); setChosen([]); setAddOpen(false); setAddStep("source");
+        notify(`Installed ${skillCount(chosen.length)}. Choose the skills your agents use in Agent profiles.`);
+      })}>Install selected ({chosen.length})</ActionButton>}
     </DialogFooter>
   </DialogContent>
   </Dialog>;

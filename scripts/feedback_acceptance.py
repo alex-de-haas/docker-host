@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import time
+from agent_provider_acceptance import execution_stopped
 
 
 def check(context, app_origin, link):
@@ -87,7 +88,7 @@ def check(context, app_origin, link):
     assert h('/sessions')['sessions'] == before_sessions
     say('PASS: revision-checked edits preserve evidence/context; exact mutation replay and permanent deletion prevent resurrection')
 
-    if not os.environ.get('HOSTY_FEEDBACK_BROWSER_ONLY'):
+    def check_processing():
         # Previewing the Core catalog does not grant tool execution. Review the installed
         # assistant's access on this disposable child's normal administrator confirmation page.
         review_path = '/install/agents/'+urllib.parse.quote(caps['appId'], safe='')+'/hosty:core'
@@ -109,7 +110,8 @@ def check(context, app_origin, link):
         core_target = next(target for target in call(origin, '/api/core/agents')['targets'] if target['id'] == 'hosty:core')
         assert caps['appId'] in core_target['assistantIds'], 'The reviewed assistant has no current Core MCP grant'
         say('PASS: normal child administrator review grants this installed assistant Core MCP access')
-        connection = h('/connections', {'name':'Feedback acceptance', 'kind':'codex', 'auth':'api-key', 'secret':'synthetic-feedback-fixture-only'}, expected=201)
+        connection = context['agentProviders'].configure_for_harness(app_origin, call, 'codex',
+            'Feedback acceptance', secret='synthetic-feedback-fixture-only')
         h('/connections/'+connection['id']+'/test', {})
         profiles = h('/profiles')
         profiles = h('/profiles', {'expectedRevision':profiles['revision'], 'profile':{'name':'Feedback fixture', 'description':'Scripted acceptance', 'instructions':'Exercise the feedback contract.', 'connectionId':connection['id'], 'model':'fixture-default', 'reasoningEffort':'medium', 'skillIds':[]}}, expected=201)
@@ -130,7 +132,13 @@ def check(context, app_origin, link):
                     assert any(name in approval['tool'] for name in ['feedback_current','feedback_image','feedback_result','prepare']), approval
                     h('/sessions/'+session['id']+'/approvals/'+approval['id'], {'decision':'allow'})
                 last = next(d for d in h('/feedback')['dispatches'] if d['id']==attempt['id'])
-                if last['state'] in ('failed','cancelled','rejected') and last['state'] != state: raise AssertionError(last)
+                if last['state'] in ('failed', 'cancelled', 'rejected') and last['state'] != state:
+                    run = (session.get('providerExecution') or {}).get('run') or {}
+                    error = (run.get('result') or {}).get('error') or {}
+                    message = context['sanitize_diagnostic'](str(error.get('message') or last.get('error') or ''))
+                    message = re.sub(r'https?://[^\s"<>]+', '[URL]', message)
+                    raise AssertionError(f"Feedback dispatch {last['state']}, run={run.get('state')}, "
+                                         f"code={error.get('code')}: {message[:400]}")
                 return last['state'] == state
             wait_for(ready, 180)
             return last
@@ -140,7 +148,7 @@ def check(context, app_origin, link):
         assert attempt['messageSequence'] > 0 and len(attempt['outcomes'])==2
         say('PASS: one global batch, new chat/source workspace, screenshot tool, exact prompt and explicit per-report outcomes')
         session_id = attempt['input']['sessionId']
-        wait_for(lambda: not h('/sessions/'+session_id).get('workerRun'), 90)
+        wait_for(lambda: execution_stopped(h('/sessions/'+session_id)), 90)
         retained = h('/feedback')
         context['run']([context['cli'], '--data-root', context['root'], 'apps', 'restart', caps['appId']])
         wait_for(lambda: context['request']('/api/apps/'+caps['appId']+'/health')['status']=='healthy', 180)
@@ -165,14 +173,14 @@ def check(context, app_origin, link):
                     break
         assert any(e.get('type')=='result' for e in events), 'Historical feedback continuation has no terminal result'
         assert any(e.get('type')=='assistant_text' and e.get('text')=='Scripted historical feedback acceptance completed.' for e in events)
-        wait_for(lambda: not h('/sessions/'+session_id).get('workerRun'), 90)
+        wait_for(lambda: execution_stopped(h('/sessions/'+session_id)), 90)
         assert h('/feedback')==retained, 'Read-only continuation must preserve reports, dispatches and outcomes'
         say('PASS: after native restart, ordinary continuation reads the exact admitted batch and PNG evidence, refuses result writes, and preserves feedback state')
         followup = settle(dispatch([first], 'FEEDBACK_ACCEPTANCE:PARTIAL', session_id, workspace_id))
         assert report(first)['status']=='partial' and report(first)['currentAttemptId']==followup['id']
         third, _ = submit('Acceptance: unprocessed removed with workspace')
         h('/feedback/'+third, {'expectedRevision':report(third)['revision'], 'workspaceId':workspace_id})
-        wait_for(lambda: not h('/sessions/'+attempt['input']['sessionId']).get('workerRun'), 90)
+        wait_for(lambda: execution_stopped(h('/sessions/'+attempt['input']['sessionId'])), 90)
         deletion = {'requestId':str(uuid.uuid4())}
         h('/development-workspaces/'+workspace_id+'/delete', deletion)
         h('/development-workspaces/'+workspace_id+'/delete', deletion)
@@ -183,6 +191,15 @@ def check(context, app_origin, link):
             assert not retained['snapshot'] and not retained.get('outcomes')
             assert retained['input']['instruction']==''
         say('PASS: repeat history, partial outcome and workspace deletion of all bound reports with history redaction')
+    processing_error = None
+    if not os.environ.get('HOSTY_FEEDBACK_BROWSER_ONLY'):
+        try:
+            check_processing()
+        except (AssertionError, TimeoutError) as error:
+            processing_error = error
+            say('Feedback processing check failed; continuing with the independent browser check in this child.')
+            if str(error).startswith('Feedback dispatch '): say(str(error))
+
     # The same child owns Shell, so embedding uses real Core app launch and SDK frame policy.
     shell_manifest = json.loads((workspace/'apps/shell/manifest.json').read_text())
     shell_manifest['source']['repository'] = context['repository']
@@ -226,3 +243,5 @@ def check(context, app_origin, link):
         log = context['root']/'apps'/shell_manifest['id']/'logs/web.log'
         if log.is_file(): say(context['sanitize_diagnostic'](log.read_text()[-10000:]))
     assert result.returncode == 0, 'Feedback browser acceptance failed'
+    if processing_error is not None:
+        raise processing_error

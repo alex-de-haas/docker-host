@@ -1,9 +1,106 @@
+using System.Buffers.Binary;
 using Haas.Hosty.Core;
 
 namespace Haas.Hosty.Core.Tests;
 
 public sealed class AppBackupServiceTests
 {
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task PrimaryRestore_RecoversInterruptedMovesAndChecksInstallation(int moves, bool committed)
+    {
+        const string id = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        var paths = fixture.Paths;
+        var now = fixture.Clock.UtcNow;
+        var app = new AppRecord(id, "Notes", null, "1.0.0", "runtime", false, "installed", null, null, null,
+            "stopped", "stopped", null, null, [], new Dictionary<string, AppSettingValue>(), [], [], [], now, now);
+        var token = Guid.NewGuid().ToString("N");
+        var root = Path.GetDirectoryName(fixture.DataPath)!;
+        var stage = $"data.restore-{token}.tmp";
+        var old = $"data.replaced-{token}.tmp";
+        Directory.CreateDirectory(Path.Combine(root, stage));
+        File.WriteAllText(Path.Combine(root, stage, "value"), "new");
+        File.WriteAllText(Path.Combine(root, "data", "value"), "old");
+        // Windows refuses recursive deletion of a tree containing a read-only file.
+        // Both rollback and committed cleanup must retire the journal in that case.
+        var discarded = Path.Combine(root, committed ? "data" : stage, "value");
+        File.SetAttributes(discarded, File.GetAttributes(discarded) | FileAttributes.ReadOnly);
+        var swap = new GroupedRestoreSwap("data", RestoreIdentity.Of(StorageFileSystem.ReadManagedEntry(root, "data")),
+            RestoreIdentity.Of(StorageFileSystem.ReadManagedEntry(root, stage)));
+        var journal = new GroupedRestoreJournal(id, now, token, committed ? GroupedRestore.PrimaryCommitted : GroupedRestore.PrimarySwitch, [], [swap]);
+        await JsonStorage.WriteDurablePrivateAsync(Path.Combine(paths.CoreRoot, "group-restores", id, "transaction.json"), journal, default);
+        if (moves >= 1) Directory.Move(fixture.DataPath, Path.Combine(root, old));
+        if (moves >= 2) Directory.Move(Path.Combine(root, stage), fixture.DataPath);
+        await Assert.ThrowsAsync<AppLifecycleException>(() => GroupedRestore.RecoverAsync(paths, app with { InstalledAt = now.AddDays(1) }, default));
+        Assert.True(GroupedRestore.IsPending(paths, id));
+        await GroupedRestore.RecoverAsync(paths, app, default);
+        await GroupedRestore.RecoverAsync(paths, app, default);
+        Assert.Equal(committed ? "new" : "old", File.ReadAllText(Path.Combine(fixture.DataPath, "value")));
+        Assert.False(GroupedRestore.IsPending(paths, id));
+        Assert.Empty(Directory.GetDirectories(root, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task PrimaryRestore_CorruptArchiveRollsBackStaging()
+    {
+        var fixture = BackupFixture.Create();
+        File.WriteAllText(Path.Combine(fixture.DataPath, "value"), "old");
+        const string id = "com.example.notes";
+        using var invalid = new MemoryStream([0, 1, 2]);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            GroupedRestore.RestorePrimaryAsync(fixture.Paths, id, fixture.Clock.UtcNow, invalid, default));
+        Assert.False(GroupedRestore.IsPending(fixture.Paths, id));
+        Assert.Empty(Directory.GetDirectories(Path.GetDirectoryName(fixture.DataPath)!, "*.tmp"));
+        Assert.Equal("old", File.ReadAllText(Path.Combine(fixture.DataPath, "value")));
+    }
+
+    [Theory]
+    [InlineData("unrelated.json", true)]
+    [InlineData("b2.json", false)]
+    [InlineData("duplicate.json", true)]
+    public async Task ExplicitDelete_RefusesAmbiguousMetadata(string filename, bool hasPath)
+    {
+        const string id = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        Directory.CreateDirectory(fixture.BackupRoot);
+        var archive = Path.Combine(fixture.BackupRoot, "b2.zip");
+        var metadata = Path.Combine(fixture.BackupRoot, filename);
+        File.WriteAllText(archive, "archive");
+        File.WriteAllText(metadata, MetadataJson(id, "b2", hasPath ? archive : null));
+        if (filename == "duplicate.json") File.Copy(metadata, Path.Combine(fixture.BackupRoot, "b2.json"));
+        var error = await Assert.ThrowsAsync<AppLifecycleException>(() => fixture.Service.DeleteBackupAsync(id, "b2"));
+        Assert.Equal("backup_delete_failed", error.Code);
+        Assert.True(File.Exists(archive));
+        Assert.True(File.Exists(metadata));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExplicitDelete_PreservesRetryOnSharingViolation(bool archiveLocked)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string id = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        File.WriteAllText(Path.Combine(fixture.DataPath, "value"), "content");
+        var backup = Assert.IsType<AppBackupRecord>(await fixture.Service.CreateBackupAsync(id, "manual"));
+        var metadata = Path.Combine(fixture.BackupRoot, backup.BackupId + ".json");
+        using (File.Open(archiveLocked ? backup.ArchivePath : metadata, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var error = await Assert.ThrowsAsync<AppLifecycleException>(() => fixture.Service.DeleteBackupAsync(id, backup.BackupId));
+            Assert.Equal("backup_delete_failed", error.Code);
+            Assert.Equal(archiveLocked, File.Exists(backup.ArchivePath));
+            Assert.True(File.Exists(metadata));
+        }
+        Assert.True(await fixture.Service.DeleteBackupAsync(id, backup.BackupId));
+        Assert.False(File.Exists(metadata));
+        Assert.False(File.Exists(backup.ArchivePath));
+    }
+
     [Fact]
     public async Task RestoreBackupAsync_ReplacesDataWithArchiveContent()
     {
@@ -25,12 +122,33 @@ public sealed class AppBackupServiceTests
     }
 
     [Fact]
+    public async Task PreResetCheckpoint_ReopensAndReusesTheFirstCompleteArchive()
+    {
+        const string appId = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        var file = Path.Combine(fixture.DataPath, "notes.txt");
+        await File.WriteAllTextAsync(file, "before reset");
+        var request = Guid.NewGuid().ToString("D");
+        var created = await fixture.Service.CreateBackupAsync(appId, "pre-reset", operationId: request);
+        Assert.NotNull(created);
+        await File.WriteAllTextAsync(file, "later state");
+
+        var reopened = new AppBackupService(fixture.Paths, fixture.Clock);
+        var replay = await reopened.CreateBackupAsync(appId, "pre-reset", operationId: request);
+        Assert.NotNull(replay);
+        Assert.Equal(created.BackupId, replay.BackupId);
+        Assert.Equal(created.ArchiveSha256, replay.ArchiveSha256);
+        Assert.Single(await reopened.ListBackupsAsync(appId));
+        await reopened.RestoreBackupAsync(appId, replay.BackupId, createPreRestoreBackup: false);
+        Assert.Equal("before reset", await File.ReadAllTextAsync(file));
+    }
+
+    [Fact]
     public async Task BackupAndRestore_IgnoreTheCacheSibling()
     {
         var fixture = BackupFixture.Create();
         await File.WriteAllTextAsync(Path.Combine(fixture.DataPath, "notes.txt"), "kept");
-        // The cache directory sits beside data/, which is the entire exclusion mechanism:
-        // this test pins the layout so a cache move into data/ cannot go unnoticed.
+        // The cache directory sits beside data/ and stays outside the archive.
         var cachePath = Path.Combine(Path.GetDirectoryName(fixture.DataPath)!, "cache");
         Directory.CreateDirectory(cachePath);
         await File.WriteAllTextAsync(Path.Combine(cachePath, "entry.idx"), "derived");
@@ -50,6 +168,75 @@ public sealed class AppBackupServiceTests
         Assert.NotNull(restored);
         Assert.Equal("kept", await File.ReadAllTextAsync(Path.Combine(fixture.DataPath, "notes.txt")));
         Assert.Equal("derived", await File.ReadAllTextAsync(Path.Combine(cachePath, "entry.idx")));
+    }
+
+    [Fact]
+    public async Task BusySource_PreservesPreviousBackupAndRemovesIncompleteZipBeforeRetry()
+    {
+        var fixture = BackupFixture.Create();
+        var file = Path.Combine(fixture.DataPath, "held.lock");
+        await File.WriteAllTextAsync(file, "original");
+        var good = await fixture.Service.CreateBackupAsync("com.example.notes", "manual");
+        Assert.NotNull(good);
+        using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var error = await Assert.ThrowsAsync<AppLifecycleException>(() =>
+                fixture.Service.CreateBackupAsync("com.example.notes", "pre-update"));
+            Assert.Equal("backup_source_busy", error.Code);
+            Assert.Equal([good.ArchivePath], Directory.GetFiles(fixture.BackupRoot, "*.zip"));
+        }
+        var retry = await fixture.Service.CreateBackupAsync("com.example.notes", "pre-update");
+        Assert.NotNull(retry);
+        Assert.Equal("original", await File.ReadAllTextAsync(file));
+        Assert.Equal(2, Directory.GetFiles(fixture.BackupRoot, "*.zip").Length);
+    }
+
+    [Fact]
+    public async Task BackupAndRestore_SkipDirectoryLinksIntoOwnCache()
+    {
+        var fixture = BackupFixture.Create();
+        var appRoot = Path.GetDirectoryName(fixture.DataPath)!;
+        var cachePath = Directory.CreateDirectory(Path.Combine(appRoot, "cache", "native")).FullName;
+        var durable = Directory.CreateDirectory(Path.Combine(fixture.DataPath, "native")).FullName;
+        var ordinary = Directory.CreateDirectory(Path.Combine(appRoot, "other")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(cachePath, "discovery.json"), "rebuildable");
+        await File.WriteAllTextAsync(Path.Combine(durable, "thread.jsonl"), "retained");
+        await File.WriteAllTextAsync(Path.Combine(ordinary, "included.txt"), "otherwise unchanged");
+        var link = Path.Combine(durable, "discovery");
+        var otherLink = Path.Combine(durable, "other");
+        await CreateDirectoryLinkAsync(link, cachePath);
+        await CreateDirectoryLinkAsync(otherLink, ordinary);
+
+        var backup = await fixture.Service.CreateBackupAsync("com.example.notes", "manual");
+
+        Assert.NotNull(backup);
+        Assert.Equal(2, backup.FileCount);
+        using (var archive = System.IO.Compression.ZipFile.OpenRead(backup.ArchivePath))
+        {
+            Assert.NotNull(archive.GetEntry("native/thread.jsonl"));
+            Assert.NotNull(archive.GetEntry("native/other/included.txt"));
+            Assert.DoesNotContain(archive.Entries, item => item.FullName.StartsWith("native/discovery", StringComparison.Ordinal));
+        }
+        Directory.Delete(link);
+        Directory.Delete(cachePath, recursive: true);
+        await fixture.Service.RestoreBackupAsync("com.example.notes", backup.BackupId, createPreRestoreBackup: false);
+
+        Assert.Equal("retained", await File.ReadAllTextAsync(Path.Combine(durable, "thread.jsonl")));
+        Assert.False(Directory.Exists(link));
+        Assert.False(Directory.Exists(cachePath));
+    }
+
+    private static async Task CreateDirectoryLinkAsync(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(link, target);
+            return;
+        }
+        var start = new System.Diagnostics.ProcessStartInfo("cmd.exe") { UseShellExecute = false };
+        foreach (var argument in new[] { "/d", "/c", "mklink", "/J", link, target }) start.ArgumentList.Add(argument);
+        var result = await ProcessRunner.RunAsync(start, TimeSpan.FromSeconds(10), default);
+        Assert.Equal(0, result.ExitCode);
     }
 
     [Fact]
@@ -131,6 +318,38 @@ public sealed class AppBackupServiceTests
             fixture.Service.RestoreBackupAsync("com.example.notes", backup.BackupId, createPreRestoreBackup: false));
 
         Assert.Equal("live", await File.ReadAllTextAsync(Path.Combine(fixture.DataPath, "notes.txt")));
+    }
+
+    [Fact]
+    public async Task RestoreBackupAsync_LeavesLiveDataAndCleansStagingWhenEntryCrcIsInvalid()
+    {
+        var fixture = BackupFixture.Create();
+        await File.WriteAllTextAsync(Path.Combine(fixture.DataPath, "notes.txt"), "original");
+        var backup = await fixture.Service.CreateBackupAsync("com.example.notes", "manual");
+        Assert.NotNull(backup);
+
+        // Keep the ZIP structure and compressed payload intact, but invalidate the entry's CRC.
+        // Matching the archive SHA ensures restore reaches .NET's entry integrity validation.
+        var archiveBytes = await File.ReadAllBytesAsync(backup.ArchivePath);
+        var endOfDirectory = archiveBytes.Length - 22; // This generated ZIP has no comment.
+        Assert.Equal(0x06054b50u, BinaryPrimitives.ReadUInt32LittleEndian(archiveBytes.AsSpan(endOfDirectory)));
+        var centralDirectory = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(archiveBytes.AsSpan(endOfDirectory + 16)));
+        Assert.Equal(0x02014b50u, BinaryPrimitives.ReadUInt32LittleEndian(archiveBytes.AsSpan(centralDirectory)));
+        archiveBytes[centralDirectory + 16] ^= 0xff;
+        await File.WriteAllBytesAsync(backup.ArchivePath, archiveBytes);
+        await JsonStorage.WriteAsync(Path.ChangeExtension(backup.ArchivePath, ".json"), backup with
+        {
+            ArchiveSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(archiveBytes)).ToLowerInvariant(),
+        });
+        await File.WriteAllTextAsync(Path.Combine(fixture.DataPath, "notes.txt"), "live");
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fixture.Service.RestoreBackupAsync("com.example.notes", backup.BackupId, createPreRestoreBackup: false));
+
+        Assert.Equal("live", await File.ReadAllTextAsync(Path.Combine(fixture.DataPath, "notes.txt")));
+        Assert.DoesNotContain(
+            Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(fixture.DataPath)!),
+            entry => entry.EndsWith(".tmp", StringComparison.Ordinal));
     }
 
     // A backup root is a plain directory an operator can edit, so a metadata file may be truncated,
@@ -228,6 +447,56 @@ public sealed class AppBackupServiceTests
         Assert.False(listed.Retention?.Eligible);
         Assert.Equal("manual-kept", listed.Retention?.Reason);
         Assert.False(listed.Retention?.WouldDeleteInCurrentPlan);
+    }
+
+    [Fact]
+    public async Task WorkspaceReturnBackup_SurvivesWorkspaceChainAndReturnUntilReplacedOrDeleted()
+    {
+        const string appId = "com.example.notes";
+        var fixture = BackupFixture.Create();
+        var data = Path.Combine(fixture.DataPath, "notes.txt");
+        async Task<AppBackupRecord> Snapshot(string content)
+        {
+            fixture.Clock.UtcNow = fixture.Clock.UtcNow.AddMinutes(1);
+            await File.WriteAllTextAsync(data, content);
+            return Assert.IsType<AppBackupRecord>(await fixture.Service.CreateBackupAsync(appId, "pre-development-mode",
+                operationId: Guid.NewGuid().ToString("D")));
+        }
+
+        var installation = fixture.Clock.UtcNow;
+        var original = await Snapshot("package data");
+        await fixture.Service.SetWorkspaceReturnBackupAsync(appId, original.BackupId, installation, default);
+        for (var index = 0; index < 7; index++) await Snapshot($"workspace {index}");
+
+        var restarted = new AppBackupService(fixture.Paths, fixture.Clock);
+        var listed = await restarted.ListBackupsAsync(appId);
+        var recovery = Assert.Single(listed, backup => backup.IsWorkspaceReturnBackup);
+        Assert.Equal(original.BackupId, recovery.BackupId);
+        var reinstalled = await restarted.ListBackupsAsync(appId, installation: installation.AddDays(1));
+        Assert.DoesNotContain(reinstalled, backup => backup.IsWorkspaceReturnBackup);
+        Assert.Contains(reinstalled, backup => backup.BackupId == original.BackupId);
+        Assert.False(recovery.Retention!.Eligible);
+        Assert.Equal(5, listed.Count(backup => !backup.IsWorkspaceReturnBackup));
+        await restarted.RestoreBackupAsync(appId, recovery.BackupId, createPreRestoreBackup: true);
+        Assert.Equal("package data", await File.ReadAllTextAsync(data));
+
+        // A clock adjustment must not let creation prune the new point before it is marked.
+        fixture.Clock.UtcNow = installation.AddDays(-1);
+        var nextTrial = await Snapshot("next package data");
+        await restarted.SetWorkspaceReturnBackupAsync(appId, nextTrial.BackupId, installation, default);
+        Assert.DoesNotContain(await restarted.ListBackupsAsync(appId), backup => backup.BackupId == original.BackupId && backup.IsWorkspaceReturnBackup);
+
+        // Once superseded, the first archive returns to ordinary keep-last-five retention.
+        fixture.Clock.UtcNow = installation.AddDays(1);
+        await Snapshot("changed again in the new workspace");
+        await restarted.ApplyScheduledCleanupAsync();
+        Assert.False(File.Exists(original.ArchivePath));
+        Assert.Equal(nextTrial.BackupId, Assert.Single(await restarted.ListBackupsAsync(appId), backup => backup.IsWorkspaceReturnBackup).BackupId);
+        Assert.True(await restarted.DeleteBackupAsync(appId, nextTrial.BackupId));
+        Assert.DoesNotContain(await restarted.ListBackupsAsync(appId), backup => backup.IsWorkspaceReturnBackup);
+        var replay = await Assert.ThrowsAsync<AppLifecycleException>(() =>
+            restarted.CreateBackupAsync(appId, "pre-development-mode", operationId: nextTrial.BackupId[..36]));
+        Assert.Equal("backup_changed", replay.Code);
     }
 
     // A real backup beside the orphan, because a plan protects everything but a missing archive while
@@ -339,9 +608,10 @@ public sealed class AppBackupServiceTests
 
     private sealed class BackupFixture
     {
-        private BackupFixture(AppBackupService service, string root, string dataPath, string backupRoot, FakeClock clock)
+        private BackupFixture(AppBackupService service, CoreDataPaths paths, string root, string dataPath, string backupRoot, FakeClock clock)
         {
             Service = service;
+            Paths = paths;
             Root = root;
             DataPath = dataPath;
             BackupRoot = backupRoot;
@@ -349,6 +619,8 @@ public sealed class AppBackupServiceTests
         }
 
         public AppBackupService Service { get; }
+
+        public CoreDataPaths Paths { get; }
 
         public string Root { get; }
 
@@ -374,6 +646,7 @@ public sealed class AppBackupServiceTests
             var clock = new FakeClock(DateTimeOffset.Parse("2026-06-05T10:00:00Z"));
             return new BackupFixture(
                 new AppBackupService(paths, clock),
+                paths,
                 root,
                 dataPath,
                 Path.Combine(paths.BackupsRoot, "com.example.notes"),

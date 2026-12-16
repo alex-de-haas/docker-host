@@ -17,7 +17,9 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
     private const string LegacySchemaVersion = "app.0.1";
     private const string SupportedSchemaVersion = "app.0.2";
     internal static bool IsSupportedSchemaVersion(string? schemaVersion)
-        => schemaVersion is LegacySchemaVersion or SupportedSchemaVersion;
+        => schemaVersion is LegacySchemaVersion or SupportedSchemaVersion or "app.0.3";
+
+    internal static bool IsReleaseSchema(string? schemaVersion) => schemaVersion is SupportedSchemaVersion or "app.0.3";
 
     private const int MaxManifestBytes = 1024 * 1024;
     private static readonly Regex ContractKeyPattern = new("^[a-z][a-z0-9-]{0,62}$", RegexOptions.Compiled);
@@ -168,9 +170,15 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
             return;
         }
 
+        await RestoreInstalledManifestAsync(selection.ManifestJson, targetPath, cancellationToken);
+    }
+
+    internal async Task RestoreInstalledManifestAsync(string manifestJson, string targetPath, CancellationToken cancellationToken, bool durable = false)
+    {
         // Atomic temp+rename: a plain WriteAllText that crashes mid-write leaves a truncated manifest that
         // fails validation (manifest_json_invalid) on every later lifecycle verb with no self-heal.
-        await JsonStorage.WriteTextAsync(targetPath, selection.ManifestJson, cancellationToken);
+        if (durable) await JsonStorage.WriteDurableTextAsync(targetPath, manifestJson, cancellationToken);
+        else await JsonStorage.WriteTextAsync(targetPath, manifestJson, cancellationToken);
         // Same-size atomic replacements can retain the timestamp on fast filesystems.
         localManifestCache.TryRemove(Path.GetFullPath(targetPath), out _);
         InstalledManifestSaved?.Invoke(Path.GetFullPath(targetPath));
@@ -506,14 +514,10 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
 
         if (!IsSupportedSchemaVersion(manifest.SchemaVersion))
         {
-            errors.Add(new("unsupported_app_manifest_schema_version", "Only app.0.1 and app.0.2 runtime app manifests are supported by Hosty Core.", "$.schemaVersion"));
+            errors.Add(new("unsupported_app_manifest_schema_version", "Only app.0.1, app.0.2 and app.0.3 runtime app manifests are supported by Hosty Core.", "$.schemaVersion"));
         }
 
-        if (manifest.Source?.ManifestPath is { } sourceManifestPath &&
-            (string.IsNullOrWhiteSpace(sourceManifestPath) || sourceManifestPath.Contains('\\') || sourceManifestPath.Contains(':')
-             || sourceManifestPath.Split('/').Any(part => part is "" or "." or ".." || part.Any(char.IsControl))
-             || !sourceManifestPath.EndsWith("/manifest.json", StringComparison.Ordinal) && sourceManifestPath != "manifest.json"))
-            errors.Add(new("app_manifest_source_path_invalid", "source.manifestPath must name manifest.json inside the source repository.", "$.source.manifestPath"));
+        ValidateWorkspaceSources(manifest, errors);
 
         if (manifest.Role is not null && !string.Equals(manifest.Role, "system", StringComparison.Ordinal))
         {
@@ -591,12 +595,6 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
         }
 
         var profileKeys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var path in manifest.Source?.Paths ?? [])
-        {
-            if (!DockerSourceRuntime.SafeRelative(path) || path == ".")
-                errors.Add(new("app_manifest_source_path_invalid", "Source paths must be explicit relative files or directories within the checkout.", "$.source.paths"));
-        }
-
         var defaultProfileCount = 0;
         foreach (var profile in manifest.RuntimeProfiles)
         {
@@ -737,7 +735,7 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
             {
                 image = runtime.Build is not null
                     ? new RuntimeDockerImage("hosty-dev-environment", "local")
-                    : ParseDockerImage(runtime.Image, errors, "$.services[].runtimes[].image", manifest.SchemaVersion == SupportedSchemaVersion);
+                    : ParseDockerImage(runtime.Image, errors, "$.services[].runtimes[].image", IsReleaseSchema(manifest.SchemaVersion));
                 if (image is null)
                 {
                     continue;
@@ -749,9 +747,13 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
                 continue;
             }
 
-            if (manifest.SchemaVersion == SupportedSchemaVersion && !selectedProfile.Development
-                && runtimeType == "localCommand" && !Haas.Hosty.Releases.ArtifactIdentity.IsCommit(manifest.Source?.Commit))
-                errors.Add(new("app_manifest_source_commit_required", "Published localCommand profiles require a full immutable source.commit.", "$.source.commit"));
+            if (IsReleaseSchema(manifest.SchemaVersion) && !selectedProfile.Development
+                && runtimeType == "localCommand" && !Haas.Hosty.Releases.ArtifactIdentity.IsCommit(manifest.Source?.Commit)
+                && (manifest.Sources is null || manifest.PrimarySource is not null))
+            {
+                var commitPath = manifest.PrimarySource is { } primary ? $"$.sources.{primary}.commit" : "$.source.commit";
+                errors.Add(new("app_manifest_source_commit_required", "Published localCommand profiles require a full immutable source commit.", commitPath));
+            }
 
             if (runtime.SourceMount is null) ValidateSetup(service.Key, runtimeType, runtime.Setup, errors);
             DockerSourceRuntime.Validate(service.Key, selectedProfile, runtime, errors);
@@ -880,6 +882,21 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
         }
 
         ValidateDependencies(manifest.Dependencies, errors);
+        if (manifest.StorageGroups is { } layout)
+        {
+            if (layout.Version == 2 && (manifest.SchemaVersion != "app.0.3" || manifest.Backup is not null))
+                errors.Add(new("app_manifest_storage_groups_invalid", "Version 2 storage layouts require app.0.3 and own the backup policy.", "$.storageGroups"));
+            if (layout.ValidationError() is { } message)
+                errors.Add(new("app_manifest_storage_groups_invalid", message, "$.storageGroups"));
+            else if (layout.Groups.SelectMany(group => group.Paths).Any(path =>
+                path.Split('/')[0] == "data" ? manifest.Data?.Enabled != true : manifest.Cache?.Enabled != true))
+                errors.Add(new("app_manifest_storage_groups_invalid", "Enable the storage root used by every group.", "$.storageGroups"));
+        }
+
+        AppStorageCleanupContract.ValidateManifest(manifest, errors);
+        if (manifest.Backup is { } backup && (!backup.IsValid() || manifest.Data?.Enabled != true))
+            errors.Add(new("app_manifest_backup_invalid",
+                "Settings-only backup requires enabled primary data and exactly one portable top-level JSON filename.", "$.backup"));
 
         RuntimeAppDataTarget? dataTarget = null;
         if (manifest.Data?.Enabled == true && selectedProfile is not null)
@@ -922,7 +939,15 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
         }
 
         if (selectedProfile is not null)
+        {
             RuntimeServiceStorage.Validate(manifest, selectedProfile, selectedServices, errors);
+            if (manifest.Sources is not null && manifest.PrimarySource is null &&
+                selectedServices.Any(service => service.Artifact is "source" or "prebuilt"))
+            {
+                errors.Add(new("app_manifest_primary_source_required",
+                    "A named manifest with an app-level source runtime must declare primarySource.", "$.primarySource"));
+            }
+        }
 
         if (errors.Count > 0)
         {
@@ -1089,7 +1114,7 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
         {
             if (value.Value.ValueKind != JsonValueKind.Object)
             {
-                errors.Add(new("app_manifest_image_digest_required", "app.0.2 images require an object with repository and digest.", path));
+                errors.Add(new("app_manifest_image_digest_required", "Release images require an object with repository and digest.", path));
                 return null;
             }
             var pinnedRepository = ReadString(value.Value, "repository");
@@ -1226,6 +1251,103 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
         {
             errors.Add(new("app_manifest_prebuilt_delivery_path_required", $"Service '{serviceKey}' delivery.path is required for a folder delivery.", path));
         }
+    }
+
+    private static void ValidateWorkspaceSources(RuntimeAppManifest manifest, List<AppManifestValidationError> errors)
+    {
+        if (manifest.LegacySourceDeclared && manifest.NamedSourcesDeclared)
+            errors.Add(new("app_manifest_sources_conflict", "Declare one of source and sources.", "$.sources"));
+
+        var sources = manifest.Sources;
+        if (manifest.NamedSourcesDeclared && sources is null or { Count: 0 })
+            errors.Add(new("app_manifest_sources_required", "sources must be a non-empty object of named Git sources.", "$.sources"));
+
+        if (manifest.PrimarySource is { } primary && (sources is null || !sources.ContainsKey(primary)))
+            errors.Add(new("app_manifest_primary_source_unknown", "primarySource must name an entry in sources.", "$.primarySource"));
+
+        foreach (var service in manifest.Services)
+        {
+            if (service.SourceRef is { } sourceRef && (sources is null || !sources.ContainsKey(sourceRef)))
+                errors.Add(new("app_manifest_service_source_unknown", $"Service '{service.Key}' sourceRef must name an entry in sources.", "$.services[].sourceRef"));
+        }
+
+        if (manifest.LegacySource is { } legacy)
+            ValidateSourcePaths(legacy, "$.source", errors);
+
+        if (sources is null) return;
+
+        foreach (var (name, descriptor) in sources)
+        {
+            if (!ContractKeyPattern.IsMatch(name))
+                errors.Add(new("app_manifest_source_name_invalid", "Source names must match ^[a-z][a-z0-9-]{0,62}$.", "$.sources"));
+
+            var path = $"$.sources.{name}";
+            if (descriptor is null || descriptor.Type != "git")
+            {
+                errors.Add(new("app_manifest_named_source_invalid", "A named source must declare type git and a repository.", path));
+                continue;
+            }
+
+            try
+            {
+                var repository = descriptor.Repository ?? "";
+                AppSourceService.ValidateManagedRepository(repository);
+                if (repository.Any(char.IsControl) || repository != repository.Trim() ||
+                    !Path.IsPathFullyQualified(repository) && Uri.TryCreate(repository, UriKind.Absolute, out var uri) &&
+                        (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment)))
+                {
+                    errors.Add(new("app_manifest_named_source_invalid", "A repository cannot contain control characters, surrounding whitespace, URL queries or fragments.", $"{path}.repository"));
+                }
+            }
+            catch (AppLifecycleException error)
+            {
+                errors.Add(new("app_manifest_named_source_invalid", error.Message, $"{path}.repository"));
+            }
+
+            ValidateSourcePaths(descriptor, path, errors);
+        }
+    }
+
+    private static void ValidateSourcePaths(RuntimeAppSource source, string path, List<AppManifestValidationError> errors)
+    {
+        if (source.ManifestPath is { } manifestPath &&
+            (string.IsNullOrWhiteSpace(manifestPath) || manifestPath.Contains('\\') || manifestPath.Contains(':')
+             || manifestPath.Split('/').Any(part => part is "" or "." or ".." || part.Any(char.IsControl))
+             || !manifestPath.EndsWith("/manifest.json", StringComparison.Ordinal) && manifestPath != "manifest.json"))
+        {
+            errors.Add(new("app_manifest_source_path_invalid", "manifestPath must name manifest.json inside the source repository.", $"{path}.manifestPath"));
+        }
+
+        foreach (var sourcePath in source.Paths ?? [])
+        {
+            if (!DockerSourceRuntime.SafeRelative(sourcePath) || sourcePath == ".")
+                errors.Add(new("app_manifest_source_path_invalid", "Source paths must be explicit relative files or directories within the checkout.", $"{path}.paths"));
+        }
+    }
+
+    internal static bool WorkspaceSourcesChanged(RuntimeAppManifest baseline, RuntimeAppManifest candidate)
+    {
+        var before = baseline.Sources;
+        var after = candidate.Sources;
+        if (before is null || after is null) return before is not null || after is not null;
+        if (baseline.PrimarySource != candidate.PrimarySource || before.Count != after.Count) return true;
+
+        foreach (var (key, source) in before)
+        {
+            if (!after.TryGetValue(key, out var current) ||
+                (source.WithoutReleasePin() with { Paths = null }) != (current.WithoutReleasePin() with { Paths = null }) ||
+                !(source.Paths ?? []).SequenceEqual(current.Paths ?? [], StringComparer.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        static IEnumerable<(string Key, string? SourceRef)> ServiceReferences(RuntimeAppManifest manifest) =>
+            manifest.Services.Where(service => service.SourceRef is not null)
+                .OrderBy(service => service.Key, StringComparer.Ordinal)
+                .Select(service => (service.Key, service.SourceRef));
+
+        return !ServiceReferences(baseline).SequenceEqual(ServiceReferences(candidate));
     }
 
     private static void ValidateRequired(string? value, string path, List<AppManifestValidationError> errors)
@@ -1569,7 +1691,12 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var declaration in declarations)
             {
-                if (name is "assistant" or "speech-to-text" or "translation" or "tasks" or "task-executor" or "conversation-history" or "agent-sessions" && (declaration.Version is null or < 1 || declaration.Capabilities is null))
+                if (declaration is null)
+                {
+                    errors.Add(new("app_manifest_interface_contract_invalid", "Interface declarations must be objects.", path));
+                    continue;
+                }
+                if (name is "assistant" or "speech-to-text" or "text-to-speech" or "translation" or "tasks" or "task-executor" or "conversation-history" or "agent-sessions" or "agent" && (declaration.Version is null or < 1 || declaration.Capabilities is null))
                 {
                     var code = $"app_manifest_{name.Replace('-', '_')}_contract_required";
                     errors.Add(new(code, $"The {name} interface requires a positive integer version and a capabilities array.", path));
@@ -2087,7 +2214,7 @@ internal sealed partial class DockerRuntimeAdapter(
             {
                 runArgs.Add("-e");
                 runArgs.Add("HOSTY_APP_SERVICE_TOKEN");
-                containerEnvironment["HOSTY_APP_SERVICE_TOKEN"] = serviceTokens.CreateToken(context.App.Id);
+                containerEnvironment["HOSTY_APP_SERVICE_TOKEN"] = serviceTokens.CreateRuntimeToken(context.App);
             }
 
             if (delegatedTokenKey is not null)
@@ -2264,6 +2391,7 @@ internal sealed partial class DockerRuntimeAdapter(
         var services = await InspectServicesHealthAsync(
             context.App.Id,
             [.. context.Manifest.Services.Select(service => service.Key)],
+            context.ConfirmServiceAbsence || context.BoundWorktreeId is not null,
             cancellationToken);
 
         return new AppRuntimeHealthResult(SummarizeHealthStatus(services), services);
@@ -2308,8 +2436,8 @@ internal sealed partial class DockerRuntimeAdapter(
 
     // Inspects ALL of an app's service containers in one `docker inspect` call, then resolves the
     // running images' first repo digests (`repository@sha256:...`) so clients can detect
-    // "running != lock" drift. A missing container or unavailable docker is reported as "stopped" —
-    // health is best-effort observation and never throws.
+    // "running != lock" drift. A bound workspace reports an unverified container as unknown so a
+    // failed launch cannot hide a surviving writer when the daemon is inaccessible.
     //
     // One spawn per app rather than two per service: this runs for every believed-running app on every
     // 15s supervision tick, where a per-service pair of spawns made steady-state process churn scale
@@ -2317,6 +2445,7 @@ internal sealed partial class DockerRuntimeAdapter(
     private async Task<IReadOnlyList<AppRuntimeServiceHealth>> InspectServicesHealthAsync(
         string appId,
         IReadOnlyList<string> serviceKeys,
+        bool requireConfirmedAbsence,
         CancellationToken cancellationToken)
     {
         if (serviceKeys.Count == 0)
@@ -2341,9 +2470,8 @@ internal sealed partial class DockerRuntimeAdapter(
         // {{.State.Health.Status}} would error out the whole inspect. RestartCount and StartedAt are
         // observation-only signals for uptime / crash-loop legibility.
         const string format = "{{.Name}}\t{{.State.Status}}\t{{.State.Pid}}\t{{.State.ExitCode}}\t{{.Image}}\t{{.Config.Image}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}\t{{.RestartCount}}\t{{.State.StartedAt}}";
-        // The exit code is deliberately ignored: a batch naming one absent container exits non-zero
-        // while still printing good lines for the containers that do exist. Absence IS the "stopped"
-        // answer, so what matters is which names came back, not the status of the call as a whole.
+        // A batch naming one absent container exits non-zero while still printing good lines for
+        // the others. Only Docker's per-name missing-object diagnostic confirms absence.
         var inspect = await RunRawAsync(["inspect", "--format", format, .. distinctNames], cancellationToken);
         var parsedByName = new Dictionary<string, ContainerInspectInfo>(StringComparer.Ordinal);
         foreach (var line in (inspect.StandardOutput ?? string.Empty)
@@ -2374,9 +2502,14 @@ internal sealed partial class DockerRuntimeAdapter(
         var services = new List<AppRuntimeServiceHealth>(serviceKeys.Count);
         foreach (var serviceKey in serviceKeys)
         {
-            if (!parsedByName.TryGetValue(namesByService[serviceKey], out var parsed))
+            var name = namesByService[serviceKey];
+            if (!parsedByName.TryGetValue(name, out var parsed))
             {
-                services.Add(new AppRuntimeServiceHealth(serviceKey, "stopped", null, null, null, null, null));
+                var stopped = !requireConfirmedAbsence || inspect.StandardError.Split('\n').Any(line =>
+                    line.TrimEnd().EndsWith("No such object: " + name, StringComparison.OrdinalIgnoreCase) ||
+                    line.TrimEnd().EndsWith("No such container: " + name, StringComparison.OrdinalIgnoreCase));
+                services.Add(new AppRuntimeServiceHealth(serviceKey, stopped ? "stopped" : "unknown", null, null, null, null,
+                    stopped ? null : "Docker could not verify the state of this container."));
                 continue;
             }
 
@@ -2662,7 +2795,7 @@ internal sealed partial class DockerRuntimeAdapter(
             string.Equals(parts[1].Trim(), appId, StringComparison.Ordinal) &&
             string.Equals(parts[2].Trim(), config.InstanceId, StringComparison.Ordinal) &&
             string.Equals(parts[3].Trim(), pinnedReference, StringComparison.Ordinal) &&
-            (service.Injection?.AppServiceToken == false ? !parts[4].Split('\n').Any(line => line.StartsWith("HOSTY_APP_SERVICE_TOKEN=", StringComparison.Ordinal)) : HasValidServiceToken(appId, parts[4]))
+            (service.Injection?.AppServiceToken == false ? !parts[4].Split('\n').Any(line => line.StartsWith("HOSTY_APP_SERVICE_TOKEN=", StringComparison.Ordinal)) : HasValidServiceToken(context.App, parts[4]))
             && await MatchesServiceConfigurationAsync(context, service, containerName, cancellationToken);
     }
 
@@ -2705,14 +2838,15 @@ internal sealed partial class DockerRuntimeAdapter(
         catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException) { return false; }
     }
 
-    private bool HasValidServiceToken(string appId, string environmentBlock)
+    private bool HasValidServiceToken(AppRecord app, string environmentBlock)
     {
         var token = environmentBlock
             .Split('\n')
             .Select(line => line.Trim())
             .FirstOrDefault(line => line.StartsWith("HOSTY_APP_SERVICE_TOKEN=", StringComparison.Ordinal))?
             ["HOSTY_APP_SERVICE_TOKEN=".Length..];
-        return token is not null && serviceTokens.ValidateToken(appId, token);
+        return token is not null && (NamedProviderImplementations.Participates(app)
+            ? serviceTokens.IsInstallationToken(app, token) : serviceTokens.ValidateToken(app.Id, token));
     }
 
     // Deterministic host-port assignment for a service's published ports. Host networking binds the
@@ -3475,7 +3609,8 @@ internal sealed record RuntimeLifecycleContext(
     IReadOnlyList<RuntimeSelectedService>? GraphServices = null,
     [property: System.Text.Json.Serialization.JsonIgnore]
     Func<string, string?, Task>? ReportLaunchProgress = null,
-    string[]? PreparedSetupServices = null, bool PreparationOnly = false, string? WorkspaceActivationId = null)
+    string[]? PreparedSetupServices = null, bool PreparationOnly = false, string? WorkspaceActivationId = null,
+    string? BoundWorktreeId = null, bool ConfirmServiceAbsence = false)
 {
     public IReadOnlyList<RuntimeSelectedService> AllServices => GraphServices ?? Manifest.Services;
 }
@@ -3544,7 +3679,32 @@ internal sealed class RuntimeAppManifest
     // client System grouping and lifecycle policy. Any other value fails validation, so a manifest
     // written for a newer role vocabulary cannot install as an ordinary runtime app by accident.
     public string? Role { get; init; }
-    public RuntimeAppSource? Source { get; init; }
+    // Track explicit JSON nulls so the two wire forms remain mutually exclusive.
+    internal bool LegacySourceDeclared { get; private set; }
+    internal bool NamedSourcesDeclared { get; private set; }
+
+    [JsonPropertyName("source"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RuntimeAppSource? LegacySource
+    {
+        get;
+        init { field = value; LegacySourceDeclared = true; }
+    }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, RuntimeAppSource>? Sources
+    {
+        get;
+        init { field = value; NamedSourcesDeclared = true; }
+    }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PrimarySource { get; init; }
+
+    // App-level operations keep the existing single-source contract. Secondary sources only add workspace editing inputs.
+    [JsonIgnore]
+    public RuntimeAppSource? Source => Sources is null ? LegacySource
+        : PrimarySource is { } primary && Sources.TryGetValue(primary, out var source) ? source : null;
+
     public IReadOnlyList<RuntimeProfileManifest> RuntimeProfiles { get => field ?? []; init; } = [];
     public string? DefaultRuntime { get; init; }
     public IReadOnlyList<RuntimeAppServiceManifest> Services { get => field ?? []; init; } = [];
@@ -3553,6 +3713,8 @@ internal sealed class RuntimeAppManifest
     // across restarts/updates/runtime switches, but never part of a backup or restore. The app must
     // treat its content as absent-at-any-time. Additive under app.0.1.
     public RuntimeAppDataManifest? Cache { get; init; }
+    public StorageGroupLayout? StorageGroups { get; init; }
+    public SettingsBackupPolicy? Backup { get; init; }
     public RuntimeAppUiManifest? Ui { get; init; }
     // Optional marketplace/catalog display metadata (publisher, tags, screenshots, license, links, …).
     // Deliberately kept OUT of app.0.1 runtime validation (see runtime-app-marketplace.md, B5): a
@@ -3730,7 +3892,11 @@ internal sealed record RuntimeAppSource(
     string? Tag,
     string? Commit,
     IReadOnlyList<string>? Paths = null,
-    string? ManifestPath = null);
+    string? ManifestPath = null)
+{
+    // Workspace targets come from Branch or the Git default. Tag and Commit pin released code.
+    internal RuntimeAppSource WithoutReleasePin() => this with { Tag = null, Commit = null };
+}
 
 internal sealed class RuntimeProfileManifest
 {
@@ -3762,6 +3928,8 @@ internal sealed class RuntimeAppServiceManifest
 {
     public RuntimeServiceInjection? Injection { get; init; }
     public string Key { get => field ?? ""; init; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SourceRef { get; init; }
     public IReadOnlyList<RuntimeServiceDependency> DependsOn { get => field ?? []; init; } = [];
     public IReadOnlyDictionary<string, RuntimeServiceProfileManifest> Runtimes { get => field ??= new Dictionary<string, RuntimeServiceProfileManifest>(); init; } = new Dictionary<string, RuntimeServiceProfileManifest>();
 }
@@ -3960,6 +4128,8 @@ internal sealed class RuntimeAppUiNavigationItemManifest
 {
     // Declares the standard ?feedback=<report-id> review intent; opening never dispatches work.
     public bool FeedbackReview { get; init; }
+    // Accepts a workspace ID in the standard ?workspace= review intent.
+    public bool WorkspaceReview { get; init; }
     public string? Label { get; init; }
     public string? Path { get; init; }
     public string? Endpoint { get; init; }

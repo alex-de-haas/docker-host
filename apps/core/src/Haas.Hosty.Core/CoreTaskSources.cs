@@ -34,7 +34,7 @@ internal sealed class CoreTaskSources(CoreDataPaths paths, CoreCapabilityAuthori
             await identity.RequireOperationHashAsync(origin.IdentityHash!, caller.App!.Id, scope => scope.Kind == "mcp" && scope.TargetAppId == AgentMcpDirectory.CoreId, ct, requireActivity: false);
         }
         await authorization.RevalidateAsync(origin with { InvokedTool = tool }, caller.User.Id, caller.PrincipalId,
-            "tasks", receipt.Provider!.AppId, receipt.Provider.Key, tool, ct, retainedTask: true);
+            "tasks", receipt.Provider!, tool, ct, retainedTask: true);
     }
     internal async Task<CoreTaskSourceReference?> Observe(AppRecord executor, CoreCapabilityCaller caller,
         CoreTaskWorkflowBinding binding, CancellationToken ct)
@@ -79,7 +79,14 @@ internal sealed class CoreTaskSources(CoreDataPaths paths, CoreCapabilityAuthori
                     throw Invalid();
                 if (current is not null && (await workspaces.SessionParticipationAsync(owner, ct))?.Id != current.Reference.WorkspaceId)
                     throw new CoreProviderException("source_context_changed", "Attach the existing source context before preparing another repository.", 409);
-                workspaceId = (await workspaces.PrepareAsync(owner, preparation, ct)).WorkspaceId;
+                var prepared = await workspaces.PrepareApplicationAsync(owner, preparation, ct);
+                if (!prepared.Complete)
+                {
+                    var failure = prepared.Failures[0];
+                    throw new CoreProviderException(failure.Code,
+                        $"Workspace source '{failure.Repository}' is unavailable: {failure.Error}", 409);
+                }
+                workspaceId = prepared.WorkspaceId ?? WorkspacePreparationResponse.Representative(prepared)!.WorkspaceId;
             }
             else workspaceId = input.WorkspaceId!;
             await workspaces.ParticipationAsync(workspaceId, caller.User.Id, ct);
@@ -156,7 +163,7 @@ internal sealed class CoreTaskSources(CoreDataPaths paths, CoreCapabilityAuthori
         string? cursor = null; var seen = new HashSet<string>(StringComparer.Ordinal);
         do
         {
-            var page = (await tasks.ListAsync(caller, new(new(root.AppId, root.InstallationId, root.Key), cursor, 100, RootTaskRef: root), ct))
+            var page = (await tasks.ListAsync(caller, new(new(root.AppId, root.InstallationId, root.Key) { ImplementationId = root.ImplementationId }, cursor, 100, RootTaskRef: root), ct))
                 .Deserialize(CoreJson.TypeInfo<HostyTaskPage>())!;
             foreach (var task in page.Tasks)
             {

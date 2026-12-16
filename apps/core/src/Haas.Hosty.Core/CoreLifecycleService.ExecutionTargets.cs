@@ -54,25 +54,40 @@ internal sealed partial class CoreLifecycleService
         var currentWorktreeId = workspaceBound ? operation!.WorktreeId : null;
         AppExecutionChoice current = new(!workspaceBound && packages.Any(p => p.Key == app.SelectedRuntime && (!p.Development || !manualOverride))
             ? "package" : "legacy", app.SelectedRuntime, null, null, app.SelectedRuntime ?? "Unknown runtime");
+        var namedSource = await DevWorkspaces.ReadNamedRuntimeWorkspaceSourceAsync(app, ct);
         foreach (var workspace in inventory.Workspaces.Where(w => w.State != "released"))
         {
-            var candidates = workspace.Worktrees.Where(t => t.State == "active" && t.Apps.Any(a => a.AppId == appId && a.Installed)).ToArray();
-            if (candidates.Length == 0) continue;
+            var boundTrees = workspace.Worktrees.Where(t => t.State == "active" && t.Apps.Any(a => a.AppId == appId && a.Installed)).ToArray();
+            if (boundTrees.Length == 0) continue;
+            var candidates = boundTrees.Where(tree => DevWorkspaces.IsRuntimeWorkspaceSource(namedSource, app,
+                tree.Repository, tree.ServiceSources)).ToArray();
             var allowed = candidates.Where(t => selectableWorktrees is null || selectableWorktrees.Contains(t.Id)).ToArray();
             var resolved = await ResolveWorkspaceTreeAsync(app, workspace.Id, allowed.Select(t => t.Id).ToArray(),
                 null, currentWorktreeId, ct);
             var tree = allowed.SingleOrDefault(t => t.Id == resolved.WorktreeId);
-            var recipe = tree is null ? null : await ReadWorkspaceRecipeAsync(app, installed, tree.Id, ct, resolved.Runtime);
+            // Retained recipe failures invalidate this app's state, not merely its candidate source.
+            // Read outside the availability catch and retain an absent result without rereading it.
+            var legacyRecipe = tree is not null && resolved.Runtime is null
+                ? await JsonStorage.ReadAsync<WorkspaceExecutionRecipe>(WorkspaceRecipePath(app.Id, tree.Id), ct) : null;
+            string? recipe = null;
+            try { if (tree is not null) recipe = await ReadWorkspaceRecipeAsync(app, tree.Id, namedSource, ct,
+                resolved.Runtime, legacyRecipe, legacyRecipeRead: true); }
+            catch (Exception error) when (error is AppLifecycleException or AppManifestException or IOException or UnauthorizedAccessException)
+            { /* An unavailable candidate must not remove the installed package's Return choice. */ }
             var reason = tree is null ? resolved.Unavailable
                 : recipe is null ? "Configure a development runtime for this workspace."
                 : tree.Observation?.State is "unavailable" ? "Workspace source is unavailable." : null;
             var choice = new AppExecutionChoice("workspace", recipe, workspace.Id, tree?.Id,
                 workspace.Name ?? workspace.Owner.Label, reason is null, reason);
             if (allowed.Length > 0) choices.Add(choice);
-            if (currentWorktreeId is not null && candidates.SingleOrDefault(t => t.Id == currentWorktreeId) is { } activeTree)
-                current = new("workspace", app.SelectedRuntime, workspace.Id, activeTree.Id, choice.Name,
-                    allowed.Any(t => t.Id == activeTree.Id), allowed.Any(t => t.Id == activeTree.Id) ? null
-                        : "This workspace belongs to another user or credential.");
+            if (currentWorktreeId is not null && boundTrees.SingleOrDefault(t => t.Id == currentWorktreeId) is { } activeTree)
+            {
+                var activeAllowed = allowed.Any(t => t.Id == activeTree.Id);
+                current = new("workspace", app.SelectedRuntime, workspace.Id, activeTree.Id, choice.Name, activeAllowed,
+                    activeAllowed ? null : candidates.Any(t => t.Id == activeTree.Id)
+                        ? "This workspace belongs to another user or credential."
+                        : "This worktree is no longer the application's primary source.");
+            }
         }
         return new(appId, current, await PackageRuntimeAsync(app, ct), choices.ToArray());
     }
@@ -80,15 +95,25 @@ internal sealed partial class CoreLifecycleService
     private string WorkspaceRecipePath(string appId, string treeId) => Path.Combine(
         AppExecutionStore.DirectoryFor(paths, appId), "recipes", treeId + ".json");
 
-    private async Task<string?> ReadWorkspaceRecipeAsync(AppRecord app, IReadOnlyList<RuntimeProfileManifest> installed, string treeId, CancellationToken ct,
-        string? configured = null)
+    private async Task<string?> ReadWorkspaceRecipeAsync(AppRecord app, string treeId,
+        DevelopmentWorkspaceService.NamedRuntimeWorkspaceSource? namedSource, CancellationToken ct,
+        string? configured = null, WorkspaceExecutionRecipe? legacyRecipe = null, bool legacyRecipeRead = false)
     {
-        var profiles = installed.Where(p => p.Development).ToArray();
-        if (configured is not null) return profiles.Any(p => p.Key == configured) ? configured : null;
-        var recipe = await JsonStorage.ReadAsync<WorkspaceExecutionRecipe>(WorkspaceRecipePath(app.Id, treeId), ct);
-        if (recipe?.Installation == app.InstalledAt && profiles.Any(p => p.Key == recipe.Runtime)) return recipe.Runtime;
-        return profiles.FirstOrDefault(p => p.Default)?.Key ?? profiles.FirstOrDefault(p => p.Key == "dev")?.Key
+        var tree = await DevWorkspaces.Read(treeId, null, ct);
+        await DevWorkspaces.CheckDevTreeAsync(tree, app, tree.Owner, namedSource, ct);
+        await DevWorkspaces.RequireExternalSourceAsync(tree, ct, localOnly: true);
+        await new HostPathAuthority(paths, apps).OverrideAsync(app, tree.Path, ct);
+        var profiles = (await manifests.ReadRuntimeProfilesAsync(CombineManifestSubpath(tree.Path, app.SourceState?.ManifestSubpath), ct))
+            .Where(p => p.Development).ToArray();
+        if (configured is not null)
+            return profiles.Any(p => p.Key == configured)
+                ? (await LoadWorkspaceDevelopmentRecipeAsync(app, tree.Path, configured, ct)).RuntimeProfile.Key : null;
+        var recipe = legacyRecipeRead ? legacyRecipe
+            : await JsonStorage.ReadAsync<WorkspaceExecutionRecipe>(WorkspaceRecipePath(app.Id, treeId), ct);
+        var runtime = recipe?.Installation == app.InstalledAt && profiles.Any(p => p.Key == recipe.Runtime) ? recipe.Runtime
+            : profiles.FirstOrDefault(p => p.Default)?.Key ?? profiles.FirstOrDefault(p => p.Key == "dev")?.Key
             ?? (profiles.Length == 1 ? profiles[0].Key : null);
+        return runtime is null ? null : (await LoadWorkspaceDevelopmentRecipeAsync(app, tree.Path, runtime, ct)).RuntimeProfile.Key;
     }
 
     internal Task<AppExecutionOperation> ExecuteTargetAsync(AppExecutionOperation operation, CancellationToken ct,
@@ -98,11 +123,7 @@ internal sealed partial class CoreLifecycleService
     private async Task<AppExecutionOperation> ExecuteTargetCoreAsync(AppExecutionOperation journal, CancellationToken ct,
         Func<CancellationToken, Task>? validateAuthority)
     {
-        DevelopmentWorkspace? preparationTree = null;
-        string? heldLease = null;
-        try
-        {
-        if (journal.State == "completed") return journal;
+        if (journal.State == "completed" || journal is { State: "failed", Code: "dev_workspace_start_failed" }) return journal;
         var app = await RequireAppAsync(journal.AppId, ct);
         var ownerFile = Path.Combine(AppExecutionStore.DirectoryFor(paths, app.Id), "owner.json");
         var owner = await JsonStorage.ReadAsync<AppExecutionOwner>(ownerFile, ct);
@@ -122,13 +143,28 @@ internal sealed partial class CoreLifecycleService
         var ownId = WorkspaceRuntimeFiles.ChildId(request.RequestId, "execution:" + app.Id);
         var retained = File.Exists(AppDevStore.Record(paths, app.Id, ownId))
             ? await AppDevStore.ReadAsync(paths, app.Id, ownId, ct) : null;
+        if (retained?.Receipts?.FirstOrDefault(r => r.RequestId == request.RequestId && r.State == "failed") is { } failure)
+            return FailedWorkspaceStart(journal, failure.Error ?? retained.Error);
         if (retained is { Phase: "active" } && retained.Receipts?.Any(r => r.RequestId == request.RequestId && r.State == "succeeded") == true)
             return journal with { State = "completed", Phase = "completed", Code = null, Error = null, Review = null };
+        if (retained is { WorkspaceStartAfterBinding: true, Phase: "backed-up" or "bound" or "starting" } &&
+            app.DevModeId == retained.Id)
+        {
+            // Only the exact committed intent may reconcile its receipt after its initiating
+            // credential expired. Running any code still requires current authority.
+            if (request.Kind != "workspace" || retained.Installation != app.InstalledAt ||
+                owner?.Installation != app.InstalledAt || owner.RequestId != request.RequestId ||
+                app.SelectedRuntime != retained.TargetRuntime || app.SourceState?.LocalOverridePath != retained.SourcePath ||
+                retained.Receipts?.Any(r => r.RequestId == request.RequestId && r.Fingerprint == journal.Fingerprint &&
+                    r.Action == "enter" && r.State == "pending") != true)
+                throw DevError("selection_changed", "The application binding no longer matches this workspace selection.");
+            return await SwitchWorkspaceAndStartAsync(retained, journal, validateAuthority, ct);
+        }
+        if (validateAuthority is not null) await validateAuthority(ct);
         if (retained is { Phase: "starting", PackageReturn: true } && app.DevModeId == retained.Id &&
             app.SelectedRuntime == retained.TargetRuntime && app.SourceState?.LocalOverridePath == retained.SourcePath &&
             app.RuntimeState == "running" && (await GetHealthAsync(app.Id, ct)).Status == "healthy")
         {
-            if (validateAuthority is not null) await validateAuthority(ct);
             await DevPhaseAsync(retained, "active", ct, completedRequestId: request.RequestId);
             return journal with { State = "completed", Phase = "completed", Code = null, Error = null, Review = null };
         }
@@ -139,10 +175,9 @@ internal sealed partial class CoreLifecycleService
         if (journal.OnlyWorkspaceId is { } expectedWorkspace)
         {
             var tree = active?.WorktreeId is { } treeId ? await DevWorkspaces.Read(treeId, null, ct) : null;
-            if (tree?.WorkspaceId != expectedWorkspace)
+            if (tree?.WorkspaceId != expectedWorkspace || journal.OnlyDevOperationId is { } expected && active?.Id != expected)
                 return journal with { State = "completed", Phase = "completed", Code = "execution_target_unchanged" };
         }
-        if (validateAuthority is not null) await validateAuthority(ct);
         var packageRuntime = await PackageRuntimeAsync(app, ct);
         if (request.Kind == "package")
         {
@@ -185,12 +220,16 @@ internal sealed partial class CoreLifecycleService
             return journal with { State = "completed", Phase = "completed", Code = null, Error = null, Review = null };
         }
 
+        var namedSource = await DevWorkspaces.ReadNamedRuntimeWorkspaceSourceAsync(app, ct);
         var candidates = (await DevWorkspaces.ListAsync(null, false, ct)).Workspaces.Where(t =>
             t.WorkspaceId == request.WorkspaceId && t.State == "active" &&
-            t.Apps.Any(a => a.AppId == app.Id && a.Installation == app.InstalledAt)).ToArray();
+            t.Apps.Any(a => a.AppId == app.Id && a.Installation == app.InstalledAt) &&
+            DevWorkspaces.IsRuntimeWorkspaceSource(namedSource, app, t.Repository, t.ServiceSources)).ToArray();
         var explicitTree = request.WorktreeId is { } requestedTree ? await DevWorkspaces.Read(requestedTree, null, ct) : null;
         if (explicitTree is not null && (explicitTree.WorkspaceId != request.WorkspaceId))
             throw DevError("workspace_forbidden", "The selected worktree is outside this workspace.");
+        if (explicitTree is not null && !DevWorkspaces.IsRuntimeWorkspaceSource(namedSource, app, explicitTree.Repository, explicitTree.ServiceSources))
+            throw DevError("workspace_forbidden", "Only the application's current primary repository can supply a runtime workspace.");
         var resolvedTree = await ResolveWorkspaceTreeAsync(app, request.WorkspaceId!, candidates.Select(t => t.Id).ToArray(),
             explicitTree?.Id, active is { Active: true } ? active.WorktreeId : null, ct);
         var candidateTree = candidates.SingleOrDefault(t => t.Id == resolvedTree.WorktreeId)
@@ -201,12 +240,9 @@ internal sealed partial class CoreLifecycleService
             ? new WorkspaceOwner(callerApp, installation, journal.Actor.UserId, journal.Request.RequestId)
             : WorkspaceOwner.ForExternal(journal.Actor.UserId, journal.Actor.Principal ?? "local-control", journal.Request.RequestId, "Runtime selection");
         // The operator deliberately selects editable workspace source; an editing lease is not a lifecycle lock.
-        await DevWorkspaces.CheckDevTreeAsync(candidateTree, app, sourceActor, ct);
-        var installedRecipe = await manifests.ReadRuntimeProfilesAsync(app.ManifestPath!, ct);
-        var runtime = request.Runtime ?? await ReadWorkspaceRecipeAsync(app, installedRecipe, candidateTree.Id, ct, resolvedTree.Runtime)
+        await DevWorkspaces.CheckDevTreeAsync(candidateTree, app, sourceActor, namedSource, ct);
+        var runtime = request.Runtime ?? await ReadWorkspaceRecipeAsync(app, candidateTree.Id, namedSource, ct, resolvedTree.Runtime)
             ?? throw DevError("recipe_required", "Configure a development runtime during workspace setup.");
-        if (!installedRecipe.Any(p => p.Key == runtime && p.Development))
-            throw DevError("profile_unsupported", "The workspace needs an installed development execution recipe.");
         if (active is { Phase: "active" } && active.WorktreeId == candidateTree.Id && active.TargetRuntime == runtime && journal.Phase == "pending")
         {
             await ClaimAsync();
@@ -238,7 +274,7 @@ internal sealed partial class CoreLifecycleService
         if (retained is null)
         {
             SecureFileSystem.EnsurePrivateDirectory(AppDevStore.Root(paths, app.Id));
-            var previous = await manifests.LoadAsync(app.ManifestPath!, app.SelectedRuntime, ct);
+            var previous = await LoadDevStopSelectionAsync(app, active, ct);
             var saved = Path.Combine(AppDevStore.Root(paths, app.Id), ownId + ".manifest.json");
             await File.WriteAllTextAsync(saved, previous.ManifestJson, ct);
             var git = await AppSourceService.ReadScopeStatusAsync(app.Id, () => candidateTree.Path, null, clock.UtcNow, ct);
@@ -246,44 +282,24 @@ internal sealed partial class CoreLifecycleService
                 throw DevError("source_unavailable", "The selected workspace must be a readable Git worktree.");
             retained = new(ownId, app.Id, app.InstalledAt, actor, runtime, candidateTree.Path, candidateTree.Id,
                 previous.ManifestDigest, saved, packageRuntime, active is { Active: true } ? active.PreviousSource : app.SourceState,
-                active is { Active: true } ? active.PreviousArtifacts : app.ArtifactLocks, AppRuntimeStates.IsUp(app.RuntimeState),
+                active is { Active: true } ? active.PreviousArtifacts : app.ArtifactLocks,
+                AppRuntimeStates.IsUp(app.RuntimeState) || active is { Active: true, WasRunning: true },
                 await DevConfigurationHashAsync(app, ct), "prepared",
                 Receipts: [new(request.RequestId, journal.Fingerprint, "enter", "pending")], SourceHead: git.Head,
-                PreparedRuntime: journal.Prepared, PackageReturn: true, PackageRuntime: packageRuntime);
+                PreparedRuntime: journal.Prepared, PackageReturn: true, PackageRuntime: packageRuntime,
+                WorkspaceStartAfterBinding: journal.Prepared is null,
+                PackageDataBaseline: active is not { Active: true } && packageRuntime is not null && app.SelectedRuntime == packageRuntime &&
+                    (!previous.RuntimeProfile.Development || !HasManualPackageSourceOverride(app, active)),
+                SupersededDevModeId: active is { Active: true } ? active.Id : null, BackupCoverage: AppBackupScope.For(app.Backup, app.StorageGroups));
             retained = await SaveExecutionCandidateAsync(retained, candidate, ct);
-            if (journal.Phase != "switching" && journal.CandidateDigest is not null && journal.CandidateDigest != candidate.Selection.ManifestDigest)
-                journal = journal with { Prepared = null, CandidateDigest = null };
-            if (journal.Prepared is null)
-            {
-                var prospective = BuildDevelopmentRecord(app, candidate.Selection, retained) with
-                    { SourceState = app.SourceState! with { LocalOverridePath = candidateTree.Path }, ArtifactLocks = null, DevModeId = app.DevModeId };
-                await EnsureRequiredSettingsConfiguredAsync(prospective, ct);
-                var context = EnsureMountsReadyForStart(await CreateRuntimeContextAsync(prospective, candidate.Selection, ct));
-                var scratch = Path.Combine(AppExecutionStore.DirectoryFor(paths, app.Id), "preparation", request.RequestId);
-                context = context with { SourceRoot = candidateTree.Path, AppDataPath = Path.Combine(scratch, "data"),
-                    AppCachePath = Path.Combine(scratch, "cache"), PreparationOnly = true, WorkspaceActivationId = request.RequestId };
-                if (ResolveAdapter(candidate.Selection.RuntimeProfile.Type) is not IRuntimePreparation adapter)
-                    throw DevError("preparation_unsupported", "This development runtime cannot prepare before replacement.");
-                if (journal.PreparationLeaseId is { } abandoned && candidateTree.Leases.Contains(abandoned))
-                    throw DevError("preparation_recovery_required", "A retained preparation may still use this workspace. Inspect its processes and recover that lease before retrying.");
-                var lease = Guid.NewGuid().ToString("D");
-                journal = journal with { PreparationLeaseId = lease };
-                await AppExecutionStore.SaveAsync(paths, journal, ct);
-                preparationTree = candidateTree;
-                heldLease = lease;
-                await DevWorkspaces.CommandAsync(candidateTree.Id, candidateTree.Owner, "lease",
-                    new(WorkspaceRuntimeFiles.ChildId(lease, "acquire"), LeaseId: lease), ct);
-                var prepared = await adapter.PrepareAsync(context, ct);
-                journal = journal with { Prepared = prepared, CandidateDigest = candidate.Selection.ManifestDigest, Phase = "prepared" };
-                await AppExecutionStore.SaveAsync(paths, journal, ct);
-            }
-            if (candidate.Selection.ManifestDigest != journal.CandidateDigest)
+            if (journal.PreparationLeaseId is { } abandoned && candidateTree.Leases.Contains(abandoned))
+                throw DevError("preparation_recovery_required", "A retained preparation may still use this workspace. Inspect its processes and recover that lease before retrying.");
+            if (journal.Prepared is not null && journal.CandidateDigest != candidate.Selection.ManifestDigest)
                 throw DevError("source_changed", "The manifest changed after preparation. Select the workspace again.");
             if (validateAuthority is not null) await validateAuthority(ct);
             await EnsureExecutionCandidateApprovedAsync(candidate, await RequireAppAsync(app.Id, ct), ct);
             if (packageRuntime is not null) await SavePackageRuntimeAsync(app, packageRuntime, ct);
             SecureFileSystem.EnsurePrivateDirectory(AppDevStore.Root(paths, app.Id));
-            retained = retained with { PreparedRuntime = journal.Prepared };
             await AppDevStore.SaveAsync(paths, retained, ct);
         }
         if (app.DevModeId != retained.Id && AppExecutionStore.Binding(app) != journal.ExpectedBinding)
@@ -291,6 +307,10 @@ internal sealed partial class CoreLifecycleService
 
         journal = journal with { Phase = "switching" };
         await AppExecutionStore.SaveAsync(paths, journal, ct);
+        if (retained.WorkspaceStartAfterBinding)
+            return await SwitchWorkspaceAndStartAsync(retained, journal, validateAuthority, ct);
+
+        // Resume switches whose preparation/ownership was persisted by an older Core.
         if (app.DevModeId != retained.Id)
         {
             if (active is { Active: true })
@@ -304,24 +324,21 @@ internal sealed partial class CoreLifecycleService
         }
         await DevWorkspaces.WithDevAdmissionAsync(candidateTree.Id, await RequireAppAsync(app.Id, ct), sourceActor,
             async () => { await EnterDevAsync(retained, request.RequestId, ct); return true; }, ct);
-        var configuredRecipe = await JsonStorage.ReadAsync<WorkspaceExecutionRecipe>(WorkspaceRecipePath(app.Id, candidateTree.Id), ct);
-        await JsonStorage.WriteAsync(WorkspaceRecipePath(app.Id, candidateTree.Id), new WorkspaceExecutionRecipe(app.Id, app.InstalledAt, runtime,
-            configuredRecipe?.Installation == app.InstalledAt ? configuredRecipe.Requests : null), true, ct);
+        await SaveSelectedWorkspaceRecipeAsync(retained, ct);
         return journal with { State = "completed", Phase = "completed", Code = null, Error = null, Review = null, PreparationLeaseId = null };
-        }
-        finally
-        {
-            if (heldLease is not null && preparationTree is not null)
-            {
-                // Keep source reserved until native preparation has exited and the execution
-                // pointer protects its consumer. A hard crash retains this lease for inspection.
-                await DevWorkspaces.CommandAsync(preparationTree.Id, preparationTree.Owner, "release-lease",
-                    new(WorkspaceRuntimeFiles.ChildId(heldLease, "release"), LeaseId: heldLease), CancellationToken.None);
-                journal = journal with { PreparationLeaseId = null };
-                await AppExecutionStore.SaveAsync(paths, journal, CancellationToken.None);
-            }
-        }
     }
+
+    private async Task SaveSelectedWorkspaceRecipeAsync(AppDevOperation op, CancellationToken ct)
+    {
+        var recipePath = WorkspaceRecipePath(op.AppId, op.WorktreeId!);
+        var configured = await JsonStorage.ReadAsync<WorkspaceExecutionRecipe>(recipePath, ct);
+        await JsonStorage.WriteAsync(recipePath, new WorkspaceExecutionRecipe(op.AppId, op.Installation, op.TargetRuntime,
+            configured?.Installation == op.Installation ? configured.Requests : null), true, ct);
+    }
+
+    private static AppExecutionOperation FailedWorkspaceStart(AppExecutionOperation journal, string? error) =>
+        journal with { State = "failed", Phase = "start-failed", Code = "dev_workspace_start_failed",
+            Error = error ?? "The workspace was selected but its application did not start.", Review = null };
 
     private Task ClaimExecutionTargetAsync(AppRecord app, string requestId, CancellationToken ct) =>
         JsonStorage.WriteAsync(Path.Combine(AppExecutionStore.DirectoryFor(paths, app.Id), "owner.json"),

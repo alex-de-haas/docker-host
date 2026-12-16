@@ -48,47 +48,34 @@ internal static class ProcessRunner
         // disposal the caller's job (see header point 4) — hold them so the finally below can do it.
         var stdoutReader = process.StandardOutput;
         var stderrReader = process.StandardError;
+        var stdout = new OutputCapture(outputLimit);
+        var stderr = new OutputCapture(outputLimit);
+        var streams = Task.WhenAll(stdout.DrainAsync(stdoutReader, deadlineCts.Token),
+            stderr.DrainAsync(stderrReader, deadlineCts.Token),
+            WriteInputAsync(process.StandardInput, standardInput, deadlineCts.Token));
         try
         {
-            // Drain both pipes to EOF on an uncancellable token so that after a kill (below) they complete
-            // naturally with whatever was captured; only WaitForExit observes the deadline/cancellation.
-            var stdoutTask = ReadOutputAsync(stdoutReader, outputLimit);
-            var stderrTask = ReadOutputAsync(stderrReader, outputLimit);
-            var inputTask = WriteInputAsync(process.StandardInput, standardInput, deadlineCts.Token);
-
-            try
-            {
-                await process.WaitForExitAsync(deadlineCts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                KillProcessTree(process);
-                await inputTask;
-                var stdoutPartial = await ReadSafelyAsync(stdoutTask);
-                var stderrPartial = await ReadSafelyAsync(stderrTask);
-
-                // A genuine host/operator cancellation propagates; our own deadline firing is reported instead.
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-
-                return new ProcessRunResult(-1, stdoutPartial, stderrPartial, TimedOut: true);
-            }
-
-            // WhenAll first so both reads are awaited (and observed) even if one faults — awaiting them in
-            // sequence would leave the second unawaited on the first's exception, racing its disposal below.
-            await Task.WhenAll(stdoutTask, stderrTask, inputTask);
-            var stdout = await stdoutTask;
-            var stderr = await stderrTask;
-            return new ProcessRunResult(process.ExitCode, stdout, stderr, TimedOut: false);
+            await process.WaitForExitAsync(deadlineCts.Token);
+            // A descendant can inherit the pipes and outlive its parent. Waiting for
+            // EOF must consume the same deadline, even when the parent exited cleanly.
+            await streams.WaitAsync(deadlineCts.Token);
+            return new ProcessRunResult(process.ExitCode, stdout.Text, stderr.Text, TimedOut: false);
+        }
+        catch (OperationCanceledException) when (deadlineCts.IsCancellationRequested)
+        {
+            KillProcessTree(process);
+            await Task.WhenAny(streams, Task.Delay(TimeSpan.FromMilliseconds(200)));
+            cancellationToken.ThrowIfCancellationRequested();
+            return new ProcessRunResult(-1, stdout.Text, stderr.Text, TimedOut: true);
         }
         finally
         {
-            // Both read tasks have been awaited on every path that reaches here, so disposing cannot
-            // race an in-flight read.
+            // A blocked OS read may only finish when its pipe is closed.
             stdoutReader.Dispose();
             stderrReader.Dispose();
+            if (!streams.IsCompletedSuccessfully)
+                _ = streams.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
     }
 
@@ -110,19 +97,26 @@ internal static class ProcessRunner
         }
     }
 
-    // Keep one extra character as an explicit truncation marker while continuing to drain both pipes.
-    private static async Task<string> ReadOutputAsync(StreamReader reader, int? limit)
+    // Keep one extra character as a truncation marker. A timeout can snapshot the
+    // captured prefix even on platforms where an outstanding pipe read cannot cancel.
+    private sealed class OutputCapture(int? limit)
     {
-        if (limit is null) return await reader.ReadToEndAsync(CancellationToken.None);
-        var text = new System.Text.StringBuilder();
-        var buffer = new char[4096];
-        int read;
-        while ((read = await reader.ReadAsync(buffer)) > 0)
+        private readonly System.Text.StringBuilder text = new();
+        public string Text { get { lock (text) return text.ToString(); } }
+
+        public async Task DrainAsync(StreamReader reader, CancellationToken ct)
         {
-            var remaining = Math.Max(0, limit.Value + 1 - text.Length);
-            text.Append(buffer, 0, Math.Min(read, remaining));
+            var buffer = new char[4096];
+            int read;
+            while ((read = await reader.ReadAsync(buffer.AsMemory(), ct)) > 0)
+            {
+                lock (text)
+                {
+                    var take = limit is int max ? Math.Clamp((long)max + 1 - text.Length, 0, read) : read;
+                    text.Append(buffer, 0, (int)take);
+                }
+            }
         }
-        return text.ToString();
     }
 
     private static void KillProcessTree(Process process)
@@ -137,18 +131,6 @@ internal static class ProcessRunner
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
         {
             // Already exited or not killable — best-effort.
-        }
-    }
-
-    private static async Task<string> ReadSafelyAsync(Task<string> readTask)
-    {
-        try
-        {
-            return await readTask;
-        }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
-        {
-            return string.Empty;
         }
     }
 }

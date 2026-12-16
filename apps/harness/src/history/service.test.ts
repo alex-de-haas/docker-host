@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { SessionStore, type SessionRecord, type StoredEvent } from "../sessions/store.js";
+import { corruptFirstEntry, withHistoryDatabase } from "./storage-test-support.js";
 import { HistoryService, type HistoryActor } from "./service.js";
 import type { HistoryShareCreate } from "@hosty-sdk/app/history";
 
@@ -21,9 +22,63 @@ beforeEach(async () => {
   await sessions.createSession(record); await event(1, "user_message", { text: "public needle", attachments: ["private.txt"] });
   await event(2, "user_message", { text: "unselected secret" });
 });
-afterEach(async () => { history.close(); await rm(root, { recursive: true, force: true }); });
+afterEach(async () => {
+  history.close();
+  await history.storage.locked(async () => {});
+  await rm(root, { recursive: true, force: true });
+});
 const share = async (extra: Partial<HistoryShareCreate> = {}) => history.share(owner, { ref: ref(), requestId: randomUUID(), expectedRevision: (await history.conversation(owner, ref())).revision,
   selection: { entryIds: [entry(1).id] }, recipientUserIds: [recipient.userId], includeAttachments: false, ...extra });
+
+it("keeps legacy continuations usable and puts new pages only in cache", async () => {
+  const original = await history.read(owner, { conversation: ref(), limit: 1 });
+  history.close();
+  const cache = path.join(root, "cache");
+  sessions = new SessionStore(root, cache);
+  history = new HistoryService(sessions, provider, () => now);
+  const continued = await history.read(owner, { conversation: ref(), limit: 1, cursor: original.nextCursor! });
+  expect(continued.entries[0]!.ref.id).toBe("event-2");
+  const fresh = await history.read(owner, { conversation: ref(), limit: 1 });
+  expect(await readdir(history.storage.snapshotRoot)).toContain(`snapshot-${fresh.snapshotId}.json`);
+  expect(await readdir(history.storage.root)).not.toContain(`snapshot-${fresh.snapshotId}.json`);
+  await rm(cache, { recursive: true });
+  await expect(history.read(owner, { conversation: ref(), limit: 1, cursor: fresh.nextCursor! }))
+    .rejects.toMatchObject({ code: "cursor_expired" });
+  expect((await history.get(owner, { entry: entry(1) })).data.kind).toBe("message");
+  now += 900001;
+  await history.read(owner, { conversation: ref(), limit: 1 });
+  expect(await readdir(history.storage.root)).not.toContain(`snapshot-${original.snapshotId}.json`);
+});
+
+it("binds history reads to the exact implementation while preserving existing static references", async () => {
+  await expect(history.conversation(owner, { ...ref(), provider: { ...provider, implementationId: "different" } }))
+    .rejects.toMatchObject({ status: 404 });
+  expect(await history.conversation(owner, { ...ref(), provider: { ...provider, implementationId: null } }))
+    .toEqual(await history.conversation(owner, ref()));
+});
+
+it("reads and rechecks one conversation without scanning unrelated transcripts", async () => {
+  const other = { ...record, id: randomUUID(), title: "Unrelated conversation" };
+  await sessions.createSession(other);
+  const inventory = vi.spyOn(sessions, "listRecordInventory");
+  const events = vi.spyOn(sessions, "readEvents");
+  try {
+    const first = await history.read(owner, { conversation: ref(), limit: 1 });
+    const second = await history.read(owner, { conversation: ref(), limit: 1, cursor: first.nextCursor! });
+    const single = await history.get(owner, { entry: entry(2) });
+    const delivered: string[] = [];
+    await history.deliver(owner, first, () => { delivered.push(first.entries[0]!.ref.id); });
+    await history.deliver(owner, second, () => { delivered.push(second.entries[0]!.ref.id); });
+    await history.deliver(owner, single, () => { delivered.push(single.ref.id); });
+    expect(delivered).toEqual(["event-1", "event-2", "event-2"]);
+    expect(second.nextCursor).toBeNull();
+    expect(inventory).not.toHaveBeenCalled();
+    expect(events.mock.calls.map(([id]) => id)).not.toContain(other.id);
+  } finally {
+    inventory.mockRestore();
+    events.mockRestore();
+  }
+});
 
 it("keeps other administrators out and excludes native state, tool inputs and account diagnostics", async () => {
   await expect(history.get(recipient, { entry: entry(1) })).rejects.toMatchObject({ code: "not_found", status: 404 });
@@ -37,6 +92,26 @@ it("keeps other administrators out and excludes native state, tool inputs and ac
   expect(page.entries[3]!.data).toMatchObject({ disclosure: "truncated" });
   expect(JSON.stringify(page)).not.toContain("never-export"); expect(JSON.stringify(page)).not.toContain("secret-native");
   expect(page.coverage.state).toBe("partial");
+});
+
+it("retains native command outcomes when output is absent and shares metadata with explicit disclosure", async () => {
+  const name = "hosty.harness/command-result";
+  await event(3, "tool_use", { toolName: "Command", toolUseId: "test-1", input: { command: "private-input" } });
+  await event(4, "command_result", { toolUseId: "test-1", status: "failed", exitCode: 2, durationMs: 16,
+    summary: "1 failed", stderr: "private-detail" });
+  await event(5, "tool_result", { toolUseId: "test-1", status: "failed", output: "null" });
+  await event(6, "command_result", { toolUseId: "test-2", status: "unknown", summary: "private-summary" });
+  const page = await history.read(owner, { conversation: ref() });
+  expect(page.entries.filter(e => e.data.kind === "tool_result")).toHaveLength(1);
+  expect((await history.get(owner, { entry: entry(4) })).data).toEqual({ kind: "extension", name, version: 1,
+    payload: { callId: "test-1", status: "failed", exitCode: 2, durationMs: 16, summary: "1 failed" },
+    fallbackText: "Command failed (exit code 2)", disclosure: "complete" });
+  expect((await history.get(owner, { entry: entry(6) })).data).toMatchObject({ payload: { callId: "test-2", status: "unknown" } });
+  expect(JSON.stringify(page)).not.toMatch(/private-input|private-detail|private-summary/);
+  await share({ selection: { entryIds: [entry(4).id] } });
+  await expect(history.get(recipient, { entry: entry(4) })).rejects.toMatchObject({ code: "not_found" });
+  await share({ selection: { entryIds: [entry(4).id] }, extensions: [name] });
+  expect((await history.get(recipient, { entry: entry(4) })).data).toMatchObject({ name, payload: { exitCode: 2 } });
 });
 
 it("retains suggestion choices in owned exports and shares them only with explicit extension disclosure", async () => {
@@ -121,9 +196,45 @@ it("removes deleted source payloads from the projection and all snapshots withou
     const text = await readFile(path.join(history.storage.root, name), "utf8");
     expect(text).not.toContain("public needle"); expect(text).not.toContain("unselected secret");
   }
+  withHistoryDatabase(history.storage.root, db => {
+    expect(db.prepare("SELECT body FROM history_entries WHERE conversation = ?").all(record.id)).toEqual([]);
+    const tombstones = db.prepare("SELECT body FROM history_changes").all();
+    expect(JSON.stringify(tombstones)).not.toContain("public needle"); expect(JSON.stringify(tombstones)).not.toContain("unselected secret");
+  });
   const state = await history.storage.read(); expect(state.changes.filter(c => c.type === "delete")).toHaveLength(2);
   expect(state.changes.every(c => !("payload" in c))).toBe(true);
   await expect(history.get(owner, { entry: entry(1) })).rejects.toMatchObject({ code: "not_found" });
+});
+
+it("appends one message without rewriting existing entries, feed items, shares or receipts", async () => {
+  await share();
+  const before = await history.storage.read();
+  const initialSequence = before.sequence;
+  withHistoryDatabase(history.storage.root, db => {
+    db.exec("CREATE TABLE history_write_trace (name TEXT, op TEXT)");
+    const watched = [
+      { table: "history_entries", match: (row: string) => `${row}.id IN ('event-1','event-2')` },
+      { table: "history_changes", match: (row: string) => `${row}.sequence <= ${initialSequence}` },
+      { table: "history_shares", match: () => "1" },
+      { table: "history_receipts", match: () => "1" },
+    ];
+    for (const { table, match } of watched) for (const op of ["UPDATE", "INSERT", "DELETE"]) {
+      const row = op === "INSERT" ? "NEW" : "OLD";
+      db.exec(`CREATE TRIGGER trace_${table}_${op} AFTER ${op} ON ${table} WHEN ${match(row)}
+        BEGIN INSERT INTO history_write_trace VALUES ('${table}','${op}'); END`);
+    }
+  });
+  await event(3, "user_message", { text: "one more message" });
+  await sessions.settleObservers();
+  expect(await history.get(owner, { entry: entry(3) })).toMatchObject({ ref: entry(3) });
+  withHistoryDatabase(history.storage.root, db => {
+    expect(db.prepare("SELECT name, op FROM history_write_trace").all()).toEqual([]);
+    expect(db.prepare("SELECT id FROM history_entries WHERE conversation = ? ORDER BY position").all(record.id)).toEqual([
+      { id: "event-1" }, { id: "event-2" }, { id: "event-3" },
+    ]);
+    expect(db.prepare("SELECT sequence FROM history_changes WHERE sequence > ?").all(initialSequence)).toEqual([{ sequence: initialSequence + 1 }]);
+  });
+  expect(await readdir(history.storage.root)).not.toContain("manifest.json");
 });
 
 it("keeps entry ordering identity while a streamed entry revision advances and normalizes literal source search", async () => {
@@ -150,7 +261,7 @@ it("admits one of two conflicting share revisions and treats decimal null option
 
 it("checks current attachment disclosure and file revision, refuses links and bounds source ranges", async () => {
   const { writeFile, symlink, unlink } = await import("node:fs/promises");
-  history.close(); sessions = new SessionStore(root, path.join(root, "cache")); history = new HistoryService(sessions, provider, () => now);
+  await sessions.settleObservers(); history.close(); sessions = new SessionStore(root, path.join(root, "cache")); history = new HistoryService(sessions, provider, () => now);
   await sessions.ensureWorkspace(record.id);
   const file = sessions.attachmentPath(record.id, "private.txt")!; await writeFile(file, "attachment text");
   const current = await history.get(owner, { entry: entry(1) });
@@ -203,7 +314,7 @@ it("returns an explicit rescan after a retained change gap instead of pretending
     key: provider.key, operation: "exports.snapshot", resourceIds: [], export: { grantId: "approved", revision: "1", ownerUserId: owner.userId, provider, conversationIds: null } };
   const snapshot = await history.export(invocation, { scope: invocation.export }, false);
   if (!("changeCursor" in snapshot)) throw new Error("Missing snapshot");
-  await event(3, "user_message", { text: "later" }); now += 8 * 86400000;
+  await event(3, "user_message", { text: "later" }); await sessions.settleObservers(); now += 8 * 86400000;
   await expect(history.export(invocation, { scope: invocation.export, cursor: snapshot.changeCursor }, true)).rejects.toMatchObject({ code: "rescan_required" });
 });
 
@@ -270,7 +381,7 @@ it("keeps healthy conversations and global receipts available when one committed
   const second = { ...record, id: randomUUID(), title: "Healthy second" }; await sessions.createSession(second);
   await sessions.appendEvent(second.id, { seq: 1, type: "user_message", ts: new Date(now).toISOString(), text: "healthy transcript" });
   const state = await history.storage.read(), broken = state.partitions![record.id]!;
-  await writeFile(path.join(history.storage.root, "partitions", `${broken.hash}.json`), "\0".repeat(100));
+  corruptFirstEntry(history.storage.root, record.id);
   history.close(); history = new HistoryService(sessions, provider, () => now);
   const page = await history.list(owner, { provider });
   expect(page.conversations.map(value => value.ref.id)).toEqual([second.id]);
@@ -341,19 +452,23 @@ it("serves accepted attachment generations after cache removal and preserves ear
 it("deletes a corrupt shard using its trusted monotonic revision and revokes access", async () => {
   await share();
   await event(3, "user_message", { text: "advance metadata revision" });
+  await sessions.settleObservers();
   const state = await history.storage.read(), pointer = state.partitions![record.id]!;
   expect(BigInt(pointer.revision)).toBeGreaterThan(1n);
-  await writeFile(path.join(history.storage.root, "partitions", `${pointer.hash}.json`), "\0");
+  corruptFirstEntry(history.storage.root, record.id);
   await sessions.deleteSession(record.id);
   const deleted = await history.storage.read();
   expect(deleted.partitions![record.id]).toBeUndefined(); expect(deleted.shares).toEqual([]);
   expect(deleted.changes.at(-1)).toMatchObject({ type: "access_reset", conversation: record.id, revision: String(BigInt(pointer.revision) + 1n) });
-  await expect(readFile(path.join(history.storage.root, "partitions", `${pointer.hash}.json`))).rejects.toMatchObject({ code: "ENOENT" });
+  withHistoryDatabase(history.storage.root, db => {
+    expect(db.prepare("SELECT id FROM history_entries WHERE conversation = ?").all(record.id)).toEqual([]);
+    expect(db.prepare("SELECT id FROM history_conversations WHERE id = ?").all(record.id)).toEqual([]);
+  });
 });
 
 
 it("marks missing admitted attachment identity as recovery instead of resolving a recreated cache file", async () => {
-  history.close(); sessions = new SessionStore(root, path.join(root, "cache")); history = new HistoryService(sessions, provider, () => now);
+  await sessions.settleObservers(); history.close(); sessions = new SessionStore(root, path.join(root, "cache")); history = new HistoryService(sessions, provider, () => now);
   await sessions.ensureWorkspace(record.id);
   const recreated = sessions.attachmentPath(record.id, "original.txt")!; await writeFile(recreated, "different recreated cache bytes");
   const before = await history.storage.read();

@@ -303,6 +303,33 @@ their existing behavior. Validate the selected provider's duration/byte capabili
 credentials and the acting user's access. It does not expose general agent execution.
 See [Provider consumption](../../docs/features/provider-consumption/feature.md) for the full contract.
 
+### Named implementations and read-aloud
+
+Call `listImplementations("speech-to-text")` or `listImplementations("text-to-speech")` to list both
+static and named entries. Keep the installation, key and implementation ID with each choice. The
+`displayName` is the current human-readable label. Pass the selection to `speechCapabilities`
+and `transcribe`, or to `textToSpeechCapabilities` and `synthesize(selected, { text }, signal)`.
+Synthesis returns a streaming fetch Response. Abort or cancel its body to stop the request.
+
+For translated read-aloud, call `resolveSpeechTargetLanguage(requested, preferences, capabilities)`
+from `@hosty-sdk/app/providers` before playback and pass the returned tag as `targetLanguage`
+to `synthesize`. The resolver checks an explicit target first, then the acting user's
+`{ preferredLanguage, autoTranslateReadAloud }` preferences. An unsupported explicit target raises
+`speech_target_language_unsupported`. An unavailable automatic target resolves to `undefined`,
+which retains the original-language request. Reuse the resolved target for all chunks of one
+playback.
+The provider backend publishes with `publishImplementations` and resolves the exact implementation
+from `validate` on each request. See the [app manifest guide](../../skills/hosty-app-skill/references/app-manifest.md#named-provider-implementations).
+
+## Agent run outputs
+
+The backend `AgentClient` from `@hosty-sdk/app/agent/client` exposes optional snapshot `outputs`.
+Each run can return up to 16 files, images, audio clips or videos. An entry with state `generating`
+can be displayed while the run continues. For each `ready` entry call `await client.output(runId, entry)`.
+The SDK verifies the size (up to 32 MiB) and SHA-256 digest. Store the bytes under an application-owned
+key and commit the metadata before calling `await client.ackOutput(runId, entry.id, entry.sha256)`.
+The provider can then release its copy. Retry an uncertain acknowledgement with the same digest.
+
 ## Tasks And Execution Providers
 
 Core 0.159.0 and SDK 0.36.0 support independent `tasks` and `task-executor` categories. Request
@@ -624,6 +651,13 @@ reporters get immediate submission confirmation but no processing inbox or notif
 
 See [App Feedback Inbox](../../docs/features/app-feedback-inbox/feature.md) for limits, access,
 manual chat dispatch, exact-prompt outcomes and workspace deletion retention.
+
+## Workspace review links
+
+Mark one manifest `ui.navigation` entry with `workspaceReview: true` to let Shell open a workspace
+from Storage. Read the opaque workspace ID from the page's `workspace` query parameter. The
+installed app needs the reviewed `apps.workspaces.read` permission and the user needs app access.
+Use the normal authenticated workspace API when loading the review.
 
 ## Child Core sandbox controls
 

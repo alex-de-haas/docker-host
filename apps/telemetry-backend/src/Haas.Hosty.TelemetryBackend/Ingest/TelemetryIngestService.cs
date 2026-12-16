@@ -43,6 +43,7 @@ internal sealed partial class TelemetryIngestService(
     private static readonly TimeSpan PruneStepBudget = TimeSpan.FromMilliseconds(250);
 
     private readonly FileTailReader tailReader = new();
+    private readonly AcknowledgedIngress ingress = new(options, store);
     // `transport` is null in production (DI passes three arguments); tests hand in a stub so the pull
     // loop's cursor and restart handling can be exercised without a live Core.
     private readonly HttpClient httpClient = (transport is null ? new HttpClient() : new HttpClient(transport))
@@ -113,7 +114,7 @@ internal sealed partial class TelemetryIngestService(
         }
 
         await TailLogsAsync(now, cancellationToken);
-        await TailTracesAsync(cancellationToken);
+        await TailTracesAsync(now, cancellationToken);
 
         if (now - lastCoreLogsPullUtc >= options.CoreLogsPullInterval)
         {
@@ -213,6 +214,7 @@ internal sealed partial class TelemetryIngestService(
 
     private async Task TailLogsAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
+        if (ingress.Tail(LogsTailKey, now, cancellationToken)) return;
         var read = await tailReader.ReadAsync(options.LogsFilePath, logTailOffset, cancellationToken);
         if (read is not { } chunk)
         {
@@ -233,8 +235,9 @@ internal sealed partial class TelemetryIngestService(
         }
     }
 
-    private async Task TailTracesAsync(CancellationToken cancellationToken)
+    private async Task TailTracesAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
+        if (ingress.Tail(TracesTailKey, now, cancellationToken)) return;
         var read = await tailReader.ReadAsync(options.TracesFilePath, traceTailOffset, cancellationToken);
         if (read is not { } chunk)
         {

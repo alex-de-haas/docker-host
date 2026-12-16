@@ -1,6 +1,6 @@
 ---
 created: 2026-06-25
-updated: 2026-10-22
+updated: 2026-12-14
 summary: The optional Marketplace app that owns catalog discovery and requests Core-confirmed installations.
 components: [apps/marketplace]
 ---
@@ -15,6 +15,11 @@ Sans/JetBrains Mono fonts, ink surfaces, lime interaction states and its app cha
 Hosty Marketplace is the optional first-party `hosty.marketplace` system runtime app. It owns catalog discovery, renders the storefront on its own app origin, and prepares a Core-confirmed installation request when an administrator chooses Install.
 
 Core has no Marketplace or catalog domain API. It understands runtime-app manifests and generic app-owned feed documents only. Marketplace declares `apps.install` to request installations. Core validates its app/user credentials and requires a separate administrator confirmation before executing a request.
+
+Catalog and entry downloads use separate cache keys. Concurrent reads share a request. Explicit
+refresh supersedes an ordinary read and a late response cannot overwrite the refreshed document.
+Successful downloads stay in an LRU cache for up to 60 seconds with limits of 128 entries and
+16 MiB of UTF-8 keys and content. Failed downloads can be retried immediately.
 
 ## Ownership Boundary
 
@@ -202,6 +207,9 @@ and keeps an unsaved source after a rejected save. Pending saves disable edits a
 observed source used by the server's concurrency check.
 
 ## Testing Expectations
+
+- Cover concurrent misses, reversed completion of a refresh and an older read, retry after network
+  failure, separate fetch policies, TTL expiry and eviction by entry count or bytes.
 
 - SDK UI routes cover authenticated bootstrap/navigation/panels reads, same-origin navigation
   resolution, and rejection of anonymous, non-administrator and cross-origin requests.

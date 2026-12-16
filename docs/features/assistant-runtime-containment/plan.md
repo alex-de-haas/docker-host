@@ -1,7 +1,7 @@
 ---
 status: Draft
 created: 2026-09-26
-updated: 2026-10-29
+updated: 2026-12-08
 summary: Remaining per-session execution isolation, scoped access and verified shutdown; the shared Docker worker is implemented and verified separately.
 components: [apps/harness, apps/core]
 ---
@@ -9,6 +9,8 @@ components: [apps/harness, apps/core]
 # Agent Host And Session Containment
 
 ## Scope And Owner Direction
+
+On 2026-11-25 the owner accepted ordinary native workspace editing under existing grants. Stop follows the tracked root agent. An exclusive environment consumer separately requires evidence that its writer scope closed. The provider qualifies Linux cgroup v2 or a Windows Job Object where available. On macOS, a detached process can outlive its agent. D9 retains the cross-runtime isolation comparison and D10 retains stronger descendant and mount ownership for isolated execution. Ordinary chat Stop and workspace editing use the shipped [execution contract](../agent-execution-reliability/feature.md).
 
 The 2026-10-15 owner request starts the shared-worker delivery under the separate
 [Shared Docker Agent Runtime](../assistant-shared-docker-runtime/feature.md).
@@ -161,9 +163,7 @@ the stricter mode. Revoking a Core token alone does not prove operating-system a
 
 - [Harness](../ai-gateway/feature.md) ships local and dev `localCommand` profiles. Claude and Codex
   execute as native processes; there is no shipped session container backend.
-- [Normal / Autonomous](../assistant-session-autonomy/feature.md) controls native approval behavior.
-  Autonomous deliberately permits broad native process access. Neither chat mode nor an assigned
-  working directory establishes a session filesystem boundary.
+- [Autonomous execution](../assistant-session-autonomy/feature.md) runs available native tools under the provider process permissions. The operating system or container supplies the filesystem boundary.
 - [Session workspaces](../assistant-session-workspaces/feature.md) supply registered worktrees and
   cooperative directory instructions. Core validates its own API calls, but these checks do not
   prevent a native process from reaching paths or credentials available to its OS account.
@@ -218,8 +218,7 @@ User/project native settings cannot expand the effective grant or bypass Hosty's
 policy. Load useful source instructions without treating them as permission configuration. Verify
 native paths that skip approval callbacks, including file reads, search, WebFetch and subagents;
 callback coverage alone is insufficient. Unsupported capabilities stay unavailable in isolated mode.
-Normal and Autonomous select confirmation behavior inside the same enforced boundary; Autonomous
-does not remove mounts, network restrictions or Core authorization checks.
+Autonomous native execution respects the configured mounts, network restrictions and Core authorization checks.
 
 ### Credentials, Network And Core Access
 
@@ -349,7 +348,7 @@ without approving this per-session design.
 - Reproduce historical settings/callback/read and detached-writer probes on the selected pinned
   versions; test subagents, in-process requests, native resume and changed grant revisions. Retain
   deterministic results plus real provider development-loop evidence; mocks alone do not prove OS isolation.
-- Verify Normal confirmations, explicitly unprompted rules and Autonomous inside the same boundary.
+- Verify autonomous commands and explicit MCP Ask rules inside the same boundary.
   Disabled MCP tools and Core app/action/resource denials still hold in every confirmation mode.
 - Revoke during active writes, interrupt, restart and recover the coordinator. Confirm descendants
   actually stop and mounts release; unknown consumers block cleanup through the lifecycle owner.

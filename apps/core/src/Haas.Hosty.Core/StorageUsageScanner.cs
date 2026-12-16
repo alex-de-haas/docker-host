@@ -66,13 +66,18 @@ internal sealed class StorageUsageScanner(CoreDataPaths paths, IStorageFileSyste
                 metadataBytes += document.LongLength;
                 if (++metadataCount > MaximumResources || metadataBytes > 32 * 1024 * 1024)
                 { metadataLimited = true; Issue("", "metadata_limit"); }
-                try { if (!metadataLimited) ReadMetadata(entry.RelativePath, document, labels, associations, workspaces, environmentLabels, workspaceNames, environmentTrees); }
-                catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
+                try { if (!metadataLimited) ReadMetadata(entry.RelativePath, document, labels, associations, workspaces, environmentLabels, workspaceNames, environmentTrees, resource); }
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or InvalidDataException)
                 { Issue(entry.RelativePath, "metadata_invalid"); resource.Partial = true; }
             }
             // Shared files consume physical blocks only once across every category. Logical bytes use
             // the same identity rule so category/resource totals remain additive in both views.
             if (!inodes.Add((entry.Device, entry.Inode, entry.InodeHigh))) continue;
+            if (resource.Bindings.Count != 0 && part is "data" or "cache")
+            {
+                var relative = entry.RelativePath[(resource.Path.Length + 1)..];
+                part = resource.GroupPart(relative) ?? part;
+            }
             resource.Add(part, entry.AllocatedBytes, entry.LogicalBytes);
         }
 
@@ -107,7 +112,7 @@ internal sealed class StorageUsageScanner(CoreDataPaths paths, IStorageFileSyste
                 r.Path.Length == 0 ? "Hosty" : name, r.Path, allocationAvailable ? r.Allocated : null, r.Logical,
                 r.Partial || truncated, r.AppId, related, workspaceId, worktreeId,
                 r.Parts.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => new StorageUsagePart(p.Key,
-                    allocationAvailable ? p.Value.Allocated : null, p.Value.Logical)).ToArray());
+                    allocationAvailable ? p.Value.Allocated : null, p.Value.Logical, r.Groups.GetValueOrDefault(p.Key), r.BackupCoverage(p.Key))).ToArray(), r.InstallationId);
         }).OrderByDescending(r => r.AllocatedBytes ?? r.LogicalBytes).ThenBy(r => r.Id, StringComparer.Ordinal).ToArray();
         var categories = Categories.Select(id => new StorageUsageCategory(id,
             allocationAvailable ? output.Where(r => r.Category == id).Sum(r => r.AllocatedBytes ?? 0) : null,
@@ -115,7 +120,7 @@ internal sealed class StorageUsageScanner(CoreDataPaths paths, IStorageFileSyste
         return Task.FromResult(new StorageUsageSnapshot(Guid.NewGuid().ToString("D"), started, clock.UtcNow,
             (long)timer.Elapsed.TotalMilliseconds, allocationAvailable ? output.Sum(r => r.AllocatedBytes ?? 0) : null,
             output.Sum(r => r.LogicalBytes), issueCount > 0, Capacity(), categories, output, issues.ToArray(),
-            issueCount, symlinks, mounts));
+            issueCount, symlinks, mounts, InstallationScoped: true));
     }
 
     private StorageDiskCapacity? Capacity()
@@ -158,7 +163,8 @@ internal sealed class StorageUsageScanner(CoreDataPaths paths, IStorageFileSyste
 
     private void ReadMetadata(string path, byte[] bytes, Dictionary<string, string> labels,
         Dictionary<string, HashSet<string>> associations, Dictionary<string, (string?, string?)> workspaces,
-        Dictionary<string, string> environments, Dictionary<string, string> workspaceNames, Dictionary<string, string[]> environmentTrees)
+        Dictionary<string, string> environments, Dictionary<string, string> workspaceNames, Dictionary<string, string[]> environmentTrees,
+        MutableResource resource)
     {
         using var document = JsonDocument.Parse(bytes);
         var root = document.RootElement;
@@ -174,6 +180,18 @@ internal sealed class StorageUsageScanner(CoreDataPaths paths, IStorageFileSyste
         if (p[0] == "apps" && root.TryGetProperty("app", out var record) && Text(record, "id") == p[1])
         {
             if (Text(record, "displayName") is { } display) labels[p[1]] = display;
+            if (record.TryGetProperty("installedAt", out var stamp) && stamp.ValueKind == JsonValueKind.String
+                && stamp.TryGetDateTimeOffset(out var installedAt))
+                resource.InstallationId = PanelIdentity.Installation(installedAt);
+            if (record.TryGetProperty("backup", out var backup) && backup.ValueKind == JsonValueKind.Object)
+                resource.Backup = backup.Deserialize(CoreJsonSerializerContext.Default.SettingsBackupPolicy);
+            if (record.TryGetProperty("storageGroups", out var storage) && storage.ValueKind != JsonValueKind.Null)
+            {
+                var layout = storage.Deserialize(CoreJsonSerializerContext.Default.StorageGroupLayout);
+                if (layout is null || layout.ValidationError() is not null)
+                    throw new InvalidDataException("Invalid installed storage groups.");
+                resource.SetGroups(layout);
+            }
             Associate($"apps/{p[1]}/source", p[1]);
             if (record.TryGetProperty("sourceState", out var source) && source.ValueKind == JsonValueKind.Object)
                 foreach (var key in new[] { "managedCheckoutPath", "localOverridePath" })
@@ -223,6 +241,46 @@ internal sealed class StorageUsageScanner(CoreDataPaths paths, IStorageFileSyste
         public string Kind { get; } = kind;
         public string Path { get; } = path;
         public string? AppId { get; } = appId;
+        public string? InstallationId { get; set; }
+        public Dictionary<string, StorageGroupDeclaration> Groups { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Bindings { get; } = new(OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        public SettingsBackupPolicy? Backup { get; set; }
+
+        public string? BackupCoverage(string part)
+        {
+            if (!Groups.TryGetValue(part, out var group)) return null;
+            if (group.WithinGroup is { } parent) group = Groups["group:" + parent];
+            if (group.Backup is { } policy) return policy == "include" ? "included" : "excluded";
+            if (Backup is not { Mode: "settings-only", Files: { } files }) return null;
+            var included = files.Select(file => "data/" + file).ToHashSet(StringComparer.Ordinal);
+            if (group.Paths.All(included.Contains)) return "included";
+            return group.Paths.Any(binding => included.Any(file => file == binding || file.StartsWith(binding + "/", StringComparison.Ordinal)))
+                ? "partial" : "excluded";
+        }
+
+        public void SetGroups(StorageGroupLayout layout)
+        {
+            foreach (var group in layout.Groups)
+            {
+                var part = "group:" + group.Id;
+                Groups.Add(part, group);
+                Parts.TryAdd(part, default);
+                foreach (var binding in group.Paths) Bindings.Add(binding, part);
+            }
+        }
+
+        public string? GroupPart(string relative)
+        {
+            while (true)
+            {
+                if (Bindings.TryGetValue(relative, out var part)) return part;
+                var separator = relative.LastIndexOf('/');
+                if (separator < 0) return null;
+                relative = relative[..separator];
+            }
+        }
         public long Allocated, Logical;
         public bool Partial;
         public Dictionary<string, (long Allocated, long Logical)> Parts { get; } = new(StringComparer.Ordinal);

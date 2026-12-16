@@ -18,6 +18,7 @@ import { watchSandboxEvents } from "../events/sandbox-events";
 import { fetchCore } from "../core-transport.js";
 import { CoreRequestError, readCoreErrorDetail } from "../core-api";
 import { useShellActions } from "../shell-context";
+import { DASHBOARD_ENVIRONMENTS_ANCHOR } from "../shell-routes";
 import { ResourceUsage } from "../resources/resource-usage";
 import { HostyMark } from "../../../../../../shared/web/hosty-mark";
 import { EnvironmentAccessDialog, initializationProblem, initializationSummary, useEnvironmentInitialization } from "./environment-initialization";
@@ -193,7 +194,7 @@ function SandboxInventory({ coreOrigin, connectedCore, workspaces }: { coreOrigi
   const pendingEnvironment = corePending && cores.items.find(item => corePending.id ? item.id === corePending.id
     : item.operations?.some(operation => normalizeId(operation.id) === normalizeId(String(corePending.body.requestId))));
   const pendingNotice = corePending && <PendingNotice kind={corePending.kind} busy={coreBusy} onRetry={() => void runCore(corePending)} />;
-  return <section aria-label="Core instances" className="space-y-3">
+  return <section id={DASHBOARD_ENVIRONMENTS_ANCHOR} aria-label="Core instances" className="space-y-3">
       <div className="flex justify-end">
         <CreateEnvironmentDialog origin={coreOrigin} disabled={coreDisabled} onCreate={body => { void runCore({ path: "", body, kind: "create" }); }} />
       </div>

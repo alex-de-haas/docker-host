@@ -41,10 +41,12 @@ internal sealed class AppExecutionTargetService(CoreDataPaths paths, AppRegistry
     }
 
     internal async Task<AppExecutionStatus> SubmitAsync(string appId, AppExecutionTargetRequest input,
-        WorkspaceActivationActor actor, CancellationToken ct, string? onlyWorkspaceId = null)
+        WorkspaceActivationActor actor, CancellationToken ct, string? onlyWorkspaceId = null, string? onlyDevOperationId = null)
     {
         AppExecutionStore.Validate(input);
-        await ValidateAsync(actor, ct, input.Kind == "workspace");
+        if (actor.Deletion is not null && input.Kind == "package" && onlyWorkspaceId == actor.Deletion.WorkspaceId)
+            await access.ValidateReturnAsync(actor, "app", appId, input.RequestId, ct, onlyDevOperationId, input.Runtime);
+        else await ValidateAsync(actor, ct, input.Kind == "workspace");
         var path = AppExecutionStore.FileFor(paths, appId, input.RequestId);
         var gate = gates.GetOrAdd(path, _ => new(1, 1));
         await gate.WaitAsync(ct);
@@ -54,15 +56,15 @@ internal sealed class AppExecutionTargetService(CoreDataPaths paths, AppRegistry
             var existing = await AppExecutionStore.ReadAsync(paths, appId, input.RequestId, ct);
             if (existing is not null)
             {
-                if (existing.Fingerprint != fingerprint) throw new AppLifecycleException("execution_request_conflict", "This requestId belongs to a different selection or authority.");
-                if (existing.State == "completed") return await StatusAsync(appId, input.RequestId, actor.UserId, ct);
+                if (existing.Fingerprint != fingerprint || existing.OnlyDevOperationId != onlyDevOperationId) throw new AppLifecycleException("execution_request_conflict", "This requestId belongs to a different selection or authority.");
+                if (IsSettled(existing.State, existing.Code)) return await StatusAsync(appId, input.RequestId, actor.UserId, ct);
                 await AppExecutionStore.SaveAsync(paths, existing with { State = "running", Code = null, Error = null, Review = null }, ct);
             }
             else
             {
                 var app = await apps.GetAppAsync(appId, ct) ?? throw new AppLifecycleException("app_not_found", "The application is no longer installed.");
                 await AppExecutionStore.SaveAsync(paths, new(appId, input, actor, app.InstalledAt, AppExecutionStore.Binding(app),
-                    fingerprint, OnlyWorkspaceId: onlyWorkspaceId,
+                    fingerprint, OnlyWorkspaceId: onlyWorkspaceId, OnlyDevOperationId: onlyDevOperationId,
                     PreviousRequestId: (await JsonStorage.ReadAsync<AppExecutionOwner>(Path.Combine(AppExecutionStore.DirectoryFor(paths, appId), "owner.json"), ct))?.RequestId), ct);
             }
             queue.Writer.TryWrite((appId, input.RequestId, false));
@@ -103,7 +105,11 @@ internal sealed class AppExecutionTargetService(CoreDataPaths paths, AppRegistry
             var prior = await JsonStorage.ReadAsync<WorkspaceExecutionOperation>(path, ct);
             if (prior is not null && prior.Fingerprint != fingerprint)
                 throw new AppLifecycleException("execution_request_conflict", "Keep the original workspace selection and requestId.");
-            if (prior?.State == "completed") return await WorkspaceStatusAsync(workspaceId, input.RequestId, actor.UserId, ct);
+            if (prior?.State is "completed" or "failed")
+            {
+                var status = await WorkspaceStatusAsync(workspaceId, input.RequestId, actor.UserId, ct);
+                if (status.Apps.All(a => IsSettled(a.State, a.Code))) return status;
+            }
             var trees = recorded ?? (await workspaces.ListAsync(null, false, ct)).Workspaces.Where(t => t.WorkspaceId == workspaceId).ToArray();
             var installed = await apps.ListAppRecordsAsync(ct);
             var bound = trees.SelectMany(t => t.Apps)
@@ -131,6 +137,9 @@ internal sealed class AppExecutionTargetService(CoreDataPaths paths, AppRegistry
         }
         return new(requestId, group.State, results.ToArray());
     }
+
+    private static bool IsSettled(string state, string? code) =>
+        state == "completed" || state == "failed" && code == "dev_workspace_start_failed";
 
     private Task ValidateAsync(WorkspaceActivationActor actor, CancellationToken ct, bool source = true) =>
         actor is { Via: "local-control", Principal: "local-control" } ? Task.CompletedTask : access.ValidateAsync(actor, false, ct, source);
@@ -179,8 +188,12 @@ internal sealed class AppExecutionTargetService(CoreDataPaths paths, AppRegistry
             if (operation is null || operation.State != "running") return;
             try
             {
-                await ValidateAsync(operation.Actor, ct, operation.Request.Kind == "workspace");
-                operation = await lifecycle.ExecuteTargetAsync(operation, ct, token => ValidateAsync(operation.Actor, token, operation.Request.Kind == "workspace"));
+                // The lifecycle rechecks this authority under the app lock before effects.
+                // It can also settle an already durable launch without executing more code.
+                operation = await lifecycle.ExecuteTargetAsync(operation, ct, token =>
+                    operation.Actor.Deletion is not null && operation.Request.Kind == "package" && operation.OnlyWorkspaceId == operation.Actor.Deletion.WorkspaceId
+                        ? access.ValidateReturnAsync(operation.Actor, "app", operation.AppId, operation.Request.RequestId, token, operation.OnlyDevOperationId, operation.Request.Runtime)
+                        : ValidateAsync(operation.Actor, token, operation.Request.Kind == "workspace"));
                 await AppExecutionStore.SaveAsync(paths, operation, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -204,12 +217,13 @@ internal sealed class AppExecutionTargetService(CoreDataPaths paths, AppRegistry
         {
             var child = WorkspaceRuntimeFiles.ChildId(requestId, id);
             var current = await AppExecutionStore.ReadAsync(paths, id, child, ct);
-            if (current?.State == "completed") continue;
+            if (current is not null && IsSettled(current.State, current.Code)) continue;
             try
             {
-                await SubmitAsync(id, new(child, group.Request.Kind, group.Request.Runtime,
-                    group.Request.Kind == "workspace" ? workspaceId : null), group.Actor, ct,
-                    group.Request.Kind == "package" ? workspaceId : null);
+                if (current?.State != "running")
+                    await SubmitAsync(id, new(child, group.Request.Kind, group.Request.Runtime,
+                        group.Request.Kind == "workspace" ? workspaceId : null), group.Actor, ct,
+                        group.Request.Kind == "package" ? workspaceId : null);
                 await RunAsync(id, child, ct);
             }
             catch (Exception ex) when (ex is AppLifecycleException or AppIdentityException)

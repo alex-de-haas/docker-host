@@ -6,8 +6,8 @@ import type { AssistantSession } from "./assistant-api";
 export type BrowserAgentDefaults = {
   /** Bound to the current identity when loading creation hints; never persisted. */
   ownerId?: string;
+  connectionId?: string;
   models?: Record<string, { model: string | null; reasoningEffort: string | null }>;
-  autonomy?: "normal" | "autonomous";
 };
 
 const PREFIX = "hosty.harness.agent-defaults.v1.";
@@ -34,6 +34,10 @@ function decode(raw: string | null): BrowserAgentDefaults | undefined {
   try { value = JSON.parse(raw); } catch { return undefined; }
   if (!isObject(value)) return undefined;
   const defaults: BrowserAgentDefaults = {};
+  if (value.connectionId !== undefined) {
+    if (!validId(value.connectionId)) return undefined;
+    defaults.connectionId = value.connectionId;
+  }
   if (value.models !== undefined) {
     if (!isObject(value.models)) return undefined;
     const pairs = Object.entries(value.models);
@@ -44,11 +48,7 @@ function decode(raw: string | null): BrowserAgentDefaults | undefined {
       return [id, { model: selection.model, reasoningEffort: selection.reasoningEffort }];
     }));
   }
-  if (value.autonomy !== undefined) {
-    if (value.autonomy !== "normal" && value.autonomy !== "autonomous") return undefined;
-    defaults.autonomy = value.autonomy;
-  }
-  return defaults.models || defaults.autonomy ? defaults : undefined;
+  return defaults.connectionId || defaults.models ? defaults : undefined;
 }
 
 /** localStorage supplies origin isolation; the key supplies authenticated owner isolation. */
@@ -65,7 +65,7 @@ function remember(record: AssistantSession, update: (defaults: BrowserAgentDefau
   if (record.taskExecutionId != null || !validId(record.createdBy)) return;
   try {
     const key = PREFIX + encodeURIComponent(record.createdBy);
-    // Read on every save so another tab's unrelated connection/autonomy choices are retained.
+    // Read on every save so another tab's unrelated provider and model choices are retained.
     const defaults = decode(window.localStorage.getItem(key)) ?? {};
     update(defaults);
     let encoded = JSON.stringify(defaults);
@@ -82,6 +82,13 @@ function remember(record: AssistantSession, update: (defaults: BrowserAgentDefau
   }
 }
 
+/** Call only after the server confirms an explicit provider choice, never default adoption. */
+export function rememberManualProvider(record: AssistantSession): void {
+  const connectionId = record.connectionId;
+  if (!validId(connectionId)) return;
+  remember(record, defaults => { defaults.connectionId = connectionId; });
+}
+
 /** Call only after a successful explicit model save, including a manual choice on a profile chat. */
 export function rememberManualModel(record: AssistantSession): void {
   const selection = record.executionSelection;
@@ -95,22 +102,20 @@ export function rememberManualModel(record: AssistantSession): void {
   });
 }
 
-/** Call only after the server confirms an explicit autonomy change. */
-export function rememberAutonomy(record: AssistantSession): void {
-  if (record.autonomy !== "normal" && record.autonomy !== "autonomous") return;
-  remember(record, defaults => { defaults.autonomy = record.autonomy; });
-}
-
-/** Resolve the current owner each time; no session/account identity is cached in browser memory. */
-export async function loadBrowserAgentDefaults(): Promise<BrowserAgentDefaults | undefined> {
+export async function currentBrowserUserId(signal?: AbortSignal): Promise<string | undefined> {
   try {
-    const response = await appFetch("/api/auth/identity");
+    const response = await appFetch("/api/auth/identity", { signal });
     if (!response.ok) return undefined;
     const identity: unknown = await response.json();
     if (!isObject(identity) || identity.status !== "active" || !validId(identity.userId)) return undefined;
-    const defaults = readBrowserAgentDefaults(identity.userId);
-    return defaults ? { ...defaults, ownerId: identity.userId } : undefined;
+    return identity.userId;
   } catch {
     return undefined;
   }
+}
+
+export async function loadBrowserAgentDefaults(): Promise<BrowserAgentDefaults | undefined> {
+  const ownerId = await currentBrowserUserId();
+  const defaults = ownerId && readBrowserAgentDefaults(ownerId);
+  return defaults ? { ...defaults, ownerId } : undefined;
 }

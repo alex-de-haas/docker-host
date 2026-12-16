@@ -1,6 +1,6 @@
 ---
 created: 2026-09-18
-updated: 2026-11-10
+updated: 2026-11-26
 summary: Run Core from source in Debug, restart into isolated build generations and switch back to the installed release.
 components: [apps/core, apps/cli, apps/shell]
 ---
@@ -38,6 +38,9 @@ process start time on authenticated/control surfaces. A direct launch without la
 reports `unmanaged`; Shell displays it as `external` with a keyboard-accessible tooltip explaining
 the external launch and CLI recovery. New runtime selection is disabled when launch control or the
 Hosty CLI is unavailable; an existing retained operation remains inspectable.
+
+On macOS and Linux, background Core launches and lifecycle helpers start in separate OS sessions with
+file-backed logs and disconnected input. They keep running if the calling command group is terminated.
 
 The Dashboard and app menus share the name Runtime / workspace. Core offers Release and matching
 registered workspaces by their names, with unavailable reasons and a checkmark based on its actual
@@ -198,6 +201,12 @@ Lifecycle-triggered cleanup retains live process outputs, prepared output owned 
 the newest two successful builds, the latest diagnostic/preparation output, and generations
 referenced by surviving local runners. Installed/DLL-hosted Core copies its runner output closure
 into a managed generation so release replacement is not blocked by runner executable locks.
+
+For a published NativeAOT Core, that generation contains its selected executable only.
+A framework-dependent launch preserves its adjacent dependency closure. Runner generation
+ownership is recorded before copying. An interrupted unpublished copy is removed if available
+or remains identifiable for a later retention pass. Read-only generation evidence reports
+why a generation is protected, a cleanup candidate, or outside verified ownership.
 Uncertain ownership, unreadable metadata and locked files fail conservatively; cleanup cannot
 turn successful startup into failure. Source, operator output, app data and operation logs are
 outside this cleanup. There are no automatic Core-state snapshots.

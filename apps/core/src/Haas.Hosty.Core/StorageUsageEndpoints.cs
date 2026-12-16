@@ -4,6 +4,9 @@ internal static class StorageUsageEndpoints
 {
     public static void Map(WebApplication app)
     {
+        SingleAppReset.Map(app);
+        CoreStorageCleanupEndpoints.Map(app);
+        StorageCleanupBatchEndpoints.Map(app);
         var routes = app.MapGroup("").AddEndpointFilter(async (context, next) =>
         {
             context.HttpContext.Response.Headers.CacheControl = "no-store";
@@ -13,6 +16,12 @@ internal static class StorageUsageEndpoints
             StorageUsageService storage, CancellationToken cancellationToken) =>
             await CoreSessionAuthorization.RequireAdminSessionAsync(request, users, clock,
                 () => Task.FromResult(CoreJson.Json(storage.GetState())), cancellationToken: cancellationToken));
+
+        routes.MapGet("/api/storage/core-artifacts", async (HttpRequest request, UserDirectoryStore users, IClock clock,
+            CoreDataPaths paths, CancellationToken cancellationToken) =>
+            await CoreSessionAuthorization.RequireAdminSessionAsync(request, users, clock,
+                () => Task.FromResult(CoreJson.Json(CoreStorageArtifactInspection.Read(paths,
+                    Environment.GetEnvironmentVariable("HOSTY_CLI_PATH")))), cancellationToken: cancellationToken));
 
         routes.MapPost("/api/storage/refresh", async (HttpRequest request, UserDirectoryStore users, IClock clock,
             StorageUsageService storage, StorageRefreshRequest input, CancellationToken cancellationToken) =>

@@ -10,7 +10,8 @@ internal static class CorePublicationApi
         app.MapPost(root + "/query", async (CorePublicationQuery input, HttpRequest request, CorePublicationAdapter service, CancellationToken ct) =>
             await PublicationEndpoints.Handle(() => service.List(request, input, ct)));
         app.MapPost(root + "/get", async (CorePublicationGet input, HttpRequest request, CorePublicationAdapter service, CancellationToken ct) =>
-            await PublicationEndpoints.Handle(() => service.Get(request, input.WorktreeId, ct)));
+            await PublicationEndpoints.Handle(async () => await service.Find(request, input.WorktreeId, ct)
+                ?? throw new PublicationException("not_found", "Publication not found.")));
         app.MapPost(root + "/commands/{kind}", async (string kind, CorePublicationMutation input, HttpRequest request, CorePublicationAdapter service, CancellationToken ct) =>
             await PublicationEndpoints.Handle(() => service.Command(request, kind, input, ct)));
         app.MapPost(root + "/remote/get", async (CoreRemoteQuery input, HttpRequest request, CorePublicationAdapter service, CancellationToken ct) =>

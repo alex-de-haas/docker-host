@@ -15,6 +15,7 @@ internal static class AuditDetailsPolicy
     private static readonly HashSet<string> NotificationFields = Fields("appId recipients status pruned");
     private static readonly HashSet<string> BackupFields = Fields("appId reason planDigest deleted skipped");
     private static readonly HashSet<string> WorkspaceFields = Fields("requestId assistant");
+    private static readonly HashSet<string> WorkspacePrepareFields = Fields("requestId assistant appId disposition");
     private static readonly HashSet<string> DevModeFields = Fields("requestId operationId via worktreeId installation head manifest review");
     private static readonly HashSet<string> AgentFields = Fields("offered assistants approvedSkills");
     private static readonly HashSet<string> HistoryFields = Fields("revision consumerKind consumerAppId corpusDigest");
@@ -29,11 +30,15 @@ internal static class AuditDetailsPolicy
             "app.installation.approval" or "app.permissions.approval" or "app.mcp.approval" or "core.environment.approval" => ApprovalFields,
             var action when action.StartsWith("notification.", StringComparison.Ordinal) => NotificationFields,
             var action when action.StartsWith("backup.", StringComparison.Ordinal) => BackupFields,
+            "development.workspace.prepare" => WorkspacePrepareFields,
             var action when action.StartsWith("development.workspace.", StringComparison.Ordinal) => WorkspaceFields,
             "app.development.enter" or "app.development.restart" or "app.development.return" or "app.development.progress" => DevModeFields,
             "agent.policy.updated" => AgentFields,
             "history.export.approval" => HistoryFields,
             "skills.library.modified" => SkillFields,
+            "storage.cleanup.app" => Fields("requestId groupId mode removedBytes removedFiles skippedFiles"),
+            "storage.policy.update" or "storage.policy.run" => Fields("groupId revision requestId reason removedBytes removedFiles skippedFiles"),
+            "storage.cleanup.core" => Fields("requestId removed skipped"),
             // Reports cannot claim a Core action: their route permits only an unqualified action name.
             var action when record.Outcome == "reported" && action.StartsWith("app.", StringComparison.Ordinal) => AppReportFields,
             _ => null,

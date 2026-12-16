@@ -22,6 +22,8 @@ public sealed class AuditStoreTests
     [InlineData("backup.app.create", "appId")]
     [InlineData("backup.retention.cleanup", "planDigest")]
     [InlineData("development.workspace.prepare", "requestId")]
+    [InlineData("development.workspace.prepare", "appId")]
+    [InlineData("development.workspace.prepare", "disposition")]
     [InlineData("agent.policy.updated", "approvedSkills")]
     [InlineData("app.installation.approval", "removalOptions")]
     [InlineData("app.permissions.approval", "selectedOptionalPermissions")]

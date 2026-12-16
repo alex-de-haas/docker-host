@@ -1,0 +1,46 @@
+{
+  "name": "@hosty/agent-provider-runtime",
+  "version": "0.14.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./src/index.ts",
+    "./generation-use": "./scripts/generation-use.mjs",
+    "./native": "./src/native.ts",
+    "./harness/*": "./src/internal/harness/*.ts",
+    "./worker/*": "./src/internal/worker/*.ts",
+    "./runtime/*": "./src/internal/runtime/*.ts",
+    "./connections/*": "./src/internal/connections/*.ts",
+    "./test-support/*": "./src/test-support/*.ts",
+    "./test-env": "./src/internal/test-env.ts",
+    "./persistence": "./src/internal/persistence.ts",
+    "./tracked-adapter": "./src/tracked-adapter.ts",
+    "./tracked-process": "./src/tracked-process.ts",
+    "./store": "./src/store.ts",
+    "./projection": "./src/projection.ts",
+    "./settings": "./src/settings.ts",
+    "./engine": "./src/engine.ts",
+    "./core": "./src/core.ts",
+    "./controller": "./src/controller.ts",
+    "./native-driver": "./src/native-driver.ts",
+    "./server": "./src/server.ts",
+    "./attachments": "./src/attachments.ts"
+  },
+  "scripts": {
+    "lint": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hosty-sdk/app": "*",
+    "@modelcontextprotocol/sdk": "1.32.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "esbuild": "0.28.2",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2",
+    "jsdom": "^30.1.2"
+  }
+}

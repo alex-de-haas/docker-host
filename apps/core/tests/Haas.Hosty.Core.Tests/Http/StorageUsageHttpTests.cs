@@ -30,6 +30,53 @@ public sealed class StorageUsageHttpTests
         }
     }
 
+    [Theory]
+    [InlineData(null, HttpStatusCode.Unauthorized)]
+    [InlineData("host.user", HttpStatusCode.Forbidden)]
+    [InlineData("host.admin", HttpStatusCode.OK)]
+    public async Task ArtifactInspectionIsAdminOnlyAndReturnsRelativeEvidenceWithoutRecount(string? role, HttpStatusCode expected)
+    {
+        var fs = new ControlledFileSystem();
+        await using var host = await Start(fs);
+        var paths = host.Services.GetRequiredService<CoreDataPaths>();
+        var executable = OperatingSystem.IsWindows() ? "hosty-core.exe" : "hosty-core";
+        var bin = Directory.CreateDirectory(Path.Combine(paths.CoreRoot, "bin")).FullName;
+        File.WriteAllText(Path.Combine(bin, executable), "installed");
+        var older = executable + "." + Guid.NewGuid().ToString("N") + ".previous";
+        File.WriteAllText(Path.Combine(bin, older), "unknown");
+        Directory.CreateDirectory(Path.Combine(paths.CoreRoot, "builds", "unmarked"));
+        using var client = host.CreateClient();
+        if (role is not null) await Authenticate(host, client, role);
+
+        using var response = await client.GetAsync("/api/storage/core-artifacts");
+
+        Assert.Equal(expected, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        Assert.Equal(0, fs.Scans);
+        if (expected != HttpStatusCode.OK) return;
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(paths.DataRoot, text);
+        var inspected = JsonDocument.Parse(text).RootElement.GetProperty("items").EnumerateArray().ToArray();
+        string Read(JsonElement item, string name) => item.GetProperty(name).GetString()!;
+        Assert.Contains(inspected, item => Read(item, "relativePath") == $"core/bin/{executable}" && Read(item, "state") == "protected");
+        Assert.Contains(inspected, item => Read(item, "relativePath") == $"core/bin/{older}" && Read(item, "state") == "unknown");
+        Assert.Contains(inspected, item => Read(item, "relativePath") == "core/builds/unmarked" && Read(item, "state") == "unknown");
+        Assert.All(inspected, item => Assert.False(Path.IsPathRooted(Read(item, "relativePath"))));
+    }
+
+    [Fact]
+    public async Task ExplicitExternalCliAppearsOnlyAsAStorageCoverageStatus()
+    {
+        await using var host = await Start(new ControlledFileSystem());
+        var paths = host.Services.GetRequiredService<CoreDataPaths>();
+        var external = Path.Combine(Path.GetDirectoryName(paths.DataRoot)!, "separate-cli", OperatingSystem.IsWindows() ? "hosty.exe" : "hosty");
+
+        var result = CoreStorageArtifactInspection.Read(paths, external);
+
+        Assert.Equal("outside-managed-root", result.CliCoverage);
+        Assert.DoesNotContain(result.Items, item => item.RelativePath.Contains("separate-cli", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task RefreshRequiresCsrfAndValidUuidAndReturnsSameCachedSnapshotOnReplay()
     {
@@ -103,6 +150,8 @@ public sealed class StorageUsageHttpTests
         using var client = await AppManagementHttpTests.CreateAppClient(host, "net.vendor.unrelated-console", granted);
         using var get = await client.GetAsync("/api/storage");
         Assert.Equal(missing is "core.read" or "core.storage.read" ? HttpStatusCode.Forbidden : HttpStatusCode.OK, get.StatusCode);
+        using var artifacts = await client.GetAsync("/api/storage/core-artifacts");
+        Assert.Equal(get.StatusCode, artifacts.StatusCode);
         using var refresh = await client.PostAsJsonAsync("/api/storage/refresh", new { requestId = Guid.NewGuid() });
         var refreshAllowed = missing is not ("core.configure" or "core.storage.read");
         Assert.Equal(refreshAllowed ? HttpStatusCode.Accepted : HttpStatusCode.Forbidden, refresh.StatusCode);

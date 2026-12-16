@@ -1,15 +1,60 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HostySdk.App;
 
 namespace Haas.Hosty.Core;
 
+internal sealed record CoreAgentProfiles(HostyProviderRef Provider);
+internal sealed record CoreAgentDirectLaunch(string ConnectionId, string BindingRevision);
+// Keep the legacy serialized field order for retained operation fingerprints.
+internal sealed record CoreAgentSessionStart(HostyProviderRef Provider,
+    [property: JsonPropertyOrder(3)] string Prompt,
+    [property: JsonPropertyOrder(4)] string RequestId,
+    [property: JsonPropertyOrder(1), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ProfileId = null,
+    [property: JsonPropertyOrder(2), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? ProfileRevision = null,
+    [property: JsonPropertyOrder(5), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoreAgentDirectLaunch? Direct = null);
+internal sealed record CoreAgentSessionStartReceipt(HostyConversationRef Conversation, HostyRunRef Run);
 internal sealed record CoreAgentSessionQuery(HostyProviderRef Provider, HostyConversationRef? Conversation = null, string? Cursor = null, int Limit = 50);
 internal sealed record CoreAgentSessionGet(HostyNativeSessionRef NativeSession);
 internal sealed record CoreAgentRunGet(HostyRunRef Run);
 internal sealed record CoreAgentRunCancel(HostyRunRef Run, string RequestId, string ExpectedRevision);
 internal sealed partial class CoreAgentSessionAdapter(CoreProviderMediation providers) : ICoreAgentRunAccess
 {
-    internal Task<ProviderDirectory> ProvidersAsync(CoreCapabilityCaller caller, CancellationToken ct) => providers.ListAsync(caller, "agent-sessions", ct);
+    internal Task<ProviderDirectory> ProvidersAsync(CoreCapabilityCaller caller, CancellationToken ct, bool named = false) => providers.ListAsync(caller, "agent-sessions", ct, named);
+    internal Task<JsonElement> ProfilesAsync(CoreCapabilityCaller caller, CoreAgentProfiles input, CancellationToken ct)
+        => providers.SendAsync(caller, input.Provider, CoreProviderPolicy.For("agent-sessions", "profiles.list"), "POST", "/profiles/list", input, [], null, ct);
+
+    internal Task<JsonElement> LaunchOptionsAsync(CoreCapabilityCaller caller, CoreAgentProfiles input, CancellationToken ct)
+        => providers.SendAsync(caller, input.Provider, CoreProviderPolicy.For("agent-sessions", "launch.options"), "POST", "/launch/options", input, [], null, ct);
+
+    internal async Task<JsonElement> StartAsync(CoreCapabilityCaller caller, CoreAgentSessionStart input, CancellationToken ct)
+    {
+        if (caller.Authority?.Kind is not ("operator" or "scoped" or "app"))
+            throw new AppIdentityException("permission_denied", "Start requires an external user credential or reviewed application authority.");
+        var validChoice = input.Direct is { } direct
+            ? input.ProfileId is null && input.ProfileRevision is null
+                && direct.ConnectionId is { Length: > 0 and <= 128 } idValue
+                && char.IsAsciiLetterOrDigit(idValue[0])
+                && idValue.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '/' or '-')
+                && direct.BindingRevision is { Length: 64 } binding
+                && binding.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')
+            : Guid.TryParseExact(input.ProfileId, "D", out _) && input.ProfileRevision is >= 1 and <= 9007199254740991;
+        if (!validChoice || string.IsNullOrWhiteSpace(input.Prompt) || input.Prompt.Length > 32768)
+            throw new CoreProviderException("invalid_input", "Select one saved profile revision or reviewed direct connection and supply a non-empty prompt up to 32768 characters.", 400);
+        var requestId = CoreProviderOperationStore.Normalize(input.RequestId);
+        var scope = CoreProviderMediation.Hash(System.Text.Encoding.UTF8.GetBytes(CoreJson.Text(new[] { caller.User.Id, caller.PrincipalId, requestId })));
+        var id = Guid.ParseExact(scope[..32], "N").ToString("D");
+        var result = await providers.SendAsync(caller, input.Provider, CoreProviderPolicy.For("agent-sessions", "sessions.start"), "POST", "/sessions/start",
+            input, [id], requestId, ct, requiredCapability: input.Direct is null ? null : "session.launch-options");
+        var receipt = result.Deserialize(CoreJson.TypeInfo<CoreAgentSessionStartReceipt>()) ?? throw Invalid();
+        if (receipt.Run != new HostyRunRef(input.Provider, id) || receipt.Conversation?.Id != id
+            || receipt.Conversation.Provider?.AppId != input.Provider.AppId
+            || receipt.Conversation.Provider?.InstallationId != input.Provider.InstallationId
+            || !await providers.DeclaresConversationHistoryAsync(receipt.Conversation.Provider, ct))
+            throw Invalid();
+        return result;
+    }
+
     internal async Task<JsonElement> ListAsync(CoreCapabilityCaller caller, CoreAgentSessionQuery input, CancellationToken ct)
     {
         if (input.Limit is < 1 or > 200 || input.Cursor?.Length > 4096) throw new CoreProviderException("invalid_input", "Use page size 1–200 and a bounded cursor.", 400);
@@ -57,7 +102,7 @@ internal sealed partial class CoreAgentSessionAdapter(CoreProviderMediation prov
     private static void Check(HostyAgentRun run, HostyRunRef expected)
     {
         if (run.Ref != expected || run.State is not ("queued" or "running" or "waiting_for_input" or "succeeded" or "failed" or "cancelled" or "unknown")
-            || run.Freshness is not ("current" or "last_known" or "unavailable") || run.StopConfirmed && run.Freshness != "current") throw Invalid();
+            || run.Freshness is not ("current" or "last_known" or "unavailable") || run.StopConfirmed && run.Freshness != "current" || run.WriterScopeClosed == true && !run.StopConfirmed) throw Invalid();
         Revision(run.Revision);
     }
     internal static void Revision(string? revision)

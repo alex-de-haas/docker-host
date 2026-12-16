@@ -69,6 +69,7 @@ internal static class HostyCoreApplication
             .WithTools<CoreAppCreationMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CorePublicationMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreProviderMcpTools>(CoreJsonSerializerContext.Default.Options)
+            .WithTools<CoreTaskSessionMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreDecisionMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreHistoryMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreHistoryExportMcpTools>(CoreJsonSerializerContext.Default.Options)
@@ -156,6 +157,7 @@ internal static class HostyCoreApplication
         builder.Services.AddSingleton<DevelopmentWorkspaceService>();
         builder.Services.AddSingleton<SourceRepositoryFetchCoordinator>();
         builder.Services.AddSingleton<WorkspaceInspectionService>();
+        builder.Services.AddSingleton<WorkspaceDeletionReturns>();
         builder.Services.AddSingleton<WorkspaceCleanupService>();
         builder.Services.AddSingleton<WorkspaceInspectionAuthorization>();
         builder.Services.AddSingleton<SourceDocumentService>();
@@ -240,7 +242,14 @@ internal static class HostyCoreApplication
         builder.Services.AddHostedService(sp => sp.GetRequiredService<RuntimeResourceSampler>());
         builder.Services.AddSingleton<IStorageFileSystem, StorageFileSystem>();
         builder.Services.AddSingleton<StorageUsageScanner>();
+        builder.Services.AddSingleton<StorageUsageCache>();
         builder.Services.AddSingleton<StorageUsageService>();
+        builder.Services.AddSingleton<AppStorageCleanupService>();
+        builder.Services.AddSingleton<StorageMaintenanceStore>();
+        builder.Services.AddSingleton<AppStorageMaintenance>();
+        builder.Services.AddHostedService<StorageMaintenanceScheduler>();
+        builder.Services.AddSingleton<CoreStorageCleanup>();
+        builder.Services.AddSingleton<StorageCleanupBatch>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<StorageUsageService>());
         // One controller: it reads the live ingress provider from CoreSettingsService and no-ops for every
         // provider that is not "cloudflared", so switching providers is a settings edit, not a restart.
@@ -273,6 +282,8 @@ internal static class HostyCoreApplication
         builder.Services.AddHostedService<AppUpdateSweepScheduler>();
         builder.Services.AddHostedService<AppPermissionObserver>();
         builder.Services.AddSingleton<ProviderAccessService>();
+        builder.Services.AddSingleton<CoreAgentAuthorizationStore>();
+        builder.Services.AddSingleton<CoreAgentExecution>();
         builder.Services.AddSingleton<ToolActivityService>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ToolActivityService>());
         builder.Services.AddSingleton<UiPanelService>();
@@ -306,6 +317,7 @@ internal static class HostyCoreApplication
         ProtectedSettingsChanges.Map(app);
         InstallationApprovalEndpoints.Map(app);
         ProviderEndpoints.Map(app);
+        CoreAgentEndpoints.Map(app);
         CoreProviderApi.Map(app);
         CoreSourceApi.Map(app);
         CorePublicationApi.Map(app);
@@ -480,6 +492,8 @@ internal static class HostyCoreApplication
         CoreTracing.Map(app);
         RuntimeResourceEndpoints.Map(app);
         StorageUsageEndpoints.Map(app);
+        AppStorageCleanupEndpoints.Map(app);
+        StorageMaintenanceEndpoints.Map(app);
         CoreRestartEndpoints.Map(app);
         CoreWorkspaceEndpoints.Map(app);
         CloudflareConnectionEndpoints.Map(app);
@@ -1301,6 +1315,7 @@ internal sealed class RuntimeAppSupervisorService(
     {
         await Task.Yield();
 
+        await lifecycle.RecoverAppStorageMigrationsAsync(stoppingToken);
         await ReclaimOrphanedRuntimeProcessesAsync(stoppingToken);
         await bootstrap.SeedBootAsync(stoppingToken);
 

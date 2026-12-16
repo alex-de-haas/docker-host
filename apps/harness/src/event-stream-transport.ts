@@ -2,7 +2,7 @@ import { pullRequestEvents } from "./pull-requests-proxy.js";
 import type { TaskService } from "./tasks/service.js";
 import type { ConnectionService } from "./connections/service.js";
 import { UsageSubscriptions } from "./connections/usage-subscriptions.js";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
@@ -10,17 +10,22 @@ import { validateDelegatedToken } from "@hosty-sdk/app/delegated";
 import type { AdminActor } from "./auth.js";
 import { readAppCredential, resolveAppSession } from "./app-session.js";
 import { AppContextError } from "./sessions/app-context.js";
+import { AgentApiError } from "@hosty-sdk/app/agent";
+import { ConnectionError } from "./connections/errors.js";
+import { withAgentAuthority } from "./agent-providers/context.js";
 import type { SessionManager } from "./sessions/manager.js";
 import type { StoredEvent } from "./sessions/store.js";
+import { parseTranscriptWindow, type TranscriptWindow } from "./sessions/chat-transcript.js";
 
 const PROTOCOL = "hosty-events-v1";
 const SOCKET_PATH = "/api/event-stream";
 const TICKET_LIFETIME = 30_000;
 const STREAM_LIFETIME = 3_600_000;
 const QUEUE_LIMIT = 1_048_576;
-type Target = { kind: "usage"; connectionId: string } | { kind: "session"; sessionId: string; after: number } | { kind: "decisions" } | { kind: "tasks" } | { kind: "workspaces" } | { kind: "pullRequests"; subscriptionId: string };
+type Target = { kind: "summaries" } | { kind: "usage"; connectionId: string } | { kind: "session"; sessionId: string; after: number; recent?: TranscriptWindow } | { kind: "decisions" } | { kind: "tasks" } | { kind: "workspaces" } | { kind: "pullRequests"; subscriptionId: string };
 type Ticket = { actor: AdminActor; credential: string; origin: string; target: Target; expires: number; deadline: number };
 const failure = (status: number, code: string, message: string): never => { throw new AppContextError(status, code, message); };
+const upgradeStatus = (error: unknown) => error instanceof AppContextError || error instanceof AgentApiError || error instanceof ConnectionError ? error.status : 503;
 
 /** One-use, actor-bound admission; cookies on a WebSocket upgrade never establish authority. */
 export class EventStreamTransport {
@@ -53,14 +58,16 @@ export class EventStreamTransport {
     const usage = /^\/api\/connections\/([A-Za-z0-9-]{1,128})\/usage\/events$/.exec(path);
     if (usage && this.connections) return { kind: "usage", connectionId: usage[1]! };
     if (path === "/api/tasks/v1/events" && this.tasks) return { kind: "tasks" };
+    if (path === "/api/session-summaries/events") return { kind: "summaries" };
     if (path === "/api/development-workspaces/events") return { kind: "workspaces" };
     if (path === "/api/decisions/events" && this.manager.decisions) return { kind: "decisions" };
     const pr = /^\/api\/pull-requests\/events\?subscriptionId=([a-f0-9]{32})$/.exec(path);
     if (pr) return { kind: "pullRequests", subscriptionId: pr[1]! };
-    const match = /^\/api\/sessions\/([A-Za-z0-9_-]{1,128})\/events(?:\?after=(\d{1,16}))?$/.exec(path);
-    const after = Number(match?.[2] ?? 0);
-    if (!match || !Number.isSafeInteger(after) || after < 0) return failure(400, "event_stream_invalid", "Select a supported event stream.");
-    return { kind: "session", sessionId: match[1]!, after };
+    const match = /^\/api\/sessions\/([A-Za-z0-9_-]{1,128})\/events(?:\?after=(\d{1,16})(?:&recent=([^&]+))?)?$/.exec(path);
+    const after = Number(match?.[2] ?? 0), recent = parseTranscriptWindow(match?.[3]);
+    if (!match || !Number.isSafeInteger(after) || after < 0 || match[3] !== undefined && (after !== 0 || recent === undefined))
+      return failure(400, "event_stream_invalid", "Select a supported event stream.");
+    return { kind: "session", sessionId: match[1]!, after, recent };
   }
   private async validate(actor: AdminActor, credential: string, signal: AbortSignal): Promise<number> {
     if (actor.via === "delegated-token") {
@@ -80,7 +87,7 @@ export class EventStreamTransport {
     return Number.isFinite(activeUntil) ? Math.min(this.now() + STREAM_LIFETIME, activeUntil) : this.now() + STREAM_LIFETIME;
   }
   private async admitted(target: Target, actor: AdminActor) {
-    if (target.kind === "tasks") return;
+    if (target.kind === "tasks" || target.kind === "summaries") return;
     if (target.kind === "usage") { await this.connections!.get(target.connectionId); return; }
     if (target.kind === "workspaces" || target.kind === "pullRequests" || target.kind === "decisions") {
       if (actor.via !== "app-session") failure(401, "reauth_required", "Open Harness through Core to inspect workspaces.");
@@ -97,7 +104,7 @@ export class EventStreamTransport {
       : request.headers.authorization?.toLowerCase().startsWith("bearer ") ? request.headers.authorization.slice(7).trim() : null;
     if (!credential) failure(401, "unauthorized", "An event stream credential is required.");
     const deadline = await this.validate(actor, credential!, AbortSignal.timeout(5_000));
-    await this.admitted(target, actor);
+    await withAgentAuthority(async () => credential!, () => this.admitted(target, actor));
     if (this.closed) failure(503, "event_stream_unavailable", "Event streams are shutting down.");
     if (deadline <= this.now()) failure(401, "reauth_required", "Renew Hosty access before opening event streams.");
     this.prune();
@@ -113,7 +120,7 @@ export class EventStreamTransport {
       // Upgraded sockets no longer have HTTP's error handler, including during early refusals.
       const failed = () => socket.destroy();
       socket.on("error", failed); socket.once("close", () => socket.off("error", failed));
-      void this.upgrade(request, socket, head).catch(error => this.reject(socket, error instanceof AppContextError ? error.status : 503));
+      void this.upgrade(request, socket, head).catch(error => this.reject(socket, upgradeStatus(error)));
     });
   }
   private reject(socket: Duplex, status: number) {
@@ -134,15 +141,19 @@ export class EventStreamTransport {
     const timeout = setTimeout(() => { abort.abort(); socket.destroy(); }, 5_000);
     try {
       const deadline = await this.validate(ticket.actor, ticket.credential, abort.signal);
-      await this.admitted(ticket.target, ticket.actor);
-      if (abort.signal.aborted || this.closed || socket.destroyed || ticket.expires <= this.now() || Math.min(ticket.deadline, deadline) <= this.now()) {
-        this.reject(socket, 401); return;
-      }
-      this.websocket.handleUpgrade(request, socket, head, connection => {
-        this.sockets.add(connection);
-        void this.stream(connection, ticket, Math.min(ticket.deadline, deadline));
+      // Upgrade events have no HTTP request scope. Keep the already revalidated one-use
+      // ticket's actor for provider admission and every asynchronous metadata sample.
+      await withAgentAuthority(async () => ticket.credential, async () => {
+        await this.admitted(ticket.target, ticket.actor);
+        if (abort.signal.aborted || this.closed || socket.destroyed || ticket.expires <= this.now() || Math.min(ticket.deadline, deadline) <= this.now()) {
+          this.reject(socket, 401); return;
+        }
+        this.websocket.handleUpgrade(request, socket, head, connection => {
+          this.sockets.add(connection);
+          void this.stream(connection, ticket, Math.min(ticket.deadline, deadline));
+        });
       });
-    } catch (error) { if (!socket.destroyed) this.reject(socket, error instanceof AppContextError ? error.status : 503); }
+    } catch (error) { if (!socket.destroyed) this.reject(socket, upgradeStatus(error)); }
     finally {
       clearTimeout(timeout); this.pending.delete(socket); socket.off("close", cancel); socket.off("end", cancel); socket.off("error", cancel);
     }
@@ -178,7 +189,24 @@ export class EventStreamTransport {
     expiry = setTimeout(() => finish(), Math.max(0, deadline - this.now()));
     try {
       if (ticket.target.kind === "usage") {
-        unsubscribe = this.usageStreams!.subscribe(ticket.target.connectionId, usage => { void send(`data: ${JSON.stringify(usage)}\n\n`); });
+        const scope = createHash("sha256").update(JSON.stringify([ticket.actor.userId, ticket.credential])).digest("hex");
+        const id = ticket.target.connectionId;
+        unsubscribe = this.usageStreams!.subscribe(id, usage => { void send(`data: ${JSON.stringify(usage)}\n\n`); }, scope,
+          () => withAgentAuthority(async () => ticket.credential, async () => {
+            if (this.now() >= ticket.deadline) failure(401, "reauth_required", "Renew Hosty access before reading provider usage.");
+            await this.validate(ticket.actor, ticket.credential, AbortSignal.timeout(5_000));
+            return this.connections!.usage(id, false);
+          }));
+      } else if (ticket.target.kind === "summaries") {
+        const release = this.manager.subscribeSessionSummaries(ticket.actor.userId, () => {
+          void send("event: sessions.changed\ndata: {}\n\n");
+        });
+        // Visible readers resample their owner-filtered inventory on initial open and reconnect.
+        unsubscribe = release;
+        await send("event: stream.ready\ndata: {}\n\n");
+        const keepAlive = setInterval(() => void send(": keepalive\n\n"), 20000);
+        unsubscribe = () => { clearInterval(keepAlive); release(); };
+        if (stopped) unsubscribe();
       } else if (ticket.target.kind === "tasks") {
         const release = await this.tasks!.subscribeEvents(async () => { await this.validate(ticket.actor, ticket.credential, abort.signal); },
           frame => { void send(frame); }, () => finish());
@@ -206,7 +234,7 @@ export class EventStreamTransport {
           const bytes = Buffer.byteLength(frame(event));
           if (queuedBytes + bytes > QUEUE_LIMIT) { finish(1013); return; }
           queued.push(event); queuedBytes += bytes; void drain();
-        });
+        }, ticket.target.recent);
         if (stopped) { subscription.unsubscribe(); return; }
         unsubscribe = subscription.unsubscribe;
         for (const event of subscription.replay) if (!await deliver(event)) return;

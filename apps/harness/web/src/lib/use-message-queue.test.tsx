@@ -2,19 +2,27 @@
 import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { APP_SESSION_RESTORED } from "@hosty-sdk/app/browser-auth";
 import { AssistantApiError, type AssistantSession, type StoredAttachment } from "./assistant-api";
 import { useMessageQueue } from "./use-message-queue";
 import { commandMessageQueue, getMessageQueue, uploadQueueAttachment, type MessageQueue, type QueueCommandInput, type QueueCommandReply } from "./message-queue-api";
-import { listOutbox, outboxScope, saveOutbox, stageOutbox, type OutboxEntry } from "./message-outbox";
+import { confirmComposerDraft, listOutbox, outboxScope, readComposerStorage, saveEditedComposerFiles, saveOutbox, stageOutbox, type OutboxEntry, type OutboxFile } from "./message-outbox";
 
 vi.mock("./message-queue-api", () => ({ commandMessageQueue: vi.fn(), getMessageQueue: vi.fn(), uploadQueueAttachment: vi.fn() }));
 vi.mock("./message-outbox", () => ({
-  OUTBOX_CHANGED: "hosty:test-outbox-changed", listOutbox: vi.fn(), saveOutbox: vi.fn(), stageOutbox: vi.fn(), removeOutbox: vi.fn(), withOutboxLock: vi.fn(),
-  recordOutboxAttempt: vi.fn(), recoverOutbox: vi.fn(), preserveDraft: vi.fn(),
+  OUTBOX_CHANGED: "hosty:test-outbox-changed", listOutbox: vi.fn(), readComposerStorage: vi.fn(), saveOutbox: vi.fn(), stageOutbox: vi.fn(), removeOutbox: vi.fn(), withOutboxLock: vi.fn(),
+  confirmComposerDraft: vi.fn(), recordOutboxAttempt: vi.fn(), recoverOutbox: vi.fn(), retireComposerDraft: vi.fn(), saveEditedComposerFiles: vi.fn(), wasComposerAccepted: vi.fn(),
   outboxScope: (installationId: string, ownerId: string, sessionId: string) => JSON.stringify([location.origin, installationId, ownerId, sessionId]),
-  outboxFiles: (files: File[]) => files.map(file => ({ id: crypto.randomUUID(), name: file.name, type: file.type, bytes: file })),
+  outboxFiles: (() => {
+    const ids = new WeakMap<File, string>();
+    return (files: File[]) => files.map(file => {
+      const id = ids.get(file) ?? crypto.randomUUID();
+      ids.set(file, id);
+      return { id, name: file.name, type: file.type, bytes: file };
+    });
+  })(),
 }));
-import { recordOutboxAttempt, recoverOutbox, removeOutbox, withOutboxLock } from "./message-outbox";
+import { recordOutboxAttempt, recoverOutbox, removeOutbox, retireComposerDraft, wasComposerAccepted, withOutboxLock } from "./message-outbox";
 
 const owner = "actor-a", installation = "installation-a";
 const session = (id = "chat-a", createdBy = owner): AssistantSession => ({ id, createdBy, title: null, status: "idle", createdAt: "" });
@@ -31,13 +39,15 @@ function deferred<T>() {
 // does. Bytes remain Blobs; their actual browser persistence is covered by the Chromium tests.
 function copyEntry(row: OutboxEntry): OutboxEntry {
   return { ...row, files: row.files.map(file => ({ ...file, ...(file.stored ? { stored: { ...file.stored } } : {}) })),
-    attachments: row.attachments.map(file => ({ ...file })), ...(row.command ? { command: structuredClone(row.command) } : {}) };
+    attachments: row.attachments.map(file => ({ ...file })), ...(row.command ? { command: structuredClone(row.command) } : {}),
+    ...(row.acceptedDraftFiles ? { acceptedDraftFiles: row.acceptedDraftFiles.map(file => ({ ...file })) } : {}) };
 }
 const key = (scope: string, id: string) => JSON.stringify([scope, id]);
 const changed = (scope: string) => window.dispatchEvent(new CustomEvent("hosty:test-outbox-changed", { detail: scope }));
 let root: Root, element: HTMLDivElement, hook: ReturnType<typeof useMessageQueue>;
 let rows: Map<string, OutboxEntry>, servers: Map<string, MessageQueue>, locks: Map<string, Promise<void>>, sequence: number;
 let receipts: Map<string, QueueCommandReply["result"]>;
+let storedComposerFiles: Map<string, OutboxFile[]>;
 function Probe({ value, ready }: { value: AssistantSession | null; ready: boolean }) {
   const observed = useMessageQueue(value, ready);
   useLayoutEffect(() => { hook = observed; });
@@ -74,18 +84,52 @@ function accepted(sessionId: string, input: QueueCommandInput): QueueCommandRepl
 beforeEach(() => {
   vi.resetAllMocks(); localStorage.clear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); vi.stubGlobal("indexedDB", {}); vi.stubGlobal("BroadcastChannel", undefined);
-  rows = new Map(); servers = new Map([["chat-a", queue()], ["chat-b", queue("actor-b")]]); locks = new Map(); receipts = new Map(); sequence = 0;
+  rows = new Map(); servers = new Map([["chat-a", queue()], ["chat-b", queue("actor-b")]]); locks = new Map(); receipts = new Map(); storedComposerFiles = new Map(); sequence = 0;
   vi.mocked(listOutbox).mockImplementation(async scope => [...rows.values()].filter(row => row.scope === scope).map(copyEntry).sort((a, b) => a.sequence - b.sequence));
-  vi.mocked(stageOutbox).mockImplementation(async value => {
+  const edited = new Map<string, OutboxFile[]>();
+  vi.mocked(readComposerStorage).mockImplementation(async scope => {
+    const rows = await listOutbox(scope);
+    const composer = rows.find(row => row.composer);
+    return { rows, files: storedComposerFiles.get(scope) ?? [], editedFiles: composer && edited.get(key(scope, composer.id)) };
+  });
+  vi.mocked(stageOutbox).mockImplementation(async (value, replaceId) => {
+    if (replaceId) { rows.delete(key(value.scope, replaceId)); edited.delete(key(value.scope, replaceId)); }
     const previous = rows.get(key(value.scope, value.id)); if (previous) return copyEntry(previous);
     const row = copyEntry({ ...value, sequence: ++sequence }); rows.set(key(row.scope, row.id), row); changed(row.scope); return copyEntry(row);
   });
   vi.mocked(saveOutbox).mockImplementation(async row => { if (rows.has(key(row.scope, row.id))) rows.set(key(row.scope, row.id), copyEntry(row)); changed(row.scope); });
   vi.mocked(removeOutbox).mockImplementation(async (scope, id) => { rows.delete(key(scope, id)); changed(scope); });
   vi.mocked(recordOutboxAttempt).mockResolvedValue(true);
+  const composerReceipts = new Map<string, boolean>();
+  vi.mocked(saveEditedComposerFiles).mockImplementation(async (scope, id, files) => {
+    edited.set(key(scope, id), files); changed(scope);
+  });
+  vi.mocked(confirmComposerDraft).mockImplementation(async row => {
+    const identity = key(row.scope, row.id);
+    const current = rows.get(identity);
+    const preserve = current?.composer ? edited.has(identity) || row.acceptedDraftFiles !== undefined : composerReceipts.get(identity) ?? false;
+    if (current?.composer && !current.accepted) rows.set(identity, copyEntry({ ...row, accepted: true }));
+    changed(row.scope);
+    return preserve;
+  });
+  vi.mocked(retireComposerDraft).mockImplementation(async (scope, id, retainedFiles) => {
+    const identity = key(scope, id);
+    const row = rows.get(identity);
+    if (!row?.accepted) return;
+    const editedFiles = edited.get(identity) ?? row.acceptedDraftFiles;
+    const retained = editedFiles ?? retainedFiles;
+    if (retained) {
+      const consumed = row.files.map(file => file.id);
+      const kept = (storedComposerFiles.get(scope) ?? []).filter(file => !consumed.includes(file.id));
+      storedComposerFiles.set(scope, [...kept, ...retained]);
+    }
+    composerReceipts.set(identity, editedFiles !== undefined);
+    rows.delete(identity); edited.delete(identity); changed(scope);
+  });
+  vi.mocked(wasComposerAccepted).mockImplementation(async (scope, id) => composerReceipts.has(key(scope, id)));
   vi.mocked(recoverOutbox).mockImplementation(async (scope, id) => {
     const row = rows.get(key(scope, id));
-    if (row && (!row.error || row.command && !row.recoverable)) throw new Error("Server acceptance is not confirmed.");
+    if (row && (row.composer || row.command && !row.recoverable)) throw new Error("Server acceptance is not confirmed.");
     rows.delete(key(scope, id)); changed(scope);
   });
   vi.mocked(withOutboxLock).mockImplementation((scope, action) => {
@@ -99,88 +143,234 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); element.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it("keeps FIFO when the first file upload is slow and another message is staged", async () => {
-  const upload = deferred<StoredAttachment>(); vi.mocked(uploadQueueAttachment).mockReturnValueOnce(upload.promise);
+it("awaits the uploaded attachment and the queue receipt before resolving Send", async () => {
+  const upload = deferred<StoredAttachment>();
+  const post = deferred<QueueCommandReply>();
+  vi.mocked(uploadQueueAttachment).mockReturnValueOnce(upload.promise);
+  vi.mocked(commandMessageQueue).mockReturnValueOnce(post.promise);
   await render(); await drain();
-  await act(async () => { await hook.enqueue(draft("First", [new File(["file bytes"], "notes.txt")])); });
+  let completed = false;
+  let sending!: Promise<void>;
+  await act(async () => { sending = hook.enqueue(draft("First", [new File(["file bytes"], "notes.txt")])).then(() => { completed = true; }); });
   await until(() => expect(uploadQueueAttachment).toHaveBeenCalledOnce());
-  await act(async () => { await hook.enqueue(draft("Second")); });
-  expect(hook.outbox.map(row => row.text)).toEqual(["First", "Second"]); expect(commandMessageQueue).not.toHaveBeenCalled();
+  expect(hook.composerDraft?.draftText).toBe("First"); expect(hook.outbox).toEqual([]);
+  expect(commandMessageQueue).not.toHaveBeenCalled(); expect(completed).toBe(false);
   await act(async () => upload.resolve({ name: "stored-notes.txt", size: 10 }));
-  await until(() => expect(rows.size).toBe(0));
-  const posts = vi.mocked(commandMessageQueue).mock.calls.map(([, value]) => value.command);
-  expect(posts).toEqual([expect.objectContaining({ type: "enqueue", text: "First", attachments: ["stored-notes.txt"] }),
-    expect.objectContaining({ type: "enqueue", text: "Second", attachments: [] })]);
-  expect(uploadQueueAttachment).toHaveBeenCalledOnce();
+  await until(() => expect(commandMessageQueue).toHaveBeenCalledOnce());
+  expect(completed).toBe(false);
+  const input = vi.mocked(commandMessageQueue).mock.calls[0]![1];
+  expect(input.command).toMatchObject({ type: "enqueue", text: "First", attachments: ["stored-notes.txt"] });
+  await act(async () => { post.resolve(accepted("chat-a", input)); await sending; });
+  expect(completed).toBe(true);
+  expect(hook.composerDraft).toMatchObject({ draftText: "First", accepted: true });
+  await act(async () => { await hook.completeComposerDraft(hook.composerDraft!.id); });
+  expect(rows.size).toBe(0);
 });
 
-it("persists and replays the exact POST UUID and payload after server acceptance with a lost reply", async () => {
+it("keeps an uncertain draft across reload and auth restoration until Send replays its exact request", async () => {
   vi.mocked(commandMessageQueue).mockImplementationOnce(async (id, input) => { accepted(id, input); throw new Error("Reply lost"); });
   await render(); await drain();
-  await act(async () => { await hook.enqueue({ ...draft("Keep this snapshot"), promptSuggestions: true, withoutAppDetails: true }); });
-  await until(() => expect(hook.outbox[0]?.error).toBe("Reply lost"));
-  const row = hook.outbox[0]!, original = structuredClone(vi.mocked(commandMessageQueue).mock.calls[0]![1]);
+  const input = { ...draft("Keep this snapshot"), promptSuggestions: true, withoutAppDetails: true };
+  await act(async () => { await expect(hook.enqueue(input)).rejects.toThrow("Reply lost"); });
+  await until(() => expect(hook.composerDraft?.error).toBe("Reply lost"));
+  const row = hook.composerDraft!, original = structuredClone(vi.mocked(commandMessageQueue).mock.calls[0]![1]);
   expect(rows.get(key(row.scope, row.id))?.command).toEqual(original);
   expect(original.expectedRevision).toBe(0); expect(servers.get("chat-a")!.revision).toBe(1);
-  await act(async () => { await hook.retryLocal(row.id); });
+
+  await act(async () => root.unmount()); root = createRoot(element); await render();
+  await until(() => expect(hook.composerDraft?.id).toBe(row.id));
+  await act(async () => {
+    window.dispatchEvent(new Event(APP_SESSION_RESTORED));
+    window.dispatchEvent(new Event("online"));
+  });
+  await drain(); expect(commandMessageQueue).toHaveBeenCalledOnce();
+
+  await act(async () => { await hook.enqueue({ ...input, composerDraftId: row.id }); });
   expect(vi.mocked(commandMessageQueue).mock.calls[1]![1]).toEqual(original);
-  expect(servers.get("chat-a")!.entries).toHaveLength(1); expect(rows.size).toBe(0);
+  expect(servers.get("chat-a")!.entries).toHaveLength(1);
+  expect(hook.composerDraft).toMatchObject({ id: row.id, accepted: true });
 });
 
-it("recovers a permanently rejected upload and drains the next durable message", async () => {
-  vi.mocked(uploadQueueAttachment).mockRejectedValueOnce(new AssistantApiError("attachment_too_large", "The attachment exceeds 25 MiB.", 413));
+it("restores a staged draft left before its first POST and waits for an explicit Send", async () => {
+  const row = seed({ id: crypto.randomUUID(), composer: true });
+  await render(); await until(() => expect(hook.composerDraft?.id).toBe(row.id));
+  await act(async () => {
+    window.dispatchEvent(new Event(APP_SESSION_RESTORED));
+    window.dispatchEvent(new Event("online"));
+  });
+  await drain(); expect(commandMessageQueue).not.toHaveBeenCalled();
+  await act(async () => { await hook.enqueue({ ...draft(row.draftText), composerDraftId: row.id }); });
+  expect(commandMessageQueue).toHaveBeenCalledOnce();
+});
+
+it("retains a confirmed marker on reload until the composer clears the draft", async () => {
   await render(); await drain();
-  await act(async () => { await hook.enqueue(draft("Keep rejected bytes", [new File(["snapshot bytes"], "large-file.txt")])); });
-  await until(() => expect(hook.outbox[0]?.recoverable).toBe(true));
-  const rejected = hook.outbox[0]!;
-  await act(async () => { await hook.enqueue(draft("Next message")); });
-  expect(commandMessageQueue).not.toHaveBeenCalled();
-  await act(async () => { await hook.recoverLocal(rejected.id); });
-  expect(recoverOutbox).toHaveBeenCalledWith(rejected.scope, rejected.id);
-  expect(servers.get("chat-a")!.entries.map(entry => entry.text)).toEqual(["Next message"]);
+  await act(async () => { await hook.enqueue(draft("Accepted before reload")); });
+  const row = hook.composerDraft!;
+  await act(async () => root.unmount()); root = createRoot(element); await render();
+  await until(() => expect(hook.composerDraft).toMatchObject({ id: row.id, accepted: true }));
+  expect(hook.composerDraft?.acceptedDraftFiles).toBeUndefined();
+  expect(commandMessageQueue).toHaveBeenCalledOnce();
+  await act(async () => { await hook.completeComposerDraft(row.id); });
+  expect(hook.composerDraft).toBeNull();
+  await act(async () => {
+    await expect(hook.enqueue({ ...draft("Accepted before reload"), composerDraftId: row.id })).rejects.toThrow("added to the queue from another tab");
+  });
+  expect(commandMessageQueue).toHaveBeenCalledOnce();
 });
 
-it.each(["queue_capacity", "queue_text_invalid", "queue_attachments_invalid"])("marks receipt-first %s rejection safe for draft recovery", async code => {
+it("recognizes an older accepted ID after a different draft receipt has retired", async () => {
+  await render(); await drain();
+  await act(async () => { await hook.enqueue(draft("First acceptance")); });
+  const first = hook.composerDraft!;
+  await act(async () => { await hook.completeComposerDraft(first.id); await hook.enqueue(draft("Second acceptance")); });
+  const second = hook.composerDraft!;
+  await act(async () => { await hook.completeComposerDraft(second.id); });
+  await act(async () => {
+    await expect(hook.enqueue({ ...draft(first.draftText), composerDraftId: first.id })).rejects.toThrow("added to the queue from another tab");
+  });
+  expect(commandMessageQueue).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])("preserves shared edited raw selection across a failed send and unchanged retry (added a file: %s)", async added => {
+  vi.mocked(commandMessageQueue).mockImplementationOnce(async (id, input) => { accepted(id, input); throw new Error("Reply lost"); });
+  await render(); await drain();
+  const original = new File(["original bytes"], "original.txt");
+  const input = draft("Original draft", [original]);
+  await act(async () => { await expect(hook.enqueue(input)).rejects.toThrow("Reply lost"); });
+  const row = hook.composerDraft!;
+  const newFile = new File(["new raw bytes"], "new.txt");
+  const sharedSelection = added ? [{ id: crypto.randomUUID(), name: newFile.name, type: newFile.type, bytes: newFile }] : [];
+  await act(async () => { await hook.saveComposerFileEdits(row.id, sharedSelection); });
+  expect(saveEditedComposerFiles).toHaveBeenCalledWith(row.scope, row.id, sharedSelection);
+  await act(async () => root.unmount()); root = createRoot(element); await render();
+  await until(() => expect(hook.editedComposerFiles).toEqual(sharedSelection));
+  expect(hook.composerDraft?.command).toEqual(row.command);
+  expect(commandMessageQueue).toHaveBeenCalledOnce();
+  await act(async () => {
+    await expect(hook.enqueue({ ...input, composerDraftId: row.id })).resolves.toEqual({ preserveComposerDraft: true });
+    await hook.completeComposerDraft(row.id, []);
+  });
+  expect(vi.mocked(commandMessageQueue).mock.calls[1]![1]).toEqual(vi.mocked(commandMessageQueue).mock.calls[0]![1]);
+  expect(uploadQueueAttachment).toHaveBeenCalledOnce();
+  expect(storedComposerFiles.get(row.scope)).toEqual(sharedSelection);
+});
+
+it("passes attachments retained by the edited draft into atomic receipt cleanup", async () => {
+  const attached = new File(["retained bytes"], "retained.txt");
+  await render(); await drain();
+  await act(async () => { await hook.enqueue(draft("Accepted with attachment", [attached])); });
+  const row = hook.composerDraft!;
+  const selected = row.files;
+  await act(async () => { await hook.completeComposerDraft(row.id, selected); });
+  expect(retireComposerDraft).toHaveBeenCalledWith(row.scope, row.id, selected);
+  expect(hook.composerDraft).toBeNull();
+  expect(hook.composerFiles).toMatchObject([{ name: attached.name, bytes: attached }]);
+  await act(async () => root.unmount()); root = createRoot(element); await render();
+  await until(() => expect(hook.composerFiles).toMatchObject([{ name: attached.name, bytes: attached }]));
+});
+
+it.each([false, true])("keeps the edited attachment selection with the confirmed original receipt across reload (added a file: %s)", async added => {
+  vi.mocked(commandMessageQueue).mockImplementationOnce(async (id, input) => { accepted(id, input); throw new Error("Reply lost"); });
+  await render(); await drain();
+  const removed = new File(["original bytes"], "original.txt");
+  await act(async () => { await expect(hook.enqueue(draft("Before edit", [removed]))).rejects.toThrow("Reply lost"); });
+  const row = hook.composerDraft!;
+  const replacement = new File(["replacement bytes"], "replacement.txt");
+  const edit = draft("After edit", added ? [replacement] : []);
+  await act(async () => {
+    await expect(hook.enqueue({ ...edit, composerDraftId: row.id })).rejects.toThrow("Send again to submit your edited draft");
+  });
+  expect(vi.mocked(commandMessageQueue).mock.calls[1]![1]).toEqual(vi.mocked(commandMessageQueue).mock.calls[0]![1]);
+  expect(servers.get("chat-a")!.entries.map(entry => entry.text)).toEqual(["Before edit"]);
+  expect(uploadQueueAttachment).toHaveBeenCalledOnce();
+  const acceptedDraftFiles = added ? [{ name: replacement.name, bytes: replacement }] : [];
+  expect(rows.get(key(row.scope, row.id))).toMatchObject({ accepted: true, acceptedDraftFiles });
+  await act(async () => root.unmount()); root = createRoot(element); await render();
+  await until(() => expect(hook.composerDraft).toMatchObject({ id: row.id, accepted: true, acceptedDraftFiles }));
+  expect(commandMessageQueue).toHaveBeenCalledTimes(2);
+  await act(async () => { await hook.completeComposerDraft(row.id, hook.composerDraft?.acceptedDraftFiles); await hook.enqueue(edit); });
+  expect(servers.get("chat-a")!.entries.map(entry => entry.text)).toEqual(["Before edit", "After edit"]);
+});
+
+it.each(["queue_capacity", "queue_text_invalid", "queue_attachments_invalid"])("permits edits to a definitively rejected composer draft (%s)", async code => {
   vi.mocked(commandMessageQueue).mockRejectedValueOnce(new AssistantApiError(code, "Definitive rejection", 413));
-  await render(); await drain(); await act(async () => { await hook.enqueue(draft("Rejected immutable snapshot")); });
-  await until(() => expect(hook.outbox[0]?.recoverable).toBe(true));
-  const row = hook.outbox[0]!;
-  const transportId = vi.mocked(recordOutboxAttempt).mock.calls[0]![2];
-  expect(transportId).not.toBe(row.command!.requestId);
-  expect(recordOutboxAttempt).toHaveBeenCalledWith(row.scope, row.id, transportId, true);
-  await act(async () => { await hook.recoverLocal(row.id); }); expect(rows.size).toBe(0);
+  await render(); await drain();
+  await act(async () => { await expect(hook.enqueue(draft("Rejected snapshot"))).rejects.toThrow("Definitive rejection"); });
+  const row = hook.composerDraft!;
+  expect(row.recoverable).toBe(true);
+  const attempt = vi.mocked(recordOutboxAttempt).mock.calls[0]![2];
+  expect(attempt).not.toBe(row.command!.requestId);
+  expect(recordOutboxAttempt).toHaveBeenCalledWith(row.scope, row.id, attempt, true);
+  await act(async () => { await hook.enqueue({ ...draft("Edited snapshot"), composerDraftId: row.id }); });
+  expect(hook.composerDraft).toMatchObject({ draftText: "Edited snapshot", accepted: true });
+  expect(hook.composerDraft?.acceptedDraftFiles).toBeUndefined();
+  expect(hook.composerDraft!.id).not.toBe(row.id);
 });
 
 it.each([
   new TypeError("Reply lost"), new AssistantApiError("unauthorized", "Sign in", 401),
   new AssistantApiError("queue_request_conflict", "Changed identity", 409), new AssistantApiError("queue_entry_conflict", "Changed entry", 409),
   new AssistantApiError("queue_corrupt", "Needs recovery", 503),
-])("retains an uncertain or unsafe admission and its exact request after %s", async cause => {
+])("retains an uncertain admission and the exact command after %s", async cause => {
   vi.mocked(commandMessageQueue).mockRejectedValueOnce(cause);
-  await render(); await drain(); await act(async () => { await hook.enqueue(draft("Do not duplicate")); });
-  await until(() => expect(hook.outbox[0]?.error).toBe(cause.message));
-  const row = hook.outbox[0]!, request = structuredClone(row.command);
+  await render(); await drain();
+  await act(async () => { await expect(hook.enqueue(draft("Do not duplicate"))).rejects.toThrow(); });
+  const row = hook.composerDraft!, request = structuredClone(row.command);
   expect(row.recoverable).toBe(false);
-  await expect(hook.recoverLocal(row.id)).rejects.toThrow("acceptance is not confirmed");
   expect(rows.get(key(row.scope, row.id))?.command).toEqual(request);
   expect(vi.mocked(recordOutboxAttempt).mock.calls.every(call => call[3] !== true)).toBe(true);
 });
 
-it("does not POST a row recovered before its atomic admission claim", async () => {
+it("bounds a stalled request and retains its exact command", async () => {
+  vi.mocked(commandMessageQueue).mockImplementationOnce(async (_id, _input, signal) =>
+    new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true })));
+  await render(); await drain();
+  vi.useFakeTimers();
+  try {
+    let sending!: Promise<unknown>;
+    await act(async () => { sending = hook.enqueue(draft("Timed out")).catch(cause => cause); });
+    expect(commandMessageQueue).toHaveBeenCalledOnce();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await sending).toMatchObject({ message: expect.stringContaining("did not confirm") });
+    });
+    expect(hook.composerDraft).toMatchObject({ error: expect.stringContaining("did not confirm"), command: vi.mocked(commandMessageQueue).mock.calls[0]![1] });
+  } finally { vi.useRealTimers(); }
+});
+
+it("does not POST a row removed before its atomic admission claim", async () => {
   vi.mocked(recordOutboxAttempt).mockResolvedValueOnce(false);
-  await render(); await drain(); await act(async () => { await hook.enqueue(draft("Already recovered elsewhere")); });
-  await until(() => expect(recordOutboxAttempt).toHaveBeenCalledOnce());
+  await render(); await drain();
+  await act(async () => { await expect(hook.enqueue(draft("Recovered elsewhere"))).rejects.toThrow("changed in another tab"); });
   expect(commandMessageQueue).not.toHaveBeenCalled();
 });
 
-it("does not let a later local message overtake a failed head", async () => {
+it("loads legacy rows without replay and retries only the explicitly selected head", async () => {
   const head = seed({ id: crypto.randomUUID(), error: "Upload failed" });
+  const next = seed({ id: crypto.randomUUID(), text: "Later" });
   await render(); await drain();
-  await act(async () => { await hook.enqueue(draft("Later")); });
-  await drain(); expect(commandMessageQueue).not.toHaveBeenCalled(); expect(rows.size).toBe(2);
-  expect(hook.outbox[0]?.id).toBe(head.id);
+  expect(hook.outbox.map(row => row.id)).toEqual([head.id, next.id]);
+  expect(commandMessageQueue).not.toHaveBeenCalled();
+  await act(async () => { await expect(hook.enqueue(draft("Ordinary draft"))).rejects.toThrow("earlier unsent message"); });
   await act(async () => { await hook.retryLocal(head.id); });
-  expect(vi.mocked(commandMessageQueue).mock.calls.map(([, value]) => value.command.type === "enqueue" ? value.command.text : null)).toEqual(["Saved message", "Later"]);
+  expect(commandMessageQueue).toHaveBeenCalledOnce();
+  expect(hook.outbox.map(row => row.id)).toEqual([next.id]);
+  await act(async () => { await hook.recoverLocal(next.id); });
+  expect(recoverOutbox).toHaveBeenCalledWith(next.scope, next.id);
+  expect(commandMessageQueue).toHaveBeenCalledOnce(); expect(hook.outbox).toEqual([]);
+});
+
+it.each([false, true])("retires an old local row already confirmed in the server queue without replay (retained command: %s)", async retainedCommand => {
+  const id = crypto.randomUUID();
+  const command: QueueCommandInput = { requestId: crypto.randomUUID(), expectedRevision: 0,
+    command: { type: "enqueue", entryId: id, text: "Previously accepted", attachments: [] } };
+  accepted("chat-a", command);
+  const old = seed({ id, text: "Previously accepted", command: retainedCommand ? command : undefined });
+  await render(); await until(() => expect(rows.has(key(old.scope, id))).toBe(false));
+  expect(hook.outbox).toEqual([]); expect(commandMessageQueue).not.toHaveBeenCalled();
+  await act(async () => { await hook.enqueue(draft("Next draft")); });
+  expect(commandMessageQueue).toHaveBeenCalledOnce();
 });
 
 it("rebases only a definite revision conflict, preserving the entry identity and content", async () => {
@@ -189,42 +379,30 @@ it("rebases only a definite revision conflict, preserving the entry identity and
     throw new AssistantApiError("queue_revision_conflict", "Queue changed", 409);
   });
   await render(); await drain(); await act(async () => { await hook.enqueue(draft("Same message")); });
-  await until(() => expect(rows.size).toBe(0));
   const [first, next] = vi.mocked(commandMessageQueue).mock.calls.map(([, input]) => input);
   expect(first!.requestId).not.toBe(next!.requestId); expect(first!.expectedRevision).toBe(0); expect(next!.expectedRevision).toBe(4);
   expect(next!.command).toEqual(first!.command); expect(servers.get("chat-a")!.entries).toHaveLength(1);
 });
 
-it.each([
-  new Error("Connection reset"), new AssistantApiError("queue_request_conflict", "Receipt input changed", 409),
-  new AssistantApiError("forbidden", "Sign in again", 403),
-])("retains the original command and stops after an uncertain/refused response ($message)", async failure => {
-  vi.mocked(commandMessageQueue).mockRejectedValue(failure);
-  await render(); await drain(); await act(async () => { await hook.enqueue(draft("Do not duplicate")); });
-  await until(() => expect(hook.outbox[0]?.error).toBe(failure.message));
-  const first = structuredClone(vi.mocked(commandMessageQueue).mock.calls[0]![1]);
-  expect(commandMessageQueue).toHaveBeenCalledOnce(); expect(hook.outbox[0]?.command).toEqual(first);
-  await act(async () => { await hook.retryLocal(hook.outbox[0]!.id); });
-  expect(vi.mocked(commandMessageQueue).mock.calls[1]![1]).toEqual(first); expect(rows.size).toBe(1);
-});
-
-it("acknowledges queue_entry_exists using the saved row identity without creating another message", async () => {
-  const saved = seed({ id: crypto.randomUUID() });
+it("confirms queue_entry_exists using the saved entry identity", async () => {
+  const saved = seed({ id: crypto.randomUUID(), composer: true });
   vi.mocked(commandMessageQueue).mockRejectedValue(new AssistantApiError("queue_entry_exists", "Already accepted", 409));
-  await render(); await until(() => expect(rows.size).toBe(0));
+  await render(); await drain();
+  await act(async () => { await hook.enqueue({ ...draft(saved.text), composerDraftId: saved.id }); });
   expect(commandMessageQueue).toHaveBeenCalledOnce();
   expect(vi.mocked(commandMessageQueue).mock.calls[0]![1].command).toMatchObject({ type: "enqueue", entryId: saved.id, text: saved.text });
-  expect(hook.outbox).toEqual([]); expect(hook.error).toBeNull();
+  expect(hook.composerDraft).toMatchObject({ id: saved.id, accepted: true });
 });
 
 it.each(["actor", "installation"])("does not replay rows or operation journals from another %s namespace", async change => {
   const original = seed({ id: crypto.randomUUID() });
+  storedComposerFiles.set(original.scope, [{ id: crypto.randomUUID(), name: "prior.txt", type: "text/plain", bytes: new Blob(["prior owner bytes"]) }]);
   localStorage.setItem(`hosty.message-queue.operation.${original.scope}`, JSON.stringify({ scope: original.scope, sessionId: "chat-a",
     input: { requestId: crypto.randomUUID(), expectedRevision: 0, command: { type: "pause" } } }));
   const newOwner = change === "actor" ? "actor-b" : owner, newInstallation = change === "installation" ? "installation-b" : installation;
   servers.set("chat-a", queue(newOwner, newInstallation));
   await render(session("chat-a", newOwner)); await drain();
-  expect(hook.scope).toBe(outboxScope(newInstallation, newOwner, "chat-a")); expect(hook.outbox).toEqual([]); expect(hook.operation).toBeNull();
+  expect(hook.scope).toBe(outboxScope(newInstallation, newOwner, "chat-a")); expect(hook.outbox).toEqual([]); expect(hook.composerFiles).toEqual([]); expect(hook.operation).toBeNull();
   await act(async () => { expect(await hook.perform()).toBeNull(); });
   expect(commandMessageQueue).not.toHaveBeenCalled(); expect(rows.has(key(original.scope, original.id))).toBe(true);
   expect(localStorage.getItem(`hosty.message-queue.operation.${original.scope}`)).not.toBeNull();
@@ -233,7 +411,9 @@ it.each(["actor", "installation"])("does not replay rows or operation journals f
 it("checks the server owner again before uploading or posting a retained row", async () => {
   const saved = seed({ id: crypto.randomUUID(), files: [{ id: crypto.randomUUID(), name: "private.txt", type: "text/plain", bytes: new Blob(["private"]) }] });
   vi.mocked(getMessageQueue).mockResolvedValueOnce(queue()).mockResolvedValue(queue("actor-b"));
-  await render(); await until(() => expect(hook.outbox[0]?.error).toContain("queue owner"));
+  await render(); await until(() => expect(hook.outbox).toHaveLength(1));
+  await act(async () => { await expect(hook.retryLocal(saved.id)).rejects.toThrow("conversation owner"); });
+  expect(hook.outbox[0]?.error).toContain("conversation owner");
   expect(uploadQueueAttachment).not.toHaveBeenCalled(); expect(commandMessageQueue).not.toHaveBeenCalled();
   expect(rows.has(key(saved.scope, saved.id))).toBe(true);
 });
@@ -254,7 +434,7 @@ it("preserves visible saved rows and reports IndexedDB read failures", async () 
   const saved = seed({ id: crypto.randomUUID(), error: "Offline" });
   await render(); await until(() => expect(hook.outbox).toHaveLength(1));
   vi.mocked(listOutbox).mockRejectedValue(new Error("Transaction aborted"));
-  await act(async () => { await expect(hook.refresh()).rejects.toThrow("Transaction aborted"); });
+  await act(async () => { await hook.refresh(); });
   expect(hook.outbox[0]?.id).toBe(saved.id); expect(hook.error).toContain("Could not read saved local messages");
   expect(commandMessageQueue).not.toHaveBeenCalled(); expect(rows.size).toBe(1);
 });
@@ -266,29 +446,11 @@ it("refuses a queue mutation before POST when its localStorage recovery journal 
   expect(commandMessageQueue).not.toHaveBeenCalled(); expect(hook.error).toBe("Storage denied"); expect(hook.busy).toBe(false);
 });
 
-it("retains a nondurable draft snapshot until server acceptance when browser storage is unavailable", async () => {
-  vi.stubGlobal("indexedDB", undefined); vi.mocked(stageOutbox).mockRejectedValue(new Error("Storage denied"));
-  vi.mocked(listOutbox).mockRejectedValue(new Error("Storage denied")); vi.mocked(commandMessageQueue).mockRejectedValueOnce(new Error("Offline"));
+it("retains the composer and does not send without a durable retry record", async () => {
+  vi.mocked(stageOutbox).mockRejectedValue(new Error("Storage denied"));
   await render(); await drain();
-  await act(async () => { await expect(hook.enqueue(draft("Keep my composer"))).rejects.toThrow("Offline"); });
-  expect(hook.outbox[0]).toMatchObject({ draftText: "Keep my composer", durable: false, error: "Offline" });
-  await act(async () => { await expect(hook.enqueue(draft("Do not overtake"))).rejects.toThrow("Retry the previous unsaved message"); });
-  const original = structuredClone(vi.mocked(commandMessageQueue).mock.calls[0]![1]);
-  await act(async () => { expect(await hook.retryLocal(hook.outbox[0]!.id)).toMatchObject({ draftText: "Keep my composer", durable: false }); });
-  expect(vi.mocked(commandMessageQueue).mock.calls[1]![1]).toEqual(original); expect(hook.outbox).toEqual([]);
-});
-
-it("keeps staged text, flags and attachments fixed while the next draft changes", async () => {
-  const upload = deferred<StoredAttachment>(); vi.mocked(uploadQueueAttachment).mockReturnValueOnce(upload.promise);
-  await render(); await drain();
-  const input = { ...draft("Serialized original", [new File(["first file"], "first.txt")]), draftText: "Original draft", attachments: [{ name: "existing.txt", size: 3 }],
-    promptSuggestions: true, withoutAppDetails: true };
-  await act(async () => { await hook.enqueue(input); }); await until(() => expect(uploadQueueAttachment).toHaveBeenCalledOnce());
-  input.text = "New draft"; input.draftText = "New draft"; input.files.push(new File(["new"], "next.txt")); input.attachments.push({ name: "new.txt", size: 3 });
-  await act(async () => upload.resolve({ name: "stored-first.txt", size: 10 })); await until(() => expect(rows.size).toBe(0));
-  expect(vi.mocked(commandMessageQueue).mock.calls[0]![1].command).toMatchObject({ text: "Serialized original", attachments: ["existing.txt", "stored-first.txt"],
-    promptSuggestions: true, withoutAppDetails: true });
-  expect(uploadQueueAttachment).toHaveBeenCalledOnce();
+  await act(async () => { await expect(hook.enqueue(draft("Keep my composer"))).rejects.toThrow("Storage denied"); });
+  expect(commandMessageQueue).not.toHaveBeenCalled(); expect(hook.composerDraft).toBeNull();
 });
 
 it("recovers an uncertain queue command after remount using the exact saved operation", async () => {

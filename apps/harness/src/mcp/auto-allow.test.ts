@@ -169,6 +169,7 @@ describe("per-app auto-allow", () => {
     const live = (manager as unknown as { live: Map<string, { run: { setMcpServers: () => Promise<boolean> } }> }).live.get(record.id)!;
     const reconfigure = vi.spyOn(live.run, "setMcpServers").mockResolvedValue(false);
     await manager.mcpPolicy.catalog("hosty:development", "v1", [{ name: "environment_create" }]);
+    await manager.mcpPolicy.update({ [ruleKey("hosty:development", "environment_create")]: { identity: "v1", mode: "ask" } });
     const pending = manager.mcpPolicy.authorize(record.id, "hosty:development", "v1", "create", "environment_create", {}, new AbortController().signal).catch(error => error);
     const approval = await vi.waitFor(async () => {
       const event = (await store.readEvents(record.id)).find(e => e.type === "approval_request");
@@ -190,6 +191,7 @@ describe("per-app auto-allow", () => {
   it("versions automatic status recovery even when its timestamp matches the prior record", async () => {
     const record = await manager.createSession({ createdBy: "user_admin" });
     await manager.shutdown();
+    store = new SessionStore(dataDir);
     record.status = "awaiting_approval";
     await store.saveRecord(record);
     manager = new SessionManager(store, new FakeHarnessAdapter(), new AuditReporter(null, null, "hosty.harness"), dataDir, settings);

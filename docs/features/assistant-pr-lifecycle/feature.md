@@ -1,6 +1,6 @@
 ---
 created: 2026-09-29
-updated: 2026-11-09
+updated: 2026-12-09
 summary: GitHub pull request publication, review, merge and completion for assistant session workspaces.
 components: [apps/core, apps/harness]
 ---
@@ -20,11 +20,18 @@ check does not schedule a merge. Core does not own the conversation or decide it
 
 ## Authority And Storage
 
-The internal API extends the workspace owner tuple: assistant app ID and installation, administrator
-user ID and session ID. Every request needs both the app service token and a current user credential
-addressed to that app, the existing `apps.workspaces.manage` grant and the new
-`apps.publications.manage` installation grant. Install Core 0.114.1 before updating Harness 0.37.1;
-review the new permission during the app update. Editing a manifest alone does not grant it.
+The internal session API authenticates the assistant installation and the administrator's current
+app credential. Workspace ownership includes the installation, user and session.
+
+For Core MCP calls made through an agent provider, Core checks the initiating consumer's current
+`apps.sources.full` grant. Remote publication commands such as configure, publish and merge also
+require `core.publications.write`. Listing connections and local commits require only source access
+from the consumer. Core attributes the workspace and commands to the executing provider session.
+A newly configured publication records which consumer installation supplied the grant. Background
+observation rechecks both installations, the administrator and the consumer's reviewed access.
+If another session of the same administrator configures the publication, Core uses that publishing
+session's grant for PR observation and review. A worktree with no publication or PR references
+contributes nothing to a grouped workspace's PR scope.
 
 Each publication explicitly selects one of the user's GitHub connections. Core uses the existing
 per-user connection lock and refresh path; another user's connection cannot substitute for it.
@@ -63,6 +70,11 @@ on its authenticated local `hosty-workspaces` MCP server. The service token neve
 agent. Calls use the [shared MCP approval policy](../assistant-approval-rules/feature.md), including
 writes and merge; there is no separate PR approval toggle.
 
+For a registered worktree awaiting publication setup, Core's `pr_status` returns
+`state: unconfigured`, the connection selection and configuration steps, and the Git author
+requirements for the first commit. This read creates no publication record. Once a connection
+is configured, `pr_status` returns the publication record with its provider observation.
+
 Configure binds a canonical HTTPS GitHub.com repository to a concrete connection. It selects the
 upstream when the account can push, otherwise creates/verifies a fork in the upstream network.
 An explicit `fork` also selects this path. Core first reconciles user-owned forks (including renamed
@@ -88,6 +100,12 @@ operation retains its resolved author for recovery. Harness records the contribu
 Core retains contributors and adds missing Co-Authored-By trailers. Recorded contributors are also
 retained in merge/squash messages. Ordinary workspace/native commits keep their explicit attribution.
 Repository commit and merge instructions remain the agent's responsibility.
+
+A workspace commit receipt that confirms failure before a commit result was recorded also settles
+the publication receipt as failed. Core matches the request ID, actor and exact workspace command.
+The next publication command also reconciles older pending commit receipts against the workspace
+journal. A failed commit remains in history, and an authorized caller can submit a new request.
+Missing or uncertain workspace evidence keeps the publication pending.
 
 Publish also updates the title/body of an existing open PR when called again with a new request ID,
 the same expected head and the intended draft state. It preserves the PR number and reconciles the
@@ -260,6 +278,8 @@ original request clears stale diagnostics after success and still reconciles exi
 ## Testing Expectations
 
 - Verify ownership, installation/permission revocation, connection ownership and credential exclusion.
+- Exercise publication through an independently installed agent provider. Cover connection reads,
+  the separate remote write permission, provider-session attribution and revoked consumer access.
 - Verify classified push rejections, timeout/transport uncertainty, credential-free diagnostics and persisted receipt recovery using the same request ID after connection renewal, without duplicate PRs.
 - Exercise explicit policy correction after source-workspace completion, stale prior-policy/head
   rejection, authority revocation, native-edit and pause races, retained bindings and separate
@@ -272,6 +292,8 @@ original request clears stale diagnostics after success and still reconciles exi
 - Exercise lost create/merge responses with identical retry IDs, changed arguments, external actions,
   mismatched PR associations, stale heads, failed/unknown CI and unresolved reviews.
 - Verify verified/user-configured attribution, commit retry identity and retained contributors.
+  Exercise shared-workspace commit review refusal and recovery of matching legacy pending receipts.
+  Verify that missing or mismatched workspace evidence continues to block later publication commands.
 - Exercise dependency cycles, incomplete multi-workspace dispositions, corrective branch history and
   exact merge-bound checks/artifacts, including unavailable release evidence after a confirmed merge.
 - Verify submitted and merged cleanup preserves dirty files, active leases and runtime consumers, and

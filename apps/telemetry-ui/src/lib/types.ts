@@ -42,7 +42,7 @@ export type FleetTraceSummary = {
   errorCount: number;
   apps: TraceAppRef[];
 };
-export type FleetTracesResponse = { rangeSeconds: number; appCount: number; traces: FleetTraceSummary[]; coreTracing?: CoreTraceCoverage | null };
+export type FleetTracesResponse = { rangeSeconds: number; appCount: number; traces: FleetTraceSummary[]; coreTracing?: CoreTraceCoverage | null; scanTruncated?: boolean };
 export type TraceDetailSpan = {
   appId: string;
   appName: string;
@@ -82,7 +82,7 @@ export type BackendTraceSummary = {
   errorCount: number;
   appIds: string[];
 };
-export type BackendTracesResponse = { rangeSeconds: number; appCount: number; traces: BackendTraceSummary[]; coreTracing?: CoreTraceCoverage | null };
+export type BackendTracesResponse = { rangeSeconds: number; appCount: number; traces: BackendTraceSummary[]; coreTracing?: CoreTraceCoverage | null; scanTruncated?: boolean };
 export type BackendTraceDetailSpan = Omit<TraceDetailSpan, "appName">;
 export type BackendTraceDetailResponse = {
   traceId: string;

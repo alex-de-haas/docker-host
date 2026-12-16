@@ -270,6 +270,11 @@ export function ObservabilityTracesPage({ apps: roster, initialTraceId = null, i
       </div>
 
       <CoreTraceCoverageNote coverage={list.response?.coreTracing} />
+      {list.response?.scanTruncated && (
+        <p role="status" className="text-sm text-muted-foreground">
+          Only the newest spans were scanned. Earlier results or root spans may be missing. Narrow the time range or enter a full trace ID.
+        </p>
+      )}
 
       {list.error && (
         <RequestError>{list.error}</RequestError>
@@ -290,7 +295,7 @@ export function ObservabilityTracesPage({ apps: roster, initialTraceId = null, i
       ) : traces.length === 0 ? (
         <EmptyState
           icon={Waypoints}
-          title={displayedSearch ? "No matching traces" : "No traces"}
+          title={list.response?.scanTruncated ? "No matches in the scanned spans" : displayedSearch ? "No matching traces" : "No traces"}
           description={displayedSearch
             ? "Try a different search or adjust the filters."
             : "Traces appear for apps that opt into telemetry and export the OpenTelemetry traces signal, with the Telemetry app enabled on the host (Shell platform panel or hosty setup --with hosty.telemetry)."}

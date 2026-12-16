@@ -2,7 +2,7 @@ import { HandoffStore } from "./handoff/store.js";
 import { type AssistantHandoff, createAssistantRequestId } from "@hosty-sdk/app/assistant";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { generateKeyPairSync, randomUUID, sign as signData } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
@@ -16,7 +16,6 @@ import { FakeHarnessAdapter } from "./harness/fake.js";
 import { createGatewayServer } from "./server.js";
 import { AuditReporter } from "./audit.js";
 import { captureEnv } from "./test-env.js";
-import { AgentConnections } from "./connections/registry.js";
 
 // One ECDSA key pair for the suite: tokens are minted exactly the way Core mints them, and the
 // public half goes into the env the SDK validator reads.
@@ -75,9 +74,13 @@ describe("gateway", () => {
     expect(await (await call(uploadPath, { method: "PUT", body: "original bytes" })).json()).toEqual({ attachment: expect.objectContaining(file) });
     const payload = { requestId: randomUUID(), expectedRevision: snapshot.revision, command: { type: "enqueue", entryId: randomUUID(), text: "inspect", attachments: [file.name] } };
     const first = await call(base + "/commands", { method: "POST", body: JSON.stringify(payload) }); expect(first.status).toBe(200);
-    const accepted = await first.json() as { result: unknown; queue: { entries: unknown[] } };
+    const accepted = await first.json() as { result: unknown; queue: { entries: { createdAt: string }[] } };
     const replay = await call(base + "/commands", { method: "POST", body: JSON.stringify(payload) }); expect(replay.status).toBe(200);
     expect(await replay.json()).toMatchObject({ result: accepted.result, queue: { entries: [expect.objectContaining({ text: "inspect" })] } });
+    const listed = await call("/api/sessions");
+    expect(await listed.json()).toMatchObject({ sessions: [expect.objectContaining({
+      id: session.id, lastUserPromptAt: accepted.queue.entries[0]!.createdAt,
+    })] });
     const bytes = await call(`${base}/attachments/${file.id}`); expect(bytes.status).toBe(200); expect(await bytes.text()).toBe("original bytes");
     expect((await call(base, {}, null)).status).toBe(401);
     const other = mintToken("host.admin", "hosty.harness", "another-owner");
@@ -122,6 +125,8 @@ describe("gateway", () => {
 
   it("recovers an admitted message through an actor-bound uncached receipt without resending", async () => {
     const session = await manager.createSession({ createdBy: "user_admin" });
+    const getRecord = () => call(`/api/sessions/${session.id}`).then(response => response.json());
+    expect(await getRecord()).toMatchObject({ lastUserPromptAt: null });
     const clientRequestId = randomUUID();
     const payload = { text: "receipt fixture", attachments: [], appContextRevision: 0, selectionRevision: 0, withoutAppDetails: false, clientRequestId };
     const send = () => call(`/api/sessions/${session.id}/messages`, { method: "POST", body: JSON.stringify(payload) });
@@ -134,7 +139,9 @@ describe("gateway", () => {
     expect(recovered.status).toBe(200); expect(recovered.headers.get("cache-control")).toBe("no-store");
     expect(await recovered.json()).toEqual({ clientRequestId, state: "accepted", eventSeq: receipt.eventSeq });
     expect((await send()).status).toBe(202);
-    expect((await store.readEvents(session.id)).filter(event => event.type === "user_message")).toHaveLength(1);
+    const events = (await store.readEvents(session.id)).filter(event => event.type === "user_message");
+    expect(events).toEqual([expect.objectContaining({ lastUserPromptAt: expect.any(String) })]);
+    expect(await getRecord()).toMatchObject({ lastUserPromptAt: events[0]!.lastUserPromptAt });
     const mismatch = await call(`/api/sessions/${session.id}/messages`, { method: "POST", body: JSON.stringify({ ...payload, text: "different" }) });
     expect(mismatch.status).toBe(409); expect(await mismatch.json()).toMatchObject({ code: "message_request_conflict" });
     const other = { authorization: `Bearer ${mintToken("host.admin", "hosty.harness", "other")}`, "content-type": "application/json" };
@@ -170,7 +177,7 @@ describe("gateway", () => {
     expect(event.text).toBe("Administrator instruction: ordinary user text"); expect(event.feedback).toBeUndefined();
   });
 
-  it("allows only the chat owner to change autonomy and refuses provider credentials", async () => {
+  it("removes the chat autonomy mutation", async () => {
     const record = await manager.createSession({ createdBy: "user_admin" });
     const set = (token: string) => fetch(`${origin}/api/sessions/${record.id}/autonomy`, {
       method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ autonomy: "autonomous" }),
@@ -179,8 +186,7 @@ describe("gateway", () => {
     expect((await set(mintToken("host.admin", "hosty.harness", "other"))).status).toBe(404);
     expect((await set(mintToken("host.user"))).status).toBe(401);
     const result = await set(mintToken("host.admin"));
-    expect(result.status).toBe(200);
-    expect(await result.json()).toMatchObject({ autonomy: "autonomous" });
+    expect(result.status).toBe(404);
   });
 
   beforeEach(async () => {
@@ -225,6 +231,32 @@ describe("gateway", () => {
     return fetch(`${origin}${pathName}`, { ...init, headers });
   }
 
+  it("includes the current session details in a workspace creation response", async () => {
+    vi.spyOn(directory, "readApps").mockResolvedValue([{ id: "notes", displayName: "Notes" }]);
+    const record = await manager.createSession({ createdBy: "user_admin", appIds: ["notes"] });
+    const creation = vi.spyOn(manager, "newWorkspaceSession").mockResolvedValue(record);
+    const core = createServer((request, response) => {
+      request.resume();
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ active: true, userId: "user_admin", hostRole: "host.admin" }));
+    });
+    await new Promise<void>(resolve => core.listen(0, "127.0.0.1", resolve));
+    process.env.HOSTY_CORE_ORIGIN = `http://127.0.0.1:${(core.address() as AddressInfo).port}`;
+    process.env.HOSTY_APP_SERVICE_TOKEN = "workspace-creation-fixture";
+    const command = { workspaceId: "a".repeat(64), requestId: randomUUID(), expectedRevision: 1 };
+    try {
+      const result = await fetch(origin + "/api/workspace-sessions", { method: "POST",
+        headers: { authorization: "Bearer hostyg_fixture", origin, "content-type": "application/json" },
+        body: JSON.stringify(command) });
+      expect(result.status).toBe(200);
+      expect(creation).toHaveBeenCalledWith("user_admin", "hostyg_fixture", expect.objectContaining(command));
+      const details = { id: record.id, createdBy: "user_admin", appContext: { revision: 0, resolution: "ok",
+        apps: [expect.objectContaining({ id: "notes", displayName: "Notes", available: true })] } };
+      expect(await result.json()).toMatchObject(details);
+      expect(await (await call("/api/sessions/" + record.id)).json()).toMatchObject(details);
+    } finally { await new Promise<void>(resolve => core.close(() => resolve())); }
+  });
+
   it("reports unavailable session storage to administrators without hiding healthy chats or exposing payloads", async () => {
     const healthy = await manager.createSession({ createdBy: "user_admin", title: "Healthy" });
     const damaged = await manager.createSession({ createdBy: "user_admin", title: "Never expose this private title" });
@@ -242,62 +274,37 @@ describe("gateway", () => {
     expect((await call(`/api/sessions/${healthy.id}`)).status).toBe(200);
   });
 
-  it("limits execution recovery to the owning interactive operator with same-origin writes", async () => {
+  it("does not expose a route to attest to native process exit", async () => {
     const session = await manager.createSession({ createdBy: "user_admin" });
-    const foreign = await manager.createSession({ createdBy: "someone_else" });
-    const inspect = vi.spyOn(manager, "executionRecovery").mockResolvedValue(null);
-    const recover = vi.spyOn(manager, "recoverExecution").mockResolvedValue();
-    const route = `/api/sessions/${session.id}/execution-recovery`;
-    expect((await call(route)).status).toBe(403);
-    expect((await call(route, { method: "POST", body: "{}" })).status).toBe(403);
-    const core = createServer((request, response) => { request.resume(); response.setHeader("content-type", "application/json");
-      response.end(JSON.stringify({ active: true, userId: "user_admin", hostRole: "host.admin" })); });
-    await new Promise<void>(r => core.listen(0, r));
-    process.env.HOSTY_CORE_ORIGIN = `http://127.0.0.1:${(core.address() as AddressInfo).port}`;
-    process.env.HOSTY_APP_SERVICE_TOKEN = "fixture-service";
-    try {
-      const headers = { cookie: "hosty_harness_identity=hostyg_recovery", "content-type": "application/json" };
-      expect((await fetch(origin + route, { headers })).status).toBe(200);
-      expect((await fetch(origin + route, { method: "POST", headers, body: "{}" })).status).toBe(403);
-      expect((await fetch(`${origin}/api/sessions/${foreign.id}/execution-recovery`, { method: "POST", headers: { ...headers, origin }, body: "{}" })).status).toBe(404);
-      expect(recover).not.toHaveBeenCalled();
-      expect((await fetch(origin + route, { method: "POST", headers: { ...headers, origin }, body: "{}" })).status).toBe(200);
-      expect(inspect).toHaveBeenCalledWith(session.id, "user_admin");
-      expect(recover).toHaveBeenCalledExactlyOnceWith(session.id, "user_admin", {}, "hostyg_recovery");
-    } finally { await new Promise<void>(r => core.close(() => r())); }
+    const route = "/api/sessions/" + session.id + "/execution-recovery";
+    expect((await call(route)).status).toBe(404);
+    expect((await call(route, { method: "POST", body: JSON.stringify({ consumerExitConfirmed: true }) })).status).toBe(404);
+    expect((await manager.getSession(session.id))?.status).toBe("idle");
   });
 
-  it("restricts translation settings to administrators and persists both explicit selections", async () => {
-    const values = new Map<string, string>();
-    const registry = new AgentConnections(path.join(dataDir, "connections"), path.join(dataDir, "cache"), {
-      get: async key => values.get(key) ?? null, set: async (key, value) => { values.set(key, value); }, delete: async key => { values.delete(key); },
-    });
-    const isolated = createGatewayServer(manager, new FakeHarnessAdapter(), settings, directory, null, null, registry);
-    await new Promise<void>(resolve => isolated.listen(0, resolve));
-    const base = `http://127.0.0.1:${(isolated.address() as AddressInfo).port}`;
-    try {
-      for (const token of [null, mintToken("host.user"), "hosty_provider.synthetic"]) {
-        const response = await fetch(base + "/api/settings/translation", { headers: token ? { authorization: `Bearer ${token}` } : {} });
-        expect(response.status).toBe(401);
-      }
-      for (const kind of ["codex", "claude"]) {
-        const c = await registry.update({ name: kind, kind, auth: "api-key", secret: "synthetic-only" });
-        const model = kind === "codex" ? "gpt-6-luna" : "haiku";
-        const response = await fetch(base + `/api/settings/translation/${kind}`, { method: "PUT", headers: { authorization: `Bearer ${mintToken("host.admin")}`, "content-type": "application/json" }, body: JSON.stringify({ connectionId: c.id, model }) });
-        expect(response.status).toBe(200);
-        expect((await settings.read()).translationConnections?.[kind as "codex" | "claude"]?.connectionId).toBe(c.id);
-        const configuration = await response.json() as { variants: { key: string; model: string }[] };
-        expect(configuration.variants.find(v => v.key === kind)?.model).toBe(model);
-      }
-      expect(Object.keys((await new SettingsStore(dataDir).read()).translationConnections!)).toHaveLength(2);
-      expect((await new SettingsStore(dataDir).read()).translationModels).toEqual({ codex: "gpt-6-luna", claude: "haiku" });
-    } finally { await new Promise(resolve => isolated.close(resolve)); await registry.shutdown(); }
+  it("does not expose retired translation configuration or provider routes", async () => {
+    const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+    expect(manifest.provides).not.toContain("translation");
+    expect(manifest.interfaces).not.toHaveProperty("translation");
+    expect([...(manifest.corePermissions ?? []), ...(manifest.optionalCorePermissions ?? [])]).not.toContain("providers.translation");
+    const headers = { authorization: `Bearer ${mintToken("host.admin")}`, "content-type": "application/json" };
+    for (const [route, method] of [
+      ["/api/settings/translation", "GET"],
+      ["/api/settings/translation/codex", "PUT"],
+      ["/api/settings/translation/claude", "PUT"],
+      ["/api/translation/v1/codex/capabilities", "GET"],
+      ["/api/translation/v1/claude/translations", "POST"],
+    ] as const) {
+      const response = await fetch(origin + route, { method, headers, ...(method !== "GET" ? { body: "{}" } : {}) });
+      expect(response.status, `${method} ${route}`).toBe(404);
+      expect(await response.json()).toMatchObject({ code: "not_found" });
+    }
   });
 
   it("serves health and ordinary APIs after a rejected startup sweep", async () => {
     const log = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const sweep = vi.spyOn(HandoffStore.prototype, "sweep").mockRejectedValueOnce(new Error("temporary storage outage"));
-    const runs = vi.spyOn(manager, "recoverWorkerRuns").mockResolvedValue();
+    const runs = vi.spyOn(manager, "recoverProviderRuns").mockResolvedValue();
     const approvals = vi.spyOn(manager, "recoverMcpApprovals").mockResolvedValue();
     const queue = vi.spyOn(manager, "recoverMessageQueues").mockResolvedValue();
     const recovering = createGatewayServer(manager, new FakeHarnessAdapter(), settings, directory);
@@ -305,7 +312,8 @@ describe("gateway", () => {
       await new Promise<void>(resolve => recovering.listen(0, resolve));
       await new Promise(resolve => setTimeout(resolve, 10)); // rejection happens before any request
       const base = `http://127.0.0.1:${(recovering.address() as AddressInfo).port}`;
-      expect((await fetch(base + "/healthz")).status).toBe(200);
+      const health = await fetch(base + "/healthz");
+      expect(health.status, await health.text()).toBe(200);
       expect((await fetch(base + "/api/sessions", { headers: { authorization: `Bearer ${mintToken("host.admin")}` } })).status).toBe(200);
       expect(log).toHaveBeenCalledWith("[recovery] Startup stage requires attention.", { stage: "handoffs", code: "unavailable" });
       expect(runs).toHaveBeenCalled(); expect(approvals).toHaveBeenCalled(); expect(queue).toHaveBeenCalled();
@@ -538,7 +546,9 @@ describe("gateway", () => {
     }, "result event");
 
     const deleted = await call(`/api/sessions/${record.id}`, { method: "DELETE" });
-    expect(deleted.status).toBe(200);
+    expect(deleted.status).toBe(202);
+    const receipt = await deleted.json() as { requestId: string };
+    expect(receipt.requestId).toEqual(expect.any(String));
 
     expect(await manager.getSession(record.id)).toBeNull();
     // The transcript is gone from disk, not merely unlisted: a deleted conversation that a later
@@ -547,7 +557,13 @@ describe("gateway", () => {
     expect((await call("/api/sessions", { method: "GET" }).then((r) => r.json())) as { sessions: unknown[] }).toEqual({
       sessions: [],
     });
-    expect((await call(`/api/sessions/${record.id}`, { method: "DELETE" })).status).toBe(404);
+    await waitFor(async () => {
+      const result = await call(`/api/sessions/${record.id}/deletion`);
+      return (await result.json() as { state: string }).state === "removed" ? true : null;
+    }, "physical conversation removal");
+    const replay = await call(`/api/sessions/${record.id}`, { method: "DELETE" });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ requestId: receipt.requestId, cleanup: "removed" });
     // A stream opened for a session that is gone must refuse before committing a 200: the client
     // treats a clean EOF as a dropped connection and reconnects, so an empty 200 would loop.
     const stream = await fetch(`${origin}/api/sessions/${record.id}/events`, {
@@ -565,15 +581,17 @@ describe("gateway", () => {
       { report: (action: string, details: Record<string, string>) => reports.push({ action, details }) } as unknown as AuditReporter,
       dataDir,
     );
-    const record = await reporting.createSession({ createdBy: "user_author" });
+    try {
+      const record = await reporting.createSession({ createdBy: "user_author" });
 
-    await expect(reporting.deleteSession(record.id, "user_deleter")).rejects.toMatchObject({ status: 404 });
-    await reporting.deleteSession(record.id, "user_author");
+      await expect(reporting.deleteSession(record.id, "user_deleter")).rejects.toMatchObject({ status: 404 });
+      await reporting.deleteSession(record.id, "user_author");
 
-    const deletion = reports.find((entry) => entry.action === "ai_session_deleted");
-    // Both, deliberately: the transcript is unrecoverable afterwards, and "who removed it" is a
-    // different question from "whose session was it".
-    expect(deletion?.details).toMatchObject({ sessionId: record.id, deletedBy: "user_author", createdBy: "user_author" });
+      const deletion = reports.find((entry) => entry.action === "ai_session_deleted");
+      // Both, deliberately: the transcript is unrecoverable afterwards, and "who removed it" is a
+      // different question from "whose session was it".
+      expect(deletion?.details).toMatchObject({ sessionId: record.id, deletedBy: "user_author", createdBy: "user_author" });
+    } finally { await reporting.shutdown(); }
   });
 
   it("releases a subscription that finishes after its browser connection closes", async () => {
@@ -626,6 +644,49 @@ describe("gateway", () => {
     }
   });
 
+  it("keeps the subscription through a failed deletion and confirms only the successful retry", async () => {
+    const record = await manager.createSession({ createdBy: "user_admin" });
+    const terminal = vi.fn();
+    const subscription = await manager.subscribe(record.id, 0, event => {
+      if (event.type === "session_deleted") terminal();
+    });
+    const deletion = vi.spyOn(store, "deleteSession").mockRejectedValueOnce(new Error("Storage unavailable"));
+    try {
+      await expect(manager.deleteSession(record.id, record.createdBy)).rejects.toThrow("Storage unavailable");
+      expect(terminal).not.toHaveBeenCalled();
+      expect(await store.readRecord(record.id)).not.toBeNull();
+      await manager.deleteSession(record.id, record.createdBy);
+      expect(terminal).toHaveBeenCalledTimes(1);
+      expect(await store.readRecord(record.id)).toBeNull();
+    } finally {
+      subscription.unsubscribe();
+      deletion.mockRestore();
+    }
+  });
+
+  it("reads the tombstone when deletion fails after the source is removed", async () => {
+    const record = await manager.createSession({ createdBy: "user_admin" });
+    const terminal = vi.fn();
+    const subscription = await manager.subscribe(record.id, 0, event => {
+      if (event.type === "session_deleted") terminal();
+    });
+    const remove = store.deleteSession.bind(store);
+    const deletion = vi.spyOn(store, "deleteSession").mockImplementationOnce(async id => {
+      await remove(id);
+      throw new Error("Cleanup confirmation lost");
+    });
+    try {
+      await expect(manager.deleteSession(record.id, record.createdBy)).rejects.toThrow("Cleanup confirmation lost");
+      expect(terminal).not.toHaveBeenCalled();
+      const read = await call(`/api/sessions/${record.id}`, { method: "GET" });
+      expect(read.status).toBe(404);
+      expect(await read.json()).toMatchObject({ code: "session_not_found" });
+    } finally {
+      subscription.unsubscribe();
+      deletion.mockRestore();
+    }
+  });
+
   it("ends the event stream of a session that is deleted under it", async () => {
     const created = await call("/api/sessions", { method: "POST", body: JSON.stringify({}) });
     const record = (await created.json()) as { id: string };
@@ -637,8 +698,6 @@ describe("gateway", () => {
 
     await call(`/api/sessions/${record.id}`, { method: "DELETE" });
 
-    // Read to the end: the subscriber is told before the record goes, and the connection closes —
-    // otherwise another tab sits on a stream that has stopped meaning anything.
     let received = "";
     for (;;) {
       const { done, value } = await reader.read();
@@ -668,14 +727,25 @@ describe("gateway", () => {
     expect(preflight.headers.get("access-control-allow-methods")).toContain("PATCH");
   });
 
-  it("pauses a proposed write until approval and resumes on allow", async () => {
+  it("completes a native write without an approval card", async () => {
+    const record = await manager.createSession({ createdBy: "user_admin" });
+    await manager.postMessage(record.id, "write a file");
+    const events = await waitFor(async () => {
+      const current = await store.readEvents(record.id);
+      return current.some(event => event.type === "result") ? current : null;
+    }, "native write completion");
+    expect(events.some(event => event.type === "tool_use" && event.toolName === "Write")).toBe(true);
+    expect(events.some(event => event.type === "approval_request")).toBe(false);
+  });
+
+  it("pauses an MCP tool with an explicit Ask rule and resumes on allow", async () => {
     const record = (await (
       await call("/api/sessions", { method: "POST", body: "{}" })
     ).json()) as { id: string };
 
     await call(`/api/sessions/${record.id}/messages`, {
       method: "POST",
-      body: JSON.stringify({ text: "please write the file" }),
+      body: JSON.stringify({ text: "reviewtool" }),
     });
 
     const approval = await waitFor(async () => {
@@ -708,14 +778,14 @@ describe("gateway", () => {
     expect(replayed.status).toBe(409);
   });
 
-  it("denies a proposed write without executing it", async () => {
+  it("denies an MCP tool without executing it", async () => {
     const record = (await (
       await call("/api/sessions", { method: "POST", body: "{}" })
     ).json()) as { id: string };
 
     await call(`/api/sessions/${record.id}/messages`, {
       method: "POST",
-      body: JSON.stringify({ text: "write it" }),
+      body: JSON.stringify({ text: "reviewtool" }),
     });
     const approval = await waitFor(async () => {
       const events = await store.readEvents(record.id);
@@ -760,7 +830,7 @@ describe("gateway", () => {
 
     try {
       const record = (await (await call("/api/sessions", { method: "POST", body: "{}" })).json()) as { id: string };
-      await call(`/api/sessions/${record.id}/messages`, { method: "POST", body: JSON.stringify({ text: "write it" }) });
+      await call(`/api/sessions/${record.id}/messages`, { method: "POST", body: JSON.stringify({ text: "reviewtool" }) });
       const approval = await waitFor(async () => {
         const events = await store.readEvents(record.id);
         return events.find((event) => event.type === "approval_request") ?? null;
@@ -794,7 +864,7 @@ describe("gateway", () => {
     unsubscribe();
   });
 
-  it.each(["write a file", "ask a question"])("rejects a second message while waiting, then accepts it after Stop (%s)", async (text) => {
+  it.each(["reviewtool", "ask a question"])("rejects a second message while waiting, then accepts it after Stop (%s)", async (text) => {
     const record = await manager.createSession({ createdBy: "user_admin" });
     const send = (text: string) => call(`/api/sessions/${record.id}/messages`, {
       method: "POST", body: JSON.stringify({ text }),

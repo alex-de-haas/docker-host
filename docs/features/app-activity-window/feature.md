@@ -1,6 +1,6 @@
 ---
 created: 2026-10-02
-updated: 2026-10-11
+updated: 2026-12-08
 summary: Legacy activity-window compatibility and current continuous authority for privileged app operations and assistant conversations.
 components: [apps/core, apps/harness, apps/shell, packages/app-sdk]
 ---
@@ -47,7 +47,7 @@ silent continuity emits its own notification without repeating domain operations
 Harness conversations share the app's current authority. Session IDs identify context and ownership;
 they create no permission and need no per-chat consent. MCP issuance/introspection and workspace or
 publication operations validate current user, installation, authorizing principal and reviewed
-assistant-target permissions. Native Normal/Autonomous modes are independent of Core authority.
+assistant-target permissions. Native process access is independent of Core authority.
 
 The Harness session probe and credential-refresh endpoint update every live conversation owned by
 the authenticated actor, including an existing run. They preserve messages and drafts and never

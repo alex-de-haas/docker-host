@@ -1,5 +1,5 @@
 "use client";
-import { appFetch } from "@hosty-sdk/app/browser-auth";
+import { APP_SESSION_ENDED, appFetch } from "@hosty-sdk/app/browser-auth";
 import { AssistantApiError, type StoredAttachment } from "./assistant-api";
 
 export type QueueDraft = { text: string; attachments: StoredAttachment[] };
@@ -31,12 +31,38 @@ async function read<T>(response: Response): Promise<T> {
   return response.json();
 }
 const path = (id: string) => `/api/sessions/${encodeURIComponent(id)}/message-queue`;
-export async function getMessageQueue(id: string): Promise<MessageQueue> { return read(await appFetch(path(id))); }
-export async function commandMessageQueue(id: string, input: QueueCommandInput): Promise<QueueCommandReply> {
-  return read(await appFetch(`${path(id)}/commands`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }));
+
+async function queueFetch<T>(url: string, init?: RequestInit, signal?: AbortSignal): Promise<T> {
+  if (!signal) return read<T>(await appFetch(url, init));
+  const request = new AbortController();
+  const abort = () => request.abort(signal.reason);
+  let authorizationLost = false;
+  const onSessionEnded = () => { authorizationLost = true; request.abort(); };
+  if (signal.aborted) abort(); else signal.addEventListener("abort", abort, { once: true });
+  window.addEventListener(APP_SESSION_ENDED, onSessionEnded);
+  const signInRequired = () => new AssistantApiError("reauth_required", "Sign in to Hosty before sending this message.", 401);
+  try {
+    // Let the SDK validate app continuity and request sign-in without replaying this dispatch.
+    const response = await appFetch(url, { ...init, signal: request.signal });
+    if (authorizationLost && !response.ok) throw signInRequired();
+    return await read<T>(response);
+  } catch (cause) {
+    if (authorizationLost) throw signInRequired();
+    throw cause;
+  } finally {
+    signal.removeEventListener("abort", abort);
+    window.removeEventListener(APP_SESSION_ENDED, onSessionEnded);
+  }
 }
-export async function uploadQueueAttachment(id: string, uploadId: string, name: string, bytes: Blob): Promise<StoredAttachment> {
-  const reply = await read<{ attachment: StoredAttachment }>(await appFetch(`${path(id)}/uploads/${encodeURIComponent(uploadId)}?name=${encodeURIComponent(name)}`,
-    { method: "PUT", headers: { "content-type": "application/octet-stream" }, body: bytes }));
+
+export async function getMessageQueue(id: string, signal?: AbortSignal): Promise<MessageQueue> {
+  return queueFetch(path(id), undefined, signal);
+}
+export async function commandMessageQueue(id: string, input: QueueCommandInput, signal?: AbortSignal): Promise<QueueCommandReply> {
+  return queueFetch(`${path(id)}/commands`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }, signal);
+}
+export async function uploadQueueAttachment(id: string, uploadId: string, name: string, bytes: Blob, signal?: AbortSignal): Promise<StoredAttachment> {
+  const reply = await queueFetch<{ attachment: StoredAttachment }>(`${path(id)}/uploads/${encodeURIComponent(uploadId)}?name=${encodeURIComponent(name)}`,
+    { method: "PUT", headers: { "content-type": "application/octet-stream" }, body: bytes }, signal);
   return reply.attachment;
 }

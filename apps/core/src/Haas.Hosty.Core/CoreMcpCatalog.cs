@@ -77,6 +77,17 @@ internal static class CoreMcpCatalog
         ProviderTool("history_share_create", History, "conversation-history", "shares.create"),
         ProviderTool("history_share_revoke", History, "conversation-history", "shares.revoke"),
         ProviderTool("history_operation_get", History, "conversation-history", "capabilities"),
+        ProviderTool("task_executor_options", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_execution_get", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_result", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_fail", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_request_input", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_adopt", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_prepare_executor", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_delegate", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_wait", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_plan", Tasks, "task-executor", "session.workflow"),
+        ProviderTool("task_bind_workspace", Tasks, "task-executor", "session.workflow"),
         ProviderTool("task_providers", Tasks, "tasks", "list"),
         ProviderTool("task_options", Tasks, "tasks", "options"),
         ProviderTool("task_list", Tasks, "tasks", "list"),
@@ -85,6 +96,9 @@ internal static class CoreMcpCatalog
         ProviderTool("task_edit", Tasks, "tasks", "edit"),
         ProviderTool("task_action", Tasks, "tasks", "action"),
         ProviderTool("agent_session_providers", Sessions, "agent-sessions", "sessions.get"),
+        ProviderTool("agent_session_launch_options", Sessions, "agent-sessions", "launch.options"),
+        ProviderTool("agent_session_profiles", Sessions, "agent-sessions", "profiles.list"),
+        ProviderTool("start_session", Sessions, "agent-sessions", "sessions.start"),
         ProviderTool("agent_session_list", Sessions, "agent-sessions", "sessions.query"),
         ProviderTool("agent_session_get", Sessions, "agent-sessions", "sessions.get"),
         ProviderTool("agent_run_get", Sessions, "agent-sessions", "runs.get"),
@@ -296,6 +310,14 @@ internal static class CoreMcpCatalog
 
         var copy = JsonSerializer.Deserialize(JsonSerializer.SerializeToElement(tool, CoreJson.TypeInfo<Tool>()),
             CoreJson.TypeInfo<Tool>())!;
+        if (tool.Name is "workflow_complete" or "workflow_resume")
+        {
+            // Existing clients can send the previous default (confirm: false). Keep SDK binding
+            // and the pause-only validation intact while advertising the current tool contract.
+            var schema = JsonObject.Create(copy.InputSchema)!;
+            schema["properties"]!["input"]!["properties"]!.AsObject().Remove("confirm");
+            copy.InputSchema = JsonElement.Parse(schema.ToJsonString());
+        }
         copy.Meta ??= new JsonObject();
         copy.Meta[MetadataKey] = new JsonObject
         {

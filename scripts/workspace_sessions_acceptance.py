@@ -17,31 +17,9 @@ import urllib.request
 import uuid
 
 
-def check(context):
-    base, root, workspace = (context[key] for key in ('base', 'root', 'workspace'))
-    run, request, say, wait_for = (context[key] for key in ('run', 'request', 'say', 'wait_for'))
-    origin, password, cli = (context[key] for key in ('origin', 'password', 'cli'))
-    from core_mcp_acceptance import empty_core, harness_history
-    empty_core(context)
-    app = 'hosty.harness'
-    def app_summary(app_id):
-        return next(row for row in request('/api/apps')['apps'] if row['id'] == app_id)
-    manifest = json.loads((workspace/'apps/harness/manifest.json').read_text())
-    manifest['source']['repository'] = context['repository']
-    # Release tags are pulled and can replace a locally built image. Use local-only acceptance tags.
-    for service in manifest['services']:
-        service['runtimes']['docker']['image'] = 'hosty-harness-'+service['key']+'-acceptance:local'
-    manifest_path = base/'harness-manifest.json'
-    manifest_path.write_text(json.dumps(manifest))
-    run([cli, '--data-root', root, 'apps', 'install', manifest_path, '--runtime', 'docker', '--no-autostart'])
-    run([cli, '--data-root', root, 'apps', 'start', app])
-    def healthy():
-        return request('/api/apps/'+app+'/health')['status'] == 'healthy'
-    wait_for(healthy, 180)
-    link = json.loads(run([cli, '--data-root', root, 'apps', 'open', app, '--format', 'json']))['url']
-    parsed = urllib.parse.urlparse(link)
-    app_origin = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, '', '', '', ''))
-
+def session_browser(context, app, app_origin, link):
+    """A password-authenticated test browser with its own Core and Harness cookies."""
+    request, origin, password = (context[key] for key in ('request', 'origin', 'password'))
     class Browser:
         def __init__(self, email, name, invited=False, role="host.admin"):
             self.jar = http.cookiejar.CookieJar()
@@ -87,6 +65,54 @@ def check(context):
 
         def harness(self, path, body=None, method=None, expected=200):
             return self.call(app_origin, '/api'+path, body, method, expected)
+
+        def delete_session(self, route, original_provider_replaced=False):
+            accepted = self.harness(route, method='DELETE', expected=(202, 200))
+            assert accepted['deleted'] and accepted['requestId'] and accepted['cleanup'] in ('pending', 'removed')
+            self.harness(route, expected=404)
+            if original_provider_replaced:
+                def pending_original_discard():
+                    progress = self.harness(route + '/deletion')
+                    return progress if progress['localErased'] and progress['reason'] else None
+                progress = context['wait_for'](pending_original_discard, 90)
+                assert progress['state'] == 'pending' and progress['requestId'] == accepted['requestId']
+                replay = self.harness(route, method='DELETE', expected=202)
+                assert replay['requestId'] == accepted['requestId'] and replay['cleanup'] == 'pending'
+                return replay
+            context['wait_for'](lambda: self.harness(route + '/deletion')['state'] == 'removed', 90)
+            replay = self.harness(route, method='DELETE')
+            assert replay == {'deleted': True, 'requestId': accepted['requestId'], 'cleanup': 'removed'}
+            return replay
+
+    return Browser
+
+
+def check(context):
+    base, root, workspace = (context[key] for key in ('base', 'root', 'workspace'))
+    run, request, say, wait_for = (context[key] for key in ('run', 'request', 'say', 'wait_for'))
+    origin, password, cli = (context[key] for key in ('origin', 'password', 'cli'))
+    from core_mcp_acceptance import empty_core, harness_history
+    empty_core(context)
+    app = 'hosty.harness'
+    def app_summary(app_id):
+        return next(row for row in request('/api/apps')['apps'] if row['id'] == app_id)
+    manifest = json.loads((workspace/'apps/harness/manifest.json').read_text())
+    manifest['source']['repository'] = context['repository']
+    # Release tags are pulled and can replace a locally built image. Use local-only acceptance tags.
+    for service in manifest['services']:
+        service['runtimes']['docker']['image'] = 'hosty-harness-'+service['key']+'-acceptance:local'
+    manifest_path = base/'harness-manifest.json'
+    manifest_path.write_text(json.dumps(manifest))
+    run([cli, '--data-root', root, 'apps', 'install', manifest_path, '--runtime', 'docker', '--no-autostart'])
+    run([cli, '--data-root', root, 'apps', 'start', app])
+    def healthy():
+        return request('/api/apps/'+app+'/health')['status'] == 'healthy'
+    wait_for(healthy, 180)
+    link = json.loads(run([cli, '--data-root', root, 'apps', 'open', app, '--format', 'json']))['url']
+    parsed = urllib.parse.urlparse(link)
+    app_origin = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, '', '', '', ''))
+
+    Browser = session_browser(context, app, app_origin, link)
 
     # Source preparation is independent of runtime state. These fixtures stay stopped and use
     # an already-built local image so source admission needs no registry/provider credentials.
@@ -144,6 +170,10 @@ def check(context):
     legacy_tree = action(owner, legacy_session, 'prepare', requestId=str(uuid.uuid4()), appId=app, targetBranch='main')
     legacy_path = pathlib.Path(legacy_tree['path'])
     assert legacy_path.resolve().is_relative_to(root.resolve()), 'Legacy fixture must stay inside the isolated Core'
+    # Branch/ref changes wake Core's Git observer. Quiesce its owner while constructing the
+    # pre-upgrade record so an already-running observation cannot overwrite the fixture.
+    workflow = action(owner, legacy_session, 'workflow-status')
+    paused = action(owner, legacy_session, 'workflow-pause', requestId=str(uuid.uuid4()), expectedRevision=workflow['revision'])
     legacy_branch = 'hosty/session/'+legacy_tree['id']
     run(['git', '-C', legacy_path, 'branch', '-m', legacy_branch])
     run(['git', '-C', legacy_path, 'update-ref', '-d', 'refs/hosty/allocations/'+legacy_tree['id']])
@@ -151,9 +181,12 @@ def check(context):
     legacy_value = json.loads(legacy_record.read_text())
     legacy_value['branch'] = legacy_branch
     legacy_value.pop('branchNaming', None)
-    legacy_record.write_text(json.dumps(legacy_value))
+    temporary_record = legacy_record.with_suffix('.upgrade-fixture')
+    temporary_record.write_text(json.dumps(legacy_value))
+    temporary_record.replace(legacy_record)
+    action(owner, legacy_session, 'workflow-resume', requestId=str(uuid.uuid4()), expectedRevision=paused['revision'])
     observed_legacy = action(owner, legacy_session, 'status', workspaceId=legacy_tree['id'])
-    assert observed_legacy['branch'] == legacy_branch and observed_legacy['id'] == legacy_tree['id']
+    assert (observed_legacy['branch'], observed_legacy['id']) == (legacy_branch, legacy_tree['id']), (observed_legacy['branch'], legacy_branch)
     action(owner, legacy_session, 'rename', requestId=str(uuid.uuid4()), name='Legacy workspace retained')
     assert action(owner, legacy_session, 'prepare', requestId=str(uuid.uuid4()), appId=app, targetBranch='main')['branch'] == legacy_branch
     say('PASS: new task-based branch, frozen-name replay, and pre-upgrade branch preserved through Harness/Core')
@@ -224,8 +257,8 @@ def check(context):
     inventory = action(outsider, empty, 'workspace-inventory')
     assert any(item['id'] == workspace_id for item in inventory['workspaces'])
     assert (source/'owner-acceptance.txt').read_text() == 'owner edit\n'
-    member.harness('/sessions/'+second['id'], method='DELETE')
-    owner.harness('/sessions/'+first['id'], method='DELETE')
+    member.delete_session('/sessions/'+second['id'])
+    owner.delete_session('/sessions/'+first['id'])
     state = owner.harness(participants_path)
     assert not any(row['attached'] for row in state['sessions'])
     assert source.exists() and (source/'member-acceptance.txt').exists()
@@ -272,9 +305,9 @@ def check(context):
     state = owner.harness(external_participants)
     action(owner, internal_first, 'detach', workspaceId=external['workspaceId'], requestId=str(uuid.uuid4()), expectedRevision=state['revision'])
     assert action(owner, internal_first, 'list')['workspaces'] == []
-    owner.harness('/sessions/'+internal_second['id'], method='DELETE')
+    owner.delete_session('/sessions/'+internal_second['id'])
     assert action(member, internal_foreign, 'list')['workspaces'][0]['path'] == external['path']
-    member.harness('/sessions/'+internal_foreign['id'], method='DELETE')
+    member.delete_session('/sessions/'+internal_foreign['id'])
     assert external_file.read_text() == 'unfinished external work\n'
     assert lease in owner.harness(external_path+'/worktrees/'+external['id'])['leases']
     say('PASS: external allocation hosts independent idle chats; exact creation replay, shared dirty source, private routes and detach/delete preserve external lease and source')
@@ -306,14 +339,14 @@ def check(context):
     conditional = action(outsider, empty, 'delete-workspace', requestId=str(uuid.uuid4()), workspaceIds=selected)
     assert all(item['state'] == 'removed' for item in conditional['targets'])
     assert source.exists() and external_file.exists(), 'Conditional cleanup removed unfinished candidates'
-    owner.harness('/sessions/'+completed['id'], method='DELETE')
+    owner.delete_session('/sessions/'+completed['id'])
     say('PASS: completed-and-merged cleanup selects only verified completion and preserves unfinished/unknown candidates')
     if '--hold-ui' in context['sys'].argv:
         owner.harness('/sessions/'+third['id'], {'title': 'Implementation'}, method='PATCH')
         owner.harness('/sessions', {'title': 'Standalone chat'})
         retained = owner.harness('/sessions', {'title': 'Retained workspace', 'appIds': [app]})
         retained_tree = action(owner, retained, 'prepare', requestId=str(uuid.uuid4()), appId=app, targetBranch='main')
-        owner.harness('/sessions/'+retained['id'], method='DELETE')
+        owner.delete_session('/sessions/'+retained['id'])
         state = owner.harness(participants_path)
         colleague = member.harness('/workspace-sessions', {'requestId': str(uuid.uuid4()), 'workspaceId': workspace_id, 'expectedRevision': state['revision']})
         member.harness('/sessions/'+colleague['id'], {'title': 'Private member review'}, method='PATCH')
@@ -360,4 +393,32 @@ def check(context):
     final_delete = action(outsider, empty, 'delete-workspace', workspaceId=later_tree['workspaceId'], requestId=str(uuid.uuid4()))
     assert final_delete['state'] == 'removed'
     say('PASS: another operator deletes dirty active source with one request; bulk replay preserves later workspaces; sessionless collection Delete uses the same backend')
+    selected = owner.harness('/sessions', {'title': 'Joint deletion owner'})
+    joint = action(owner, selected, 'prepare', requestId=str(uuid.uuid4()), appId=app, targetBranch='main')
+    joint_route = '/development-workspaces/' + joint['workspaceId']
+    def attach_joint(actor):
+        revision = actor.harness(joint_route + '/participants')['revision']
+        return actor.harness('/workspace-sessions', {'requestId': str(uuid.uuid4()), 'workspaceId': joint['workspaceId'], 'expectedRevision': revision})
+    (pathlib.Path(joint['path'])/'unfinished.txt').write_text('Unfinished selected work.\n')
+    sibling = attach_joint(owner)
+    foreign = attach_joint(member)
+    unselected = owner.harness('/sessions', {'title': 'Sibling outside the joint deletion'})
+    request_id = str(uuid.uuid4())
+    local_sessions = root/'apps'/app/'data'/'execution-v2'/'sessions'
+    assert all((local_sessions/item['id']).is_dir() for item in (selected, sibling))
+    receipt = owner.harness(joint_route + '/delete', {'requestId': request_id, 'removeAttachedSessions': True})
+    assert receipt['requestId'] == request_id and receipt['state'] in ('removed', 'pending')
+    # Drop the original browser after confirmation. Core, Harness, and each owner job finish
+    # the persisted selection before another account checks the resulting inventory.
+    del owner
+    wait_for(lambda: not pathlib.Path(joint['path']).exists() and all(not (local_sessions/item['id']).exists() for item in (selected, sibling)), 90)
+    returned = Browser('activation-fixture@example.test', 'Owner')
+    for item in (selected, sibling):
+        returned.harness('/sessions/' + item['id'], expected=404)
+        status = returned.harness('/sessions/' + item['id'] + '/deletion')
+        assert status['state'] == 'removed' and status['requestId'] == request_id
+    assert member.harness('/sessions/'+foreign['id'])['id'] == foreign['id']
+    assert returned.harness('/sessions/'+unselected['id'])['id'] == unselected['id']
+    assert returned.harness(joint_route + '/delete', {'requestId': request_id, 'removeAttachedSessions': True})['state'] == 'removed'
+    say('PASS: server-owned joint Delete erased its dirty workspace and only the two selected owner chats after the browser disconnected')
     say('Provider prompts were not dispatched; no provider credentials were copied into this sandbox')

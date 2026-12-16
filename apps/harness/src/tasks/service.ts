@@ -1,3 +1,5 @@
+import { withAgentAuthority } from "../agent-providers/context.js";
+import { sameProviderRef } from "../../shared/provider-reference.js";
 import { TaskAttention } from "./attention.js";
 import { TaskControls } from "./controls.js";
 import { TaskSources } from "./sources.js";
@@ -11,10 +13,11 @@ import { delegationCredential } from "../session-delegation.js";
 import { ProviderClient } from "@hosty-sdk/app/providers/server";
 import { ProviderError, type ProviderInvocation } from "@hosty-sdk/app/providers";
 import { mediatedTaskRequest } from "./mediation.js";
+import { mediatedSessionWorkflow } from "../agent-providers/session-workflow-mediation.js";
 import { MediatedTaskExecutorClient, TaskExecutorClient } from "@hosty-sdk/app/tasks/server";
 import { taskReferenceKey, taskStatuses, type TaskAction, type TaskActor, type TaskAssignee, type TaskCreate, type TaskEdit,
-  type TaskExecutionInput, type TaskProviderRef, type TaskRecord, type TaskStatus } from "@hosty-sdk/app/tasks";
-import { fingerprint, TaskStore, activeAttempt, taskError, providerRef } from "./store.js";
+  type TaskExecutionInput, type TaskProviderRef, type TaskRecord, type TaskSelection, type TaskStatus } from "@hosty-sdk/app/tasks";
+import { fingerprint, TaskStore, activeAttempt, taskError, providerRef, uuid } from "./store.js";
 import { TaskPolicies, type TaskLimits } from "./policy.js";
 import { HarnessTaskExecutor, type ExecutionAuthority } from "./executor.js";
 
@@ -31,6 +34,7 @@ export class TaskService {
   private readonly current = new Map<string, Authority>();
   private closed = false;
   private readonly jobs = new Map<string, Promise<void>>();
+  private readonly workflowJobs = new Map<string, Promise<unknown>>();
   private readonly streams = new Set<() => void>();
   private readonly retries = new Map<string, { failures: number; after: number }>();
   private readonly timer: NodeJS.Timeout;
@@ -38,17 +42,15 @@ export class TaskService {
   readonly provider: TaskProviderRef;
   constructor(private readonly manager: SessionManager) {
     this.provider = { appId: process.env.HOSTY_APP_ID ?? "hosty.harness", installationId: process.env.HOSTY_APP_INSTALLATION_ID ?? "standalone", key: "default" };
-    this.store = new TaskStore(manager.store.dataDir, this.provider);
+    this.store = new TaskStore(manager.store.preferencesDir, this.provider);
     this.executor = new HarnessTaskExecutor(manager, this.store);
     this.policies = new TaskPolicies(this.store);
     this.attention = new TaskAttention(this.store, (owner, task, execution) => manager.notifyTask(owner, task, execution));
     this.orchestration = new TaskOrchestrator(this.store, manager, this.executor, this.policies);
     this.sources = new TaskSources(this.store, manager, this.orchestration);
-    this.sources.capacityAvailable = async () => {
-      if (!manager.worker) return true;
-      const runtime = await manager.worker.capabilities();
-      return (runtime.occupied ?? 0) < runtime.capacity;
-    };
+    // Each selected provider atomically owns its capacity at admission; the task root still
+    // reserves its own configured writer/concurrency budget before issuing an execution.
+    this.sources.capacityAvailable = async () => true;
     this.sources.admit = (state, taskId, executionId) => this.policies.reserveIn(state, taskId, executionId);
     this.controls = new TaskControls(this.store, manager, this.policies, this.orchestration);
     this.orchestration.beforeResume = id => this.sources.beforeResume(id);
@@ -60,41 +62,33 @@ export class TaskService {
       if (!await this.sources.beforeResume(id)) return false;
       return this.policies.reserve(session.taskContext.taskRef.id, session.taskExecutionId);
     };
-    this.adoptions = new TaskAdoptions(this.store, manager, (task, requestId, credential) => this.action(task.ref.id,
-      { actor: { userId: task.owner.userId, appId: null }, scope: this.ownScope(), credential, validate: async () => {} },
-      { requestId, expectedRevision: task.revision, action: "ready" }));
-    manager.taskDecisionProjections = async owner => [...await this.adoptions.projections(owner), ...await this.controls.projections(owner), ...await this.sources.projections(owner), ...await this.attention.projections(owner)];
+    this.adoptions = new TaskAdoptions(this.store, manager);
+    manager.taskDecisionProjections = async owner => [...await this.adoptions.projections(owner), ...await this.sources.projections(owner), ...await this.attention.projections(owner)];
     this.store.afterCreate = (state, task) => { if (!task.parentTaskRef && task.assignee?.kind === "app") this.policies.ensure(state, task, task.assignee.executor); };
     this.store.beforeReopen = (state, task) => this.policies.reopen(state, task);
-    manager.taskModeChanged = async record => { if (record.taskContext && record.taskExecutionId) await this.policies.setMode(record.taskContext.taskRef.id, record.taskExecutionId, record.autonomy ?? "normal"); };
     this.store.beforeChild = (state, parent) => this.policies.child(state, parent);
     this.store.beforeAttempt = (state, task) => this.policies.attempt(state, task);
     this.executor.beforeResult = async (input, id) => this.own(input.taskRef) ? this.store.validateResult(input.taskRef.id, id) : [];
     this.executor.beforeLaunch = async (input, id, sessionId, authority) => {
       const session = await manager.getSession(sessionId);
-      if (!session || session.autonomy !== "autonomous") return false;
+      if (!session) return false;
       // External providers own their task lifecycle; the executor has no local task graph.
       if (!this.own(input.taskRef)) return true;
       await this.orchestration.bindNative(input.taskRef.id, id, sessionId, authority.taskDispatch);
-      await this.policies.setMode(input.taskRef.id, id, session.autonomy);
       return this.sources.beforeLaunch(input, id, sessionId, authority);
     };
     this.executor.receiptChanged = async (input, receipt) => { await this.policies.observe(input.taskRef.id, receipt.executionId, receipt); await this.sources.writers.observe(receipt.executionId, receipt); };
-    manager.taskUsage = async (record, runId, usage) => {
-      if (record.taskExecutionId && record.taskContext && record.workerRun?.id === runId)
-        await this.policies.segmentUsage(record.taskContext.taskRef.id, record.taskExecutionId, runId, usage);
-    };
     this.timer = setInterval(() => { void this.tick(); }, 2000); this.timer.unref();
     this.unsubscribe = this.store.subscribe(() => { queueMicrotask(() => { void this.tick(); }); });
     manager.taskAction = (id, action, input, credential, dispatchGuard) => this.tool(id, action, input, credential, dispatchGuard);
   }
   close(): Promise<void> {
     this.closed = true;
-    this.manager.taskDecisionProjections = undefined; this.manager.taskModeChanged = undefined;
-    clearInterval(this.timer); this.unsubscribe(); this.manager.taskAction = undefined; this.manager.taskUsage = undefined; this.manager.beforeTaskDecisionResume = undefined;
+    this.manager.taskDecisionProjections = undefined;
+    clearInterval(this.timer); this.unsubscribe(); this.manager.taskAction = undefined; this.manager.beforeTaskDecisionResume = undefined;
     for (const stop of this.streams) stop();
     this.streams.clear();
-    return Promise.all([...this.jobs.values()]).then(() => {});
+    return Promise.allSettled([...this.jobs.values(), ...this.workflowJobs.values()]).then(() => {});
   }
   async subscribeEvents(validate: () => Promise<void>, write: (frame: string) => void, end: () => void): Promise<() => void> {
     await validate();
@@ -120,7 +114,7 @@ export class TaskService {
     return cleanup;
   }
   private ownScope() { return `${this.provider.appId}:${this.provider.installationId}`; }
-  private own(executor: TaskProviderRef) { return executor.appId === this.provider.appId && executor.installationId === this.provider.installationId && executor.key === this.provider.key; }
+  private own(executor: TaskProviderRef) { return sameProviderRef(executor, this.provider); }
   private remote(executor: TaskProviderRef, authority: Authority) {
     if (authority.taskDispatch) return new MediatedTaskExecutorClient(new ProviderClient(), executor, authority.taskDispatch);
     return new TaskExecutorClient(new ProviderClient(), executor, authority.credential ? async () => authority.credential! : undefined);
@@ -277,21 +271,43 @@ export class TaskService {
       return action === "task-legacy-list" ? this.store.legacyList(actor, Number(input.cursor ?? 0)) : this.store.legacyAction(actor, input.id, input);
     }
     if (action === "task-adopt") return this.adoptions.adopt(sessionId, input);
-    if (!session.taskContext && action === "task-execution-get") return { sessionId, mode: session.autonomy ?? "normal",
-      selectionRevision: session.selectionRevision ?? 0, contextRevision: session.appContextRevision ?? 0, autonomyRevision: session.autonomyRevision ?? 0 };
+    if (!session.taskContext && action === "task-execution-get") return { sessionId,
+      // Legacy providers require this retired counter in task_adopt's native schema.
+      ...(session.providerExecution?.appliedConfiguration?.value.approvalMode ? { autonomyRevision: session.autonomyRevision ?? 0 } : {}),
+      selectionRevision: session.selectionRevision ?? 0, contextRevision: session.appContextRevision ?? 0 };
     if (action === "task-bind-workspace") return this.sources.bind(sessionId, input);
+    const agentOrigin = dispatchGuard !== undefined;
+    const scoped = <T>(run: () => T) => agentOrigin ? withAgentAuthority(async () => credential ?? "", run) : run();
+    if (agentOrigin && ["task-create", "task-edit", "task-action"].includes(action)) {
+      const replacement = input.input as TaskCreate["input"] | undefined;
+      const assignee = replacement?.assignee;
+      let selected: TaskSelection | undefined;
+      if (action === "task-action" && ["ready", "start", "retry", "request_changes"].includes(String(input.action))) {
+        const task = await this.store.get(uuid(input.taskId), { userId: session.createdBy, appId: null });
+        if (task.assignee?.kind === "app" && this.own(task.assignee.executor)) {
+          selected = activeAttempt(task)?.request.selection ?? (input.selection as TaskSelection | undefined) ?? task.assignee.selection ?? undefined;
+          if (!selected) return taskError("selection_required", "Select an approved executor option.", 409);
+        }
+      } else if (assignee?.kind === "app" && this.own(assignee.executor)) {
+        selected = assignee.selection ?? undefined;
+      }
+      if (selected?.kind === "option") await scoped(() => this.manager.launchAccess.profile({ profileId: selected.id, profileRevision: selected.revision }));
+    }
     if (session.taskContext && action === "task-create") return this.orchestration.create(sessionId, input);
     if (session.taskContext && action === "task-edit") return this.orchestration.edit(sessionId, input);
-    if (action === "task-prepare-executor") return this.orchestration.prepare(sessionId, input);
-    if (action === "task-delegate") return this.orchestration.delegate(sessionId, input);
+    if (action === "task-prepare-executor") return scoped(() => this.orchestration.prepare(sessionId, input, agentOrigin));
+    if (action === "task-delegate") return scoped(() => this.orchestration.delegate(sessionId, input, agentOrigin));
     if (action === "task-wait") return this.orchestration.wait(sessionId, input);
     if (action === "task-plan") return this.orchestration.plan(sessionId, input);
     if (action === "task-execution-get") return this.orchestration.summary(sessionId, input);
     if (session.taskContext && action === "task-action") return this.orchestration.action(sessionId, input);
     if (session.taskContext && action === "task-get") return this.orchestration.get(sessionId, input.taskId);
     if (session.taskContext && action === "task-list") return this.orchestration.summary(sessionId, input);
-    if (action === "task-executor-options") { if (session.taskContext) await this.orchestration.context(sessionId); return this.executor.options(); }
-    if (session.taskContext && action === "task-options") { await this.orchestration.context(sessionId); return this.executor.options(); }
+    if (action === "task-executor-options") { if (session.taskContext) await this.orchestration.context(sessionId); return scoped(() => this.executor.options(agentOrigin)); }
+    if (action === "task-options" && (session.taskContext || agentOrigin && input.executor && this.own(input.executor as TaskProviderRef))) {
+      if (session.taskContext) await this.orchestration.context(sessionId);
+      return scoped(() => this.executor.options(agentOrigin));
+    }
     if (action === "task-request-input") {
       const title = session.taskContext && this.own(session.taskContext.taskRef)
         ? await this.store.get(session.taskContext.taskRef.id, { userId: session.createdBy, appId: null }).then(task => `${task.number} · ${task.title}`) : undefined;
@@ -322,13 +338,8 @@ export class TaskService {
       if (!credential) return taskError("app_session_required", "Open Harness through Core to inspect task workspace history.", 401);
       send(await this.sources.summary(decodeURIComponent(workspace[1]!), owner, credential, url.searchParams.get("cursor") ?? "0", Number(url.searchParams.get("limit") ?? 100))); return true;
     }
-    const adoption = route.match(/^\/adoptions\/([a-f0-9-]{36})(?:\/(consent))?$/i);
+    const adoption = route.match(/^\/adoptions\/([a-f0-9-]{36})$/i);
     if (adoption && method === "GET") { send(await this.adoptions.get(adoption[1]!, owner)); return true; }
-    if (adoption?.[2] === "consent" && method === "POST") {
-      const credential = await delegationCredential(request);
-      if (!credential) return taskError("app_session_required", "Open Harness through Core to answer mode proposals.", 401);
-      send(await this.adoptions.consent(adoption[1]!, owner, await readJson() as { requestId: string; expectedRevision: number; choice: "approve" | "decline" }, credential)); return true;
-    }
     if (route === "/settings" && method === "GET") { send(await this.policies.defaults()); return true; }
     if (route === "/settings" && method === "PUT") {
       send(await this.policies.updateDefaults(owner, await readJson() as { requestId: string; expectedRevision: number; values: TaskLimits })); return true;
@@ -373,6 +384,38 @@ export class TaskService {
     const executions = url.pathname === "/api/task-executor/v1" || url.pathname.startsWith("/api/task-executor/v1/");
     if (!tasks && !executions) return false;
     if (this.closed) return taskError("tasks_stopping", "Task dispatch is stopping.", 503);
+    const workflow = executions ? await mediatedSessionWorkflow(request, url, this.provider.key) : null;
+    if (workflow) {
+      const input = await workflow.read(), hash = fingerprint(input), requestId = input.input.requestId;
+      const key = requestId === undefined ? undefined : `agent-workflow:${fingerprint([workflow.sessionId, workflow.invocation.userId, workflow.invocation.principalId, input.agent])}:${uuid(requestId)}`;
+      const invoke = async () => {
+        const receipt = key ? await this.store.readJournal<{ hash: string; completed?: boolean; result?: unknown }>(key) : undefined;
+        if (receipt && receipt.hash !== hash) return taskError("request_conflict", "Recover the original workflow action and exact input.");
+        return this.manager.providerWorkflow(workflow.sessionId, input, workflow.invocation, workflow.validate, {
+          retained: !!receipt, dispatch: async guard => {
+            if (receipt?.completed) return structuredClone(receipt.result);
+            await guard();
+            if (key && !receipt) await this.store.writeJournal(key, { hash });
+            const result = await this.manager.workspaceAction(workflow.sessionId, input.action as import("../sessions/development.js").DevelopmentAction,
+              input.input, undefined, workflow.invocation.userId, guard);
+            if (key) await this.store.writeJournal(key, { hash, completed: true, result });
+            return result;
+          },
+        });
+      };
+      let result: unknown;
+      if (key) {
+        const pending = this.workflowJobs.get(key);
+        if (pending) { await pending.catch(() => {}); result = await invoke(); }
+        else {
+          const operation = invoke(); this.workflowJobs.set(key, operation);
+          try { result = await operation; } finally { if (this.workflowJobs.get(key) === operation) this.workflowJobs.delete(key); }
+        }
+      } else result = await invoke();
+      await workflow.validate();
+      response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }); response.end(JSON.stringify(result));
+      return true;
+    }
     const kind = tasks ? "tasks" : "task-executor", method = request.method ?? "GET";
     const bearer = request.headers.authorization?.replace(/^Bearer /i, "");
     const mediated = await mediatedTaskRequest(request, url, kind, this.provider.key);
@@ -400,7 +443,7 @@ export class TaskService {
     const delegation = mediated?.invocation.taskDelegation;
     const source = delegation?.taskRef;
     const authority: Authority = { actor: { userId, appId: source?.appId ?? call?.callerAppId ?? null, ...(source ? { installationId: source.installationId } : call?.callerInstallation ? { installationId: call.callerInstallation } : {}) },
-      scope: source ? `${source.appId}:${source.installationId}` : call ? `${call.callerAppId}:${call.callerInstallation}` : this.ownScope(),
+      scope: source?.implementationId ? JSON.stringify([source.appId, source.installationId, source.key, source.implementationId]) : source ? `${source.appId}:${source.installationId}` : call ? `${call.callerAppId}:${call.callerInstallation}` : this.ownScope(),
       ...(mediated ? { principalId: mediated.invocation.principalId, taskDispatch: delegation?.dispatch ?? mediated.invocation.taskDispatch ?? undefined, mediatedOperation: mediated.invocation.operation, taskWorkflow: mediated.invocation.taskWorkflow } : {}),
       credential: call ? undefined : await delegationCredential(request), validate: async () => { if (delegation) { const current = await new ProviderClient().taskDispatchAuthority(delegation.dispatch); if (current.scope.executionId !== delegation.executionId || current.dispatch.userId !== userId) return taskError("execution_changed", "Execution authority changed.", 403); return; } if (await validate() !== userId) return taskError("actor_changed", "Task actor changed.", 403); } };
     if (this.closed) return taskError("tasks_stopping", "Task dispatch is stopping.", 503);
@@ -458,7 +501,7 @@ export class TaskService {
         if (method === "PUT" && !match[2]) {
           const input = await readJson() as TaskExecutionInput;
           if (call && (input.taskRef?.appId !== (source?.appId ?? call.callerAppId) || input.taskRef?.installationId !== (source?.installationId ?? call.callerInstallation)
-              || source && (input.taskRef?.id !== source.id || input.taskRef?.key !== source.key || match[1] !== delegation?.executionId)))
+              || source && (input.taskRef?.id !== source.id || !sameProviderRef(input.taskRef, source) || match[1] !== delegation?.executionId)))
             return taskError("task_provider_mismatch", "The calling provider must own the task reference.", 403);
           await send(202, await this.executor.accept(match[1]!, input, authority));
         } else if (method === "GET" && !match[2]) await send(200, await this.executor.get(match[1]!, authority));

@@ -37,12 +37,19 @@ internal sealed partial class WorkspaceInspectionService(DevelopmentWorkspaceSer
         }
         foreach (var id in details.Keys.Where(id => !allowed.Any(w => w.Id == id))) details.TryRemove(id, out _);
         var result = new List<InspectedWorkspace>();
+        var removals = new List<WorkspaceRemovalView>();
         foreach (var group in allowed.GroupBy(w => w.WorkspaceId).OrderBy(g => g.Key, StringComparer.Ordinal))
         {
             var first = group.First();
             var owner = first.Owner;
             var assistant = installed.FirstOrDefault(a => a.Id == owner.AppId && a.InstalledAt == owner.Installation);
             var discard = discards.FirstOrDefault(d => d.WorkspaceId == group.Key);
+            if (discard?.DeleteOwner is { } initiator)
+            {
+                if (discard.Actor == userId && (string.IsNullOrEmpty(callerAppId) || initiator.AppId == callerAppId))
+                    removals.Add(new(group.Key, discard.Command.RequestId, first.Name ?? "Workspace", discard.Error));
+                continue;
+            }
             var participation = discard is null ? await workspaces.ParticipationAsync(group.Key, userId, ct) : null;
             var participants = participation is null ? null : await WorkspaceParticipationEndpoints.Project(participation, userId, callerAppId, users, apps, ct);
             var ownSession = participants?.Sessions.FirstOrDefault(s => s.Attached && s.CanOpen);
@@ -67,7 +74,7 @@ internal sealed partial class WorkspaceInspectionService(DevelopmentWorkspaceSer
             result.Add(new(group.Key, state, projection, children) { Name = first.Name ?? "Workspace", Workflow = workflow, Participation = participants, Permissions = permission, PullRequestSummary = pullRequests,
                 UpdatedAt = group.Select(w => w.UpdatedAt ?? w.Observation?.At).Append(workflow.UpdatedAt ?? workflow.CompletedAt).Append(metadata.UpdatedAt).Max() });
         }
-        return new(result.ToArray(), clock.UtcNow, permission);
+        return new(result.ToArray(), clock.UtcNow, permission, removals.ToArray());
     }
 
     internal async Task<WorkspaceOwner> ReadOwnerAsync(string workspaceId, string userId, CancellationToken ct)
@@ -203,7 +210,7 @@ internal sealed partial class WorkspaceInspectionService(DevelopmentWorkspaceSer
             }).ToArray(), tree.Observation,
             tree.Operations.Select(o => new InspectionOperation(o.Id, o.Kind, o.State, o.Error)).ToArray(), tree.Leases,
             tree.PullRequests.Where(SafeUrl).Select(url => new InspectionPullRequest(url, null, null, "No verified provider observation.")).ToArray(), [], [])
-        { HasSandboxConsumers = tree.SandboxConsumers.Length > 0, ObservationRevision = tree.SourceStamp + ":" + (observationState?.Generation(tree.Id) ?? 0) + ":" + (observationState?.PublicationGeneration(tree.Id) ?? 0), ObservationHealth = observationState?.Health(tree.Id) ?? "unknown" };
+        { ServiceSources = tree.ServiceSources, HasSandboxConsumers = tree.SandboxConsumers.Length > 0, ObservationRevision = tree.SourceStamp + ":" + (observationState?.Generation(tree.Id) ?? 0) + ":" + (observationState?.PublicationGeneration(tree.Id) ?? 0), ObservationHealth = observationState?.Health(tree.Id) ?? "unknown" };
 
     internal async Task<InspectionConsumer[]> ConsumersAsync(DevelopmentWorkspace tree, IReadOnlyList<AppRecord> installed, CancellationToken ct)
     {
@@ -245,7 +252,7 @@ internal sealed partial class WorkspaceInspectionService(DevelopmentWorkspaceSer
             url => new InspectionPullRequest(url, null, null, "No verified provider observation."), StringComparer.Ordinal);
         if (publications is null || users is null || connections is null) return result.Values.ToArray();
         var record = await publications.ReadInspectionRecordAsync(tree.Id, ct);
-        if (record is null || record.WorkspaceId != tree.Id || !record.Owner.SameIdentity(tree.Owner) || record.Owner.UserId != userId) return result.Values.ToArray();
+        if (record is null || !await publications.CanInspectRecordAsync(record, tree, userId, ct)) return result.Values.ToArray();
         foreach (var previous in record.History.Where(p => SafeUrl(p.Url)))
             result[previous.Url] = new(previous.Url, previous.Head, null, "Historical reference; no authorized retained observation.", Historical: true);
         if (record.Url is { } recordedUrl && SafeUrl(recordedUrl))
@@ -259,7 +266,7 @@ internal sealed partial class WorkspaceInspectionService(DevelopmentWorkspaceSer
         {
             var remote = await workspaces.PublicationRemoteAsync(tree, ct, localOnly: true);
             if (provider.NormalizeRepository(remote?.Repository ?? tree.Repository) != record.Repository ||
-                (remote is not null && (remote.TargetBranch != record.TargetBranch || remote.Grant.ConnectionId != record.ConnectionId)))
+                record.TargetBranch != (remote?.TargetBranch ?? tree.TargetBranch) || remote is not null && remote.Grant.ConnectionId != record.ConnectionId)
                 return result.Values.ToArray();
         }
         catch (Exception ex) when (ex is PublicationException or UserConnectionException or AppLifecycleException) { return result.Values.ToArray(); }

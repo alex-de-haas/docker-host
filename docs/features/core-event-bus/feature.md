@@ -1,8 +1,8 @@
 ---
 created: 2026-07-24
-updated: 2026-10-28
+updated: 2026-12-14
 summary: One authorized SSE stream carries ephemeral domain hints, notifications and opt-in resource measurements and workspace metadata hints.
-components: [apps/core, apps/shell]
+components: [apps/core, apps/shell, apps/desktop, shared/web]
 ---
 
 # Core Event Bus — Ephemeral Domain Events Over A Unified SSE Stream
@@ -117,12 +117,13 @@ current user and send full state after reconnect. Store writes and removals sign
 unchanged projections do not emit duplicate frames. See [sandbox live updates](../sandbox-live-updates/feature.md)
 for capability negotiation, recovery and client polling fallback.
 
-## Shell consumer
+## Shell and Desktop consumers
 
-`subscribeToCoreEvents` (`apps/shell/src/app/shell/events/core-event-stream.ts`) owns one
-`EventSource` per origin, shared by every subscriber in the tab. Its API makes the subscriber
-contract structural: `onSync` is required. Hint consumers load immediately, on reconnect and on
-visibility return; matching hints debounce synchronization by 300 ms. An event arriving during a
+`subscribeToCoreEvents` (`shared/web/core-event-stream.ts`) owns one `EventSource` per origin
+in each browser context. Hint consumers read once at stream open, including after session renewal.
+Subscribers joining an open stream read immediately. A two-second deadline provides a fallback
+when opening stalls. A late open, reconnect or return to visibility reconciles missed changes.
+Matching hints debounce synchronization by 300 ms. An event arriving during a
 hint consumer's sync collapses into one follow-up. Consumers that apply payloads directly (the
 notification bell) use `onEvent`.
 
@@ -164,6 +165,9 @@ reads use the actor's current accessible catalogue. Shell shares its connection 
 interest while hidden. See [tool activity](../tool-activity/feature.md).
 
 ## Testing Expectations
+
+- Verify one read on prompt open and renewal, fallback on a delayed connection, cancellation on
+  user change, and recovery after a real disconnect or a hint during a slow read.
 
 - Hub: per-user notification fan-out, admin-only domain fan-out (the leak guard), drop-oldest under
   a stalled reader, and disposal completing the reader.

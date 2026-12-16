@@ -135,7 +135,7 @@ public sealed partial class CoreLifecycleServiceTests
     }
     private static async Task<(LifecycleFixture F, DevelopmentWorkspaceService Workspaces, PublicationService Service, PublicationProviderFixture Provider, DevelopmentWorkspace W, UserDirectoryStore Users, UserConnectionService Connections)> PublicationFixture()
     {
-        var (f, _) = await SourceFixtureAsync();
+        var (f, _) = await SourceFixtureAsync(shortPaths: true);
         var owner = WorkspaceTestOwner(f);
         var workspaces = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock);
         var w = await workspaces.PrepareAsync(owner, WorkspaceRequest(), default);

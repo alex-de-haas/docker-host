@@ -56,10 +56,8 @@ it("shows each repository and honestly missing CI; opens a repository-specific d
   expect(changes).toHaveLength(2);
   await act(async () => changes[1].click());
   expect(developmentRequest).toHaveBeenCalledWith(expect.stringContaining("/workspace/worktrees/two/diff?"), undefined, expect.any(AbortSignal));
-  await vi.waitFor(async () => {
-    await act(async () => {});
-    expect(document.querySelector('[aria-label="Workspace review"]')?.textContent).toContain("+new text");
-  });
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(document.querySelector('[aria-label="Workspace review"]')?.textContent).toContain("+new text");
 });
 it("recovers deletion from Core after browser storage loss and keeps the original revision and UUID", async () => {
   const w = workspace(); const id = "94fcd992-875a-46dd-a729-a4ae6b0f0b69";
@@ -166,7 +164,7 @@ it("recovers interrupted closure from Core without browser storage and retains t
   w.workflow = { state: "in-progress", closure: "closing", revision: 3,
     operations: [{ id: requestId, kind: "close", expectedRevision: 3, state: "pending", error: "Execution stop is unconfirmed" }] };
   replies(w); const remove = vi.fn();
-  await act(async () => root.render(<WorkspaceDetails workspace={w} title="Unfinished" refresh={() => {}} deleteConversation={remove} />));
+  await act(async () => root.render(<WorkspaceDetails workspace={w} title="Unfinished" refresh={() => {}} onDeleteSession={remove} />));
   expect(container.textContent).toContain("Execution stop is unconfirmed");
   expect(container.textContent).not.toContain("Dismiss");
   vi.mocked(developmentRequest).mockResolvedValueOnce({ state: "in-progress", closure: "closed", revision: 4 });
@@ -176,18 +174,22 @@ it("recovers interrupted closure from Core without browser storage and retains t
   expect(remove).not.toHaveBeenCalled();
 });
 
-it("keeps Delete available when a pending lifecycle action arrives after the popup opens", async () => {
-  const w = workspace(); replies(w);
-  const render = async (value: DevelopmentWorkspace) => act(async () => root.render(<WorkspaceDetails workspace={value} title="Delete" refresh={() => {}} />));
+it("keeps Delete and its linked-session option available when a pending lifecycle action arrives", async () => {
+  const w = workspace(); w.owner.appId = "hosty.harness"; replies(w);
+  const remove = vi.fn().mockResolvedValue(undefined);
+  const render = async (value: DevelopmentWorkspace) => act(async () => root.render(<WorkspaceDetails workspace={value} title="Delete" refresh={() => {}} onDeleteSession={remove} />));
   await render(w); await chooseWorkflowAction("Delete workspace…");
   const pending = { ...w, workflow: { state: "in-progress", closure: "closing", revision: 3,
     operations: [{ id: "pending-close", kind: "close", expectedRevision: 3, state: "pending" }] } };
   await render(pending);
   const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === "Delete")!;
   expect(confirm.disabled).toBe(false);
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
   vi.mocked(developmentRequest).mockResolvedValueOnce({ workspaceId: "workspace", requestId: "delete-request", state: "removed", trees: [], resources: [] });
   await act(async () => confirm.click());
-  expect(developmentRequest).toHaveBeenCalledWith("/workspace/delete", { requestId: expect.any(String) });
+  expect(developmentRequest).toHaveBeenCalledWith("/workspace/delete", { requestId: expect.any(String), removeAttachedSessions: true });
+  expect(remove).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 
 

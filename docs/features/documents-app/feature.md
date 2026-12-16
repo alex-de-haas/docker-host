@@ -1,6 +1,6 @@
 ---
 created: 2026-10-26
-updated: 2026-10-27
+updated: 2026-12-14
 summary: Read current application documentation, source-defined plans and workspace progress from Git, with version-aware links, attention and assistant drafts.
 components: [apps/documents, apps/core, scripts]
 ---
@@ -87,6 +87,9 @@ can diagnose a stale generated index; partial snapshots cannot.
 Indexing is bounded to 2,000 documents and 32 MiB per source version. Oversized indexes remain
 partial with an explicit diagnostic; focused document links still use Core's bounded content API.
 Disk and validated-memory caches each have a 32 MiB LRU budget and retain no source authority.
+The first disk write indexes existing files in modification order. Reads promote entries and writes
+adjust their sizes under the storage lock. Cleanup, a changed directory timestamp or a mismatch on
+read invalidates the index so the next write reconciles it with disk.
 [Documentation Workflow](../documentation-workflow/feature.md) defines the source-owned monotonic
 idea reservation counter and retired IDs, including merge-base collision checks.
 
@@ -138,6 +141,19 @@ retry or source write. Extended Documents MCP and arbitrary workspace startRef a
 release. Agents normally edit Markdown directly in registered worktrees. The existing optional
 read-only list_plans, get_plan and plan_workspaces tools retain their narrow plan contract.
 
+## Storage maintenance
+
+Documents declares its parsed cache group under `cache/documents`. The installation's
+`storage-maintenance` interface accepts an operation-bound Core credential for an administrator.
+A preview measures single-link regular cache entries with validated blob names. Apply rechecks
+the selected file identities through the cache writer queue. A request-bound staging directory
+and a private receipt let an interrupted apply resume independently of subsequent cache writes.
+Repository files remain in their source repositories and a later read rebuilds the cached parse.
+An administrator can enable bounded scheduled eviction for this group by last cache access,
+total parsed cache size, or free space. The operator controls the interval and work budget.
+The reader and writer queue gives scheduled eviction the same file identity checks and
+replay handling as manual cleanup.
+
 ## Distribution And Ownership
 
 Documents replaces the former Plans artifact at apps/documents and @haas/hosty-documents, retaining
@@ -156,6 +172,9 @@ remains usable without Documents and with unrelated third-party reader identitie
 
 ## Testing Expectations
 
+- Check linear filesystem work across consecutive write batches, restart with a full cache, LRU
+  promotion, missing files and a write queued during cleanup.
+
 - Run Documents tests, lint, TypeScript and production/Docker builds. Cover every source kind,
   optional/invalid files, filters, links, same-version anchors/backlinks, source changes during reads,
   cache authorization and bounded indexes, workspace removal, draft retry and translation guards.
@@ -165,9 +184,11 @@ remains usable without Documents and with unrelated third-party reader identitie
   progress, queued manual refresh after failures, failed listings and navigation cancellation.
 - Run affected Core source-document, source-fetch, stream and workspace-inspection tests, including
   unrelated app IDs, administrator/source permission, revocation, scopes, stale versions and PR facts.
-- Run node --test scripts/docs-index.test.mjs scripts/docs-format.test.mjs and node scripts/docs-index.mjs
-  --check. Compare canonical validator/format copies in every owning repository; CI uses the PR base
-  or previous push as its reservation baseline.
+- Exercise parser behavior on app-owned fixtures for metadata, malformed input, links and plan
+  deliverables. Changes to Documents or its shared parser inputs select the app's checks.
+- For repository documentation, run `node --test scripts/docs-index.test.mjs scripts/docs-format.test.mjs scripts/docs-git.test.mjs`
+  and `node scripts/docs-index.mjs --check`. The PR base anchors reservation checks. A prose-only
+  edit runs these checks without launching the Documents lint, test or build targets.
 - Run npm run test:integration -- documents on a Docker host. It builds the app and starts a managed
   child Core with a separate password account and Git fixture, checks 3/10 target versus 5/10 local
   progress and SSE, integrates the work, removes the workspace, and verifies retained target truth.

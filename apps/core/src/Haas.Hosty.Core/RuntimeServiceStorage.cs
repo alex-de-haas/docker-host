@@ -75,6 +75,19 @@ internal static class RuntimeServiceStorage
                 destinations.Add(destination);
             }
         }
+        foreach (var move in manifest.StorageGroups?.Migrations ?? [])
+        {
+            if (move is null || !services.Any(service => service.Key == move.Service &&
+                Resolve(manifest, profile, service).Any(binding =>
+                {
+                    var path = (binding.Cache ? "cache" : "data") + (binding.Target.SubPath is { } sub ? "/" + sub : "");
+                    return binding.Environment == move.Environment && move.To is not null &&
+                        (move.To == path || move.To.StartsWith(path + "/", StringComparison.Ordinal)) &&
+                        !service.Runtime.Environment.Keys.Contains(binding.Environment, StringComparer.OrdinalIgnoreCase)
+                        && !manifest.Settings.Any(setting => string.Equals(setting.Key, binding.Environment, StringComparison.OrdinalIgnoreCase));
+                })))
+                errors.Add(new("app_manifest_storage_transition_binding_invalid", "Each transition must reach the declared directory through the target service's managed environment binding in every profile.", "$.storageGroups.migrations"));
+        }
         foreach (var target in (manifest.Data?.Targets ?? []).Concat(manifest.Cache?.Targets ?? []))
             if (target.Service is { } key && !manifest.Services.Any(service => service.Key == key))
                 errors.Add(new("app_manifest_storage_service_unknown", "Storage target names an unknown service.", "$.data/cache.targets"));

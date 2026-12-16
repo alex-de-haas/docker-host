@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Haas.Hosty.Launch;
 
 namespace Haas.Hosty.Core;
@@ -13,11 +14,14 @@ internal static class LocalCommandRunner
     private static readonly Dictionary<string, (string? Executable, string Generation)> prepared = new();
 
     internal static (string? Executable, string Generation) Prepare(string root, string? executable)
+        => Prepare(root, executable, publishedNativeExecutable: !RuntimeFeature.IsDynamicCodeSupported);
+
+    internal static (string? Executable, string Generation) Prepare(string root, string? executable, bool publishedNativeExecutable)
     {
         var generation = Environment.GetEnvironmentVariable("HOSTY_CORE_GENERATION");
         if (!string.IsNullOrEmpty(generation) && executable is not null) return (executable, generation);
         // Installed Core can be replaced while these runners live. Copy its output closure once
-        // per Core process, including managed dependencies for dotnet-hosted development launches.
+        // per Core process. Published NativeAOT does not need the executable's sibling files.
         lock (preparationLock)
         {
             var key = root + "|" + executable;
@@ -26,26 +30,48 @@ internal static class LocalCommandRunner
             var output = Path.Combine(generation, "runner");
             Directory.CreateDirectory(output);
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(generation, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            var source = executable is null ? AppContext.BaseDirectory : Path.GetDirectoryName(executable)!;
-            void Copy(string from, string to)
+            // Record ownership before copying so an interrupted copy cannot leave a large unowned tree.
+            CoreBuildRetention.Mark(generation, "runner", null);
+            try
             {
-                Directory.CreateDirectory(to);
-                foreach (var file in Directory.EnumerateFiles(from))
+                if (publishedNativeExecutable && executable is not null)
                 {
-                    if (new FileInfo(file).LinkTarget is not null) throw new IOException("Runner output contains a symbolic link.");
-                    File.Copy(file, Path.Combine(to, Path.GetFileName(file)));
+                    CopyFile(executable, output);
                 }
-                foreach (var directory in Directory.EnumerateDirectories(from))
+                else
                 {
-                    if (new DirectoryInfo(directory).LinkTarget is not null) throw new IOException("Runner output contains a symbolic link.");
-                    Copy(directory, Path.Combine(to, Path.GetFileName(directory)));
+                    var source = executable is null ? AppContext.BaseDirectory : Path.GetDirectoryName(executable)!;
+                    CopyDirectory(source, output);
                 }
             }
-            Copy(source, output);
-            CoreBuildRetention.Mark(generation, "runner", null);
+            catch
+            {
+                // No runner can reference this unpublished generation. Leave marked evidence if
+                // Windows or another filesystem still holds any of the copied files open.
+                try { Directory.Delete(generation, recursive: true); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+                throw;
+            }
             var result = (executable is null ? null : Path.Combine(output, Path.GetFileName(executable)), generation);
             prepared[key] = result;
             return result;
+        }
+    }
+
+    private static void CopyFile(string file, string destination)
+    {
+        if (new FileInfo(file).LinkTarget is not null) throw new IOException("Runner output contains a symbolic link.");
+        File.Copy(file, Path.Combine(destination, Path.GetFileName(file)));
+    }
+
+    private static void CopyDirectory(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.EnumerateFiles(source)) CopyFile(file, destination);
+        foreach (var directory in Directory.EnumerateDirectories(source))
+        {
+            if (new DirectoryInfo(directory).LinkTarget is not null) throw new IOException("Runner output contains a symbolic link.");
+            CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
         }
     }
 

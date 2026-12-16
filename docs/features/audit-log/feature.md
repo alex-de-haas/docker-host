@@ -1,6 +1,6 @@
 ---
 created: 2026-08-26
-updated: 2026-10-10
+updated: 2026-12-11
 summary: Core's bounded audit trail records security and lifecycle events, constrains exported metadata and searches retained history with explicit limits.
 components: [apps/core]
 ---
@@ -28,6 +28,13 @@ before starting work, and later append `succeeded`, `failed` or `cancelled` with
 best-effort: they cost a record and emit a diagnostic, but do not change the mutation response.
 The store itself propagates I/O failures; each producer owns its failure handling.
 
+Application workspace preparation records an event for each returned worktree, including the
+successfully prepared trees of a partial result. The resource ID identifies the worktree and
+`requestId` correlates all trees from a single request. `appId` identifies the requested source
+application. The `created` and `reused` dispositions describe whether that request allocated the
+tree or used an existing allocation. Replays preserve that disposition and can append another
+event with the same request and resource IDs.
+
 Append order is distinct from timestamp order. Concurrent writers can capture time before waiting
 for the append gate, and wall clocks can move backwards. Readers preserve append order rather than
 sorting by timestamps, and a timestamp outside the query window does not end the search.
@@ -45,7 +52,7 @@ exported data. New metadata requires an explicit policy change and regression co
 | Installation, permissions and MCP approvals | Request id, caller, operation, path-change classification, removal options and selected permissions/assistant policy |
 | App activity with outcome `reported` | Tool name, actor labels, autonomy/mode/wait metadata and a session fingerprint |
 | Notifications and backups | App id, status/reason, recipient/pruned/deleted/skipped counts and backup plan digest |
-| Development workspaces and agent policy | Request/assistant ids and policy selections |
+| Development workspaces and agent policy | Request/assistant ids, prepare app id and allocation disposition, and policy selections |
 
 The first 32 supplied fields are considered; each accepted value is capped at 4,096 characters and
 control characters are removed. App-reported `sessionId` is replaced with `sessionFingerprint`
@@ -80,17 +87,26 @@ that file belong to a subsequent read.
 Search combines optional resource id, action prefix and outcome filters with an inclusive timestamp
 window, clamped to 60 seconds–30 days. It excludes future timestamps and scans at most 20,000 lines,
 even when no records match. This bound remains necessary because timestamp order cannot justify an
-early stop. A result states its effective range and limit, their clamp flags, returned count and
-`truncated` flag, including when empty.
+early stop. A result states its effective range and limit, their clamp flags, returned count,
+`skippedInvalidRecords` count and `truncated` flag, including when empty.
 
-`truncated` is true when the result limit or scan ceiling is reached, or the discarded-history marker
-exists. This deliberately conservative signal does not claim that another match definitely exists;
-it says completeness is unproven. An exhaustive search on a host with no discarded history returns
-false. Filtered search cost is bounded by the scan ceiling; recent reads normally touch only the
-blocks needed for the requested records.
+Search counts undecodable records toward the scan ceiling and continues to collect readable matches.
+If it skips any records, MCP includes an `audit_record_invalid` warning and a diagnostic ID in the
+successful response. Filesystem read errors return `audit_read_failed` and other service failures
+return `audit_search_failed`. Core logs the diagnostic ID for warnings and failures. Argument
+validation and caller access checks run before the search.
+
+`truncated` is true when the result limit or scan ceiling is reached, a record is skipped, or the
+discarded-history marker exists. The flag means completeness is unproven. Exhausting readable,
+retained history within the bounds returns false when no history has been discarded. The scan
+ceiling bounds filtered search cost. Recent reads normally touch only the blocks needed for the
+requested records.
 
 ## Testing Expectations
 
+- Exercise MCP audit search with a valid filter, an invalid argument and a denied caller. Verify that
+  malformed stored records produce a partial result with a diagnostic ID and unreadable storage
+  returns a tool error with a diagnostic ID.
 - `AuditStoreTests` covers tail reads across block boundaries, a missing final newline, missing logs,
   rotation across both generations, snapshot uniqueness and persisted discarded-history signaling.
 - Search tests pair matches and non-matches for all filters, combine filters, exercise both range and

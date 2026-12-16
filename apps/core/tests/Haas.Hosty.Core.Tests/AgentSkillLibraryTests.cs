@@ -26,6 +26,47 @@ public sealed class AgentSkillLibraryTests : IDisposable
         ], name);
 
     [Fact]
+    public async Task PinnedAvailabilityChecksAvoidPayloadReadsAndObserveAppRemoval()
+    {
+        await library.ReplaceAppAsync("source", "1", new Dictionary<string, AgentSkillPackage> { ["first"] = Package("first") }, default);
+        var selection = new[] { new CoreAgentSkillSelection(AgentSkillLibrary.Id("app", "source", "first")) };
+        var pinned = await library.SnapshotAsync("app:provider", "fixed-context", selection, default);
+        // Share denial detects an accidental second payload decode, while file metadata remains
+        // readable for the availability revision check on every renewal.
+        await using (var payload = new FileStream(Path.Combine(root, "core/skills/library.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Equal(pinned.Digest, (await library.SnapshotAsync("app:provider", "fixed-context", selection, default)).Digest);
+            Assert.Equal(pinned.Digest, (await library.SnapshotAsync("app:provider", "fixed-context", selection, default)).Digest);
+        }
+        await library.ReplaceAppAsync("source", "2", new Dictionary<string, AgentSkillPackage>(), default);
+        var error = await Assert.ThrowsAsync<AppLifecycleException>(() => library.SnapshotAsync("app:provider", "fixed-context", selection, default));
+        Assert.Equal("skill_not_found", error.Code);
+    }
+
+    [Fact]
+    public async Task ProviderSnapshotRetainsPinnedBytesAcrossLibraryChangesAndCoreRecovery()
+    {
+        await library.ReplaceAppAsync("source", "1", new Dictionary<string, AgentSkillPackage> { ["first"] = Package("first", "pinned") }, default);
+        var id = AgentSkillLibrary.Id("app", "source", "first");
+        var selection = new[] { new CoreAgentSkillSelection(id) };
+        var snapshot = await library.SnapshotAsync("app:unrelated.provider", "session/configuration/request", selection, default);
+        await library.ReplaceAppAsync("source", "2", new Dictionary<string, AgentSkillPackage> { ["first"] = Package("first", "updated") }, default);
+        await library.RecoverExportsAsync(default);
+        var replay = await library.SnapshotAsync("app:unrelated.provider", "session/configuration/request", selection, default);
+        Assert.Equal(snapshot.Id, replay.Id);
+        Assert.Equal(snapshot.Digest, replay.Digest);
+        Assert.Equal("pinned", await File.ReadAllTextAsync(Path.Combine(snapshot.Path, "first/references/result.txt")));
+        var next = await library.SnapshotAsync("app:unrelated.provider", "next-request", selection, default);
+        Assert.NotEqual(snapshot.Digest, next.Digest);
+        Assert.Equal("updated", await File.ReadAllTextAsync(Path.Combine(next.Path, "first/references/result.txt")));
+        await Assert.ThrowsAsync<AppLifecycleException>(() => library.SnapshotAsync("app:unrelated.provider", "session/configuration/request", [], default));
+        await Assert.ThrowsAsync<AppLifecycleException>(() => library.SnapshotAsync("app:unrelated.provider", "stale", [new(id, snapshot.Skills[0].Digest)], default));
+        await library.ReplaceAppAsync("source", "3", new Dictionary<string, AgentSkillPackage>(), default);
+        var removed = await Assert.ThrowsAsync<AppLifecycleException>(() => library.SnapshotAsync("app:unrelated.provider", "session/configuration/request", selection, default));
+        Assert.Equal("skill_not_found", removed.Code);
+    }
+
+    [Fact]
     public async Task CorePackagesWorkWithoutAppsOrGitAndKeepTheDevelopmentSkillOptional()
     {
         git.Fail = true;
@@ -231,6 +272,27 @@ public sealed class AgentSkillLibraryTests : IDisposable
         Assert.NotNull(Assert.Single(failed.Skills).Error);
         await Assert.ThrowsAsync<AppLifecycleException>(() => library.UpdateAsync("admin", new(ids), true, default));
         Assert.Single((await library.CatalogAsync(default)).Skills.Where(s => s.SourceKind != "core").ToArray());
+    }
+
+    [Fact]
+    public async Task GitDiscoveryAndInstallationKeepSourceSpellingAndRepositoryRelativeSelection()
+    {
+        var source = new AgentSkillGitRequest("https://example.test/team/guides.git/", "refs/heads/team", "catalog/skills");
+        const string selected = "catalog/skills/review";
+        git.Packages = new() { [selected] = Package("review"), ["other/test"] = Package("test") };
+
+        var discovered = await library.DiscoverAsync("operator", source, default);
+        Assert.Equal(source.Repository, discovered.Repository);
+        Assert.Equal(source.Ref, discovered.Ref);
+        Assert.Equal(selected, Assert.Single(discovered.Skills).Path);
+        var error = await Assert.ThrowsAsync<AppLifecycleException>(() => library.InstallAsync("operator",
+            new(source, discovered.Commit, ["review"]), default));
+        Assert.Equal("skill_package_invalid", error.Code);
+
+        var installed = await library.InstallAsync("operator", new(source, discovered.Commit, [selected]), default);
+        var skill = Assert.Single(installed.Skills, skill => skill.SourceKind == "git");
+        Assert.Equal((source.Repository, source.Ref, discovered.Commit, selected), (skill.Repository, skill.Ref, skill.Commit, skill.Path));
+        Assert.Equal(AgentSkillLibrary.Id("git", source.Repository, source.Ref, selected), skill.Id);
     }
 
     [Fact]

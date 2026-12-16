@@ -55,7 +55,7 @@ export class FeedbackService {
       if (receipt.state === "rejected") { await client.delivery(dispatch.id, { state: "rejected", error: receipt.error?.message }, token); return; }
       if (!receipt.eventSeq) return;
       const outcome = feedbackTurn(await this.manager.store.readEvents(session.id), receipt.eventSeq);
-      const orphan = !this.manager.worker && busy(session.status) && !this.manager.hasLiveTaskRun(session.id);
+      const orphan = busy(session.status) && !this.manager.hasLiveTaskRun(session.id) && session.providerExecution?.run?.freshness !== "current";
       const state = outcome?.state ?? (receipt.state === "accepted" && busy(session.status) && !orphan ? "accepted" : "unknown");
       // A new workspace created by this prompt becomes the single current binding. A later
       // unrelated prompt must never reassign an older batch during restart recovery.
@@ -133,7 +133,7 @@ export class FeedbackService {
       if (reports.some(r => !r || typeof r.id !== "string" || !Number.isSafeInteger(r.revision))) fail("feedback_invalid", "Review the selected report revisions.", 400);
       const existing = !explicitSessionId ? (await this.manager.store.listRecords()).find(r => r.createdBy === actor && r.creationRequest?.id === requestId) : undefined;
       const creating = !explicitSessionId && (!prior || !!existing);
-      if (!creating && ["profileId", "profileRevision", "connectionId", "executionSelection", "autonomy"].some(key => body[key] !== undefined))
+      if (!creating && ["profileId", "profileRevision", "connectionId", "executionSelection"].some(key => body[key] !== undefined))
         fail("feedback_existing_settings", "Choose agent settings only when starting a new chat. Existing chats keep their current settings.", 400);
       if (creating) {
         const chosen = existing ? [] : reports.map(r => collection.reports.find(report => report.id === r.id) ?? fail("feedback_not_found", "A selected report is unavailable.", 404));
@@ -145,7 +145,7 @@ export class FeedbackService {
           : [...new Set(chosen.map(r => r.context.appId))].filter(id => available.some(app => app.id === id)).slice(0, MAX_CONTEXT_APPS);
         const created = await this.manager.createSession({ createdBy: actor, title: "Feedback", clientRequestId: requestId,
           appIds, profileId: body.profileId, profileRevision: body.profileRevision, connectionId: body.connectionId,
-          executionSelection: body.executionSelection, autonomy: body.autonomy, browserDefaults: body.browserDefaults });
+          executionSelection: body.executionSelection, browserDefaults: body.browserDefaults });
         sessionId = created.id;
         if (workspaceId && !prior) {
           const attachment = created.associationRequests?.find(r => r.id === requestId);

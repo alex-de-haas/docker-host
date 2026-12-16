@@ -1,8 +1,15 @@
 // Platform-owned references and minimal execution observations. Providers own native session state.
+using System.Text.Json.Serialization;
+
 namespace HostySdk.App;
 
 /// <summary>A provider installation and declared interface key on the connected Core.</summary>
-public record HostyProviderRef(string AppId, string InstallationId, string Key);
+public record HostyProviderRef(string AppId, string InstallationId, string Key)
+{
+    /// <summary>The stable provider-owned identity when the interface publishes named implementations.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ImplementationId { get; init; }
+}
 /// <summary>A provider-owned conversation, distinct from a native session and a run.</summary>
 public record HostyConversationRef(HostyProviderRef Provider, string Id);
 /// <summary>A provider-native session. Possession of this reference does not grant access.</summary>
@@ -11,7 +18,8 @@ public record HostyNativeSessionRef(HostyProviderRef Provider, string Id);
 public record HostyRunRef(HostyProviderRef Provider, string Id);
 /// <summary>A bounded execution observation; terminal state never implies confirmed process exit.</summary>
 public record HostyAgentRun(HostyRunRef Ref, string Revision, string State, DateTimeOffset ObservedAt,
-    string Freshness, bool StopConfirmed, HostyNativeSessionRef? NativeSession = null, HostyConversationRef? Conversation = null);
+    string Freshness, bool StopConfirmed, HostyNativeSessionRef? NativeSession = null, HostyConversationRef? Conversation = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? WriterScopeClosed = null);
 /// <summary>Public execution metadata, excluding native state, credentials and conversation content.</summary>
 public record HostyAgentSession(HostyNativeSessionRef Ref, string Revision, HostyRunRef[] ActiveRuns,
     string[] Capabilities, HostyConversationRef? Conversation = null);

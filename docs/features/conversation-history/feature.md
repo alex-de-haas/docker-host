@@ -1,6 +1,6 @@
 ---
 created: 2026-10-31
-updated: 2026-11-12
+updated: 2026-12-11
 summary: Provider-owned conversation history with Core API/MCP read, sharing, lexical search, attachment access and explicit consumer-bound exports.
 components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -27,12 +27,26 @@ Capabilities declare supported kinds, namespaced versioned extensions, page boun
 and change retention. Provider-specific execution state remains private. Unknown extensions are not
 implicitly interpreted or shared.
 
+Harness exposes stored command outcomes as the version-one `hosty.harness/command-result` extension.
+Its call ID links the status to the tool invocation. Exit code, duration and test totals appear when
+the provider supplied them. Text output remains in the ordinary tool result. Recipients see command
+metadata when the share includes the extension and the entry.
+
+With managed cache storage, Harness writes new query pages under `history-query-pages` in the
+session store's cache root. It reads active legacy pages in place and applies the same expiry,
+source deletion and current-access checks to both locations. A missing page expires only its
+continuation. Durable transcripts, grants and export change cursors stay in application data.
+
 Opaque cursors bind their query and source snapshot. Multi-provider enumeration retains each source
 page size across continuation requests and can return a shorter aggregate page to preserve that query
 without buffering source content. Responses report coverage, high water and
 availability; expired or invalidated snapshots require a fresh query. Revisions are decimal strings
 across SDKs. Source failures, missing capabilities, denied access and unavailable data are distinct
 outcomes. Core bounds bodies, pages, searches, resources and cursors before forwarding or returning data.
+
+Harness refreshes only the requested conversation when reading its metadata, an entry or a page.
+The delivery check refreshes that same conversation under the source lock before sending any bytes.
+Continuation reads reuse the saved snapshot and check current access and entry revisions.
 
 ## Access And Sharing
 
@@ -76,13 +90,19 @@ sending content, and removes deleted payloads from retained projections and snap
 credentials, execution handles and provider-private state are excluded. Provider notifications describe
 invalidation; they do not substitute for a fresh authorized source read.
 
-Harness stores its projections in separate conversation partitions and publishes authority through
-a durable payload-free manifest. Its fresh format, commit boundaries and corruption isolation are
-described in [Harness history durability](../harness-history-durability/feature.md). Incomplete source
+Core attaches a diagnostic ID, stage, elapsed time and failure type to history read transport and
+response validation errors. The transport forwards that ID to the source. Harness includes it in
+slow or failed read logs along with source, reauthorization and delivery timings. These diagnostics
+contain no transcript payload or credentials.
+
+Harness stores projected entries and changes in individual SQLite rows and commits the affected
+conversation metadata, grants and receipts transactionally. Migration and recovery are described in [Harness history durability](../harness-history-durability/feature.md). Incomplete source
 inventory never implies deletion, and unavailable authority never restores an older share.
 
 ## Testing Expectations
 
+- Verify command result metadata survives history projection and remains subject to explicit
+  extension disclosure when sharing. Cover empty command output and absent native exit codes.
 - Verify an empty registry, independently named text-only and richer providers, schema/extension
   negotiation, exact origin/tool authority, current source ACLs and bounded API/MCP parity.
 - Cover private-by-default access, fixed and future selection, named recipients, no resharing,

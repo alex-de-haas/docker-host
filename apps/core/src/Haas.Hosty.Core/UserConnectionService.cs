@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
+using HostySdk.App;
 
 namespace Haas.Hosty.Core;
 
@@ -34,18 +36,52 @@ internal sealed partial class UserConnectionService(UserDirectoryStore users, So
         return new(user.Id, user.Email, user.DisplayName,
             (state.ProviderConnections ?? []).Where(c => c.UserId == userId).Select(Summary).ToArray(), providers.Descriptors, user.GitIdentity);
     }
-    public async Task<UserProfileResponse> UpdateProfileAsync(string userId, string name, CancellationToken ct, PublicationIdentity? gitIdentity = null, bool updateGitIdentity = false)
+    public async Task<BasicUserProfile> BasicProfileAsync(string userId, CancellationToken ct)
+        => BasicProfile(RequireUser(await users.ReadAsync(ct), userId));
+
+    public async Task<BasicUserProfile> UpdateProfileAsync(string userId, UserProfileUpdate input, CancellationToken ct)
     {
-        ValidateGitIdentity(gitIdentity);
-        name = BoundedName(name);
-        await users.UpdateAsync(state =>
+        var updateName = input.DisplayName.ValueKind != JsonValueKind.Undefined;
+        var updateLanguage = input.PreferredLanguage.ValueKind != JsonValueKind.Undefined;
+        var name = updateName
+            ? BoundedName(input.DisplayName.ValueKind == JsonValueKind.String ? input.DisplayName.GetString() : null)
+            : null;
+        var language = input.PreferredLanguage.ValueKind switch
+        {
+            JsonValueKind.Undefined or JsonValueKind.Null => null,
+            JsonValueKind.String when LanguageTag.Normalize(input.PreferredLanguage.GetString()) is { } normalized => normalized,
+            _ => throw new UserConnectionException("preferred_language_invalid", "Enter a language tag such as en or nl-NL, or clear the field.")
+        };
+        bool? autoTranslate = input.AutoTranslateReadAloud.ValueKind switch
+        {
+            JsonValueKind.Undefined => null,
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => throw new UserConnectionException("auto_translate_read_aloud_invalid", "Set automatic read-aloud translation to on or off.")
+        };
+        if (!updateName && !updateLanguage && autoTranslate is null)
+            throw new UserConnectionException("profile_update_empty", "Supply a display name or a language preference.");
+
+        var updated = await users.UpdateAsync(state =>
         {
             var user = RequireUser(state, userId);
-            return state with { Users = state.Users.Select(u => u.Id == userId ? user with { DisplayName = name, GitIdentity = updateGitIdentity ? gitIdentity : u.GitIdentity, UpdatedAt = clock.UtcNow } : u).ToArray() };
+            // Preserve omitted fields against the current stored user.
+            var next = user with
+            {
+                DisplayName = name ?? user.DisplayName,
+                PreferredLanguage = updateLanguage ? language : user.PreferredLanguage,
+                AutoTranslateReadAloud = autoTranslate ?? user.AutoTranslateReadAloud,
+                UpdatedAt = clock.UtcNow
+            };
+            return (state with { Users = state.Users.Select(u => u.Id == userId ? next : u).ToArray() }, next);
         }, ct);
         await Audit(userId, "profile.updated", userId, ct);
-        return await ProfileAsync(userId, ct);
+        return BasicProfile(updated);
     }
+
+    private static BasicUserProfile BasicProfile(HostUserRecord user)
+        => new(user.Id, user.Email, user.DisplayName, user.PreferredLanguage, user.AutoTranslateReadAloud);
+
     private static void ValidateGitIdentity(PublicationIdentity? gitIdentity)
     {
         if (gitIdentity is not null && (string.IsNullOrWhiteSpace(gitIdentity.Name) || gitIdentity.Name.Length > 200 || gitIdentity.Name.Any(c => char.IsControl(c) || c is '<' or '>') || string.IsNullOrWhiteSpace(gitIdentity.Email) || gitIdentity.Email.Length > 254 || !gitIdentity.Email.Contains('@') || gitIdentity.Email.Any(c => char.IsWhiteSpace(c) || c is '<' or '>')))

@@ -38,7 +38,8 @@ claim hot reload for changes that require restart. Remove obsolete bootstrap ser
 installing the replacement topology. Preserve the sandbox data unless reset was requested.
 
 Before reporting success: validate normal login, anonymous denial, real app data, requested
-behavior, logs/health and the operator preview link. Prepare synthetic data in the child
-app's own data directory. A child dependency must be a separate child installation.
+behavior and logs/health. Verify the preview link when handing it to the operator for review.
+Prepare synthetic data in the child app's own data directory.
+A child dependency must be a separate child installation.
 Shared mounts need explicit reviewed permission; read-only examples remain read-only.
 

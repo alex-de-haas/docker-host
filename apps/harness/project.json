@@ -1,0 +1,115 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@haas/hosty-harness",
+  "tags": [
+    "pr:node"
+  ],
+  "implicitDependencies": [
+    "shared-web"
+  ],
+  "namedInputs": {
+    "harnessTest": [
+      "nodeTask",
+      "{workspaceRoot}/apps/harness/web/**/*",
+      "{workspaceRoot}/.dockerignore",
+      "{workspaceRoot}/scripts/npm-workspace.mjs",
+      "{workspaceRoot}/packages/agent-provider-runtime/scripts/generation-use.mjs"
+    ]
+  },
+  "targets": {
+    "lint": {
+      "executor": "nx:run-script",
+      "options": {
+        "script": "lint"
+      },
+      "cache": true,
+      "inputs": [
+        "nodeTask",
+        "^default"
+      ],
+      "outputs": []
+    },
+    "test": {
+      "executor": "nx:run-script",
+      "options": {
+        "script": "test"
+      },
+      "cache": false,
+      "inputs": [
+        "harnessTest",
+        {
+          "dependentTasksOutputFiles": "**/*"
+        },
+        "^default"
+      ],
+      "outputs": [],
+      "dependsOn": [
+        {
+          "projects": [
+            "@haas/hosty-harness-web"
+          ],
+          "target": "ci-build"
+        }
+      ]
+    },
+    "pr": {
+      "executor": "nx:noop",
+      "cache": false,
+      "inputs": [
+        "harnessTest",
+        "^default"
+      ],
+      "dependsOn": [
+        "lint",
+        "test"
+      ]
+    },
+    "acceptance-tasks": {
+      "command": "npm run test:integration -- tasks",
+      "cache": false,
+      "inputs": [
+        "harnessTest",
+        "{workspaceRoot}/scripts/{tasks*,decisions*}_acceptance.py",
+        "{workspaceRoot}/scripts/{tasks,decisions}*-acceptance.mjs"
+      ]
+    },
+    "acceptance-providers": {
+      "command": "npm run test:integration -- agent-providers",
+      "cache": false,
+      "inputs": [
+        "harnessTest",
+        "{workspaceRoot}/scripts/{agent_provider,installation_history,execution_cutover,codex_storage,workspace_sessions}_acceptance.py"
+      ]
+    },
+    "acceptance-sessions": {
+      "command": "npm run test:integration -- sessions",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/workspace_sessions_acceptance.py",
+        "{workspaceRoot}/scripts/core_mcp_acceptance.py"
+      ]
+    },
+    "acceptance-harness-local": {
+      "command": "npm run test:integration -- harness-local",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/check-workspace-activation.py",
+        "{workspaceRoot}/scripts/named_speech_acceptance.py"
+      ]
+    },
+    "acceptance-feedback": {
+      "command": "npm run test:integration -- feedback",
+      "cache": false,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/scripts/test-integration.mjs",
+        "{workspaceRoot}/scripts/feedback_acceptance.py",
+        "{workspaceRoot}/scripts/feedback-browser-acceptance.mjs"
+      ]
+    }
+  }
+}

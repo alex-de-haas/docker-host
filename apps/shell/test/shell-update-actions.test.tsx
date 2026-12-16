@@ -83,7 +83,7 @@ beforeEach(() => {
   fixture.pathname = "/dashboard"; fixture.params = new URLSearchParams(); fixture.openUpdateLogs = null;
   fixture.router.push.mockReset(); fixture.router.replace.mockReset();
   fixture.read.mockReset(); fixture.settle.mockReset(); fixture.showConfirmation.mockReset();
-  fixture.confirm.mockReset();
+  fixture.confirm.mockReset().mockResolvedValue(true);
   fixture.switchSettle.mockReset().mockResolvedValue({ kind: "unresolved" });
   for (const toast of Object.values(fixture.toast)) toast.mockReset();
   fixture.read.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -93,7 +93,7 @@ beforeEach(() => {
     if (path === "/api/auth/csrf") return Response.json({ token: "csrf" });
     if (path === "/api/apps") return Response.json({ apps });
     if (path === "/api/apps/execution-targets") return Response.json({ apps: apps.map(app => ({ appId: app.id,
-      packageRuntime: app.selectedRuntime, current: { kind: "package", runtime: app.selectedRuntime },
+      packageRuntime: app.selectedRuntime, current: { kind: app.runtimeProfiles?.some(p => p.key === app.selectedRuntime && p.development) ? "legacy" : "package", runtime: app.selectedRuntime },
       choices: app.runtimeProfiles?.filter(profile => !profile.development).map(profile => ({ kind: "package", runtime: profile.key, available: true })) ?? [],
     })) });
     if (path.endsWith("/execution-target") && init?.method === "POST") {
@@ -767,13 +767,14 @@ it("uses the existing Shell stop confirmation from the contextual shortcut", asy
 });
 
 it("places the restart badge after title icons and uses Restart as the single contextual action", async () => {
-  apps = [{ ...target, system: true, restartRequired: true, lastError: "Previous runtime operation failed" }];
+  apps = [{ ...target, system: true, confirmedRoles: ["agent"], interfaces: { agent: [{ key: "default", path: "/api/agent/v2", version: 1, url: null }] }, restartRequired: true, lastError: "Previous runtime operation failed" }];
   await mount(true);
   const identity = appRow().querySelector('.dashboard-identity')!;
   const title = identity.querySelector('a')!.parentElement!;
   const badge = title.querySelector('[data-slot="badge"]')!;
   expect(badge.textContent).toBe("Restart required");
-  expect(title.querySelector('[role="img"][aria-label="System app"]')).not.toBeNull();
+  expect(title.querySelector('[role="img"][aria-label="Agent provider"]')).not.toBeNull();
+  expect(title.querySelector('[role="img"][aria-label="System app"]')).toBeNull();
   expect(title.querySelector('[role="img"][aria-label*="problem"]')).not.toBeNull();
   for (const icon of title.querySelectorAll('[role="img"]')) {
     expect(icon.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -924,14 +925,14 @@ it("guards duplicate Shell confirmations and releases the guard on cancellation"
   expect(shell.pendingAppActions).toEqual({});
 });
 
-it("switches directly to a package without planning or compatibility confirmation", async () => {
+it("confirms a manual package return with current data before submitting it", async () => {
   apps = [{ ...target, selectedRuntime: "dev", live: true, devMode: { operationId: "trial", phase: "active", previousRuntime: "docker" } }];
   await mount();
   await act(async () => actions.switchAppRuntime(apps[0], { kind: "package", runtime: "docker" }));
   expect(callsTo("/api/apps/routine.app/execution-target")).toHaveLength(1);
   expect(JSON.parse(callsTo("/api/apps/routine.app/execution-target")[0][1].body)).toMatchObject({ kind: "package", runtime: "docker" });
   expect(callsTo("/api/apps/routine.app/dev-mode/plan")).toHaveLength(0);
-  expect(fixture.confirm).not.toHaveBeenCalled();
+  expect(fixture.confirm).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action: "Return to package", description: expect.stringContaining("current data") }));
   expect(fixture.toast.success).not.toHaveBeenCalled();
   expect(fixture.toast.info).not.toHaveBeenCalled();
 });
@@ -958,12 +959,29 @@ it("retains one request while Shell is switching and recovers its lost response 
   expect(shell.busyAction).toBeNull();
 });
 
+it("cancels workspace entry before journaling or submitting, even on a double click", async () => {
+  const confirmation = deferred<boolean>();
+  fixture.confirm.mockReturnValueOnce(confirmation.promise);
+  const selection = { kind: "workspace" as const, workspaceId: "w", worktreeId: "t" };
+  await mount();
+  let switching!: Promise<void>;
+  await act(async () => {
+    switching = actions.switchAppRuntime(target, selection);
+    await actions.switchAppRuntime(target, selection);
+  });
+  await act(async () => { confirmation.resolve(false); await switching; });
+  expect(fixture.confirm).toHaveBeenCalledOnce();
+  expect(callsTo(`/api/apps/${target.id}/execution-target`)).toHaveLength(0);
+  expect(localStorage.getItem(`hosty.execution-target:https://core.test:${target.id}`)).toBeNull();
+});
+
 it("reconnects using the original saved request instead of inventing another switch", async () => {
   const request = { kind: "workspace", workspaceId: "workspace-a", worktreeId: "tree-a", requestId: "4d12ad26-e645-41de-9814-98b6d60811a9" };
   localStorage.setItem("hosty.execution-target:https://core.test:routine.app", JSON.stringify(request));
   await mount();
   await act(async () => {});
   expect(callsTo("/api/apps/routine.app/execution-target").map(([, init]) => JSON.parse(init.body))).toEqual([request]);
+  expect(fixture.confirm).not.toHaveBeenCalled();
 });
 
 it("reconciles a saved return after reload when the package already appears selected, then permits another workspace", async () => {
@@ -1022,12 +1040,27 @@ it.each(["succeeded", "denied"])("registers and submits actual access review, th
   expect(fixture.showConfirmation).toHaveBeenCalledWith(null, submitted);
   expect(callsTo("/api/installations").map(([, init]) => JSON.parse(init.body))).toEqual([review]);
   expect(callsTo("/api/installations/approval/submit")).toHaveLength(1);
-  expect(fixture.confirm).not.toHaveBeenCalled();
+  expect(fixture.confirm).toHaveBeenCalledOnce();
   expect(targetCalls).toBe(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); await switching; });
   const requests = callsTo("/api/apps/routine.app/execution-target").map(([, init]) => JSON.parse(init.body));
   if (outcome === "succeeded") expect(requests).toEqual([requests[0], requests[0]]);
   else expect(requests).toHaveLength(1);
+});
+
+it("settles a failed startup with the workspace selected and reports the runtime error", async () => {
+  const app = { ...target, capabilities: ["logs"], selectedRuntime: "dev", runtimeState: "stopped",
+    live: true, lastError: "Compiler exited with code 1", operationStatus: "failed" };
+  overrideRequests(path => {
+    if (!path.endsWith("/execution-target")) return;
+    apps = [app];
+    return Response.json({ state: "failed", code: "dev_workspace_start_failed", app, error: app.lastError });
+  });
+  await mount();
+  await act(async () => actions.switchAppRuntime(target, { kind: "workspace", workspaceId: "w", worktreeId: "t" }));
+  expect(fixture.toast.error).toHaveBeenCalledWith("Workspace selected. Routine app could not start", expect.objectContaining({ description: app.lastError }));
+  expect(shell.state.apps[0]).toMatchObject({ selectedRuntime: "dev", runtimeState: "stopped" });
+  expect(localStorage.getItem("hosty.execution-target:https://core.test:routine.app")).toBeNull();
 });
 
 it("surfaces a definite refusal and allows a new explicit retry", async () => {
@@ -1068,8 +1101,7 @@ it("offers only package profiles and named app-bound workspaces in one dropdown"
   const choice = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Dashboard layout")!;
   await act(async () => choice.click());
   expect(JSON.parse(callsTo("/api/apps/routine.app/execution-target")[0][1].body)).toMatchObject({ kind: "workspace", workspaceId: "workspace-a", worktreeId: "tree-a" });
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
-  expect(fixture.confirm).not.toHaveBeenCalled();
+  expect(fixture.confirm).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: "Switch Routine app to a workspace?", description: expect.stringContaining("Dashboard layout") }));
 });
 
 it.each(["empty", "current package", "current workspace", "unavailable alternative"])("hides the runtime menu for %s without an available alternative", async kind => {
@@ -1090,6 +1122,19 @@ it.each(["empty", "current package", "current workspace", "unavailable alternati
   else expect(appRow().querySelector(".dashboard-runtime")?.textContent).toBe("docker");
 });
 
+it("identifies the installed package even when its only runtime is a development profile", async () => {
+  apps = [{ ...target, selectedRuntime: "dev", runtimeProfiles: [workspaceProfiles[1]], sourceLivePath: "/work/dashboard" }];
+  mockWorkspaceRequests();
+  overrideRequests(path => path === "/api/apps/execution-targets" ? Response.json({ apps: [{ appId: target.id,
+    current: { kind: "package", runtime: "dev" }, choices: [{ kind: "package", runtime: "dev", available: true }],
+  }] }) : undefined);
+  await mount(true);
+  expect(appRow().querySelector(".dashboard-version")?.textContent).toContain(target.version);
+  expect(appRow().querySelector(".dashboard-runtime")?.textContent).toBe("dev");
+  await openAppMenu();
+  expect(document.querySelector('[aria-label="Switch runtime for Routine app"]')).toBeNull();
+});
+
 it("offers a single package choice when it is an alternative to the current legacy source runtime", async () => {
   apps = [{ ...target, selectedRuntime: "dev", runtimeProfiles: workspaceProfiles }];
   mockWorkspaceRequests();
@@ -1103,16 +1148,20 @@ it("offers a single package choice when it is an alternative to the current lega
   expect(JSON.parse(callsTo("/api/apps/routine.app/execution-target")[0][1].body)).toMatchObject({ kind: "package", runtime: "docker" });
 });
 
-it("keeps package choices enabled while a workspace is active, with no duplicate return action", async () => {
-  apps = [{ ...target, selectedRuntime: "debug", live: true, runtimeProfiles: workspaceProfiles, sourceLivePath: "/work/dashboard" }];
+it.each(["running", "stopped"])("keeps logs and the package return accessible when the selected workspace is %s", async runtimeState => {
+  apps = [{ ...target, runtimeState, capabilities: ["logs"], selectedRuntime: "debug", live: true,
+    lastError: runtimeState === "stopped" ? "Compilation failed" : null, runtimeProfiles: workspaceProfiles, sourceLivePath: "/work/dashboard" }];
   mockWorkspaceRequests(); await mount(true);
+  expectDevelopmentMetadata("workspace");
+  expect(appRow().querySelector(".dashboard-status")?.textContent?.toLowerCase()).toContain(runtimeState);
   await openRuntimeMenu();
+  expect([...document.querySelectorAll('[role="menuitem"]')].some(item => item.textContent === "Console logs")).toBe(true);
   const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "docker")!;
   expect(item.hasAttribute("data-disabled")).toBe(false);
   expect(document.querySelector('[role="menu"]')?.textContent).not.toContain("Return");
   await act(async () => item.click());
   expect(JSON.parse(callsTo("/api/apps/routine.app/execution-target")[0][1].body)).toMatchObject({ kind: "package", runtime: "docker" });
-  expect(fixture.confirm).not.toHaveBeenCalled();
+  expect(fixture.confirm).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action: "Return to package" }));
 });
 
 it("shows one workspace name with its icon and Git details, clearing them after Return", async () => {
@@ -1335,6 +1384,81 @@ it("keeps lifecycle and menu actions independent of row settings navigation", as
   expect(callsTo(`/api/apps/${target.id}/logs`, "GET")).toHaveLength(0);
 });
 
+it("opens the backup archive for a stopped logs-only app after package return without reading backups on Dashboard", async () => {
+  apps = [{ ...target, capabilities: ["logs"], runtimeState: "stopped", selectedRuntime: "docker" }];
+  const backupPath = `/api/apps/${target.id}/backups`;
+  const saved = { appId: target.id, reason: "pre-development-mode", createdAt: "2026-11-20T10:00:00Z", fileCount: 3, archiveSize: 42 };
+  overrideRequests(path => path === backupPath ? Response.json({ backups: [
+    { ...saved, backupId: "before-second-workspace" },
+    { ...saved, backupId: "leave-package", isWorkspaceReturnBackup: true },
+  ] }) : path === backupPath + "/leave-package/restore" ? Response.json({ status: "restored" }) : undefined);
+  await mount(true);
+  await openAppMenu();
+  expect(callsTo(backupPath, "GET")).toHaveLength(0);
+  const backups = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Backups")!;
+  await act(async () => backups.click());
+  expect(fixture.router.push).toHaveBeenCalledWith(getManageAppHref(target.id, "backups"), { scroll: false });
+  setRoute(getManageAppHref(target.id, "backups")); await mount();
+  expect(callsTo(backupPath, "GET")).toHaveLength(1);
+  const baseline = [...container.querySelectorAll("tr")].find(row => row.textContent.includes("Before switching from the installed package"))!;
+  expect(baseline.textContent).toContain("leave-package");
+  expect(baseline.textContent).not.toContain("before-second-workspace");
+  expect(container.textContent).toContain("Before workspace switch");
+  expect(container.textContent).not.toContain("Create backup");
+  const restore = baseline.querySelector<HTMLButtonElement>('[aria-label="Restore"]')!;
+  fixture.confirm.mockResolvedValueOnce(false);
+  await act(async () => restore.click());
+  expect(fixture.confirm).toHaveBeenCalledWith(expect.objectContaining({ action: "Restore backup", destructive: true, description: expect.stringContaining("leave-package") }));
+  expect(callsTo(backupPath + "/leave-package/restore")).toHaveLength(0);
+  await act(async () => restore.click());
+  expect(callsTo(backupPath + "/leave-package/restore")).toHaveLength(1);
+  expect(fixture.toast.success).toHaveBeenCalledWith("Backup restored", { description: "leave-package" });
+  apps = [{ ...apps[0], runtimeState: "running" }];
+  await act(async () => actions.refresh());
+  expect(container.querySelector<HTMLButtonElement>('[aria-label="Restore"]')?.disabled).toBe(true);
+});
+
+it.each([true, false])("only confirms a successful backup deletion when deleted is true (deleted=%s)", async deleted => {
+  apps = [{ ...target, capabilities: ["backup"], runtimeState: "stopped" }];
+  const path = `/api/apps/${target.id}/backups`;
+  const saved = { appId: target.id, backupId: "archive", reason: "manual", createdAt: "2026-11-20T10:00:00Z", fileCount: 1, archiveSize: 42 };
+  overrideRequests(request => request === path ? Response.json({ backups: [saved] })
+    : request === path + "/archive" ? Response.json({ deleted }) : undefined);
+  setRoute(getManageAppHref(target.id, "backups")); await mount();
+  const row = [...container.querySelectorAll("tr")].find(item => item.textContent.includes("archive"))!;
+  await act(async () => row.querySelector<HTMLButtonElement>('[aria-label="Delete"]')!.click());
+  expect(callsTo(path + "/archive", "DELETE")).toHaveLength(1);
+  expect(callsTo(path, "GET")).toHaveLength(2);
+  if (deleted) expect(fixture.toast.success).toHaveBeenCalledWith("Backup deleted", { description: "archive" });
+  else {
+    expect(fixture.toast.success).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Core did not confirm backup deletion.");
+  }
+});
+
+it("lists mixed backup coverage and confirms exactly what each archive will replace", async () => {
+  const coverage = { version: 1, mode: "settings-only", files: ["connections.json"] } as const;
+  apps = [{ ...target, capabilities: ["backup"], runtimeState: "stopped", backupCoverage: { ...coverage, files: [...coverage.files] } }];
+  const path = `/api/apps/${target.id}/backups`;
+  const saved = { appId: target.id, reason: "pre-update", createdAt: "2026-11-20T10:00:00Z", fileCount: 1, archiveSize: 42 };
+  overrideRequests(request => request === path ? Response.json({ backups: [
+    { ...saved, backupId: "old-primary" },
+    { ...saved, backupId: "new-settings", coverage },
+  ] }) : undefined);
+  setRoute(getManageAppHref(target.id, "backups")); await mount();
+  const old = [...container.querySelectorAll("tr")].find(row => row.textContent.includes("old-primary"))!;
+  const settings = [...container.querySelectorAll("tr")].find(row => row.textContent.includes("new-settings"))!;
+  expect(old.textContent).toContain("Primary data");
+  expect(settings.textContent).toContain("Settings only (connections.json)");
+  fixture.confirm.mockResolvedValue(false);
+  await act(async () => settings.querySelector<HTMLButtonElement>('[aria-label="Restore"]')!.click());
+  expect(fixture.confirm).toHaveBeenLastCalledWith(expect.objectContaining({ description: expect.stringContaining("Replace only connections.json.") }));
+  await act(async () => old.querySelector<HTMLButtonElement>('[aria-label="Restore"]')!.click());
+  expect(fixture.confirm).toHaveBeenLastCalledWith(expect.objectContaining({
+    description: expect.stringContaining("Replace the app’s entire primary data directory. The pre-restore backup covers only connections.json."),
+  }));
+});
+
 it.each(["host.admin", "host.user"])("routes the contextual Logs shortcut to the app Logs tab for %s", async role => {
   apps = [{ ...target, updateCheck: null, capabilities: ["logs"], health: observedHealth("degraded") }];
   overrideRequests(path => path === "/api/auth/session"
@@ -1344,6 +1468,203 @@ it.each(["host.admin", "host.user"])("routes the contextual Logs shortcut to the
   expect(fixture.router.push).toHaveBeenCalledExactlyOnceWith(getManageAppHref(target.id, "logs"), { scroll: false });
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(callsTo(`/api/apps/${target.id}/logs`, "GET")).toHaveLength(0);
+});
+
+const backupApp: CoreApp = { ...target, capabilities: ["backup", "logs"], installationId: "first", runtimeState: "stopped" };
+const otherBackupApp = { ...backupApp, id: "another.app", displayName: "Another app" };
+const archivePath = (app: CoreApp) => `/api/apps/${app.id}/backups`;
+const archive = (app: CoreApp, backupId = "archive-" + app.id) => ({
+  appId: app.id, backupId, reason: "manual", createdAt: "2026-11-20T10:00:00Z", fileCount: 1, archiveSize: 42,
+});
+const prunePlan = (app: CoreApp, planDigest = "prune-" + app.id) => ({
+  appId: app.id, planDigest, candidates: [archive(app)],
+});
+function backupButton(label: string) {
+  return [...container.querySelectorAll("button")].find(button =>
+    button.textContent.trim() === label || button.getAttribute("aria-label") === label)!;
+}
+async function visitBackups(app = backupApp) {
+  setRoute(getManageAppHref(app.id, "backups"));
+  await mount();
+}
+function mockArchives() {
+  apps = [backupApp, otherBackupApp];
+  overrideRequests((path, init) => {
+    const owner = apps.find(app => path === archivePath(app));
+    if (owner && !init?.method) return Response.json({ backups: [archive(owner)] });
+  });
+}
+
+it.each([200, 503])("does not display another application's late plan or error (%s)", async status => {
+  mockArchives();
+  const preview = deferred<Response>();
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? preview.promise : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  await visitBackups(otherBackupApp);
+  await act(async () => preview.resolve(Response.json(status === 200 ? prunePlan(backupApp) : { message: "Old preview error" }, { status })));
+  expect(container.textContent).toContain(archive(otherBackupApp).backupId);
+  expect(container.textContent).not.toContain(prunePlan(backupApp).planDigest);
+  expect(container.textContent).not.toContain("Old preview error");
+  expect(backupButton("Apply prune")).toBeUndefined();
+  expect(callsTo(archivePath(otherBackupApp) + "/cleanup")).toHaveLength(0);
+});
+
+it("refuses a confirmed plan after a list refresh invalidates it on the same visit", async () => {
+  mockArchives();
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? Response.json(prunePlan(backupApp)) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  const decision = deferred<boolean>();
+  fixture.confirm.mockReturnValueOnce(decision.promise);
+  await act(async () => backupButton("Apply prune").click());
+  await act(async () => backupButton("Refresh").click());
+  expect(callsTo(archivePath(backupApp), "GET")).toHaveLength(2);
+  await act(async () => decision.resolve(true));
+  expect(callsTo(archivePath(backupApp) + "/cleanup")).toHaveLength(0);
+});
+
+it.each([200, 503])("ignores an old preview (%s) even after returning to the same app", async status => {
+  mockArchives();
+  const first = deferred<Response>(), second = deferred<Response>();
+  let count = 0;
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? (++count === 1 ? first.promise : second.promise) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  await visitBackups(otherBackupApp);
+  expect(container.textContent).toContain(archive(otherBackupApp).backupId);
+  await visitBackups();
+  expect(backupButton("Preview prune").disabled).toBe(false);
+  await act(async () => backupButton("Preview prune").click());
+  await act(async () => first.resolve(Response.json(status === 200 ? prunePlan(backupApp, "old-plan") : { message: "Old preview error" }, { status })));
+  expect(container.textContent).not.toMatch(/old-plan|Old preview error/);
+  expect(backupButton("Preview prune").disabled).toBe(true);
+  await act(async () => second.resolve(Response.json(prunePlan(backupApp, "new-plan"))));
+  expect(container.textContent).toContain("new-plan");
+  expect(backupButton("Preview prune").disabled).toBe(false);
+});
+
+it("cancels a backup still waiting for CSRF before dispatch when the visit ends", async () => {
+  mockArchives();
+  const csrf = deferred<Response>();
+  overrideRequests(path => path === "/api/auth/csrf" ? csrf.promise : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Create backup").click());
+  expect(callsTo("/api/auth/csrf", "GET")).toHaveLength(1);
+  await visitBackups(otherBackupApp);
+  await act(async () => csrf.resolve(Response.json({ token: "csrf" })));
+  expect(callsTo(archivePath(backupApp))).toHaveLength(0);
+  expect(fixture.toast.error).not.toHaveBeenCalled();
+});
+
+it.each(["Delete", "Restore", "Apply prune", "Create backup"])("lets a dispatched %s finish without changing the other app's list", async action => {
+  mockArchives();
+  const result = deferred<Response>();
+  const path = archivePath(backupApp);
+  const postPath = path + ({ Delete: "/archive-routine.app", Restore: "/archive-routine.app/restore",
+    "Apply prune": "/cleanup", "Create backup": "" }[action] ?? "");
+  overrideRequests((url, init) => url.endsWith("/cleanup/plan") ? Response.json(prunePlan(backupApp))
+    : url === postPath && init?.method ? result.promise : undefined);
+  await visitBackups();
+  if (action === "Apply prune") await act(async () => backupButton("Preview prune").click());
+  await act(async () => backupButton(action).click());
+  const sent = callsTo(postPath, action === "Delete" ? "DELETE" : "POST");
+  expect(sent).toHaveLength(1);
+  await visitBackups(otherBackupApp);
+  expect(sent[0][1].signal?.aborted ?? false).toBe(false);
+  await act(async () => result.resolve(Response.json({ backup: archive(backupApp), deleted: true, skipped: [] })));
+  expect(callsTo(path, "GET")).toHaveLength(1);
+  expect(container.textContent).toContain(archive(otherBackupApp).backupId);
+  expect(container.textContent).not.toContain(archive(backupApp).backupId);
+  expect(fixture.toast.success).not.toHaveBeenCalled();
+});
+
+it.each(["user", "installation", "tab"])("invalidates the plan and an open confirmation on a change of %s", async change => {
+  mockArchives();
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? Response.json(prunePlan(backupApp))
+    : path.endsWith("/logs") ? Response.json({ text: "Runtime output" }) : undefined);
+  await mount(); // Capture this Shell's refresh action before App Details replaces the route children.
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  const decision = deferred<boolean>();
+  fixture.confirm.mockReturnValueOnce(decision.promise);
+  await act(async () => backupButton("Apply prune").click());
+  expect(fixture.confirm).toHaveBeenCalledTimes(1);
+  if (change === "tab") {
+    setRoute(getManageAppHref(backupApp.id, "logs")); await mount();
+    await visitBackups();
+  } else {
+    if (change === "installation") apps = [{ ...backupApp, installationId: "second" }];
+    else overrideRequests(path => path === "/api/auth/session"
+      ? Response.json({ authenticated: true, user: { id: "other-admin", role: "host.admin" } }) : undefined);
+    await act(async () => actions.refresh());
+  }
+  expect(container.textContent).not.toContain(prunePlan(backupApp).planDigest);
+  expect(callsTo(archivePath(backupApp), "GET")).toHaveLength(2);
+  await act(async () => decision.resolve(true));
+  expect(callsTo(archivePath(backupApp) + "/cleanup")).toHaveLength(0);
+});
+
+it("discards a cleanup preview returned for a different application", async () => {
+  mockArchives();
+  overrideRequests(path => path.endsWith("/cleanup/plan") ? Response.json(prunePlan(otherBackupApp)) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Preview prune").click());
+  expect(backupButton("Apply prune")).toBeUndefined();
+  expect(container.textContent).not.toContain(prunePlan(otherBackupApp).planDigest);
+  expect(fixture.confirm).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("refreshes the current list and only reports a created backup for a record (created=%s)", async created => {
+  mockArchives();
+  const path = archivePath(backupApp);
+  overrideRequests((url, init) => url === path && init?.method === "POST"
+    ? Response.json({ backup: created ? archive(backupApp) : null }) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Create backup").click());
+  expect(callsTo(path, "GET")).toHaveLength(2);
+  if (created) expect(fixture.toast.success).toHaveBeenCalledWith("Backup created", { description: backupApp.displayName });
+  else {
+    expect(fixture.toast.success).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("No backup was created");
+  }
+});
+
+it("shows a saved archive despite restart failure without sending a second creation request", async () => {
+  mockArchives();
+  const path = archivePath(backupApp);
+  const message = "Backup saved. The app could not be restarted.";
+  overrideRequests((url, init) => url !== path ? undefined : init?.method === "POST"
+    ? Response.json({ code: "restart_failed", message, backupOutcome: "created", runtimeRecovery: "failed", backupId: "saved" }, { status: 500 })
+    : Response.json({ backups: callsTo(path).length ? [archive(backupApp, "saved-after-restart-error")] : [] }));
+  await visitBackups();
+  await act(async () => backupButton("Create backup").click());
+  expect(callsTo(path)).toHaveLength(1);
+  expect(container.textContent).toContain("saved-after-restart-error");
+  expect(container.textContent).toContain(message);
+  expect(fixture.toast.error).toHaveBeenCalledWith("Backup operation incomplete", expect.objectContaining({ description: message }));
+  expect(fixture.toast.success).not.toHaveBeenCalled();
+});
+
+it("distinguishes a saved backup from a runtime still waiting to resume", async () => {
+  mockArchives();
+  overrideRequests((path, init) => path === archivePath(backupApp) && init?.method === "POST"
+    ? Response.json({ backup: archive(backupApp), runtimeRecovery: "waiting" }) : undefined);
+  await visitBackups();
+  await act(async () => backupButton("Create backup").click());
+  expect(fixture.toast.warning).toHaveBeenCalledWith("Backup created", expect.objectContaining({ description: expect.stringMatching(/waiting/i) }));
+  expect(fixture.toast.success).not.toHaveBeenCalled();
+});
+
+it("also checks the backup result on the general action path", async () => {
+  mockArchives();
+  overrideRequests((path, init) => path === archivePath(backupApp) && init?.method === "POST"
+    ? Response.json({ backup: null }) : undefined);
+  await mount();
+  await act(async () => actions.runAppAction(backupApp, "backup"));
+  expect(callsTo(archivePath(backupApp))).toHaveLength(1);
+  expect(fixture.toast.success).not.toHaveBeenCalled();
+  expect(fixture.toast.error).toHaveBeenCalledWith("Backup operation incomplete", expect.objectContaining({ description: expect.stringContaining("No backup was created") }));
 });
 
 it("does not show a late backup read failure after navigating to Logs", async () => {
@@ -1411,6 +1732,7 @@ it.each([false, true])("retains an assigned ordinary user's Logs page and factua
 it.each([
   { section: "logs", logs: false, assigned: true },
   { section: "source", logs: true, assigned: true },
+  { section: "backups", logs: true, assigned: true },
   { section: "permissions", logs: true, assigned: true },
   { section: "logs", logs: true, assigned: false },
 ])("refuses an ordinary-user management deep link without the exact assigned Logs capability: %j", async ({ section, logs, assigned }) => {
@@ -1422,6 +1744,7 @@ it.each([
   expect(fixture.router.replace).toHaveBeenCalledWith("/");
   expect(container.querySelector("form")).toBeNull();
   expect(container.querySelector("pre")).toBeNull();
+  expect(callsTo(`/api/apps/${target.id}/backups`, "GET")).toHaveLength(0);
   expect(callsTo(`/api/apps/${target.id}/logs`, "GET")).toHaveLength(0);
   expect(callsTo(`/api/apps/${target.id}/health`, "GET")).toHaveLength(0);
 });

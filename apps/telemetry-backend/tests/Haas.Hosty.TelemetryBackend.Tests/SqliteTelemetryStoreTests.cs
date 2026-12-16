@@ -163,6 +163,51 @@ public sealed class SqliteTelemetryStoreTests : IDisposable
     }
 
     [Fact]
+    public void Retention_preview_is_read_only_and_reviewed_settings_survive_restart_and_bound_the_existing_pruner()
+    {
+        var s = Store();
+        var now = DateTimeOffset.UtcNow;
+        var old = now.AddDays(-2).ToUnixTimeMilliseconds();
+        s.RecordMetrics([new("app", "metric", Labels(), 1, old), new("app", "metric", Labels(), 2, now.ToUnixTimeMilliseconds())]);
+        s.RecordLogs([Log("app", old, 9, "persist")]);
+        s.RecordSpans([Span("app", "old", "span", null, old * 1_000_000, old * 1_000_000 + 1)]);
+        var baseline = s.GetRetention();
+        Assert.Equal("host", baseline.Source);
+        var limits = new RetentionLimits(1, 4, 1, 4_194_304);
+        var review = s.PreviewRetention("owner", new(baseline.Revision, "custom", limits), now);
+        Assert.Equal((1L, 0L, 1L), (review.ExpiredMetrics, review.ExpiredLogs, review.ExpiredSpans));
+        Assert.True(review.ActiveDatabaseBytes > 0);
+        Assert.Equal(baseline, s.GetRetention());
+        Assert.Single(s.QueryTraceSpans("old"));
+        Assert.Throws<RetentionConflictException>(() => s.ConfirmRetention("foreign", review.Id, now));
+        var changed = s.ConfirmRetention("owner", review.Id, now);
+        Assert.Equal(limits, changed.Limits);
+        s = Store();
+        Assert.Equal(changed, s.ConfirmRetention("owner", review.Id, now));
+        Assert.Throws<RetentionConflictException>(() => s.PreviewRetention("owner", new(baseline.Revision, "host", null), now));
+        s.Prune(now);
+        Assert.Single(Assert.Single(s.QueryMetrics("app", 0)).Points);
+        Assert.Empty(s.QueryTraceSpans("old"));
+        Assert.Equal("persist", Assert.Single(s.QueryOtlpLogs("app", 0, null, 10)).Body);
+        var reset = s.PreviewRetention("owner", new(changed.Revision, "host", null), now);
+        Assert.Equal(baseline.Limits, s.ConfirmRetention("owner", reset.Id, now).Limits);
+    }
+
+    [Fact]
+    public void Retention_rejects_invalid_limits_expired_and_superseded_reviews()
+    {
+        var s = Store();
+        var now = DateTimeOffset.UtcNow;
+        var draft = new RetentionDraft(s.GetRetention().Revision, "host", null);
+        Assert.Throws<ArgumentException>(() => s.PreviewRetention("owner", draft with { Source = "custom", Limits = new(0, 1, 1, 2) }, now));
+        var first = s.PreviewRetention("owner", draft, now);
+        var second = s.PreviewRetention("owner", draft, now);
+        Assert.Throws<RetentionConflictException>(() => s.ConfirmRetention("owner", first.Id, now));
+        Assert.Throws<RetentionConflictException>(() => s.ConfirmRetention("owner", second.Id, second.ExpiresAt));
+        Assert.Equal("initial", s.GetRetention().Revision);
+    }
+
+    [Fact]
     public void Prune_EvictsDataPastAgeCap()
     {
         var s = Store(metricsRetention: TimeSpan.FromMinutes(30));

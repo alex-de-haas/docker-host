@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { connect, type AddressInfo } from "node:net";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { WebSocket } from "ws";
 import { EventStreamTransport } from "./event-stream-transport.js";
 import { createGatewayServer } from "./server.js";
@@ -14,6 +14,8 @@ import { AuditReporter } from "./audit.js";
 import { FakeHarnessAdapter } from "./harness/fake.js";
 import { captureEnv } from "./test-env.js";
 import { AppContextError } from "./sessions/app-context.js";
+import { currentAgentAuthority } from "./agent-providers/context.js";
+import type { ConnectionService } from "./connections/service.js";
 
 const keys = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const publicKey = keys.publicKey.export({ format: "der", type: "spki" }).toString("base64");
@@ -40,7 +42,7 @@ beforeEach(async () => {
     response.end(JSON.stringify(validationStatus === 200 ? { active: true, userId: "owner", hostRole: role, activityRequired: activeUntil !== null, activeUntil } : { code: "token_revoked" }));
   })(); });
   const coreOrigin = await listen(core);
-  restore = captureEnv({ HOSTY_APP_ID: "hosty.harness", HOSTY_APP_SERVICE_TOKEN: "test-service", HOSTY_CORE_ORIGIN: coreOrigin, HOSTY_DELEGATED_TOKEN_PUBLIC_KEY: publicKey });
+  restore = captureEnv({ HOSTY_APP_ID: "hosty.harness", HOSTY_APP_INSTALLATION_ID: "test-installation", HOSTY_APP_SERVICE_TOKEN: "test-service", HOSTY_CORE_ORIGIN: coreOrigin, HOSTY_DELEGATED_TOKEN_PUBLIC_KEY: publicKey });
   dir = mkdtempSync(path.join(os.tmpdir(), "hosty-event-stream-"));
   store = new SessionStore(dir, path.join(dir, "cache"));
   manager = new SessionManager(store, new FakeHarnessAdapter(), new AuditReporter(null, null, "hosty.harness"), dir);
@@ -48,6 +50,7 @@ beforeEach(async () => {
   server = createGatewayServer(manager, new FakeHarnessAdapter()); origin = await listen(server);
 });
 afterEach(async () => {
+  vi.useRealTimers();
   for (const socket of sockets.splice(0)) socket.terminate();
   for (const transport of transports.splice(0)) transport.close();
   for (const extra of extras.splice(0)) await close(extra);
@@ -101,6 +104,45 @@ it("revalidates the captured actor credential, ignores upgrade cookies and consu
   noTicket.on("error", () => {}); sockets.push(noTicket); expect(await refused(noTicket)).toBe(401);
 });
 
+it("invalidates the owner session summary when a prompt is queued without starting a turn", async () => {
+  const view = await connected(await ticket("/api/session-summaries/events"));
+  await vi.waitFor(() => expect(view.chunks.join("")).toContain("event: stream.ready"));
+
+  const snapshot = await manager.messageQueue(sessionId, "owner");
+  const { queue } = await manager.messageQueueCommand(sessionId, "owner", { requestId: randomUUID(), expectedRevision: snapshot.revision,
+    command: { type: "enqueue", entryId: randomUUID(), text: "Make a change", attachments: [] } });
+  await vi.waitFor(() => expect(view.chunks.join("")).toContain("event: sessions.changed\ndata: {}\n\n"));
+
+  const response = await fetch(origin + "/api/sessions", { headers: { authorization: "Bearer hostyg_owner" } });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ sessions: [{ id: sessionId, status: "idle", lastUserPromptAt: queue.entries[0]!.createdAt }] });
+});
+
+it("retains ticket authority through real WebSocket upgrade and later remote usage sampling", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const admissions: string[] = [], samples: string[] = [];
+  const connections = {
+    get: vi.fn(async () => { admissions.push(String(await currentAgentAuthority())); return { id: "account", name: "Account", kind: "agent", revision: "1" }; }),
+    usage: vi.fn(async () => { samples.push(String(await currentAgentAuthority())); return { state: "unsupported", rows: [], observedAt: null }; }),
+  } as unknown as ConnectionService;
+  const extra = createGatewayServer(manager, new FakeHarnessAdapter(), null, null, null, null, connections); extras.push(extra);
+  const base = await listen(extra);
+  const issued = await fetch(base + "/api/event-stream-tickets", { method: "POST", headers: { authorization: "Bearer hostyg_owner", origin: base, "content-type": "application/json" },
+    body: JSON.stringify({ path: "/api/connections/account/usage/events" }) });
+  expect(issued.status).toBe(200);
+  const admission = await issued.json() as Admission, view = await connected(admission, base);
+  await vi.waitFor(() => expect(view.chunks.join("")).toContain('"state":"unsupported"'));
+  expect(admissions).toEqual(["hostyg_owner", "hostyg_owner"]); expect(samples).toEqual(["hostyg_owner"]);
+  await vi.advanceTimersByTimeAsync(30_000);
+  await vi.waitFor(() => expect(samples).toHaveLength(2));
+  expect(samples).toEqual(["hostyg_owner", "hostyg_owner"]);
+  role = "host.user";
+  await vi.advanceTimersByTimeAsync(30_000);
+  await vi.waitFor(() => expect(view.chunks.join("")).toContain('"state":"unavailable"'));
+  expect(samples).toHaveLength(2);
+  expect(credentials.every(value => value === "hostyg_owner")).toBe(true);
+});
+
 it("refuses an origin mismatch and a credential revoked after ticket admission", async () => {
   const admission = await ticket();
   expect(await refused(socketFor(admission, origin, { origin: "http://foreign.test" }))).toBe(403);
@@ -122,6 +164,58 @@ it("preserves delegated credential casing and the durable cursor while closing l
   await vi.waitFor(() => expect(events(view.chunks).some(event => event.type === "session_status")).toBe(true));
   expect(events(view.chunks).filter(event => event.type === "assistant_text")).toEqual([recent]);
   view.socket.close(); await vi.waitFor(() => expect(unsubscribe).toHaveBeenCalledTimes(1));
+});
+
+it("opens a recent window with an older pending approval and pages backwards for the owner", async () => {
+  const record = (await manager.getSession(sessionId))!;
+  const timestamp = new Date().toISOString();
+  const approval = { seq: record.lastEventSeq + 1, ts: timestamp, type: "approval_request", approvalId: "still-pending", toolName: "Write", input: {} };
+  await store.appendEvent(sessionId, approval);
+  for (let i = 1; i <= 8; i++) await store.appendEvent(sessionId, { seq: approval.seq + i, ts: timestamp, type: "assistant_text", text: "row " + i });
+  record.status = "awaiting_approval";
+  await store.saveRecord(record);
+
+  const view = await connected(await ticket(`/api/sessions/${sessionId}/events?after=0&recent=3`));
+  await vi.waitFor(() => expect(events(view.chunks).at(-1)).toMatchObject({ type: "session_status", status: "awaiting_approval" }));
+  const replay = events(view.chunks);
+  expect(replay[0]).toMatchObject({ type: "conversation_history_window", seq: 0, before: approval.seq + 6 });
+  expect(replay.filter(event => event.type === "approval_request")).toEqual([approval]);
+  expect(replay.filter(event => event.type === "assistant_text").map(event => String(event.text))).toEqual(["row 6", "row 7", "row 8"]);
+
+  const path = `/api/sessions/${sessionId}/history-page?before=${replay[0]!.before}&limit=3`;
+  const headers = { authorization: "Bearer hostyg_owner" };
+  const page = await fetch(origin + path, { headers });
+  expect(page.status).toBe(200);
+  expect(page.headers.get("cache-control")).toBe("no-store");
+  expect(await page.json()).toMatchObject({
+    events: [{ text: "row 3" }, { text: "row 4" }, { text: "row 5" }],
+    before: approval.seq + 3,
+  });
+  const unrelated = await manager.createSession({ createdBy: "another-user" });
+  expect((await fetch(origin + path.replace(sessionId, unrelated.id), { headers })).status).toBe(404);
+  expect((await fetch(origin + path.replace("limit=3", "limit=300"), { headers })).status).toBe(400);
+  expect((await mint(`/api/sessions/${sessionId}/events?after=1&recent=3`)).status).toBe(400);
+});
+
+it("opens from the latest prompt with its attachments and an exclusive cursor for older pages", async () => {
+  const first = (await store.readRecord(sessionId))!.lastEventSeq + 1;
+  const ts = new Date().toISOString();
+  const upload = { seq: first + 2, ts, type: "attachment_added", name: "capture.png", size: 507 };
+  const prompt = { seq: first + 3, ts, type: "user_message", text: "Take a look", attachments: [upload.name] };
+  const reply = { seq: first + 4, ts, type: "assistant_text", text: "Found it" };
+  for (const event of [{ seq: first, ts, type: "user_message", text: "Earlier prompt" },
+    { seq: first + 1, ts, type: "assistant_text", text: "Earlier reply" }, upload, prompt, reply])
+    await store.appendEvent(sessionId, event);
+
+  const view = await connected(await ticket(`/api/sessions/${sessionId}/events?after=0&recent=turn`));
+  await vi.waitFor(() => expect(events(view.chunks).at(-1)?.type).toBe("session_status"));
+  const replay = events(view.chunks);
+  expect(replay[0]).toMatchObject({ type: "conversation_history_window", before: prompt.seq });
+  expect(replay.filter(event => ["attachment_added", "user_message", "assistant_text"].includes(event.type))).toEqual([upload, prompt, reply]);
+  const page = await manager.conversationHistoryPage(sessionId, prompt.seq, 2);
+  expect(page.events.map(event => event.seq)).toEqual([first + 1, upload.seq]);
+  for (const query of ["after=1&recent=turn", "after=0&recent=-1", "after=0&recent=0", "after=0&recent=201", "after=0&recent=other"])
+    expect((await mint(`/api/sessions/${sessionId}/events?${query}`)).status).toBe(400);
 });
 
 it("replays a durable Unicode record larger than one MiB without truncation or blocking ordinary API requests", async () => {

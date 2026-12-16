@@ -35,7 +35,7 @@ public sealed class McpHttpTests
         Assert.Equal(
             [
                 "abort_workspace_merge", "acquire_workspace_lease", "agent_run_cancel", "agent_run_get", "agent_session_get",
-                "agent_session_list", "agent_session_providers", "app_create", "app_creation_capabilities", "app_creation_guide",
+                "agent_session_launch_options", "agent_session_list", "agent_session_profiles", "agent_session_providers", "app_create", "app_creation_capabilities", "app_creation_guide",
                 "app_creation_status", "app_local_status", "apply_app_dev_mode", "apply_app_update", "apply_app_update_source", "apply_app_update_sources", "commit_workspace",
                 "configure_workspace_runtime", "conversation_get", "conversation_list",
                 "decision_acknowledge", "decision_continuation", "decision_create", "decision_get", "decision_invalidate",
@@ -54,9 +54,10 @@ public sealed class McpHttpTests
                 "pr_publish", "pr_push", "pr_ready", "pr_resolve_review", "pr_status",
                 "prepare_workspace", "record_workspace_pull_requests", "refresh_workspace", "release_workspace_lease", "remote_connect",
                 "remote_fetch", "remote_push_base", "remote_status", "rename_workspace", "restart_app",
-                "restart_core", "search_audit", "select_app_execution_target", "select_workspace_execution", "start_app",
-                "stop_app", "tail_app_logs", "task_action", "task_create", "task_edit",
-                "task_get", "task_list", "task_options", "task_providers", "workflow_complete",
+                "restart_core", "search_audit", "select_app_execution_target", "select_workspace_execution", "start_app", "start_session",
+                "stop_app", "tail_app_logs", "task_action", "task_adopt", "task_bind_workspace", "task_create", "task_delegate", "task_edit",
+                "task_execution_get", "task_executor_options", "task_fail", "task_get", "task_list", "task_options", "task_plan",
+                "task_prepare_executor", "task_providers", "task_request_input", "task_result", "task_wait", "workflow_complete",
                 "workflow_pause", "workflow_resume", "workflow_status", "workspace_activation",
             ],
             names);
@@ -117,6 +118,11 @@ public sealed class McpHttpTests
         Assert.Contains("policyAmendment", publicationSchema);
         Assert.Contains("previousPolicy", publicationSchema);
         Assert.Contains("reason", publicationSchema);
+        foreach (var name in new[] { "workflow_complete", "workflow_resume", "workflow_pause" })
+        {
+            var schema = tools.Single(tool => tool.GetProperty("name").GetString() == name).GetProperty("inputSchema").GetRawText();
+            Assert.Equal(name == "workflow_pause", schema.Contains("\"confirm\"", StringComparison.Ordinal));
+        }
         var workspace = tools.Single(tool => tool.GetProperty("name").GetString() == "get_workspace");
         Assert.True(workspace.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
         var authority = workspace.GetProperty("_meta").GetProperty(CoreMcpCatalog.MetadataKey).GetProperty("authority");
@@ -275,6 +281,8 @@ public sealed class McpHttpTests
         var all = await CallToolAsync(client, admin, "search_audit", new { });
         Assert.Equal(2, all.GetProperty("entries").GetArrayLength());
         Assert.False(all.GetProperty("window").GetProperty("rangeClamped").GetBoolean());
+        Assert.Equal(0, all.GetProperty("window").GetProperty("skippedInvalidRecords").GetInt32());
+        Assert.False(all.TryGetProperty("warning", out _));
 
         // The pair: a filter that matches beside the same filter that does not. Either alone is
         // satisfied by a search that ignores its arguments entirely.
@@ -294,6 +302,56 @@ public sealed class McpHttpTests
         Assert.Equal("com.example.other", refused.GetProperty("entries")[0].GetProperty("resourceId").GetString());
     }
 
+    [Theory]
+    [InlineData("com.example.absent")]
+    [InlineData("com.example.single", "app.lifecycle.start")]
+    [InlineData("com.example.pair", "app.lifecycle.stop", "app.lifecycle.update")]
+    public async Task AuditSearchReturnsReadableMatchesAndFlagsSkippedRecords(string resourceId, params string[] expectedActions)
+    {
+        await using var harness = await CoreHttpHarness.StartAsync();
+        var audit = harness.Services.GetRequiredService<AuditStore>();
+        var paths = harness.Services.GetRequiredService<CoreDataPaths>();
+        var at = harness.Services.GetRequiredService<IClock>().UtcNow;
+        await audit.AppendAsync(Entry("app.lifecycle.update", "com.example.pair", "accepted", at));
+        await File.AppendAllTextAsync(paths.AuditLogPath, "private-audit-canary\nnull\n");
+        await audit.AppendAsync(Entry("app.lifecycle.start", "com.example.single", "succeeded", at));
+        await audit.AppendAsync(Entry("app.lifecycle.stop", "com.example.pair", "succeeded", at));
+        var admin = await SeedSessionAsync(harness, "host.admin");
+        using var client = harness.CreateClient();
+        await InitializeAsync(client, admin);
+
+        var result = await CallToolAsync(client, admin, "search_audit",
+            new { resourceId, actionPrefix = "app.lifecycle", limit = 3 });
+
+        Assert.Equal(expectedActions, result.GetProperty("entries").EnumerateArray()
+            .Select(entry => entry.GetProperty("action").GetString()));
+        var window = result.GetProperty("window");
+        Assert.Equal(expectedActions.Length, window.GetProperty("returned").GetInt32());
+        Assert.Equal(2, window.GetProperty("skippedInvalidRecords").GetInt32());
+        Assert.True(window.GetProperty("truncated").GetBoolean());
+        var warning = result.GetProperty("warning");
+        Assert.Equal("audit_record_invalid", warning.GetProperty("code").GetString());
+        Assert.True(Guid.TryParseExact(warning.GetProperty("diagnosticId").GetString(), "N", out _));
+        Assert.DoesNotContain("private-audit-canary", result.GetRawText());
+        Assert.DoesNotContain(paths.AuditLogPath, result.GetRawText());
+    }
+
+    [Fact]
+    public async Task AuditSearchReportsUnreadableStorageWithoutDisclosingItsPath()
+    {
+        await using var harness = await CoreHttpHarness.StartAsync();
+        var admin = await SeedSessionAsync(harness, "host.admin");
+        using var client = harness.CreateClient();
+        var paths = harness.Services.GetRequiredService<CoreDataPaths>();
+        Directory.CreateDirectory(paths.AuditLogPath);
+
+        var error = ReadToolError(await CallAsync(client, admin, "tools/call",
+            new { name = "search_audit", arguments = new { limit = 1, resourceId = "test-filter" } }));
+        Assert.Equal("audit_read_failed", error.GetProperty("code").GetString());
+        Assert.True(Guid.TryParseExact(error.GetProperty("diagnosticId").GetString(), "N", out _));
+        Assert.DoesNotContain(paths.AuditLogPath, error.GetRawText());
+    }
+
     [Fact]
     public async Task ReportsItsClampsRatherThanApplyingThemSilently()
     {
@@ -308,7 +366,7 @@ public sealed class McpHttpTests
         using var client = harness.CreateClient();
         await InitializeAsync(client, admin);
 
-        var clamped = await CallToolAsync(client, admin, "search_audit", new { rangeSeconds = 999_999_999, limit = 9_999 });
+        var clamped = await CallToolAsync(client, admin, "search_audit", new { rangeSeconds = 3_000_000_000L, limit = 9_999 });
         Assert.True(clamped.GetProperty("window").GetProperty("rangeClamped").GetBoolean());
         Assert.True(clamped.GetProperty("window").GetProperty("limitClamped").GetBoolean());
 
@@ -350,10 +408,11 @@ public sealed class McpHttpTests
 
         // plan_app_update is here too: it changes nothing, but it reaches the app's source and reports
         // what is available, which is not the "safe to call unattended" promise readOnlyHint makes.
-        string[] mutations = ["decision_acknowledge", "decision_continuation", "decision_create", "decision_invalidate", "decision_resolve", "decision_withdraw", "workflow_complete", "workflow_pause", "workflow_resume", "app_create", "pr_resolve_review", "pr_commit", "pr_configure", "pr_push", "pr_publish", "pr_link", "pr_ready", "pr_merge", "pr_complete", "pr_corrective", "remote_connect", "remote_fetch", "remote_push_base", "get_workspace_commit_review", "merge_workspace_upstream", "history_export_create", "history_export_acknowledge", "history_export_revoke", "history_share_create", "history_share_revoke", "task_create", "task_edit", "task_action", "agent_run_cancel", "environment_consumer_reconcile", "environment_consumer_register", "environment_consumer_release", "environment_api", "environment_create", "environment_finish", "environment_restart", "environment_setup", "environment_start", "environment_stop", "workspace_activation", "apply_app_dev_mode", "start_app", "stop_app", "restart_app", "restart_core", "plan_app_update", "apply_app_update", "plan_app_update_source", "apply_app_update_source", "apply_app_update_sources",
+        string[] mutations = ["decision_acknowledge", "decision_continuation", "decision_create", "decision_invalidate", "decision_resolve", "decision_withdraw", "workflow_complete", "workflow_pause", "workflow_resume", "app_create", "pr_resolve_review", "pr_commit", "pr_configure", "pr_push", "pr_publish", "pr_link", "pr_ready", "pr_merge", "pr_complete", "pr_corrective", "remote_connect", "remote_fetch", "remote_push_base", "get_workspace_commit_review", "merge_workspace_upstream", "history_export_create", "history_export_acknowledge", "history_export_revoke", "history_share_create", "history_share_revoke", "task_create", "task_edit", "task_action", "agent_run_cancel", "start_session", "environment_consumer_reconcile", "environment_consumer_register", "environment_consumer_release", "environment_api", "environment_create", "environment_finish", "environment_restart", "environment_setup", "environment_start", "environment_stop", "workspace_activation", "apply_app_dev_mode", "start_app", "stop_app", "restart_app", "restart_core", "plan_app_update", "apply_app_update", "plan_app_update_source", "apply_app_update_source", "apply_app_update_sources",
             "prepare_workspace", "refresh_workspace", "commit_workspace", "merge_workspace_target", "abort_workspace_merge",
             "acquire_workspace_lease", "release_workspace_lease", "record_workspace_pull_requests", "rename_workspace", "delete_workspace",
-            "select_app_execution_target", "select_workspace_execution", "configure_workspace_runtime"];
+            "select_app_execution_target", "select_workspace_execution", "configure_workspace_runtime",
+            "task_adopt", "task_bind_workspace", "task_delegate", "task_fail", "task_plan", "task_prepare_executor", "task_request_input", "task_result", "task_wait"];
         var tools = await CallAsync(client, admin, "tools/list", new { });
         foreach (var tool in tools.GetProperty("tools").EnumerateArray())
         {
@@ -452,6 +511,11 @@ public sealed class McpHttpTests
         // so a non-admin never learns which apps exist.
         using var nonAdmin = await PostAsync(client, member, Envelope(1, "initialize", InitializeParams));
         Assert.Equal(HttpStatusCode.Forbidden, nonAdmin.StatusCode);
+
+        using var deniedAudit = await PostAsync(client, member, Envelope(2, "tools/call",
+            """{"name":"search_audit","arguments":{"limit":1}}"""));
+        Assert.Equal(HttpStatusCode.Forbidden, deniedAudit.StatusCode);
+        Assert.Contains("admin_required", await deniedAudit.Content.ReadAsStringAsync());
     }
 
     [Theory]

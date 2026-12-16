@@ -1,71 +1,27 @@
 ---
 created: 2026-10-05
-updated: 2026-11-03
-summary: A per-chat Normal or Autonomous mode that controls whether native commands and file changes ask for approval.
-components: [apps/core, apps/harness]
+updated: 2026-12-08
+summary: Agents run available native commands and edits autonomously while configured MCP Ask rules require an operator decision.
+components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime]
 ---
 
 # Assistant Session Autonomy
 
-Harness exposes **Normal** and **Autonomous** through an icon-only button beneath the message
-composer, beside the provider selector. Normal uses a shield; Autonomous uses a shield with an
-exclamation mark. The menu repeats each icon before its mode name. The button retains the current
-mode in its accessible label and tooltip. The choice belongs to the chat and survives reopening and
-Harness restarts. Missing values in older records mean Normal. Selecting a mode does not send a
-message or start a model.
+New chats, resumed chats, handoffs, feedback conversations and task attempts use the provider’s available native tools without prompting for individual commands or file changes. The composer and launch settings offer a single execution policy. The next turn of a conversation saved with Normal uses the same policy. Task adoption retains its execution checkpoint and proceeds without a mode decision.
 
-Normal retains the existing native provider approval behavior and per-tool MCP rules. Autonomous
-runs native commands and file changes without approval and treats default Ask as unprompted for enabled,
-discovered MCP tools in that chat. Disabled tools remain unavailable; dispatch still rechecks tool
-identity, definition, policy, cancellation, target grants and Core authorization. The setting is not
-a repository sandbox: native access follows the Harness process permissions. Core API permissions
-do not constrain arbitrary commands' direct filesystem or network access.
+Codex sends `approvalPolicy: "never"` on thread creation, resume and turn start. Its sandbox follows the provider’s native execution capabilities. Claude enables `bypassPermissions` on hosts with the full native tool set. Restricted providers enforce their supported tool set. Ollama runs its available command and patch tools directly. Operator questions still wait for an answer.
 
-Only an authenticated administrator who owns the chat can set its mode through
-`PUT /api/sessions/{id}/autonomy`. Provider handoff credentials cannot use that endpoint. A handoff
-payload cannot set autonomy; new handoff conversations retain Normal, including operator immediate
-handoffs. Prepared or queued handoffs and running/approval-waiting/question-waiting chats reject mode
-changes. The composer disables sending while a change is being saved and shows confirmed state or
-an error. Other open views refresh on the persisted `session_autonomy_changed` event.
-
-A mode change stops an idle native client, unregisters its tool routes and cancels pending broker
-requests. The next message resumes its native history with the selected mode. Codex receives explicit
-sandbox and approval policy on start, resume and every turn: read-only/untrusted for Normal,
-danger-full-access/never for Autonomous. Claude receives default or bypassPermissions respectively,
-with the SDK's explicit bypass enablement only for Autonomous. MCP remains behind the Harness broker.
-Changing mode does not select a different provider or credential.
-
-Closing a tab does not stop a run. Stop interrupts the provider before a mode can be changed; a mode
-change governs subsequent dispatch. Neither control promises termination of host processes that
-have detached from the provider. Restoring Normal does not undo completed changes.
-
-Agent context tools use the same Ask / Run unprompted / Disabled policy in both modes.
-Autonomous runs enabled context operations without an extra attachment confirmation; current
-user identity and session ownership are still checked. Source preparation is independent of
-context selection and continues to use Core's source and participant authority.
+When Harness resumes a conversation on an older provider that advertises configurable native approvals, it requests autonomous execution within that provider’s capabilities. Current providers also accept a replay of a previously prepared configuration. A fresh ordinary turn uses the updated configuration, while an outstanding answer resumes its original question.
 
 ## Core Tool Authority
 
-Native approval mode and Core authorization are separate. MCP and workspace calls use the
-assistant app's [active authorization](../app-activity-window/feature.md#assistant-activity-authorization),
-with no additional approval for each conversation. Core checks the live authorizing sign-in, app
-user access, installation identity and existing grants. Continuous sessions have no independent
-hourly deadline. Normal and Autonomous neither add permissions nor extend principal lifetime.
-Standard app recovery updates all live conversations of that actor while preserving runs and drafts.
+Tool access comes from the current Core grants, provider capabilities and selected MCP tools. A provider’s operating-system permissions govern native shell and file access. Changing the Harness deployment profile does not select a different execution environment for an independent provider.
 
-Explicit per-tool Ask rules remain approval requirements in Autonomous mode. Run unprompted and
-Disabled retain their selected behavior; autonomy does not override an explicit MCP approval choice.
+An explicitly configured **Ask** tool waits for an operator decision. **Disabled** prevents dispatch. The MCP broker rechecks tool identity, definition and authority before forwarding a call. General tools with no saved invocation preference run without prompting. Task workflow tools retain their separate invocation policy. See [MCP approval rules](../assistant-approval-rules/feature.md).
 
 ## Testing Expectations
 
-- Session/API tests cover Normal defaults, persistence, ownership, busy rejection, restart/resume,
-  downgrade, provider credential refusal and ignored handoff autonomy fields.
-- Protocol fixtures check actual Codex start/resume/turn parameters and Claude SDK options/callbacks;
-  Normal is restored after Autonomous. These deterministic tests use no paid model calls and do not
-  prove live provider command execution or cross-platform process termination.
-- MCP tests cover unprompted default Ask and preserved explicit Ask in the selected chat, unaffected other chats, Disabled and policy
-  revocation between authorization and dispatch.
-- Component tests cover the selector, process-access description, running states, save failures and
-  composer blocking during persistence.
-- Core tests cover shared activity across chats, app expiry, normal renewal, browser-session
-  expiry/idle/revocation and preserved permission/installation checks.
+- Exercise fresh and resumed sessions with provider protocol fixtures and check the options sent on every turn.
+- Run a native command or edit without an approval event, answer a real question, and check restricted tools stay unavailable.
+- Check explicit MCP Ask, denial, Disabled, inherited policy and revocation immediately before dispatch.
+- Exercise a legacy chat, a feedback launch and adoption of a task on the current session.

@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import { AgentProfiles } from "./agent-profiles";
+import { ActionToastProvider } from "./action-feedback";
 import * as api from "@/lib/profiles-api";
 import { listAgentConnections } from "@/lib/assistant-api";
 vi.mock("@/lib/profiles-api", () => ({ listProfiles: vi.fn(), profileSkills: vi.fn(), saveProfile: vi.fn(), deleteProfile: vi.fn(), defaultProfile: vi.fn(), connectionModels: vi.fn() }));
@@ -18,6 +19,22 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === name)!;
+it("marks only the chosen profile action busy and shows its result in a toast", async () => {
+  const second = { ...profile, id: "review", name: "Reviewer" };
+  const directory = { revision: 4, defaultId: profile.id, profiles: [profile, second] };
+  vi.mocked(api.listProfiles).mockResolvedValue(directory);
+  let finish!: (value: api.ProfileDirectory) => void;
+  vi.mocked(api.defaultProfile).mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  await act(async () => root.render(<ActionToastProvider><AgentProfiles /></ActionToastProvider>));
+  await act(async () => button("Set default Reviewer").click());
+  expect(button("Saving…").getAttribute("aria-busy")).toBe("true");
+  expect(button("Saving…").disabled).toBe(true);
+  expect(button("Clear default Planner").getAttribute("aria-busy")).not.toBe("true");
+  expect(document.querySelector('[data-slot="action-toast"]')).toBeNull();
+  await act(async () => finish({ ...directory, defaultId: second.id }));
+  expect(button("Clear default Reviewer").disabled).toBe(false);
+  expect(document.querySelector('[data-slot="action-toast"]')?.textContent).toContain("Reviewer is the default profile for new chats.");
+});
 it("keeps profiles visible when provider discovery is unavailable", async () => {
   vi.mocked(listAgentConnections).mockRejectedValue(new Error("Worker unavailable"));
   await act(async () => root.render(<AgentProfiles />));

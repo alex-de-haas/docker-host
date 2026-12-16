@@ -2,8 +2,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ActionToastProvider } from "./action-feedback";
 import { McpAccess } from "./mcp-access";
 import { GatewaySettings } from "./gateway-settings";
+import { SpeechSettingsPanel } from "./speech-settings";
 import { AgentRuntime } from "./agent-runtime";
 import { ApiError, call, loadSettings, saveSettings, type SettingsResponse } from "../lib/api";
 vi.mock("../lib/api", async original => ({ ...await original<typeof import("../lib/api")>(), call: vi.fn(), loadSettings: vi.fn(), saveSettings: vi.fn() }));
@@ -23,13 +25,13 @@ beforeEach(() => {
     instructions: [{ appId: "notes", identity: "notes-1", digest: "content-1", markdown: "Reviewed notes guidance", approved: false }],
   };
   vi.mocked(loadSettings).mockImplementation(async () => structuredClone(data));
-  vi.mocked(call).mockImplementation(async (url) => Response.json(url === "/settings/tools" ? { catalogs: data.toolCatalogs } : url === "/settings/mcp/review" ? { id: "review", status: "succeeded", approvalUrl: "https://core.test/install/confirm/review" } : {}));
+  vi.mocked(call).mockImplementation(async (url) => Response.json(url === "/settings/tools" ? { catalogs: data.toolCatalogs } : url === "/settings/mcp/review" ? { id: "review", status: "succeeded", approvalUrl: "https://core.test/install/confirm/review" } : url === "/profiles" ? { revision: 1, profiles: [], defaultId: null } : url === "/connections" ? { connections: [], defaultId: null, providers: [] } : url === "/skills" ? { skills: [] } : {}));
   vi.spyOn(window, "open").mockReturnValue(null); refresh.mockResolvedValue(undefined);
   container = document.createElement("div"); document.body.append(container); root = createRoot(container);
 });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 const render = async () => {
-  await act(async () => root.render(<McpAccess data={data} busy={false} error={null} status={null} feedbackAppId={null} onRefresh={refresh} onSave={vi.fn()} />));
+  await act(async () => root.render(<ActionToastProvider><McpAccess data={data} onSaved={refresh} /></ActionToastProvider>));
   vi.mocked(call).mockClear();
 };
 const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes(text))!;
@@ -189,7 +191,7 @@ it("discard after a local failure retains access already approved in Core", asyn
 const renderSettings = async () => {
   data.agentConnections = false;
   vi.mocked(saveSettings).mockImplementation(async patch => { data = { ...data, settings: { ...data.settings, ...patch } }; return structuredClone(data); });
-  await act(async () => root.render(<GatewaySettings section="prompt" />));
+  await act(async () => root.render(<ActionToastProvider><GatewaySettings section="prompt" /></ActionToastProvider>));
 };
 const editInput = async (id: string, value: string) => act(async () => {
   const input = document.getElementById(id) as HTMLInputElement;
@@ -210,6 +212,7 @@ it("keeps retention edits as drafts with Off/null and integer limits through the
   expect(saveSettings).not.toHaveBeenCalled();
   await click(button("Save retention"));
   expect(saveSettings).toHaveBeenCalledExactlyOnceWith({ retention: { ordinaryDays: 3650, completedWorkspaceDays: null } });
+  expect(container.querySelector('[data-slot="action-toast"]')?.textContent).toContain("Retention settings saved");
 });
 it("uses explicit label activation for immediate handoffs and restores confirmed policy on refusal without losing drafts", async () => {
   await renderSettings(); await editInput("ordinary-retention", "30");
@@ -221,11 +224,12 @@ it("uses explicit label activation for immediate handoffs and restores confirmed
   await click(label);
   expect(saveSettings).toHaveBeenCalledExactlyOnceWith({ immediateHandoffs: true });
   expect(checkbox.disabled).toBe(true);
+  expect(checkbox.getAttribute("aria-busy")).toBe("true");
   await click(label);
   expect(saveSettings).toHaveBeenCalledTimes(1);
   await act(async () => reject(new Error("Handoff update refused")));
   expect(checkbox.getAttribute("aria-checked")).toBe("false");
-  expect(container.textContent).toContain("Handoff update refused");
+  expect(container.querySelector('[data-slot="action-toast"][data-variant="error"]')?.textContent).toContain("Handoff update refused");
   expect((document.getElementById("ordinary-retention") as HTMLInputElement).value).toBe("30");
   await click(label);
   expect(checkbox.getAttribute("aria-checked")).toBe("true");
@@ -234,31 +238,49 @@ it("uses explicit label activation for immediate handoffs and restores confirmed
   expect(checkbox.getAttribute("aria-checked")).toBe("false");
 });
 
+it("keeps the active speech choice busy until its confirmed settings reload", async () => {
+  const provider = { appId: "speech", installationId: "one", key: "named", displayName: "Named provider", available: true };
+  const roster = { selected: null, providers: [provider], granted: true };
+  const settings = { account: "test", revision: 1, roles: { "speech-to-text": roster, "text-to-speech": roster } };
+  const reload = Promise.withResolvers<Response>();
+  vi.mocked(call).mockResolvedValueOnce(Response.json(settings)).mockResolvedValueOnce(Response.json({ revision: 2 })).mockReturnValueOnce(reload.promise);
+  await act(async () => root.render(<ActionToastProvider><SpeechSettingsPanel /></ActionToastProvider>));
+  const choice = container.querySelector<HTMLElement>('[aria-labelledby="speech-to-text"]')!;
+  await act(async () => choice.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+  await click([...document.querySelectorAll<HTMLElement>('[role="option"]')].find(node => node.textContent === provider.displayName)!);
+  expect(choice.getAttribute("aria-busy")).toBe("true");
+  expect(container.querySelector('[aria-labelledby="text-to-speech"]')?.getAttribute("aria-busy")).toBe("false");
+  expect(container.querySelector('[data-slot="action-toast"]')).toBeNull();
+  await act(async () => reload.resolve(Response.json({ ...settings, revision: 2, roles: { ...settings.roles, "speech-to-text": { ...roster, selected: provider } } })));
+  expect(choice.getAttribute("aria-busy")).toBe("false");
+  expect(container.querySelector('[data-slot="action-toast"]')?.textContent).toContain("Dictation saved.");
+});
+
 it("distinguishes runtime discovery failure from pending reads and retains confirmed runtime on refresh failure", async () => {
   let rejectFirst!: (cause: Error) => void;
   vi.mocked(call).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }));
   await act(async () => root.render(<AgentRuntime />));
-  expect(container.querySelector('[role="status"]')?.textContent).toBe("Checking worker…");
+  expect(container.querySelector('[role="status"]')?.textContent).toBe("Checking runtime…");
   expect(container.textContent).toContain("Loading runtime…");
   await act(async () => rejectFirst(new Error("Runtime discovery offline")));
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("Runtime discovery offline");
-  expect(container.querySelector('[role="status"]')?.textContent).toBe("Worker status unavailable");
+  expect(container.querySelector('[role="status"]')?.textContent).toBe("Runtime status unavailable");
   expect(container.textContent).toContain("Runtime unavailable");
   expect(container.textContent).not.toContain("Loading runtime…");
   let completeRefresh!: (response: Response) => void;
   vi.mocked(call).mockImplementationOnce(() => new Promise(resolve => { completeRefresh = resolve; }));
   await click(button("Refresh"));
   expect(button("Refresh").disabled).toBe(true);
-  expect(container.querySelector('[role="status"]')?.textContent).toBe("Checking worker…");
-  await act(async () => completeRefresh(Response.json({ defaultMode: "docker", worker: { available: true, ready: false, reason: "Worker authorization pending" } })));
+  expect(container.querySelector('[role="status"]')?.textContent).toBe("Checking runtime…");
+  await act(async () => completeRefresh(Response.json({ defaultMode: "docker", providers: "independent" })));
   expect(container.textContent).toContain("Docker");
-  expect(container.querySelector('[role="status"]')?.textContent).toBe("Worker is connecting");
+  expect(container.querySelector('[role="status"]')?.textContent).toBe("Independent providers");
   vi.mocked(call).mockRejectedValueOnce(new Error("Refresh offline"));
   await click(button("Refresh"));
   expect(container.textContent).toContain("Docker");
-  expect(container.querySelector('[role="status"]')?.textContent).toBe("Last observed: Worker is connecting");
+  expect(container.querySelector('[role="status"]')?.textContent).toBe("Last observed: Independent providers");
   expect(container.querySelector('[role="alert"]')?.textContent).toBe("Refresh offline");
-  expect(container.textContent).not.toContain("Checking worker…");
+  expect(container.textContent).not.toContain("Checking runtime…");
   expect(button("Refresh").disabled).toBe(false);
 });
 
@@ -274,11 +296,11 @@ it("labels initial tool discovery as loading instead of asking for a second refr
   data.toolCatalogs = [];
   const read = deferredCatalogRead();
   vi.mocked(call).mockReturnValueOnce(read.promise);
-  await act(async () => root.render(<McpAccess data={data} busy={false} error={null} status={null} feedbackAppId={null} onRefresh={refresh} onSave={vi.fn()} />));
+  await act(async () => root.render(<ActionToastProvider><McpAccess data={data} onSaved={refresh} /></ActionToastProvider>));
   await click(button("Notes"));
   expect(container.querySelector('[role="status"]')?.textContent).toBe("Loading tools…");
   expect(container.querySelector(".hosty-grid-loader")).not.toBeNull();
-  expect(button("Loading…").disabled).toBe(true);
+  expect(button("Refresh tools").disabled).toBe(true);
   expect(container.querySelector('[aria-label="Allow Notes"]')?.hasAttribute("disabled")).toBe(true);
   expect(container.textContent).not.toContain("Refresh tools to load");
   expect(call).toHaveBeenCalledExactlyOnceWith("/settings/tools", { signal: expect.any(AbortSignal) });
@@ -314,7 +336,7 @@ it("settles a failed initial catalog read and loads catalogs on an explicit retr
 it("aborts entry discovery on unmount and ignores its late completion", async () => {
   const read = deferredCatalogRead();
   vi.mocked(call).mockReturnValueOnce(read.promise);
-  await act(async () => root.render(<McpAccess data={data} busy={false} error={null} status={null} feedbackAppId={null} onRefresh={refresh} onSave={vi.fn()} />));
+  await act(async () => root.render(<ActionToastProvider><McpAccess data={data} onSaved={refresh} /></ActionToastProvider>));
   const signal = vi.mocked(call).mock.calls[0]?.[1]?.signal;
   expect(signal?.aborted).toBe(false);
   await act(async () => root.render(null));
@@ -334,7 +356,7 @@ it("retains access drafts while refreshed tool discovery is pending and when it 
   await click(button("Refresh tools"));
   expect(container.querySelector('[aria-label="Allow Media"]')?.getAttribute("data-state")).toBe("checked");
   expect(container.textContent).toContain("Unsaved changes");
-  expect(container.querySelector(".hosty-grid-loader")).not.toBeNull();
+  expect(button("Refreshing tools…").getAttribute("aria-busy")).toBe("true");
   await act(async () => read.resolve(Response.json({ catalogs: data.toolCatalogs })));
   expect(container.querySelector(".hosty-grid-loader")).toBeNull();
   expect(container.querySelector('[aria-label="Allow Media"]')?.getAttribute("data-state")).toBe("checked");
@@ -404,10 +426,77 @@ it("uses the migrated policy and revision from initial discovery on the first sa
   const preferences = vi.mocked(call).mock.calls.find(args => args[0] === "/settings/mcp/preferences")!;
   expect(JSON.parse(preferences[1]!.body as string).revision).toBe("after-migration");
 });
+
+function chatWorkflowCatalog() {
+  const provider = "hosty:chat-workflow";
+  data.toolCatalogs!.push({ provider, identity: "chat-1", tools: [{ name: "subagent_spawn" }, { name: "subagent_wait" }] });
+  return (name: string) => JSON.stringify([provider, name]);
+}
+async function chooseApproval(label: string, option: string) {
+  const control = container.querySelector<HTMLElement>(`[aria-label="Approval for ${label}"]`)!;
+  await act(async () => control.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+  await click([...document.querySelectorAll<HTMLElement>('[role="option"]')].find(node => node.textContent === option)!);
+}
+
+it("saves an explicit Ask for an application tool even when the provider also asks", async () => {
+  data.settings.mcpDefaults!.notes = { identity: "notes-1", mode: "ask" };
+  await render(); await click(button("Notes"));
+  expect(container.querySelector('[aria-label="Approval for delete"]')?.textContent).toBe("Use default");
+  await chooseApproval("delete", "Ask"); await save();
+  const preferences = vi.mocked(call).mock.calls.find(([endpoint]) => endpoint === "/settings/mcp/preferences")!;
+  expect(JSON.parse(preferences[1]!.body as string)).toMatchObject({
+    rules: { '["notes","delete"]': { identity: "notes-1", mode: "ask" } }, removeRules: [], resetProviders: [],
+  });
+});
+
+it("saves explicit child-chat Ask and Disabled as local preferences without Core review", async () => {
+  const key = chatWorkflowCatalog();
+  await render(); await click(button("Chat subagents"));
+  expect(container.querySelector('[aria-label="Allow Chat subagents"]')).toBeNull();
+  expect(container.querySelector('[aria-label="Approval for subagent_spawn"]')?.textContent).toBe("Use default");
+  await chooseApproval("subagent_spawn", "Ask");
+  await click(document.getElementById("tool-hosty:chat-workflow-subagent_wait")!);
+  await save();
+  expect(vi.mocked(call).mock.calls.map(([endpoint]) => endpoint)).toEqual(["/settings/mcp/preferences"]);
+  expect(JSON.parse(vi.mocked(call).mock.calls[0]![1]!.body as string)).toMatchObject({ defaults: {}, resetProviders: [],
+    rules: { [key("subagent_spawn")]: { identity: "chat-1", mode: "ask" }, [key("subagent_wait")]: { identity: "chat-1", mode: "disabled" } } });
+});
+
+it.each(["Chat subagents", "all enabled tools"])("pins bulk %s changes only for offered enabled child-chat tools", async label => {
+  const key = chatWorkflowCatalog();
+  data.settings.mcpToolRules![key("subagent_wait")] = { identity: "chat-1", mode: "disabled" };
+  await render(); await chooseApproval(label, "Do not ask"); await save();
+  expect(vi.mocked(call).mock.calls.map(([endpoint]) => endpoint)).toEqual(["/settings/mcp/preferences"]);
+  const input = JSON.parse(vi.mocked(call).mock.calls[0]![1]!.body as string);
+  expect(input.rules).toEqual({ [key("subagent_spawn")]: { identity: "chat-1", mode: "run" } });
+  expect(input.defaults).not.toHaveProperty("hosty:chat-workflow");
+  expect(input.resetProviders).not.toContain("hosty:chat-workflow");
+  expect(input.removeRules).toEqual([]);
+});
+
+it("restores the default by removing the child-chat rule", async () => {
+  const key = chatWorkflowCatalog();
+  data.settings.mcpToolRules![key("subagent_spawn")] = { identity: "chat-1", mode: "ask" };
+  await render(); await click(button("Chat subagents")); await chooseApproval("subagent_spawn", "Use default"); await save();
+  expect(vi.mocked(call).mock.calls.map(([endpoint]) => endpoint)).toEqual(["/settings/mcp/preferences"]);
+  expect(JSON.parse(vi.mocked(call).mock.calls[0]![1]!.body as string)).toMatchObject({ defaults: {}, rules: {}, removeRules: [key("subagent_spawn")] });
+});
+
 it("labels the remaining local tools with the actual owning application", async () => {
   data.toolCatalogs!.push({ provider: "hosty:development", identity: "local", localOwner: { appId: "custom.agent", displayName: "Independent assistant" }, tools: [{ name: "task_result" }] });
   await render();
   expect(button("Independent assistant").textContent).toContain("1/1");
   expect(container.textContent).not.toContain("Development tools");
   expect(container.querySelector('section[aria-label="Applications"]')?.textContent).toContain("Independent assistant");
+});
+
+
+it("opens Agent profiles and keeps provider account management in the provider apps", async () => {
+  await act(async () => root.render(<GatewaySettings />));
+  const tabs = [...container.querySelectorAll('[role="tab"]')];
+  expect(tabs.map(tab => tab.textContent)).not.toContain("Agent providers");
+  expect(tabs.find(tab => tab.textContent === "Agent profiles")?.getAttribute("aria-selected")).toBe("true");
+  expect(tabs.map(tab => tab.textContent)).not.toContain("Translation providers");
+  expect(vi.mocked(call).mock.calls.map(args => args[0])).not.toContain("/settings/translation");
+  expect(vi.mocked(call).mock.calls.map(args => args[0])).not.toContain("/runtime");
 });

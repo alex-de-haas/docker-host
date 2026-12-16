@@ -1,6 +1,6 @@
 ---
 created: 2026-05-12
-updated: 2026-11-12
+updated: 2026-12-14
 summary: The repository layout, release artifacts and versioning rules for every component.
 ---
 
@@ -21,6 +21,9 @@ Hosty uses one repository for:
 - `apps/marketplace` - Hosty Marketplace, the optional catalog storefront system app;
 - `apps/demo-app` - the first-party example runtime app;
 - `apps/cli` - the standalone `hosty` CLI;
+- `apps/harness` - the conversation/task coordinator, with its API/UI Docker service;
+- `apps/codex-provider`, `apps/claude-code-provider` and `apps/ollama-provider` - independent Local agent apps;
+- `packages/agent-provider-runtime` - shared provider mechanisms, without a separate running service;
 - `apps/shell-swift` - the native Apple client (iOS, iPadOS, macOS) for a Hosty host;
 - `apps/shell-cardputer` - native M5Stack Cardputer ADV operator-console firmware;
 - `skills/hosty-app-skill` - the repository-shipped Codex skill for wrapping apps as Hosty runtime apps;
@@ -57,12 +60,17 @@ independently of the platform, browser Shell, and Apple client.
 
 ### .NET build toolchain
 
-`global.json` requires .NET SDK 10.0.401 or a later .NET 10 feature band/patch through
-`rollForward: latestFeature`. Core and CLI retain `net10.0` and Native AOT publication.
-The SDK floor includes runtime/Native AOT compiler 10.0.12, which first shipped the
-[Mach-O relocation fix](https://github.com/dotnet/runtime/pull/132171) for Apple's
-`too many large addends` linker assertion; the older 10.0.11 compiler can fail on Xcode 27.1.
-No classic-linker override or separate LLVM linker is required.
+`global.json` requires .NET SDK 11.0.100 or a later .NET 11 feature band/patch through
+`rollForward: latestFeature`. Core, CLI and their test/acceptance projects target `net11.0`;
+Core and CLI retain Native AOT publication. The platform's x64 releases require
+[x86-64-v2 hardware](https://learn.microsoft.com/en-us/dotnet/core/compatibility/jit/11/minimum-hardware-requirements).
+The release targets remain macOS arm64, Linux arm64/x64, and Windows x64.
+
+The independently versioned application SDK retains `net8.0;net10.0`, and Telemetry
+retains its .NET 10 runtime. Their test jobs install the compatibility SDK 10.0.402
+alongside the root SDK. Telemetry's Docker builder and release publisher select SDK 11;
+its final image remains ASP.NET 10. The compiler change does not remove older SDK
+consumer targets or require a .NET 11 runtime for Telemetry.
 
 Validate macOS Core publication with `npm run core:aot` and CLI with
 `dotnet publish apps/cli/src/Haas.Hosty.Cli/Haas.Hosty.Cli.csproj -c Release -r osx-arm64 --self-contained true`.
@@ -71,9 +79,18 @@ publication and execution on one architecture do not establish other release tar
 
 ### The shared root lockfile
 
-The Node runtime apps, `apps/harness` and `packages/app-sdk` resolve
-through one root `package.json` / `package-lock.json` pair (npm workspaces). A component boundary in the
-diagram above is therefore not a dependency boundary: one lockfile decides what all of them install.
+The Node runtime apps, agent providers, shared agent runtime and `packages/app-sdk` resolve
+through one root `package.json` / `package-lock.json` pair (npm workspaces). Artifact inputs project
+that lock's reachable workspace/dependency graph rather than treating every archive entry as an
+input to every application. `scripts/npm-workspace.mjs` preserves actual nested installation paths,
+resolved archives/integrities and required peer/optional dependencies.
+
+Local providers prepare immutable generations in their separate Core app caches. Their snapshot
+contains the selected app, shared runtime/SDK and build dependencies; it excludes other providers'
+optional native SDK peers and SDK test/UI toolchains. Setup installs and bundles inside that private
+snapshot, with input/Node/OS/architecture keys and atomic publication. Starting a provider imports its
+prepared executable. It does not prune shared worktree `node_modules` or alter an older generation
+used by another process. See [Agent provider execution](../agent-provider-interface/feature.md).
 
 The root `overrides` block is that shared tree's **security floor**. It currently holds
 `"postcss": "^8.5.26"`, above the `8.5.23` that patches GHSA-fxqj-rqcc-2cmp. Two properties of how it is
@@ -105,28 +122,41 @@ commit probe in [Runtime App Update](../runtime-app-update/feature.md) for sourc
 
 [CI Feedback Loop](../ci-feedback-loop/feature.md) owns automatic affected checks, explicit local integration, the stable `ci-required` aggregate and the development/review readiness rules.
 
-`ci.yml` runs on every PR and main push without a workflow-level path filter. Cheap policy, version and documentation checks run first; affected component checks run in parallel. Core unit tests and NativeAOT are separate jobs. Manual exact-revision CI runs the remaining normal checks; expensive native/Docker acceptance uses explicit local commands. Shared web changes affect Shell/Harness; root Node dependencies affect Node consumers; genuine .NET toolchain/configuration changes affect .NET consumers. Strictly verified platform version-only metadata does not run every native scenario.
+Required CI runs once for each PR merge candidate targeting `main`. Nx selects projects and
+prerequisites from the base-to-merge diff. The workflow allocates runner groups by capability
+and requires the stable `ci-required` aggregate. The repository admission policy requires a
+green, up-to-date PR, zero approvals and enforcement for administrators and automation.
+The [CI migration plan](../ci-feedback-loop/plan.md) tracks hosted acceptance of the cutover.
 
 ### Ready release publication
 
-[`ready-releases.yml`](../../../.github/workflows/ready-releases.yml) starts after successful,
-trusted `main` push CI. A pull request runs checks without advancing a feed. Manual recovery also
-requires exact successful main validation. The publisher refuses a dirty or mismatched checkout.
-SDK and Cardputer publication remain independent; the native Apple client has no publishing workflow.
+A push to protected `main` starts [Ready releases](../../../.github/workflows/ready-releases.yml).
+The workflow validates the push identity and builds from that exact SHA. A rerun uses the original
+event. SDK registry publication and Cardputer firmware retain their own workflow identities.
+The native Apple client has no publishing workflow.
 
-The publisher has three separate decisions:
-
-1. CI selects required checks using `scripts/ci-policy.mjs`.
-2. `scripts/releases/prepare.mjs` compares effective build inputs with retained artifact receipts.
-3. An application release changes only when its manifest, production source or required artifacts
-   change, or a completed candidate still needs promotion.
+1. Nx plans PR checks before merge. A PR has read-only validation permissions.
+2. On each protected push, `scripts/releases/prepare.mjs` compares effective build inputs with
+   retained receipts, checks candidate and feed state, and selects work to build or recover.
+3. Nx executes selected release build targets. Signing, uploads and feed writes happen in
+   dedicated publication steps. A complete candidate advances automatic `daily`. An operator
+   promotes that immutable candidate to other configured channels.
 
 An unrelated Core change therefore does not rebuild all application images. Shared inputs select
 their actual consumers. Unsupported Docker input syntax conservatively includes the whole context
 and disables reuse with an explicit reason. npm contexts project the workspace lockfile's nested,
 peer and optional dependency closure; the builder receives those exact files, modes and symlinks.
 Fingerprints also include the Dockerfile, resolved base images, frontend, builder and build arguments.
-Recipes with unpinned package-manager/network setup explicitly disable reuse.
+The three Local agent source recipes explicitly exclude unused optional native peers; direct native
+SDK dependencies remain inputs. A Codex-only archive update selects Codex Provider without selecting
+Claude Code Provider, Ollama Provider or Harness. Shared provider runtime source selects all three.
+Other recipes retain their existing peer closure. Recipes with unpinned package-manager/network setup explicitly disable reuse.
+
+The publisher's `profiles` list identifies production profiles. Development profiles are retained
+unless the app's `excludedDevelopmentProfiles` lists them as local-only. The same selection drives
+image verification, released service runtimes and profile-specific storage. Demo App keeps
+`sandbox-dev` in its source manifest for local sandbox use. The released manifest exposes its
+production `docker` and Local `dev` profiles.
 
 Reuse requires the original input fingerprint, full source commit, signed artifact provenance and
 consumer-readable content for every declared platform. A reused service retains its original build
@@ -187,7 +217,7 @@ publisher are removed. Cardputer alone retains its separate rolling-release fres
 The rollout sequence is explicit; code availability does not establish public release readiness:
 
 1. Validate and merge the reader/publisher revision through the ordinary repository workflow.
-2. Run Ready releases for that successful main revision. Inspect each completed app/platform
+2. Inspect the Ready releases run started by that protected main push. Inspect each completed app/platform
    candidate and its artifact evidence. A failed target keeps its previous pointer.
 3. Manually promote an exact verified candidate to the configured default feed for every target.
    With this configuration, `feeds.json` is withheld until stable is seeded, preventing the sole-feed
@@ -202,11 +232,29 @@ The rollout sequence is explicit; code availability does not establish public re
    the feed URL, default ID and exact default manifest reference for catalog consumers; old static
    main URLs do not become stable merely because Core supports feeds.
 
-The eight repository apps are Shell, Desktop, Documents, Marketplace, Demo App, Harness, Telemetry
-and OPUS. Docker and supported local production profiles are declared in the configuration;
-native source apps retain full commit pins and their existing execution capabilities.
+The publisher declares eleven repository app targets: Shell, Desktop, Documents, Marketplace, Demo
+App, Harness, Telemetry, OPUS, Codex Provider, Claude Code Provider and Ollama Provider.
+The three agent providers publish independent Local source recipes with full commit pins and no OCI
+image. Harness publishes only its production Docker coordinator API/UI image; Local execution is a
+development recipe and is not a second production release profile. The final image contains the
+compiled Node API, static UI and projected production dependencies; build tools, source, native
+vendor SDKs and the former worker image are absent. Docker development retains its separately
+verified Node base image rather than inheriting the production image's digest.
 
-The official app and platform feeds are seeded. The [initial publisher](https://github.com/alex-de-haas/docker-host/actions/runs/41800939028)
+The previously published app feeds and the platform feed are seeded. Codex Provider, Claude Code
+Provider and Ollama Provider also publish stable 0.1.0 Local source releases from commit
+`f1acc57c108eee0b6ec9f8bdafdf4c2f5b3d17c4`. Their public feed documents select stable for fresh
+installation and retain independently verified manifest and icon digests. The exact
+[Codex](https://github.com/alex-de-haas/docker-host/actions/runs/43884264273),
+[Claude Code](https://github.com/alex-de-haas/docker-host/actions/runs/43884268733) and
+[Ollama](https://github.com/alex-de-haas/docker-host/actions/runs/43884273750) promotions reuse the
+completed candidates without rebuilding. These apps require Core 0.180.0 or newer; the platform
+stable default remains 0.172.0 and the daily feed supplies 0.180.0. Provider publication does not
+change that platform selection. [Catalog PR 26](https://github.com/alex-de-haas/hosty-catalog/pull/26)
+and its [Pages deployment](https://github.com/alex-de-haas/hosty-catalog/actions/runs/43885883055)
+list these three feeds and vendor their immutable icons. A fresh managed macOS Core 0.180.0
+installation verifies Marketplace-to-Core approval, production Local startup and authenticated
+settings for each app without Harness. The [initial publisher](https://github.com/alex-de-haas/docker-host/actions/runs/41800939028)
 retains the nine complete app releases present at that baseline, including the since-retired Whisper
 app, and the four native Core/CLI pairs. Explicit initial stable
 promotions publish both entries with stable as the fresh-install default; every promotion revalidates
@@ -217,8 +265,9 @@ part of distribution installation data and has no separate catalog entry.
 The [recovery publication](https://github.com/alex-de-haas/docker-host/actions/runs/41805032955)
 uses retained candidates after an overlapping cold-start run was cancelled before publication.
 For the Harness-only source change, seven app images and all native platform artifacts are unchanged;
-only the two Harness images build. Harness and OPUS source/setup inputs qualify their app releases
-separately. Their daily advancement preserves the previously approved stable pointers. Unpinned
+the retained publication builds the Harness API and former worker images. The current extraction
+recipe contains only the Harness coordinator image. Harness, OPUS and each Local provider qualify
+source/setup inputs independently. Their daily advancement preserves the previously approved stable pointers. Unpinned
 build inputs still require the documented conservative rebuild; a skipped unchanged app does not
 claim that its recipe is generally reusable.
 
@@ -277,30 +326,12 @@ action, so the same job runs shellcheck (pinned image, same rationale) over `.gi
 That is why the publish guard's logic sits in `guard.sh` rather than inline in its `action.yml`: as an
 ordinary script it is lintable, and `action.yml` stays declarative.
 
-Image and native release workflows select their affected artifact after successful main CI. SDK workflows retain path-filtered push triggers. The exact automatic policy, component suites and local integration commands are documented in [CI Feedback Loop](../ci-feedback-loop/feature.md). Cardputer CI produces the complete firmware/recovery bundle rather than only an application image.
+The release planner inspects image and native inputs on each protected main push. The SDK
+workflows keep their registry-specific publication guards and path-filtered main triggers.
+See [CI Feedback Loop](../ci-feedback-loop/feature.md) for affected component checks and local
+integration commands.
 
 The root `npm run ci` command remains a local convenience sequence for primary components; it does not replace automatically selected CI or feature-specific acceptance.
-
-### Pull request review
-
-`claude-code-review.yml` runs the Claude Code `code-review` plugin once per pull request - when it is
-opened as a non-draft, or when a draft is marked ready for review - and posts its findings as inline
-comments. It is advisory: the check is not required, and it does not run on later pushes. A green advisory workflow does not prove a fresh review of a later revision; the upstream plugin can also stop after finding its existing review comment. The job is skipped, not
-failed, for drafts, fork pull requests, and bot-authored pull requests such as Dependabot's, because
-GitHub withholds repository secrets from the latter two.
-
-It authenticates with the `CLAUDE_CODE_OAUTH_TOKEN` repository secret, a Claude subscription token, and
-posts through a Claude GitHub App token obtained via OIDC, so the workflow's own `GITHUB_TOKEN` stays
-read-only. The action refuses to run when the workflow file differs from the copy on `main`, so a pull
-request that changes the workflow itself gets no review.
-
-In the action's agent mode Claude starts with no tools beyond those the workflow names in
-`--allowedTools`, and the plugin's frontmatter is not reliably applied to its subagents, so the workflow
-repeats the plugin's own `gh pr`, `gh issue` and `gh search` forms alongside the inline-comment tool. All
-of them are read-only except `gh pr comment`, which posts the summary when nothing is found; `gh api` is
-left out because it cannot be limited to GET and would write with the App token. The step also sets
-`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so the subagents run in the foreground and the session cannot
-end before they report.
 
 ## Release Artifacts
 
@@ -320,8 +351,10 @@ platform candidate or feed advances; an interrupted upload cannot advertise a pa
 See [Platform release feeds](../platform-release-feeds/feature.md) for saved selection, installers,
 paired bootstrap, migration, update preparation and recovery.
 
-Cardputer keeps its independent `cardputer-dev` prerelease, pinned ESP-IDF build and firmware OTA
-contract. Its firmware, bootloader, partition table, OTA data and checksum artifacts are unchanged.
+The Cardputer workflow retains a protected-main build as `cardputer-build-<input-digest>`
+when the firmware inputs need a candidate. The signed checksum list covers firmware, bootloader,
+partition table and OTA data. Manual dispatch selects that retained digest and the expected
+current tag SHA (or `first`) to advance `cardputer-dev`. OTA clients keep the existing asset names.
 
 
 ### First-party app images
@@ -348,7 +381,7 @@ two images is mode `1777`, holding only derived, non-secret output.
 
 ## Release-Ready Validation
 
-Release validation includes the publisher/context/registry/concurrency tests, exact-source CI gate,
+Release validation includes publisher, context, registry and concurrency tests, protected-push identity,
 workflow lint, generated manifest validation, affected app builds, and Core/CLI Native AOT builds.
 Use a managed sandbox with isolated users/data for mixed-artifact updates, source migration and
 ordinary Core/Shell login. Paired native replacement is exercised on the real target OS; unit tests
@@ -365,7 +398,10 @@ Core and CLI are tightly coupled and ship together as one immutable platform bun
 
 ### Tier 2 - Runtime apps (`apps/shell`, `apps/marketplace`, `apps/demo-app`, and external apps such as project-manager, media-server, torrent-engine)
 
-Each runtime app is its own release artifact (its own image / repository) and versions independently through the `version` field in its `manifest.json`. Shell and Marketplace are versioned exactly like other runtime apps, not as part of the platform.
+Each runtime app is its own release artifact (image or pinned source recipe) and versions independently
+through `version` in its `manifest.json`. Shell, Marketplace, Harness and each Local agent provider
+follow this rule rather than the platform version. Provider manifest/package/feed copies stay in step;
+the shared private runtime ships through its consuming provider artifacts.
 
 `version` is a separate axis from `schemaVersion` (`app.0.1` or `app.0.2`), which is the manifest *contract* version owned by Core (`RuntimeAppManifest.cs`). Bump `schemaVersion` only when the manifest format changes; it is unrelated to any single app's `version`. An app declares the `schemaVersion` it targets, and that declaration is the compatibility handshake, so no cross-repository version matrix is required.
 
@@ -394,14 +430,20 @@ Bump the relevant component's version in the same change that ships the work.
 
 - A .NET SDK floor change preserves supported build environments and passes Core/CLI Native AOT publication on the affected native target, plus affected .NET suites.
 - `scripts/check-versions.mjs` fails when any two copies of one component's version disagree.
-- `ci.yml` gates each component job on its own paths filter, and a skipped job still reports a status.
+- `ci-required` checks the Nx plan against every mandatory and selected runner group. A skipped selected group fails the aggregate.
 - Core NativeAOT CI and Core/CLI release matrices contain the same four supported targets, and release asset preparation requires only their binaries.
 - Workflows pass `actionlint`, which type-checks expressions, `needs`/`outputs` references, and every `run:` block.
 - Composite action scripts under `.github/actions/**/*.sh` pass `shellcheck`.
 - App/platform publishers preserve independent pointers, refuse incomplete candidates and retain
   immutable release bytes on retry. Automatic publication never promotes a manual-policy feed.
 - Core-only, app-only, shared-input and missed-publication fixtures select the correct builds.
+- Demo App publication uses the repository manifest and never resolves local sandbox image names in
+  a registry. Development profiles with published Docker images still verify their own base image.
+- Local provider source recipes retain direct native SDK dependencies while excluding another
+  provider's unused optional native peer. Codex-only lock changes select Codex alone; shared runtime
+  changes select all three providers. Harness has no worker image or native SDK build dependency.
+- Cached Local provider preparations preserve source installs and active older generations, serialize
+  concurrent setup, reject moving source snapshots and recover failed/incomplete output.
 - Version aliases stay on their first digest across same-version rebuilds and recovery.
 
 - Cardputer host tests and the ESP32-S3 firmware build pass, the binary fits a 3.8125 MiB OTA slot, and release assets carry checksums and provenance.
-- The Claude review job runs only on eligible pull requests (non-draft, same-repository, human-authored) and is skipped rather than failed otherwise; it is advisory, not a required check.

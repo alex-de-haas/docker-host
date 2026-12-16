@@ -73,3 +73,11 @@ it("keeps update execution visible and prevents another update or check while Co
   expect([...node.querySelectorAll("button")].every(button => button.disabled)).toBe(true);
   expect(props.onUpdate).not.toHaveBeenCalled(); expect(props.onCheckUpdate).not.toHaveBeenCalled();
 });
+
+it("shows the existing checkpoint and the new installed backup coverage separately", async () => {
+  read.mockResolvedValue(Response.json({ plan: { ...plan, willCreatePreUpdateBackup: true, backupCoverage: null,
+    targetBackupCoverage: { version: 1, mode: "settings-only", files: ["connections.json"] } } }));
+  await render();
+  expect(node.textContent).toContain("Pre-update backupPrimary data");
+  expect(node.textContent).toContain("Backup coverage after updateSettings only (connections.json)");
+});

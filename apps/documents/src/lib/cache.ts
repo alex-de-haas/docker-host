@@ -9,6 +9,7 @@ export function blobSha(content: string, length = 40): string {
   return createHash(length === 64 ? "sha256" : "sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 type CacheEntry = { version: 3; content: string; documents: Record<string, ParsedDocument> };
+type DiskIndex = { files: Map<string, number>; bytes: number; modified: bigint };
 // This cache contains derived bytes and parsed syntax, never credentials or access decisions.
 // A caller must get a fresh Core listing before passing any SHA to read(). Writes and eviction
 // share one queue, so simultaneous repository loads cannot evade the global disk bound.
@@ -16,9 +17,40 @@ type CacheEntry = { version: 3; content: string; documents: Record<string, Parse
 // in their key. They contain derived documents, never authorization decisions.
 export class DocumentCache {
   private queue: Promise<unknown> = Promise.resolve();
+  private disk?: DiskIndex;
   private readonly validated = new Map<string, { document: ParsedDocument; bytes: number }>();
   private validatedBytes = 0;
-  constructor(private readonly directory: string, readonly maxBytes = 32 * 1024 * 1024) {}
+  constructor(readonly directory: string, readonly maxBytes = 32 * 1024 * 1024) {}
+  async withStorageLock<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.queue.catch(() => undefined).then(action);
+    this.queue = result;
+    return result;
+  }
+
+  clearValidated() {
+    this.validated.clear();
+    this.validatedBytes = 0;
+  }
+
+  // Called under the same queue as writes, including before cleanup can move a file.
+  invalidateDiskIndex() { this.disk = undefined; }
+
+  private async diskIndex(): Promise<DiskIndex> {
+    const modified = (await stat(this.directory, { bigint: true })).mtimeNs;
+    if (this.disk?.modified === modified) return this.disk;
+    const entries = [];
+    for (const name of await readdir(this.directory)) {
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})\.json$/.test(name)) continue;
+      const file = path.join(this.directory, name);
+      const info = await stat(file);
+      entries.push({ file, size: info.size, at: info.mtimeMs });
+    }
+    entries.sort((a, b) => a.at - b.at);
+    this.disk = { files: new Map(entries.map(item => [item.file, item.size])),
+      bytes: entries.reduce((sum, item) => sum + item.size, 0), modified };
+    return this.disk;
+  }
+
   private file(sha: string) {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) throw new Error("Invalid blob SHA.");
     return path.join(this.directory, `${sha}.json`);
@@ -60,13 +92,30 @@ export class DocumentCache {
   }
   async read(sha: string, documentPath: string): Promise<{ content: string; document: ParsedDocument } | null> {
     const file = this.file(sha);
-    try {
-      const entry = JSON.parse(await readFile(file, "utf8")) as CacheEntry;
-      if (entry.version !== 3 || typeof entry.content !== "string" || blobSha(entry.content, sha.length) !== sha) { await rm(file, { force: true }); return null; }
-      const now = new Date();
-      await utimes(file, now, now);
-      return { content: entry.content, document: entry.documents[documentPath] ?? parseSourceDocument(documentPath, entry.content) };
-    } catch { return null; }
+    return this.withStorageLock(async () => {
+      try {
+        const bytes = await readFile(file);
+        const entry = JSON.parse(bytes.toString("utf8")) as CacheEntry;
+        if (entry.version !== 3 || typeof entry.content !== "string" || blobSha(entry.content, sha.length) !== sha) {
+          this.invalidateDiskIndex();
+          await rm(file, { force: true });
+          return null;
+        }
+        const now = new Date();
+        await utimes(file, now, now);
+        if (this.disk) {
+          if (this.disk.files.get(file) !== bytes.length) this.invalidateDiskIndex();
+          else {
+            this.disk.files.delete(file);
+            this.disk.files.set(file, bytes.length);
+          }
+        }
+        return { content: entry.content, document: entry.documents[documentPath] ?? parseSourceDocument(documentPath, entry.content) };
+      } catch {
+        if (this.disk?.files.has(file)) this.invalidateDiskIndex();
+        return null;
+      }
+    });
   }
   async write(sha: string, documentPath: string, content: string): Promise<ParsedDocument> {
     if (blobSha(content, sha.length) !== sha) throw new Error("Core returned a SHA that does not match the document bytes.");
@@ -74,19 +123,28 @@ export class DocumentCache {
     const file = this.file(sha);
     const entry: CacheEntry = { version: 3, content, documents: { [documentPath]: document } };
     const bytes = JSON.stringify(entry);
-    const task = this.queue.catch(() => undefined).then(async () => {
+    const task = this.withStorageLock(async () => {
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
-      if (Buffer.byteLength(bytes) > this.maxBytes) return;
+      const size = Buffer.byteLength(bytes);
+      if (size > this.maxBytes) return;
+      const index = await this.diskIndex();
+      // Reinstall only after all filesystem operations succeed. Any failure forces a rebuild.
+      this.invalidateDiskIndex();
       const temp = path.join(this.directory, `${sha}.${randomUUID()}.tmp`);
       try { await writeFile(temp, bytes, { mode: 0o600 }); await rename(temp, file); }
       finally { await rm(temp, { force: true }); }
-      const entries = await Promise.all((await readdir(this.directory)).filter(name => /^[a-f0-9]{40,64}\.json$/.test(name)).map(async name => {
-        const full = path.join(this.directory, name); const info = await stat(full); return { full, size: info.size, at: info.mtimeMs };
-      }));
-      let total = entries.reduce((sum, item) => sum + item.size, 0);
-      for (const item of entries.sort((a, b) => a.at - b.at)) { if (total <= this.maxBytes) break; await rm(item.full, { force: true }); total -= item.size; }
+      index.bytes += size - (index.files.get(file) ?? 0);
+      index.files.delete(file);
+      index.files.set(file, size);
+      for (const [oldest, oldSize] of index.files) {
+        if (index.bytes <= this.maxBytes) break;
+        await rm(oldest, { force: true });
+        index.files.delete(oldest);
+        index.bytes -= oldSize;
+      }
+      index.modified = (await stat(this.directory, { bigint: true })).mtimeNs;
+      this.disk = index;
     });
-    this.queue = task;
     // A read still succeeds if cache storage is unavailable; it has just been authorized by Core.
     await task.catch(() => undefined);
     return document;

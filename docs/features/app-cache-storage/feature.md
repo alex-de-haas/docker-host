@@ -1,6 +1,6 @@
 ---
 created: 2026-08-11
-updated: 2026-08-11
+updated: 2026-11-26
 summary: A Core-managed per-app cache directory that persists across restarts and updates but is never backed up.
 components: [apps/core]
 ---
@@ -30,8 +30,9 @@ The manifest block mirrors `data` (same shape, same manifest type), additive und
 ```
 
 - **Host location**: `<HOSTY_HOME>/apps/<app-id>/cache/`, a sibling of `data/`. The
-  placement is the entire backup-exclusion mechanism: `AppBackupService` archives
-  and restores the data path only, so neither knows caches exist.
+  default archive contains the primary data path. An app can also declare a settings-only archive. A directory link inside data that resolves
+  into that installation's managed cache is omitted along with its target bytes.
+  The app owns recreating such links after restore or cache loss.
 - **Selection** (`AppManifestService.LoadAsync`): the target matching the selected
   runtime profile's key or type is picked; under a `docker` profile with no match,
   a default is synthesized — `/app/cache` on the first service, announced as
@@ -82,5 +83,5 @@ The first consumer is media-server's remux index store (media-server
 - Lifecycle: install creates the directory and stores the `cache` mapping; removal
   keeping data preserves the cache; removal with data deletes it —
   `CoreLifecycleServiceTests`.
-- Backup: the archive contains no cache content and a restore leaves the cache
-  untouched — `AppBackupServiceTests`.
+- Backup: archives omit the sibling cache and directory links into it, accurately
+  count included files, and restore only durable data — `AppBackupServiceTests`.

@@ -1,7 +1,7 @@
 ---
 created: 2026-10-26
-updated: 2026-11-12
-summary: Shared Harness agent configurations with connection, model, reasoning, role instructions and explicit skills, selectable before a conversation starts.
+updated: 2026-12-10
+summary: Shared Harness profiles configure a new conversation and let its owner hand a completed reply to another executor in the same chat.
 components: [apps/harness]
 ---
 
@@ -14,7 +14,7 @@ settings. Generalists and specialists use the same configuration. Permissions an
 approvals remain independent of profiles and their instructions.
 
 Profiles are Harness-owned application data and use its administrator API. They are separate from
-provider credentials and conversations, and are shared within Harness rather than exported to other
+the independent provider applications' accounts, credentials and native sessions, and are shared within Harness rather than exported to other
 applications. The configuration type and controlled `AgentProfileForm` component are reusable without
 a second configuration editor. [Basic Tasks](../basic-tasks/feature.md) exposes profiles as opaque
 executor choices and snapshots the selected configuration into each accepted execution. Profiles
@@ -35,9 +35,21 @@ models are disabled with their server/catalog reason; no compatible model is sub
 Unavailable connections/models produce errors rather than substitutions. Failed discovery retains
 saved selections. Profile-list loading is independent of connection discovery.
 
+Connection choices come from the [agent provider directory](../agent-provider-interface/feature.md).
+A profile stores the logical connection ID for the provider app, interface, optional named
+implementation and account. Configure accounts and sign-in in the provider application's Settings
+entry in Shell. Models and efforts come from its public interface. Harness resolves supported
+older profile references using exact retained selections and a unique current match. Each
+execution binds the current installation and account revision. If an old preference cannot be
+resolved, the operator selects the account explicitly.
+[Provider reinstallation recovery](../provider-reinstallation-recovery/feature.md)
+
 Common instructions remain under Instructions and retention. Role instructions are additional
-standing guidance. [Core platform context](../core-platform-skills/feature.md) is included for every
-agent; the profile editor shows its package checked and disabled with Core version provenance.
+standing guidance. Before its first provider configuration, Harness reads and validates
+[Core platform guidance](../core-platform-skills/feature.md), captures the introduction text and
+provenance in the conversation, and explicitly adds the platform package to its selected skills.
+The profile editor shows that package checked and disabled with Core version provenance. This is
+a Harness caller default; independent consumers can request an empty skill selection.
 Additional packages, including `hosty-app-skill`, remain optional native guidance, with no implication
 that each package must activate on every turn. The Skills tab manages packages; it has no assistant-wide
 selection checkboxes. The legacy settings mutation rejects skill selection with `skill_selection_moved`.
@@ -46,19 +58,51 @@ On first profile-store access, General captures the previously selected assistan
 selected as the default. New installations start without a profile. An operator can explicitly set a
 default in Settings; existing configured defaults and conversation snapshots are preserved. Existing skill migration runs before that capture. Initialization occurs once; deleting
 all profiles does not recreate General. Creating another profile does not change the default.
-Deleting the default clears it. A chat without a profile receives the platform introduction and
-package, common instructions and no implicitly selected additional skills. Explicit session `skillIds` remain supported for manual/API consumers.
+Deleting the default clears it. A chat without a profile receives the captured platform
+introduction/package and common instructions, with no implicitly selected additional skills.
+Explicit session `skillIds` remain supported for manual/API consumers.
 
 Names are unique ignoring case, with a 100-character limit. Descriptions allow 2,000 characters and
 role instructions 8,000. A collection holds at most 200 profiles. Skill references use existing Core
 stable IDs while the interface shows native names and Core provenance. Successful catalog reads prune deleted
-IDs from editable profiles and persist the removal. Catalog outages retain selections. Skill files
-keep current-content export semantics; profile snapshots do not preserve removed package bytes.
+IDs from editable profiles and persist the removal. Catalog outages retain selections. Profiles
+store skill IDs rather than package bytes. On provider session/configuration creation, Core pins
+the selected packages as an immutable snapshot for that configuration. A resumed run revalidates
+that same pin and digest; updating the library does not replace its bytes. A missing/deleted skill
+or unavailable snapshot fails explicitly. A fresh provider configuration resolves a new selection
+under the [agent interface's snapshot rules](../agent-provider-interface/feature.md).
+The captured platform text and explicit package selection survive Harness restart without a new
+catalog read replacing them. Optional profile skill IDs remain the operator's separate selection.
 
 The store serializes changes and atomically replaces `{data}/agent-profiles.json`. Directory and
 profile revisions reject stale edits/selections. A failed save keeps form fields; reloading stored
 values requires the explicit Reload saved profile action. Settings load on entry and refresh after
 action or explicit Refresh, without periodic requests that overwrite edits.
+
+## Managing Profiles from Chat
+
+An administrator can ask an agent in an ordinary Harness chat to create or edit a reusable
+profile. For example, “Install the testing skill from our team repository and create a .NET
+reviewer that uses it.” Harness exposes the tools when Core and the chosen provider both support
+the profile-management workflow. **Settings → MCP & tools → Profiles and skills** controls each
+tool's approval policy for the next turn.
+
+| Tool | Result |
+| --- | --- |
+| `profile_list` | Lists approved profiles with names, description previews of up to 240 characters, and revisions. Pass an approved profile ID for details. |
+| `profile_options` | Lists connections approved for direct agent use. Pass an approved connection ID to read its model and reasoning options. |
+| `profile_create` | Saves a new profile with the current directory revision and returns the stored profile. |
+| `profile_edit` | Updates only the supplied fields of an existing profile at the expected directory revision. |
+
+Both writes verify requested skill IDs against the [Core skill library](../agent-skills/feature.md).
+A revision conflict requires a new directory read. A skill installed earlier in the request
+remains available for the retry. The saved profile appears in Settings and can be selected for
+a new conversation. Running conversations retain their profile snapshots.
+
+Core checks the originating operator and admitted provider run. Harness checks the chat owner,
+active administrator identity and selected tool before dispatch. Task runs and delegated child
+chats have their own workflows. [Agent launch access](../agent-launch-access/feature.md) governs
+which connections and profiles chat tools and external clients can use.
 
 ## Conversation Selection And Persistence
 
@@ -78,19 +122,41 @@ on ordinary conversation activity. Once admission locks the profile/provider, ol
 unlock them.
 
 The session stores a copy of the selected profile. At the first admitted message it captures common
-workflow instructions, common operator instructions and role instructions. The profile then remains
-fixed, including after restart. Editing or deleting the source profile does not rewrite the stored
-role, instructions or skill selection. Codex receives the exported selection through its native
-process-local skill roots before each fresh or resumed thread, including on Windows; delivery does
-not depend on a process home override or alter shared connection configuration. Existing explicit model/reasoning controls remain available
-between turns; the provider retains its existing started-session lock. Unavailable configured
+workflow instructions, common operator instructions and role instructions. The selected profile
+survives restart. Editing or deleting the source profile does not rewrite the stored
+role, instructions or skill selection. Harness sends this configuration through the provider's
+public session API. The provider owns native discovery directories, configuration snapshots and
+native-session identity; Harness does not install a CLI, copy credentials or open a native home.
+Codex/Claude discovery and Ollama skill reading use the provider configuration's pinned package
+snapshot. Existing explicit model/reasoning controls remain available
+between turns subject to the provider's declared capabilities and catalog. Unavailable configured
 providers/models are reported rather than silently replaced. A profile with a missing default
 connection requires an available connection before execution.
 
 Creation request replay returns the originally accepted conversation even after its profile is
-deleted. Session ownership, workspace associations, retention, native resume and export cleanup keep
-their existing contracts. Existing conversations without profile metadata retain their legacy
-behavior. Planner-to-developer work uses separate conversations and existing workspace association.
+deleted. Session ownership, workspace associations and retention keep their existing contracts.
+Harness persists the qualified provider selection, public session/run references and replay
+watermark; native continuation and immutable skill snapshots belong to the selected provider.
+Restarting Harness reattaches to the same public run without replaying accepted input. Missing
+native state blocks resuming that context. The owner can explicitly choose a fresh context
+when pending execution and resource checks permit it. The stored role and instructions carry
+over to the new context. Legacy pre-extraction conversations are rejected by the clean-cutover guard and are not imported or rebound through a
+profile.
+
+### Change executor after a completed reply
+
+The owner can choose a profile or **No profile** in Agent settings and select an available
+connection, model and reasoning effort. Send applies the reviewed settings to that message.
+Changing only the model or effort continues the current native session. A change of connection,
+role instructions or selected skills starts a fresh native session. Its first user input includes
+the previous root agent’s complete final reply as a quotation followed by the operator’s new
+message. The chat preserves the original message rows and records the change of executor.
+
+Harness checks the settings revision, connection identity and final reply again when Send is
+admitted. The previous turn must have succeeded with a confirmed stop and synchronized history.
+The message queue must be empty and outstanding child work must be settled. When the provider
+cannot establish that its native children have stopped, Agent settings shows the reason for
+waiting. Task attempts and delegated assignments retain their assigned executor.
 
 ## Administrator API
 
@@ -108,12 +174,40 @@ protocol or new cross-application identity is introduced.
 | `GET /api/connections/{id}/models` | Existing connection model/effort catalog |
 | `POST /api/sessions` | Optional `profileId` and `profileRevision`; null explicitly selects no profile |
 | `PUT /api/sessions/{id}/profile` | `{ profileId, profileRevision?, expectedRevision }`; applies before first dispatch |
+| `GET /api/sessions/{id}/executor-options` | Owner eligibility, settings revision and final reply sequence |
+| `POST /api/sessions/{id}/messages` | An optional `executorChange` binds the reviewed executor and reply to this owner send and its request ID |
 
 Profile configuration rejects extra resource/authority fields. Profile responses use `no-store`.
 Selecting a profile together with manual connection/skill overrides is rejected. Explicit legacy
 manual connection/skill inputs without a profile bypass the profile default.
 
 ## Verification Evidence
+
+The executor handoff tests run two provider connections through the Harness session manager.
+They check the destination's native session ID, the quoted final reply, the next operator
+message and a follow-up that resumes the new session. Repeating an accepted send after a
+Harness restart preserves its receipt. Component tests cover staged choices, queued work,
+late transcript delivery and a rejected send with attachments.
+
+On 2026-12-10, Edge exercised the handoff in a managed Windows child Core with scripted Codex
+and a loopback Ollama model. The same chat showed both replies and one executor change. The
+providers reported distinct native session IDs. The captured Ollama request contained the
+exact quoted Codex reply and the new instruction. The original user prompt was absent.
+
+On 2026-11-21 the macOS managed acceptance suite exercised the ordinary chat workflow through
+a scripted native Codex provider, the production Harness image, a fixture Git repository and
+a password-authenticated browser. A recommendation left the catalogs intact. Installing one
+of two packages succeeded, a concurrent Settings edit rejected the stale profile save, and
+the agent recovered using the installed ID. Settings showed the selected skill and updated
+instructions. A chat started before the edit retained its profile, and a new chat selected
+the updated revision.
+
+Run `HOSTY_PROFILE_SKILLS_BROWSER=1 npm run test:integration -- agent-providers` to repeat
+this scenario. `HOSTY_PROFILE_PLAYWRIGHT_MODULE` can point to an installed Playwright module.
+
+The following records describe the profile release before independent provider applications.
+References to Worker, native homes and the retired integration command describe those dated
+versions; they are not verification of the current provider interface or release artifacts.
 
 Verified on macOS, 2026-10-26, for Harness 0.71.0 → 0.72.0:
 
@@ -164,6 +258,8 @@ Verified on macOS, 2026-10-26, for Harness 0.71.0 → 0.72.0:
 
 ## Testing Expectations
 
+- Exercise profile discovery, revision-checked creation and partial edits through the admitted chat workflow. Cover stale revisions, missing skills, revoked authority and per-tool exclusions.
+
 - Preserve one-time initialization without an implicit default, empty collections, explicit defaults and persisted configurations;
   reject malformed storage, duplicate names, unsupported fields and stale concurrent writes.
 - Include platform context with and without a profile, while retaining optional development-skill
@@ -179,6 +275,12 @@ Verified on macOS, 2026-10-26, for Harness 0.71.0 → 0.72.0:
   profile changes after admission, including concurrent send/switch requests.
 - Verify instruction snapshots, native resume and creation replay after profile deletion/restart;
   manual no-profile sessions must not inherit old global skill defaults.
+- Keep execution bindings installation-qualified and account revisions as decimal strings;
+  reject stale installations and credentials without choosing a provider by name or vendor kind.
+- Verify immutable skill snapshots per public provider configuration: library changes do not
+  rewrite an existing pin, and missing/deleted selections or changed snapshot bytes fail closed.
+- Reattach after consumer restart using public session/run identities and committed replay
+  watermarks. Preserve native-session ownership in the provider and reject legacy-history adoption.
 - Enforce current administrator access and session ownership. Preserve drafts on save/discovery errors
   and keep profile lists visible when connection discovery fails.
 - Build the static UI before the full Harness suite. Exercise normal Core login, Shell embedding and

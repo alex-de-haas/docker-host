@@ -1,6 +1,6 @@
 ---
 created: 2026-09-25
-updated: 2026-10-29
+updated: 2026-12-09
 summary: One Core resource sampler for containers, local process trees and Core itself, shared by Dashboard and Telemetry.
 components: [apps/core, apps/shell, apps/telemetry-ui]
 ---
@@ -48,12 +48,15 @@ working set from each owned process. Descendants and POSIX process-group members
 shared PIDs are never charged twice. Root start identities and per-process start times protect
 against PID reuse. Core's own process is reported separately as `hosty.core` / `core`.
 
-CPU is the delta of cumulative processor time divided by monotonic elapsed time: 100% means one
-logical core, so parallel work can exceed 100%. New/reused processes need a warm-up interval.
-RAM sums working sets and can count shared pages more than once; it is not unique physical memory.
-Processes that both start and exit between samples are not measured. Windows ancestry tracking
-cannot retain detached children after their parent relationship disappears. These are sampled
-indicators, not CPU accounting or resource enforcement.
+CPU sums compatible processor-time deltas over the monotonic sample interval. One logical core
+is 100%. A new or reused PID contributes after its first interval while other valid deltas remain
+available. CPU stays unknown when there are no compatible deltas. Short-lived processes may
+contribute less CPU than they actually used.
+
+RAM sums working sets and can count shared pages more than once. Descendants confirmed to have
+exited during a sample are excluded. Both measurements stay unknown when the original service
+root or the counters of a potentially live member cannot be verified. Windows ancestry tracking
+can lose detached descendants when their parent relationship disappears.
 
 Docker ownership still uses Hosty instance/app/service labels and the existing bounded owner-map
 cache. The existing Docker CPU and memory semantics are preserved. During runtime switches the
@@ -165,7 +168,8 @@ Responsive rows retain values and actions without horizontal scrolling.
   shutdown cancellation, and warning throttling. Telemetry also excludes expired cached readings
   while the next acquisition is in progress.
 - Process-tree ownership includes descendants/reparented POSIX group members and excludes unrelated
-  trees; CPU deltas cover multi-core usage, first samples, PID reuse and counter resets.
+  trees. Samples cover exits during collection, unreadable live members, root identity, and
+  CPU deltas with new or reused PIDs and reset counters.
 - History expires and stays bounded, incremental reads work, and a changed run ID resynchronizes.
 - API/topic access rejects anonymous and non-admin sessions; delegated grants require both read
   permissions and are rechecked before payload delivery. Revocation, role change, session expiry,

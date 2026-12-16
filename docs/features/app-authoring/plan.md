@@ -1,7 +1,7 @@
 ---
 status: Draft
 created: 2026-09-16
-updated: 2026-11-10
+updated: 2026-12-08
 summary: Epic for prompt-driven app creation, live iteration, integration with installed apps and optional publication.
 components: [apps/core, apps/harness, apps/shell]
 ---
@@ -238,7 +238,7 @@ durable folder outside the gateway's session cache and Core's internal app-state
 needs a complete valid manifest, a source `localCommand` profile with `development: true`, a runnable
 service and an assigned-port-compatible command. Git and a remote repository can be omitted.
 
-The assistant can use its normal file/command approvals to generate the files, then use existing
+The assistant can use its available file and command tools to generate the files, then use existing
 `hosty apps install <absolute-folder> --runtime dev`, `hosty apps start <id>` and `hosty apps open <id>`.
 The operator opens the installed app in Shell and asks for another edit. Use `hosty apps restart <id>`
 when the change needs a restart. This is a manual recipe supported by the inspected building blocks,

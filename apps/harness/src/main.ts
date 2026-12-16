@@ -3,12 +3,12 @@ import { hasSkillLibrary, migrateSkillSelection, skillRequest, type SkillCatalog
 import { ToolActivityReporter } from "@hosty-sdk/app/tool-activity/server";
 import { startHarnessToolActivity, ToolActivityOwners } from "./tool-activity.js";
 import path from "node:path";
-import { WorkerClient } from "./worker/client.js";
-import { RemoteConnections } from "./worker/connections.js";
-import { ensureServiceIdentity } from "./worker/auth.js";
-import { workerCallbacks } from "./worker/callback.js";
+import { CoreAgentBackend } from "./agent-providers/core.js";
+import { AgentConnectionDirectory } from "./agent-providers/directory.js";
+import { AgentConsumerConnections } from "./agent-providers/connections.js";
+import { currentAgentAuthority } from "./agent-providers/context.js";
+import { openProviderStore } from "./agent-providers/cutover.js";
 import { DevelopmentClient } from "./sessions/development.js";
-import { CoreConnectionSecrets } from "./connections/secrets.js";
 import { WaitingNotifier } from "./notifications.js";
 import { mkdir } from "node:fs/promises";
 import { loadConfig } from "./config.js";
@@ -30,18 +30,24 @@ await mkdir(config.dataDir, { recursive: true });
 // Hold the OS writer lock before any settings, sessions or recovery can mutate the store.
 await acquireStorageOwner(config.dataDir, "coordinator");
 
-const serviceIdentity = await ensureServiceIdentity(path.join(config.dataDir, "service-auth"));
-const workerUrl = process.env.HOSTY_SERVICE_WORKER_URL;
-if (config.harness !== "fake" && !workerUrl) throw new Error("Harness requires its declared worker service URL.");
-const worker = workerUrl ? new WorkerClient(workerUrl, serviceIdentity) : null;
-const connections = worker ? new RemoteConnections(worker) : null;
+const agentBackend = config.coreOrigin && config.serviceToken ? new CoreAgentBackend({ coreOrigin: config.coreOrigin,
+  appId: config.appId, serviceToken: config.serviceToken, runningInContainer: config.executionMode === "docker" }) : null;
+if (config.harness !== "fake" && !agentBackend) throw new Error("Harness requires its ordinary Core app identity.");
+const store = agentBackend && config.harness !== "fake" ? await openProviderStore(config.dataDir, config.cacheDir) : new SessionStore(config.dataDir, config.cacheDir);
+const connections = agentBackend && config.harness !== "fake" ? new AgentConsumerConnections({
+  directory: new AgentConnectionDirectory(config.dataDir, agentBackend, async () =>
+    (await store.listRecords()).flatMap(record => [
+      ...(record.selection ? [record.selection] : []),
+      ...(record.contextChanges ?? []).map(change => ({ provider: change.previousProvider, connection: change.previousConnection })),
+    ])), backend: agentBackend,
+  authority: currentAgentAuthority,
+  adapter: (selection, capabilities, name) => manager.providerAdapter(selection, capabilities, name),
+}) : null;
 const adapter: HarnessAdapter = config.harness === "fake" ? new FakeHarnessAdapter() : {
-  name: "worker", capabilities: { questions: false, appMcp: true, liveReconfigure: true, autoAllow: true, denyReason: false },
-  probe: async () => connections!.summary(),
+  name: "Agent providers", capabilities: { questions: false, appMcp: true, liveReconfigure: false, autoAllow: false, denyReason: false },
+  probe: async () => ({ available: true }),
   start: () => { throw new Error("Choose a provider connection before starting a chat."); },
 };
-const secrets = new CoreConnectionSecrets(config.coreOrigin, config.appId, config.serviceToken);
-const store = new SessionStore(config.dataDir, config.cacheDir);
 const audit = new AuditReporter(config.coreOrigin, config.serviceToken, config.appId);
 const notifier = new WaitingNotifier(config.coreOrigin, config.serviceToken, config.appId);
 const settings = new SettingsStore(config.dataDir, config.retentionDays);
@@ -59,14 +65,15 @@ const exchange = new TokenExchange(config.coreOrigin, config.appId, config.servi
 const proxy: McpProxy = new McpProxy((sessionId, appId) => manager.mintAppToken(sessionId, appId), undefined, appId => providers.resolveOffered(appId));
 // Literal IPv4 on purpose: the harness is a child process on this host, and a `localhost` that
 // resolves to ::1 first has cost this project a hang before (docs/features/observability).
-proxy.allowRemoteWorker = Boolean(worker);
+proxy.allowRemoteWorker = false;
 const proxyBaseUrl = config.executionMode === "docker" ? "http://api:3400" : `http://127.0.0.1:${config.port}`;
 const profiles = new ProfileStore(config.dataDir, async () => {
   await migrateSkillSelection(settings);
   const previous = await settings.read();
   return { name: "General", description: "General-purpose assistant", instructions: "", connectionId: null,
     model: null, reasoningEffort: null, skillIds: previous.skillIds ?? [] };
-}, async () => hasSkillLibrary() ? (await skillRequest<SkillCatalog>("")).skills.map(skill => skill.id) : null);
+}, async () => hasSkillLibrary() ? (await skillRequest<SkillCatalog>("")).skills.map(skill => skill.id) : null,
+  connections ? ids => connections.migratePreferences(ids) : undefined);
 const manager: SessionManager = new SessionManager(
   store,
   adapter,
@@ -80,9 +87,10 @@ const manager: SessionManager = new SessionManager(
   notifier,
   connections,
   new DevelopmentClient(config.coreOrigin, config.appId, config.serviceToken),
-  worker,
+  null,
   config.executionMode,
   profiles,
+  agentBackend,
 );
 
 // Older Core launches have no installation identity; activity becomes available after an app restart.
@@ -107,6 +115,9 @@ const sweep = (): void => {
 };
 sweep();
 const sweepTimer = setInterval(sweep, 24 * 60 * 60 * 1000);
+manager.wakeRemovalCleanup();
+const removalTimer = setInterval(() => manager.wakeRemovalCleanup(), 5000);
+removalTimer.unref();
 
 /**
  * A session waiting for a person past this holds a harness process, a proxy route and its share of
@@ -140,27 +151,16 @@ const facade = new McpFacade(
   settings,
 );
 
-const server = createGatewayServer(manager, adapter, settings, providers, proxy, facade, connections, workerCallbacks(serviceIdentity, secrets));
-let connecting = false;
-const connect = async () => {
-  if (!worker || connecting) return;
-  connecting = true;
-  try { await worker.request("/v1/coordinator", "PUT", { callbackUrl: proxyBaseUrl }, true); }
-  catch { console.warn("[worker] Service handshake pending."); }
-  finally { connecting = false; }
-};
-const workerMonitor = setInterval(() => { void connect(); }, 10000);
-workerMonitor.unref();
+const server = createGatewayServer(manager, adapter, settings, providers, proxy, facade, connections);
 server.listen(config.port, () => {
-  void connect();
   console.log(
     `hosty.harness listening on :${config.port} (harness=${adapter.name}, data=${config.dataDir})`,
   );
 });
 
 const shutdown = (): void => {
-  clearInterval(workerMonitor);
   clearInterval(sweepTimer);
+  clearInterval(removalTimer);
   clearInterval(abandonTimer);
   server.close();
   void stopToolActivity().then(() => server.stopTaskDispatch()).then(() => manager.shutdown()).then(() => connections?.shutdown()).finally(() => process.exit(0));

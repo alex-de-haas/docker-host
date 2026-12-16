@@ -37,6 +37,17 @@ it("keeps the same app document through minimize, focus and theme changes; close
   await click("Notes"); await click("Toggle theme"); expect(container.querySelector('iframe[title="Notes"]')).toBe(frame);
   await click("Close Notes"); expect(container.querySelector('iframe[title="Notes"]')).toBeNull(); expect(api.lifecycle).not.toHaveBeenCalled();
 });
+it("delegates administrator renewal to the stream but refreshes a regular user directly", async () => {
+  await render();
+  api.readDesktop.mockClear();
+  await act(async () => { window.dispatchEvent(new Event("hosty:app-activity-renewed")); });
+  expect(api.readDesktop).not.toHaveBeenCalled();
+  api.readDesktop.mockResolvedValue({ user: { ...user, id: "bob", role: "host.user" }, apps: [notes] });
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  api.readDesktop.mockClear();
+  await act(async () => { window.dispatchEvent(new Event("hosty:app-activity-renewed")); });
+  expect(api.readDesktop).toHaveBeenCalledTimes(1);
+});
 it("opens one waiting window and coalesces repeated starts", async () => {
   let resolve!: () => void; api.lifecycle.mockReturnValue(new Promise<void>(done => { resolve = done; }));
   await render(); await click("Music — click to start"); await click("Music — click to start");

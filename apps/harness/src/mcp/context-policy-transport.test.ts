@@ -7,25 +7,19 @@ import path from "node:path";
 import { DevelopmentMcp, DEVELOPMENT_PROVIDER, DEVELOPMENT_IDENTITY, developmentTools } from "../sessions/development.js";
 import { SettingsStore } from "../settings/store.js";
 import { McpToolPolicy, ruleKey, type ToolMode } from "./policy.js";
-import { toCodexMcpConfig, tokenEnvVar } from "../harness/codex-mcp.js";
 
-const cases = ["claude", "codex"].flatMap(provider => [false, true].flatMap(autonomous =>
-  (["ask", "run", "disabled"] as ToolMode[]).map(mode => ({ provider, autonomous, mode }))));
-it.each(cases)("keeps context tools session-bound for $provider with autonomous=$autonomous and mode=$mode", async ({ provider, autonomous, mode }) => {
+it.each<ToolMode>(["ask", "run", "disabled"])("keeps context HTTP tools session-bound with mode=%s", async mode => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "hosty-context-policy-"));
   const invoked = vi.fn(async (_id, _action, _input, guard?: () => Promise<void>) => { await guard?.(); return { revision: 1, appIds: ["notes"] }; });
   const approvals: string[] = [];
-  const policy = new McpToolPolicy(new SettingsStore(dir), async (_id, event) => { approvals.push(event.approvalId); }, async () => {}, 10_000, () => autonomous);
+  const policy = new McpToolPolicy(new SettingsStore(dir), async (_id, event) => { approvals.push(event.approvalId); }, async () => {}, 10_000);
   const mcp = new DevelopmentMcp(invoked); mcp.policy = policy;
   const server = createServer((req, res) => { void mcp.handle(req, res, new URL(req.url!, "http://local").pathname); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const config = mcp.config("one", origin);
   const entry = config["hosty-workspaces"] as { url: string; headers: Record<string, string> };
-  // Claude uses the HTTP descriptor; Codex receives the same secret only through its environment.
-  const converted = toCodexMcpConfig(config);
-  const headers = provider === "claude" ? entry.headers : { authorization: "Bearer " + converted.env[tokenEnvVar("hosty-workspaces")] };
-  if (provider === "codex") expect(converted.args.join(" ")).toContain(JSON.stringify(entry.url));
+  const headers = entry.headers;
   const call = (url: string, id: number, method: string, name?: string) => fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id, method, params: { name, arguments: { appIds: ["notes"], expectedRevision: 0, requestId: "8c6b802d-ea6a-4bb7-9abb-342cc7a17156" } } }) });
   try {

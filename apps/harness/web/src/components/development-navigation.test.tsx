@@ -3,18 +3,22 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DevelopmentNavigation } from "./development-navigation";
-import type { AssistantSession } from "@/lib/assistant-api";
-import { changeTotals, developmentRequest, type DevelopmentWorkspace } from "@/lib/development-api";
+import { listSessions, type AssistantSession } from "@/lib/assistant-api";
+import { changeTotals, developmentRequest, DevelopmentRequestError, type DevelopmentWorkspace } from "@/lib/development-api";
+import { subscribeWorkspaceEvents } from "@/lib/workspace-events";
 import type { DeleteDetails, DeleteProgress } from "./workspace-delete";
+vi.mock("@/lib/assistant-api", () => ({ listSessions: vi.fn() }));
 vi.mock("@/lib/development-api", async original => ({ ...await original<object>(), developmentRequest: vi.fn() }));
+vi.mock("@/lib/workspace-events", () => ({ subscribeWorkspaceEvents: vi.fn(() => () => {}) }));
 let root: Root; let container: HTMLDivElement;
 beforeEach(() => { vi.clearAllMocks(); vi.mocked(developmentRequest).mockReset(); localStorage.clear(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} }); container = document.createElement("div"); document.body.append(container); root = createRoot(container); });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals(); });
-it("lists each conversation once across app contexts in activity order without group headings", async () => {
-  const multi = { id: "same", title: "Shared work", status: "running", appIds: ["one", "two"], createdAt: "2026-10-16" } as AssistantSession;
-  const quick = { id: "quick", title: "Quick chat", status: "completed", appIds: [], createdAt: "2026-10-16" } as AssistantSession;
+it("lists each conversation once across app contexts in prompt order without group headings", async () => {
+  const multi = { id: "same", title: "Shared work", status: "running", appIds: ["one", "two"], createdAt: "2026-10-16", lastUserPromptAt: "2026-10-18" };
+  const quick = { id: "quick", title: "Quick chat", status: "completed", appIds: [], createdAt: "2026-10-16", lastUserPromptAt: "2026-10-17" };
   const onPick = vi.fn();
   await act(async () => root.render(<DevelopmentNavigation sessions={[multi,quick]} activeId="same" workspaces={[]} onPick={onPick} onNew={() => {}} onDelete={vi.fn()} />));
+  expect([...container.querySelectorAll("nav button span.block[title]")].map(node => node.textContent)).toEqual(["Shared work", "Quick chat"]);
   const rows = [...container.querySelectorAll('button[aria-current="page"]')]; expect(rows).toHaveLength(1);
   for (const row of rows) await act(async () => (row as HTMLButtonElement).click());
   expect(onPick.mock.calls).toEqual([[multi]]);
@@ -31,6 +35,95 @@ const click = async (name: string) => act(async () => {
   const button = [...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === name || b.textContent === name);
   expect(button).toBeDefined(); button!.click();
 });
+const pinnedRows = () => [...container.querySelectorAll('section[aria-label="Pinned"] span.text-sm[title]')].map(node => node.textContent);
+
+it("transfers the pinned originating chat to its native workspace when the inventory updates", async () => {
+  const chat = { appId: "hosty.harness", userId: "pin-owner", sessionId: disposable.id, title: disposable.title!,
+    attached: true, canOpen: true, viewerPath: "/chats?session=delete-me", status: "idle", activityAt: null, activityGroup: "origin" };
+  const native = { ...chat, kind: "execution", appId: "example.provider", sessionId: "native-run", title: "Native execution", canOpen: false, viewerPath: null };
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: native.appId, reference: native.sessionId, label: "Provider" },
+    participation: { id: "target", revision: 1, role: "owner", viewerUserId: chat.userId,
+      members: [{ userId: chat.userId, name: "Owner", role: "owner", worktreeIds: [], revoked: false }], sessions: [native, chat], eligibleUsers: [] } });
+  const onWorkspace = vi.fn(), onPick = vi.fn();
+  const render = (workspaces: DevelopmentWorkspace[]) => act(async () => root.render(<DevelopmentNavigation
+    userId={chat.userId} sessions={[disposable]} workspaces={workspaces} activeId={disposable.id}
+    onWorkspace={onWorkspace} onPick={onPick} onNew={vi.fn()} onDelete={vi.fn()} />));
+  await render([]);
+  await click("Pin Disposable chat");
+  expect(pinnedRows()).toEqual([disposable.title]);
+  await render([workspace]);
+  expect(pinnedRows()).toEqual([workspace.name]);
+  expect(container.querySelector("h1")?.textContent).toBe("Sessions 1");
+  expect(container.querySelector('span[title="Disposable chat"]')).toBeNull();
+  const selected = container.querySelector<HTMLButtonElement>('[aria-current="page"]')!;
+  expect(selected.textContent).toContain(workspace.name);
+  await act(async () => selected.click());
+  expect(onWorkspace).toHaveBeenCalledExactlyOnceWith(workspace, undefined);
+  expect(onPick).not.toHaveBeenCalled();
+
+  await act(async () => root.render(null));
+  await render([workspace]);
+  expect(pinnedRows()).toEqual([workspace.name]);
+  await click("Unpin Target workspace");
+  await act(async () => root.render(null));
+  await render([]);
+  expect(pinnedRows()).toEqual([]);
+  expect(container.querySelector('[aria-label="Pin Disposable chat"]')).not.toBeNull();
+  await render([workspace]);
+  expect(pinnedRows()).toEqual([]);
+});
+
+it("consolidates previously saved origin and workspace pins and keeps unrelated pins on load", async () => {
+  const solo = { ...disposable, id: "solo", title: "Other pinned chat", lastUserPromptAt: "2026-10-25" };
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+  const prefix = "hosty.harness.navigation-pins.v1.pin-owner:";
+  for (const key of [`session:${disposable.id}`, `workspace:${workspace.id}`, `session:${solo.id}`]) localStorage.setItem(prefix + key, "1");
+  await act(async () => root.render(<DevelopmentNavigation userId="pin-owner" sessions={[disposable, solo]} workspaces={[workspace]}
+    onWorkspace={vi.fn()} onPick={vi.fn()} onNew={vi.fn()} onDelete={vi.fn()} />));
+  expect(pinnedRows()).toEqual([solo.title, workspace.name]);
+  expect(localStorage.getItem(prefix + `session:${disposable.id}`)).toBeNull();
+  await click("Unpin Target workspace");
+  expect(pinnedRows()).toEqual([solo.title]);
+});
+
+it("keeps a pinned chat shortcut when the chat is attached to an independently created workspace", async () => {
+  const solo = { ...disposable, id: "solo", title: "Later chat", lastUserPromptAt: "2026-10-25" };
+  const workspace = deletableWorkspace({ participation: { id: "target", revision: 1, role: "operator", viewerUserId: "pin-owner",
+    members: [], eligibleUsers: [], sessions: [{ appId: "hosty.harness", userId: "pin-owner", sessionId: disposable.id, title: disposable.title!,
+      attached: true, canOpen: true, viewerPath: null, status: "idle", activityAt: null }] } });
+  const onWorkspace = vi.fn(), onPick = vi.fn(), onDelete = vi.fn();
+  const render = (workspaces: DevelopmentWorkspace[], chat = disposable) => act(async () => root.render(
+    <DevelopmentNavigation userId="pin-owner" sessions={[solo, chat]} workspaces={workspaces} activeId={chat.id}
+      onWorkspace={onWorkspace} onPick={onPick} onNew={vi.fn()} onDelete={onDelete} />));
+  await render([]);
+  await click("Pin Disposable chat");
+  expect(pinnedRows()).toEqual([disposable.title]);
+  expect(onPick).not.toHaveBeenCalled();
+  const renamed = { ...disposable, title: "Important meeting" };
+  await render([workspace], renamed);
+  expect(pinnedRows()).toEqual([renamed.title]);
+  const selected = container.querySelectorAll<HTMLButtonElement>('[aria-current="page"]');
+  expect(selected).toHaveLength(1);
+  await act(async () => selected[0].click());
+  expect(onWorkspace).toHaveBeenCalledExactlyOnceWith(workspace, renamed);
+  const failed = { ...renamed, status: "failed" };
+  await render([workspace], failed);
+  expect(container.querySelector('section[aria-label="Pinned"] [aria-label="Failed"]')).not.toBeNull();
+  await render([{ ...workspace, workflow: { state: "completed", revision: 1 } }], failed);
+  expect(container.querySelector('section[aria-label="Pinned"] [aria-label="Failed"]')).toBeNull();
+  expect(container.querySelector('section[aria-label="Pinned"]')?.textContent).toContain("Idle");
+  await click("Pin Target workspace");
+  expect(pinnedRows()).toEqual([renamed.title, workspace.name]);
+  expect(container.querySelector("h1")?.textContent).toBe("Sessions 2");
+  await click("Delete Important meeting");
+  await click("Delete session");
+  expect(onDelete).toHaveBeenCalledExactlyOnceWith(disposable.id);
+  await click("Unpin Important meeting");
+  expect(pinnedRows()).toEqual([workspace.name]);
+  expect(container.textContent).not.toContain(renamed.title);
+  await click("Unpin Target workspace");
+  expect(container.querySelector('section[aria-label="Pinned"]')).toBeNull();
+});
 it("confirms deletion from the unique row without selecting the session, and allows cancellation", async () => {
   const onDelete = vi.fn().mockResolvedValue(undefined), onPick = vi.fn();
   await act(async () => root.render(<DevelopmentNavigation sessions={[disposable]} activeId="other" workspaces={[]} onPick={onPick} onNew={() => {}} onDelete={onDelete} />));
@@ -45,19 +138,26 @@ it("confirms deletion from the unique row without selecting the session, and all
   expect(onDelete).toHaveBeenCalledExactlyOnceWith("delete-me"); expect(onPick).not.toHaveBeenCalled();
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
-it("keeps a refused workspace deletion visible and retries once without losing navigation", async () => {
+it("keeps a refused deletion out of the session list and allows a fresh confirmation", async () => {
   const onDelete = vi.fn().mockRejectedValueOnce(new Error("Complete and delete the workspace first."));
   const onPick = vi.fn(); let finish!: () => void;
   await act(async () => root.render(<DevelopmentNavigation sessions={[disposable]} activeId="delete-me" workspaces={[]} onPick={onPick} onNew={() => {}} onDelete={onDelete} />));
   await click("Delete Disposable chat"); await click("Delete session");
-  expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain("Complete and delete");
-  expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(container.querySelector('[role="alert"]')).toBeNull();
   onDelete.mockImplementation(() => new Promise<void>(resolve => { finish = resolve; }));
+  await click("Delete Disposable chat");
   await click("Delete session");
-  const confirm = [...document.querySelectorAll("button")].find(b => b.textContent === "Deleting…")!;
-  expect(confirm.disabled).toBe(true); await act(async () => confirm.click());
+  const row = container.querySelector<HTMLButtonElement>('[aria-current="page"]')!;
+  expect(row.querySelector('[role="status"]')?.textContent).toContain("Deleting…");
+  expect(row.disabled).toBe(true);
+  expect(container.querySelector('[aria-label="Delete Disposable chat"]')).toBeNull();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  await act(async () => row.click());
   expect(onDelete).toHaveBeenCalledTimes(2);
-  await act(async () => finish()); expect(document.querySelector('[role="dialog"]')).toBeNull();
+  await act(async () => finish());
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(container.querySelector('[aria-label="Delete Disposable chat"]')).not.toBeNull();
   expect(onPick).not.toHaveBeenCalled();
 });
 
@@ -79,8 +179,8 @@ it("keeps remaining chats available and returns focus to New session when deleti
 });
 
 it("combines search and state filters without changing session identity or order", async () => {
-  const older = { ...disposable, id: "older", title: "Older task", status: "awaiting_approval", appIds: [], createdAt: "2026-10-18" };
-  const newer = { ...older, id: "newer", title: "Newer task", createdAt: "2026-10-20" };
+  const older = { ...disposable, id: "older", title: "Older task", status: "awaiting_approval", appIds: [], lastUserPromptAt: "2026-10-18" };
+  const newer = { ...older, id: "newer", title: "Newer task", lastUserPromptAt: "2026-10-20" };
   const running = { ...older, id: "working", title: "Working task", status: "running" };
   const pick = vi.fn();
   await act(async () => root.render(<DevelopmentNavigation sessions={[older, running, newer]} workspaces={[]} onPick={pick} onNew={vi.fn()} onDelete={vi.fn()} />));
@@ -316,33 +416,160 @@ it("recovers a pending workspace removal with its original request id", async ()
   vi.mocked(developmentRequest).mockResolvedValueOnce(deletionProgress(requestId)).mockResolvedValueOnce(deletionProgress(requestId, "removed"));
   const onDelete = vi.fn();
   await act(async () => root.render(<DevelopmentNavigation sessions={[disposable]} activeId={disposable.id} workspaces={[workspace]} onPick={vi.fn()} onWorkspace={vi.fn()} onNew={vi.fn()} onDelete={onDelete} />));
-  await click("Delete workspace Target workspace");
+  expect(container.textContent).toContain("Deletion pending");
+  expect(container.querySelector('[aria-label="Delete workspace Target workspace"]')).toBeNull();
+  await click("Recover workspace deletion Target workspace");
   expect(developmentRequest).toHaveBeenCalledExactlyOnceWith(`/target/delete/status?requestId=${requestId}`, undefined, expect.any(AbortSignal));
   await click("Retry deletion");
   expect(developmentRequest).toHaveBeenLastCalledWith("/target/delete", { requestId });
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Workspace deleted");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(onDelete).not.toHaveBeenCalled();
 });
 
-it("retains deletion results across inventory removal and brings retained chats back into the list", async () => {
+it("keeps attached sessions by default and brings them back into the list after pinned workspace removal", async () => {
   const retained = { ...disposable, id: "retained", title: "Retained conversation" };
   const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: retained.id, label: "Target" } });
   let workspaces = [workspace];
   const onDelete = vi.fn();
   const refresh = vi.fn(() => { workspaces = []; render(); });
-  const render = () => root.render(<DevelopmentNavigation sessions={[retained, disposable]} activeId={disposable.id} workspaces={workspaces} onPick={vi.fn()} onNew={vi.fn()} onDelete={onDelete} onRefresh={refresh} />);
+  const render = () => root.render(<DevelopmentNavigation userId="pin-owner" sessions={[retained, disposable]} activeId={disposable.id} workspaces={workspaces} onPick={vi.fn()} onNew={vi.fn()} onDelete={onDelete} onRefresh={refresh} />);
   vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails()).mockImplementationOnce(async (_path, body) => deletionProgress(body!.requestId as string, "removed") as never);
   await act(async () => render());
   expect(container.textContent).not.toContain(retained.title);
+  await click("Pin Target workspace");
   await click("Delete workspace Target workspace");
+  expect(document.querySelector('[role="checkbox"]')?.getAttribute("aria-checked")).toBe("false");
   await click("Delete");
-  expect(refresh).toHaveBeenCalledOnce();
+  expect(refresh).toHaveBeenCalled();
   expect(container.textContent).not.toContain("Target workspace");
+  expect(container.querySelector('section[aria-label="Pinned"]')).toBeNull();
   expect(container.textContent).toContain(retained.title);
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Workspace deleted");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(onDelete).not.toHaveBeenCalled();
   expect(container.querySelector('[aria-current="page"]')?.textContent).toContain(disposable.title);
-  await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === "Close")!.click());
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   expect(document.activeElement).toBe(container.querySelector('[aria-label="New session"]'));
+});
+
+it("keeps selected chats out of the sidebar while workspace and chat updates arrive separately", async () => {
+  const second = { ...disposable, id: "second", title: "Second disposable chat" };
+  const retained = { ...disposable, id: "detached", title: "Concurrently detached chat" };
+  const unrelated = { ...disposable, id: "unrelated", title: "Unrelated chat" };
+  const ownChats = [disposable, second, retained];
+  const workspace = deletableWorkspace({ participation: { id: "target", revision: 1, role: "owner", members: [], eligibleUsers: [],
+    sessions: ownChats.map(chat => ({ appId: "hosty.harness", userId: "viewer", sessionId: chat.id, title: chat.title!,
+      attached: true, canOpen: true, viewerPath: null, status: "idle", activityAt: null })) } });
+  const onDelete = vi.fn();
+  let workspaces = [workspace];
+  const render = () => root.render(<DevelopmentNavigation sessions={[...ownChats, unrelated]} workspaces={workspaces}
+    onPick={vi.fn()} onNew={vi.fn()} onDelete={onDelete} />);
+  const rows = () => [...container.querySelectorAll("nav button span.block[title]")].map(node => node.textContent);
+  let requestId = "";
+  let respond!: (progress: DeleteProgress) => void;
+  let sync!: () => Promise<void | boolean>;
+  let reconcile!: (records: AssistantSession[]) => void;
+  vi.mocked(subscribeWorkspaceEvents).mockImplementationOnce((_url, refresh) => { sync = refresh; return () => {}; });
+  vi.mocked(listSessions).mockRejectedValueOnce(new Error("Session inventory is temporarily unavailable"))
+    .mockImplementationOnce(() => new Promise(resolve => { reconcile = resolve; }));
+  vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails())
+    .mockImplementationOnce((_path, body) => {
+      requestId = body!.requestId as string;
+      return new Promise(resolve => { respond = resolve as typeof respond; });
+    });
+  await act(async () => render());
+  await click("Delete workspace Target workspace");
+  const checkbox = document.querySelector<HTMLButtonElement>('[role="checkbox"]')!;
+  expect(checkbox.getAttribute("aria-checked")).toBe("false");
+  await act(async () => checkbox.click());
+  await click("Delete");
+  expect(developmentRequest).toHaveBeenLastCalledWith("/target/delete", { requestId: expect.any(String), removeAttachedSessions: true });
+  expect(rows()).toEqual([unrelated.title, workspace.name]);
+
+  workspaces = [];
+  await act(async () => render());
+  expect(rows()).toEqual([unrelated.title]);
+  await act(async () => respond({ ...deletionProgress(requestId, "removed"), attachedChatDelivery: "pending" }));
+  vi.mocked(developmentRequest).mockResolvedValueOnce({ ...deletionProgress(requestId, "removed"), attachedChatDelivery: "pending" });
+  await act(async () => { await sync(); });
+  expect(listSessions).not.toHaveBeenCalled();
+  expect(rows()).toEqual([unrelated.title]);
+
+  vi.mocked(developmentRequest).mockResolvedValueOnce({ ...deletionProgress(requestId, "removed"), attachedChatDelivery: "accepted" });
+  await act(async () => { await expect(sync()).rejects.toThrow("Session inventory is temporarily unavailable"); });
+  expect(developmentRequest).toHaveBeenLastCalledWith(`/target/delete/status?requestId=${requestId}`, undefined, expect.any(AbortSignal));
+  expect(rows()).toEqual([unrelated.title]);
+  let rechecking!: Promise<void | boolean>;
+  await act(async () => { rechecking = sync(); });
+  expect(rows()).toEqual([unrelated.title]);
+  await act(async () => { reconcile([retained, unrelated]); await rechecking; });
+  expect(rows()).toEqual([retained.title, unrelated.title]);
+  expect(onDelete).not.toHaveBeenCalled();
+});
+
+it("reconciles an accepted chat removal without waiting for workspace events", async () => {
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+  let workspaces = [workspace];
+  const render = () => root.render(<DevelopmentNavigation sessions={[disposable]} workspaces={workspaces}
+    onPick={vi.fn()} onNew={vi.fn()} onDelete={vi.fn()} onRefresh={() => { workspaces = []; render(); }} />);
+  vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails())
+    .mockImplementationOnce(async (_path, body) => ({
+      ...deletionProgress(body!.requestId as string, "removed"), attachedChatDelivery: "accepted",
+    }) as never);
+  vi.mocked(listSessions).mockResolvedValueOnce([]);
+  await act(async () => render());
+  await click("Delete workspace Target workspace");
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+  await click("Delete");
+  expect(listSessions).toHaveBeenCalledOnce();
+  expect(subscribeWorkspaceEvents).not.toHaveBeenCalled();
+  expect(container.textContent).not.toContain(workspace.name);
+  expect(container.textContent).not.toContain(disposable.title);
+});
+
+it("checks the original receipt when workspace events miss the chat delivery", async () => {
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+  let workspaces = [workspace];
+  const render = () => root.render(<DevelopmentNavigation sessions={[disposable]} workspaces={workspaces}
+    onPick={vi.fn()} onNew={vi.fn()} onDelete={vi.fn()} onRefresh={() => { workspaces = []; render(); }} />);
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => ms === 45_000 ? deadline.signal : timeout(ms));
+  let requestId = "";
+  vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails())
+    .mockImplementationOnce(async (_path, body) => {
+      requestId = body!.requestId as string;
+      return { ...deletionProgress(requestId, "removed"), attachedChatDelivery: "pending" } as never;
+    });
+  vi.mocked(listSessions).mockResolvedValueOnce([]);
+  try {
+    await act(async () => render());
+    await click("Delete workspace Target workspace");
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+    await click("Delete");
+    expect(listSessions).not.toHaveBeenCalled();
+    vi.mocked(developmentRequest).mockResolvedValueOnce({ ...deletionProgress(requestId, "removed"), attachedChatDelivery: "accepted" });
+    await act(async () => deadline.abort(new DOMException("Test deadline", "TimeoutError")));
+    expect(developmentRequest).toHaveBeenLastCalledWith(`/target/delete/status?requestId=${requestId}`, undefined, expect.any(AbortSignal));
+    expect(listSessions).toHaveBeenCalledOnce();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).not.toContain(disposable.title);
+  } finally {
+    timeoutSpy.mockRestore();
+  }
+});
+
+it("restores standalone chats and offers recovery when workspace deletion is refused", async () => {
+  const workspace = deletableWorkspace({ owner: { kind: "assistant", appId: "hosty.harness", reference: disposable.id, label: "Target" } });
+  const render = (workspaces: DevelopmentWorkspace[]) => root.render(<DevelopmentNavigation sessions={[disposable]} workspaces={workspaces}
+    onPick={vi.fn()} onNew={vi.fn()} onDelete={vi.fn()} />);
+  vi.mocked(developmentRequest).mockResolvedValueOnce(deletionDetails())
+    .mockRejectedValueOnce(new DevelopmentRequestError("Workspace is in use.", "workspace_in_use", 409));
+  await act(async () => render([workspace]));
+  await click("Delete workspace Target workspace");
+  await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+  await click("Delete");
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Workspace is in use.");
+  await act(async () => render([]));
+  expect(container.textContent).toContain(disposable.title);
+  expect(container.textContent).toContain("Retry deletion");
 });

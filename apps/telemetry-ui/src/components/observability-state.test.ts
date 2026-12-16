@@ -332,6 +332,14 @@ it("moves keyboard focus into trace details and restores the originating row wit
   ]);
 });
 
+it("discloses a partial span scan even when no traces matched", async () => {
+  appFetch.mockResolvedValueOnce(json({ ...emptyTraces, scanTruncated: true }));
+  await render(createElement(ObservabilityTracesPage, { apps }));
+  await advanceDebounce();
+  expect(container.textContent).toContain("Only the newest spans were scanned");
+  expect(container.textContent).toContain("No matches in the scanned spans");
+});
+
 it("returns focus to the list refresh control if a background result removes the opened trace", async () => {
   const listRefresh = deferred<Response>();
   appFetch.mockResolvedValueOnce(json(traces)).mockReturnValueOnce(listRefresh.promise)
