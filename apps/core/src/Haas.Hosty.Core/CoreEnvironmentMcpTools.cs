@@ -33,14 +33,18 @@ internal sealed record CoreEnvironmentConsentPreview(CoreEnvironmentCreate Reque
 internal sealed class CoreEnvironmentMcpTools(IHttpContextAccessor accessor, CoreCapabilityAuthorization authorization,
     CoreEnvironmentService environments, CoreEnvironmentAccess child)
 {
+    internal static string[] Permissions(bool manage, bool api) => api
+        ? [CoreAppPermissions.CoreEnvironmentsInspect, CoreAppPermissions.CoreEnvironmentsOperate, CoreAppPermissions.CoreEnvironmentsApi]
+        : manage ? [CoreAppPermissions.CoreEnvironmentsInspect, CoreAppPermissions.CoreEnvironmentsOperate]
+        : [CoreAppPermissions.CoreEnvironmentsInspect];
+
     private async Task<SandboxActor> Actor(CancellationToken ct, bool manage = false, bool api = false)
     {
         var http = accessor.HttpContext ?? throw new AppIdentityException("scope_required", "A current Core caller is required.");
         var scopes = new List<string> { AccessTokenScopes.McpEnvironmentsRead };
-        var permissions = new List<string> { CoreAppPermissions.CoreEnvironmentsInspect };
-        if (manage) { scopes.Add(AccessTokenScopes.McpEnvironmentsManage); permissions.Add(CoreAppPermissions.CoreEnvironmentsOperate); }
-        if (api) { scopes.Add(AccessTokenScopes.McpEnvironmentApi); permissions.Add(CoreAppPermissions.CoreEnvironmentsApi); }
-        return (await authorization.RequireAsync(http.Request, scopes, permissions, ct)).EnvironmentActor();
+        if (manage || api) scopes.Add(AccessTokenScopes.McpEnvironmentsManage);
+        if (api) scopes.Add(AccessTokenScopes.McpEnvironmentApi);
+        return (await authorization.RequireAsync(http.Request, scopes, Permissions(manage, api), ct)).EnvironmentActor();
     }
 
     [McpServerTool(Name = "environment_consent", ReadOnly = true, Destructive = false)]

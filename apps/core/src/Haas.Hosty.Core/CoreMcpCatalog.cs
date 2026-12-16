@@ -103,19 +103,19 @@ internal static class CoreMcpCatalog
         ProviderTool("agent_session_get", Sessions, "agent-sessions", "sessions.get"),
         ProviderTool("agent_run_get", Sessions, "agent-sessions", "runs.get"),
         ProviderTool("agent_run_cancel", Sessions, "agent-sessions", "runs.cancel"),
-        new("environment_consent", Environments, EnvironmentManage, CoreAppPermissions.CoreEnvironmentsOperate),
-        new("environment_list", Environments, EnvironmentRead, CoreAppPermissions.CoreEnvironmentsInspect),
-        new("environment_status", Environments, EnvironmentRead, CoreAppPermissions.CoreEnvironmentsInspect),
-        new("environment_consumer_register", Environments, EnvironmentManage, CoreAppPermissions.CoreEnvironmentsOperate),
-        new("environment_consumer_release", Environments, EnvironmentManage, CoreAppPermissions.CoreEnvironmentsOperate),
-        new("environment_consumer_reconcile", Environments, EnvironmentManage, CoreAppPermissions.CoreEnvironmentsOperate),
-        new("environment_create", Environments, EnvironmentManage, CoreAppPermissions.CoreEnvironmentsOperate),
-        new("environment_start", Environments, EnvironmentManage, CoreAppPermissions.CoreEnvironmentsOperate),
-        new("environment_stop", Environments, EnvironmentManage, CoreAppPermissions.CoreEnvironmentsOperate),
-        new("environment_restart", Environments, EnvironmentManage, CoreAppPermissions.CoreEnvironmentsOperate),
-        new("environment_finish", Environments, EnvironmentManage, CoreAppPermissions.CoreEnvironmentsOperate),
-        new("environment_setup", Environments, EnvironmentApi, CoreAppPermissions.CoreEnvironmentsApi),
-        new("environment_api", Environments, EnvironmentApi, CoreAppPermissions.CoreEnvironmentsApi),
+        EnvironmentTool("environment_consent", manage: true),
+        EnvironmentTool("environment_list"),
+        EnvironmentTool("environment_status"),
+        EnvironmentTool("environment_consumer_register", manage: true),
+        EnvironmentTool("environment_consumer_release", manage: true),
+        EnvironmentTool("environment_consumer_reconcile", manage: true),
+        EnvironmentTool("environment_create", manage: true),
+        EnvironmentTool("environment_start", manage: true),
+        EnvironmentTool("environment_stop", manage: true),
+        EnvironmentTool("environment_restart", manage: true),
+        EnvironmentTool("environment_finish", manage: true),
+        EnvironmentTool("environment_setup", manage: true, api: true),
+        EnvironmentTool("environment_api", manage: true, api: true),
         new("get_host_status", Host, Read, CoreAppPermissions.ReadCore),
         new("get_core_development", Host, Read, CoreAppPermissions.ReadCore),
         new("get_core_operation", Host, Read, CoreAppPermissions.ReadCore),
@@ -191,6 +191,13 @@ internal static class CoreMcpCatalog
         new("workspace_activation", Development, WorkspaceLifecycle, CoreAppPermissions.Sources, Conditions: [CoreCondition],
             InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.AppLifecycle]),
     }.ToFrozenDictionary(tool => tool.Name, StringComparer.Ordinal);
+
+    private static CoreMcpToolDefinition EnvironmentTool(string name, bool manage = false, bool api = false)
+    {
+        var permissions = CoreEnvironmentMcpTools.Permissions(manage, api);
+        return new(name, Environments, api ? EnvironmentApi : manage ? EnvironmentManage : EnvironmentRead,
+            permissions[^1], InvocationPermissions: permissions);
+    }
 
     private static CoreMcpToolDefinition ProviderTool(string name, CoreMcpFeature feature, string kind, string operation)
     {

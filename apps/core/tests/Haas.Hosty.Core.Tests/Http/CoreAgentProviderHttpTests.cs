@@ -283,7 +283,7 @@ public sealed class CoreAgentProviderHttpTests
         var session = Guid.NewGuid().ToString();
         var run = Guid.NewGuid().ToString();
         var target = new { kind = "core" };
-        var tools = new[] { "list_apps", "get_host_status", "get_app", "task_list", "workspace_activation" };
+        var tools = new[] { "list_apps", "get_host_status", "get_app", "task_list", "workspace_activation", "environment_consent" };
         var policy = new { @default = "run", autoAllowReadOnly = true,
             tools = tools.ToDictionary(name => name, name => new { mode = "run", definition = Definition(name) }) };
         var input = new CoreAgentAuthorizeRequest(new(provider.Id, PanelIdentity.Installation(provider), "native"),
@@ -317,7 +317,7 @@ public sealed class CoreAgentProviderHttpTests
         Assert.Empty(empty.GetProperty("toolRules").EnumerateArray());
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(empty, "list_apps")).StatusCode);
         await Approve(Change("list_apps", "run"), Change("get_host_status", "ask"), Change("get_app", "disabled"),
-            Change("task_list", "run"), Change("workspace_activation", "ask"));
+            Change("task_list", "run"), Change("workspace_activation", "ask"), Change("environment_consent", "run"));
         var issued = await Issue();
         Assert.NotEqual(empty.GetProperty("toolRevision").GetString(), issued.GetProperty("toolRevision").GetString());
         var rules = issued.GetProperty("toolRules").EnumerateArray().ToDictionary(t => t.GetProperty("name").GetString()!);
@@ -338,6 +338,11 @@ public sealed class CoreAgentProviderHttpTests
             Assert.DoesNotContain(CoreAppPermissions.TaskProviders, actor.PermissionsFor("list_apps")!);
             Assert.DoesNotContain(CoreAppPermissions.TasksRead, actor.PermissionsFor("task_edit")!);
         }
+        using var preview = await Call(issued, "environment_consent",
+            new { input = new CoreEnvironmentCreate(Guid.NewGuid().ToString(), "MCP preview") });
+        preview.EnsureSuccessStatusCode();
+        Assert.Contains("current-caller", await preview.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "environment_create")).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "get_host_status")).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "get_app")).StatusCode);
         await host.Services.GetRequiredService<UserDirectoryStore>().UpdateAsync(s => s with {
