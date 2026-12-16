@@ -67,8 +67,9 @@ internal static class McpEndpoints
                         .ValidateAsync(bearer, AgentMcpDirectory.CoreId, http.RequestAborted);
                     if (actor is null) return CoreJson.Json(new ErrorResponse("mcp_access_denied", "Assistant MCP access is no longer valid."), 403);
                     CoreApiRequest.Authenticate(actor.Caller);
-                    bool Has(string permission) => actor.EffectivePermissions is not null
-                        ? actor.EffectivePermissions.Contains(permission) : AppManagementAuthorization.HasPermission(actor.Caller, permission);
+                    string? reviewedPermission = null;
+                    bool Has(string permission) => reviewedPermission == permission || (actor.EffectivePermissions is not null
+                        ? actor.EffectivePermissions.Contains(permission) : AppManagementAuthorization.HasPermission(actor.Caller, permission));
                     // Tool names are protocol input, never authority. Unknown tools fail closed.
                     if (HttpMethods.IsPost(http.Request.Method))
                     {
@@ -87,6 +88,19 @@ internal static class McpEndpoints
                                 if (actor.AllowedTools is { } allowed && !allowed.Contains(name ?? "", StringComparer.Ordinal))
                                     return CoreJson.Json(new ErrorResponse("background_scope_denied", "This tool exceeds the background grant."), 403);
                                 var permission = ToolPermission(name ?? "");
+                                if (actor.ToolScope is not null)
+                                {
+                                    if (name is null || actor.AllowedTools?.Contains(name) != true)
+                                        return CoreJson.Json(new ErrorResponse("mcp_tool_denied", "The tool has not been approved."), 403);
+                                    if (actor.Ticket is { } ticket)
+                                    {
+                                        var parameters = body.RootElement.GetProperty("params");
+                                        var arguments = parameters.TryGetProperty("arguments", out var args) ? args : System.Text.Json.JsonElement.Parse("{}");
+                                        if (!http.RequestServices.GetRequiredService<McpCallTickets>().Consume(ticket, name, arguments))
+                                            return CoreJson.Json(new ErrorResponse("mcp_tool_denied", "This approval no longer applies."), 403);
+                                    }
+                                    reviewedPermission = permission;
+                                }
                                 if (permission is null || !Has(permission))
                                     return CoreJson.Json(new ErrorResponse("app_permission_required", "The assistant lacks the Core permission for this tool."), 403);
                             }

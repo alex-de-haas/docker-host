@@ -20,7 +20,11 @@ internal sealed record WorkspaceReturnCleanup(string WorkspaceId, string Request
 // Verified Core MCP origin retained with admitted work. These are references, never bearer tokens.
 internal sealed record WorkspaceMcpAuthority(string GrantHash, string GrantRevision, string? SessionId,
     string Tool, long Expires, string? LeaseRevision = null, string? AgentAdmissionRef = null,
-    string? AgentTargetKey = null, string[]? AgentAllowedTools = null);
+    string? AgentTargetKey = null, string[]? AgentAllowedTools = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] McpCallTicket? Ticket = null);
+
+// Only an invocation reference. Its one-use admission lives in Core memory and is never restored.
+internal sealed record McpCallTicket(string Id, string Name, string ArgumentHash, bool RelayOnly = false);
 
 internal sealed record WorkspaceReturnAppMutation(string RequestId, string AppId);
 internal sealed record WorkspaceReturnRequest(string RequestId, string[] Apps, bool Core, bool AcceptDataChanges);

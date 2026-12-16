@@ -32,6 +32,12 @@ internal static class CoreAgentEndpoints
         app.MapPost(root + "/mcp/token", (string appId, CoreAgentMcpRequest input, HttpRequest request,
             ProviderAccessService access, CoreAgentExecution service, CancellationToken ct) => Handle(async () =>
                 await service.McpToken(await Authenticate(appId, request, access, ct), input, ct)));
+        app.MapPost(root + "/mcp/ask", (string appId, McpAskRequest input, HttpRequest request,
+            ProviderAccessService access, CoreAgentExecution service, McpCallTickets tickets, CancellationToken ct) => Handle(async () =>
+                await tickets.IssueAsync(await Authenticate(appId, request, access, ct), input, service, ct)));
+        app.MapPost(root + "/mcp/dispatch", (string appId, McpAskRequest input, HttpRequest request,
+            ProviderAccessService access, McpToolInvoker invoker, CancellationToken ct) => Handle(async () =>
+                await invoker.DispatchAsync(await Authenticate(appId, request, access, ct), input, ct)));
         app.MapPost(root + "/skills/snapshots", (string appId, CoreAgentSkillRequest input, HttpRequest request,
             ProviderAccessService access, CoreAgentExecution service, CancellationToken ct) => Handle(async () =>
                 await service.Skills(await Authenticate(appId, request, access, ct), input, ct)));

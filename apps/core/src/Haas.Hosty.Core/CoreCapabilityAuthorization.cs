@@ -59,7 +59,7 @@ internal sealed partial class CoreCapabilityAuthorization(UserDirectoryStore use
                 var user = (await users.ReadAsync(ct)).Users.SingleOrDefault(u => u.Id == actor.UserId && !u.Disabled)
                     ?? throw new AppIdentityException("user_disabled", "The acting user is unavailable.");
                 caller = new(user, AppPrincipal(actor.Caller), actor.Caller, null)
-                { Authority = new("assistant", AppId: actor.Caller.Id, Installation: actor.Caller.InstalledAt, PermissionRevision: actor.Caller.PermissionRevision, Mcp: assistants.ReadVerifiedClaims(bearer), InvokedTool: CoreMcpCatalog.InvokedTool), EffectivePermissions = actor.EffectivePermissions, PermissionSource = actor.PermissionSource, AgentExecution = actor.AgentExecution };
+                { Authority = new("assistant", AppId: actor.Caller.Id, Installation: actor.Caller.InstalledAt, PermissionRevision: actor.Caller.PermissionRevision, Mcp: assistants.ReadVerifiedClaims(bearer), InvokedTool: CoreMcpCatalog.InvokedTool), EffectivePermissions = actor.PermissionsFor(CoreMcpCatalog.InvokedTool), PermissionSource = actor.PermissionSource, AgentExecution = actor.AgentExecution };
             }
             else if (bearer is not null && ScopedCredentials.Resolve(await users.ReadAsync(ct), bearer,
                          clock.UtcNow, settings.AuthLifetimes, AccessTokenScopes.CoreAudience) is { } credential)

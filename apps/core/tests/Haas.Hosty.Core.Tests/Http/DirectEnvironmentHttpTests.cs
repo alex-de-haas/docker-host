@@ -38,6 +38,33 @@ public sealed class DirectEnvironmentHttpTests
         Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync("/api/core-environments")).StatusCode);
     }
 
+    [Theory]
+    [InlineData("environment_list", false, false)]
+    [InlineData("environment_status", false, false)]
+    [InlineData("environment_consent", true, false)]
+    [InlineData("environment_create", true, false)]
+    [InlineData("environment_start", true, false)]
+    [InlineData("environment_stop", true, false)]
+    [InlineData("environment_restart", true, false)]
+    [InlineData("environment_finish", true, false)]
+    [InlineData("environment_consumer_register", true, false)]
+    [InlineData("environment_consumer_release", true, false)]
+    [InlineData("environment_consumer_reconcile", true, false)]
+    [InlineData("environment_setup", true, true)]
+    [InlineData("environment_api", true, true)]
+    public void ReviewedEnvironmentPermissionsAreScopedToOneInvocation(string name, bool manage, bool api)
+    {
+        var caller = AssistantMcpAccessHttpTests.Record("reader", DateTimeOffset.UtcNow);
+        var actor = new AssistantMcpActor("user", "host.admin", caller, AllowedTools: [name],
+            EffectivePermissions: [CoreAppPermissions.UseMcp], ToolScope: new("revision", []));
+        var permissions = actor.PermissionsFor(name)!;
+        Assert.Contains(CoreAppPermissions.CoreEnvironmentsInspect, permissions);
+        Assert.Equal(manage, permissions.Contains(CoreAppPermissions.CoreEnvironmentsOperate));
+        Assert.Equal(api, permissions.Contains(CoreAppPermissions.CoreEnvironmentsApi));
+        Assert.Equal([CoreAppPermissions.UseMcp], actor.PermissionsFor("list_apps"));
+        Assert.Equal([CoreAppPermissions.UseMcp], actor.PermissionsFor(null));
+    }
+
     [Fact]
     public async Task Mcp_UsesSameServiceAndCurrentAuthorityWithNoApplicationsOrConversation()
     {

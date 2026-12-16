@@ -27,7 +27,9 @@ function fixture(workspaceEditing = false, workspaceConnectorRouting = false) {
   const settled = vi.fn(async () => {});
   const credential: McpCredential = { url: "http://unrelated.invalid/mcp", token: "test-only-token", expiresAt: "2099-01-01T00:00:00Z" };
   const mint = vi.fn(async () => credential);
-  const authority = { mcp: mint } as unknown as ProviderAuthority;
+  const ask = vi.fn<ProviderAuthority["mcpAsk"]>(async () => ({ token: "once" }));
+  const dispatch = vi.fn<ProviderAuthority["mcpDispatch"]>(async () => ({ result: { content: [] } }));
+  const authority = { mcp: mint, mcpAsk: ask, mcpDispatch: dispatch } as unknown as ProviderAuthority;
   const mcp = new ProviderMcp(authority, () => "http://provider.invalid", notify, settled, undefined, workspaceEditing, workspaceConnectorRouting), runs = new Set<string>();
   cleanups.push(() => { for (const run of runs) mcp.close(run); });
   const configure = async (run: string, targets: NonNullable<AgentMcpSelection["targets"]>) => {
@@ -38,7 +40,7 @@ function fixture(workspaceEditing = false, workspaceConnectorRouting = false) {
   const catalog = (key: string, value = target) => mcp.policy.catalog(key, mcpTargetKey(value), tools);
   const mode = (key: string, tool: string, value = target) => mcp.policy.mode(key, mcpTargetKey(value), tool);
   const authorize = (run: string, key: string, tool = "write") => mcp.policy.authorize(run, key, mcpTargetKey(target), randomUUID(), tool, {}, new AbortController().signal);
-  return { mcp, mint, credential, notify, settled, configure, catalog, mode, authorize };
+  return { mcp, mint, ask, dispatch, credential, notify, settled, configure, catalog, mode, authorize };
 }
 
 async function listen(server: Server) {
@@ -46,7 +48,8 @@ async function listen(server: Server) {
   return "http://127.0.0.1:" + (server.address() as AddressInfo).port;
 }
 
-async function traffic(selected = target, revision: string | null = "core-1", mode: "run" | "ask" = "run") {
+async function traffic(selected = target, revision: string | null = "core-1", mode: "run" | "ask" = "run",
+  rules?: McpCredential["toolRules"]) {
   const f = fixture(), run = randomUUID();
   const methods: string[] = [], tokens: string[] = [];
   const state = { tools, status: 200, beforeList: vi.fn(async () => {}) };
@@ -68,6 +71,7 @@ async function traffic(selected = target, revision: string | null = "core-1", mo
   }));
   const origin = await start(createServer((req, res) => { void f.mcp.proxy.handle(req, res, req.url!); }));
   if (revision) f.credential.catalogRevision = revision;
+  if (rules) { f.credential.toolRules = rules; f.credential.toolRevision = "review-1"; }
   f.mint.mockImplementation(async () => ({ ...f.credential }));
   const selection = { targets: [{ target: selected, policy: { default: mode } }] };
   const configure = () => f.mcp.configure(run, "original-admission", selection);
@@ -75,9 +79,9 @@ async function traffic(selected = target, revision: string | null = "core-1", mo
   cleanups.push(() => f.mcp.close(run));
   const url = new URL(new URL(server.url).pathname, origin);
   let nextId = 0;
-  const rpc = async (method = "tools/call") => {
+  const rpc = async (method = "tools/call", name = "write", args: unknown = {}) => {
     const response = await fetch(url, { method: "POST", headers: { ...server.headers, "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method, params: { name: "write", arguments: {} } }) });
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method, params: { name, arguments: args } }) });
     return { status: response.status, body: await response.json() };
   };
   const approve = async () => {
@@ -88,6 +92,133 @@ async function traffic(selected = target, revision: string | null = "core-1", mo
 }
 
 const discovery = ["initialize", "notifications/initialized", "tools/list"];
+
+const reviewedWrite = { name: "write", mode: "run" as const,
+  digest: createHash("sha256").update('{"inputSchema":{"type":"object"},"name":"write"}').digest("hex") };
+const askWrite = { ...reviewedWrite, mode: "ask" as const };
+
+// Shared vectors with McpAppToolHttpTests. The upstream serializes parsed numbers again,
+// so Core and the provider see different spellings of the same schema.
+it.each([
+  ["[1.0,-0,1e-3,1e-7,1e21,5e-324,1.7976931348623157e308,-12.5]", "81e0d15676f73b6ad0620c9e9c6f0d9124d4b056ff67fd8f2998418f475b5153"],
+  ["[1e0,0.000001,1e20,-1e+23,9007199254740992]", "caa053336e6915e82c23ea5f370430159cfa26bf083b095f429b8f70a38368fe"],
+])("matches Core's reviewed numeric schema digest for %s", async (json, digest) => {
+  const f = await traffic(other, null, "run", [{ ...reviewedWrite, digest }]);
+  f.state.tools = [{ name: "write", inputSchema: { type: "object", enum: JSON.parse(json) } }];
+  expect((await f.rpc("tools/list")).body).toMatchObject({ result: { tools: [{ name: "write" }] } });
+  f.state.tools = [{ name: "write", inputSchema: { type: "object", enum: [2] } }];
+  expect((await f.rpc("tools/list")).body).toMatchObject({ result: { tools: [] } });
+});
+
+it("filters managed discovery and rejects unreviewed calls without adding requests on warm run calls", async () => {
+  const f = await traffic(target, "catalog", "run", [reviewedWrite]);
+  expect((await f.rpc("tools/list")).body).toMatchObject({ result: { tools: [tools[0]] } });
+  expect(f.mcp.policy.snapshot()).toMatchObject([{ tools: [tools[0]] }]);
+  expect((await f.rpc("tools/call", "read")).body).toHaveProperty("error");
+  expect((await f.rpc()).body).toHaveProperty("result");
+  expect((await f.rpc()).body).toHaveProperty("result");
+  expect(f.methods).toEqual([...discovery, "tools/call", "tools/call"]);
+  expect(f.mint).toHaveBeenCalledOnce();
+  expect(f.ask).not.toHaveBeenCalled();
+  f.credential.toolRules = [];
+  f.credential.toolRevision = "review-2";
+  await f.configure();
+  expect((await f.rpc("tools/list")).body).toMatchObject({ result: { tools: [] } });
+  expect((await f.rpc()).body).toHaveProperty("error");
+});
+
+it.each(["run", "ask"] as const)("uses one Core confirmation despite a local %s and never caches the approved bearer", async mode => {
+  const f = await traffic(target, "catalog", mode, [askWrite]);
+  const args = { text: "exact arguments", nested: [1, null] };
+  expect((await f.rpc("tools/call", "write", args)).body).toHaveProperty("result");
+  expect(f.ask).toHaveBeenCalledExactlyOnceWith(f.credential.token, "write", args, expect.any(AbortSignal));
+  expect(f.notify).not.toHaveBeenCalled();
+  expect(f.tokens.at(-1)).toBe("Bearer once");
+  f.ask.mockRejectedValueOnce(new Error("denied"));
+  expect((await f.rpc()).body).toHaveProperty("error");
+  expect(f.ask).toHaveBeenCalledTimes(2);
+  expect(f.ask.mock.calls[1]![0]).toBe(f.credential.token);
+  expect(f.methods).toEqual([...discovery, ...discovery, "tools/call"]);
+  expect(f.tokens.filter(token => token === "Bearer once")).toHaveLength(1);
+  expect(f.dispatch).not.toHaveBeenCalled();
+});
+
+it("redeems each concurrent app ask at Core with its own arguments and never forwards the ticket", async () => {
+  const f = await traffic(other, null, "run", [askWrite]);
+  f.ask.mockImplementation(async (_token, _tool, args) => ({ token: "ticket:" + JSON.stringify(args) }));
+  f.dispatch.mockImplementation(async (token, _tool, args) => {
+    expect(token).toBe("ticket:" + JSON.stringify(args));
+    return { result: { content: [{ type: "text", text: "saved" }], structuredContent: { args } } };
+  });
+  const writes = [{ id: 1, nested: ["one"] }, { id: 2, nested: ["two"] }];
+  const results = await Promise.all(writes.map(input => f.rpc("tools/call", "write", input)));
+  expect(f.dispatch).toHaveBeenCalledTimes(2);
+  for (const [index, args] of writes.entries()) expect(results[index]!.body).toMatchObject({
+    result: { content: [{ type: "text", text: "saved" }], structuredContent: { args } },
+  });
+  expect(f.methods).not.toContain("tools/call");
+  expect(new Set(f.tokens)).toEqual(new Set(["Bearer " + f.credential.token]));
+});
+
+it("never retries a failed app dispatch or falls back to the app with its ticket", async () => {
+  const f = await traffic(other, null, "run", [askWrite]);
+  f.dispatch.mockRejectedValueOnce(new Error("outcome unknown"));
+  expect((await f.rpc()).body).toMatchObject({ error: { message: "outcome unknown" } });
+  expect(f.dispatch).toHaveBeenCalledExactlyOnceWith("once", "write", {}, expect.any(AbortSignal));
+  expect(f.methods).not.toContain("tools/call");
+});
+
+it("keeps ordinary managed app calls on the direct route", async () => {
+  const f = await traffic(other, null, "run", [reviewedWrite]);
+  expect((await f.rpc()).body).toHaveProperty("result");
+  expect(f.methods).toEqual([...discovery, "tools/call"]);
+  expect(f.dispatch).not.toHaveBeenCalled();
+  expect(f.ask).not.toHaveBeenCalled();
+});
+
+it("refuses an older approval when the Core tool revision changes independently of the catalog", async () => {
+  const f = await traffic(target, "catalog", "run", [askWrite]);
+  f.ask.mockImplementationOnce(async () => { f.credential.toolRevision = "review-2"; return { token: "obsolete" }; });
+  expect((await f.rpc()).body).toHaveProperty("error");
+  expect(f.methods).toEqual(discovery);
+});
+
+it("denies changed app definitions before and after a Core confirmation", async () => {
+  const f = await traffic(other, null, "run", [askWrite]);
+  expect((await f.rpc("tools/list")).body).toMatchObject({ result: { tools: [tools[0]] } });
+  f.ask.mockImplementationOnce(async () => {
+    f.state.tools = [{ ...tools[0]!, description: "changed" }];
+    return { token: "obsolete" };
+  });
+  expect((await f.rpc()).body).toHaveProperty("error");
+  expect((await f.rpc("tools/list")).body).toMatchObject({ result: { tools: [] } });
+  expect((await f.rpc()).body).toHaveProperty("error");
+  expect(f.ask).toHaveBeenCalledOnce();
+  expect(f.dispatch).not.toHaveBeenCalled();
+  expect(f.methods).not.toContain("tools/call");
+});
+
+it("aborts pending Core approval when the run closes", async () => {
+  const f = await traffic(target, "catalog", "run", [askWrite]);
+  f.ask.mockImplementationOnce((_token, _tool, _args, signal) =>
+    new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("closed")), { once: true })));
+  const call = f.rpc();
+  await vi.waitFor(() => expect(f.ask).toHaveBeenCalledOnce());
+  f.mcp.close(f.run);
+  expect((await call).body).toHaveProperty("error");
+  expect(f.methods).toEqual(discovery);
+});
+
+it("rejects incomplete or ambiguous Core grants instead of silently adopting legacy defaults", async () => {
+  const f = fixture();
+  f.credential.toolRules = [];
+  await expect(f.configure("run", [{ target }])).rejects.toThrow("Core tool rules");
+  f.credential.toolRevision = "review";
+  f.credential.toolRules = [askWrite, reviewedWrite];
+  await expect(f.configure("run", [{ target }])).rejects.toThrow("Core tool rules");
+  f.credential.toolRules = [{ ...reviewedWrite, digest: "bad-digest" }];
+  await expect(f.configure("run", [{ target }])).rejects.toThrow("Core tool rules");
+});
 
 it("shares Core discovery within a registration and sends only the actual RPC on warm calls", async () => {
   const f = await traffic();

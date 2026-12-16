@@ -115,6 +115,10 @@ internal static class HostyCoreApplication
         builder.Services.AddSingleton<AgentPolicyStore>();
         builder.Services.AddSingleton<AssistantMcpAccess>();
         builder.Services.AddSingleton<AgentMcpDirectory>();
+        builder.Services.AddSingleton<McpToolAccess>();
+        builder.Services.AddSingleton<McpInvocationApproval>();
+        builder.Services.AddSingleton<McpCallTickets>();
+        builder.Services.AddSingleton<McpToolInvoker>();
         builder.Services.AddSingleton<AppAuthCodeStore>();
         builder.Services.AddSingleton<AppSignInIntentStore>();
         builder.Services.AddSingleton<DeviceAuthorizationStore>();
@@ -474,6 +478,8 @@ internal static class HostyCoreApplication
         DomainEndpoints.Map(app);
         AgentSkillEndpoints.Map(app);
         AgentMcpEndpoints.Map(app);
+        McpToolEndpoints.Map(app);
+        McpInvocationApproval.Map(app);
         AuthEndpoints.Map(app);
         AppContinuityEndpoints.Map(app);
         BackgroundGrantEndpoints.Map(app);

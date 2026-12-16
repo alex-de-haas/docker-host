@@ -100,7 +100,9 @@ public sealed class AppActivityHttpTests
         await using var host = await CoreHttpHarness.StartAsync(clock);
         using var client = await AppManagementHttpTests.CreateAppClient(host, "assistant", [CoreAppPermissions.Sources]);
         var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        // This assistant uses the legacy target grant and does not declare apps.mcp.use.
         var assistant = (await apps.GetAppAsync("assistant"))! with { ConfirmedRoles = ["assistant"],
+            OptionalCorePermissions = [CoreAppPermissions.Sources],
             Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { ["assistant"] = [new("default", null, "/assistant")] } };
         await apps.UpsertAppAsync(assistant);
         var grant = await BrowserAuthorityFixture.Grant(host, "assistant", "actor");

@@ -18,7 +18,7 @@ internal sealed class DependencyStartAuthorization(IHttpContextAccessor http, Us
         var credential = CoreSessionAuthorization.ReadSessionId(request);
         if (credential?.StartsWith(AssistantMcpAccess.Prefix, StringComparison.Ordinal) == true &&
             assistants.ReadVerifiedClaims(credential) is { } claims)
-            return new("assistant", claims.UserId, Assistant: claims);
+            return new("assistant", claims.UserId, Assistant: claims, InvokedTool: CoreMcpCatalog.InvokedTool);
         var record = (await users.ReadAsync(ct)).Sessions.FirstOrDefault(s => s.Id == credential);
         return record is null ? new("unavailable") : new("session", record.UserId, Hash(record.Id));
     }
@@ -63,9 +63,13 @@ internal sealed class DependencyStartAuthorization(IHttpContextAccessor http, Us
             {
                 var actor = await assistants.ValidateClaimsAsync(claims, AccessTokenScopes.CoreAudience, ct);
                 if (actor is null || actor.DiscoveryOnly || actor.UserId != authority.UserId ||
-                    !AppManagementAuthorization.HasPermission(actor.Caller, CoreAppPermissions.AppLifecycle) ||
+                    actor.ToolScope is not null && (authority.InvokedTool is not { } tool || actor.AllowedTools?.Contains(tool) != true) ||
                     provider && (actor.DeniedTools?.Contains("start_app") == true ||
                         actor.AllowedTools is { } allowed && !allowed.Contains("start_app"))) throw Denied(target);
+                // Rebuild the originating invocation's authority, including its reviewed tool.
+                // A separate provider start still needs start_app in the current tool scope.
+                var permissions = actor.PermissionsFor(authority.InvokedTool) ?? actor.Caller.GrantedCorePermissions;
+                if (permissions?.Contains(CoreAppPermissions.AppLifecycle) != true) throw Denied(target);
                 return;
             }
         }

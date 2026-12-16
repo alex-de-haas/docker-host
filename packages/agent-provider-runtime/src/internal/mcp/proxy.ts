@@ -103,6 +103,7 @@ export class McpProxy {
 
     // An app route can disappear independently of the session's development MCP server.
     for (const old of registration.targets.values()) {
+      if (!targets.some(target => target.access === old.access)) old.access?.close();
       if (!targets.some(target => target.appId === old.appId && target.url === old.url)) this.policy?.cancel(sessionId, old.appId);
     }
     registration.targets = new Map(targets.map((target) => [target.appId, target]));
@@ -112,11 +113,15 @@ export class McpProxy {
 
   /** Drops the session's routes. */
   unregister(sessionId: string): void {
-    for (const appId of this.sessions.get(sessionId)?.targets.keys() ?? []) this.policy?.cancel(sessionId, appId);
+    for (const target of this.sessions.get(sessionId)?.targets.values() ?? []) {
+      target.access?.close();
+      this.policy?.cancel(sessionId, target.appId);
+    }
     this.sessions.delete(sessionId);
   }
   /** Remove native routes and retain only the coordinator's reviewed post-exit operation. */
   disconnect(sessionId: string, retainedGuard?: () => Promise<void>): void {
+    for (const target of this.sessions.get(sessionId)?.targets.values() ?? []) target.access?.close();
     this.policy?.disconnect(sessionId, retainedGuard);
     this.sessions.delete(sessionId);
   }
@@ -229,11 +234,15 @@ export class McpProxy {
       let rpc: { id?: string | number; method?: string; params?: { name?: string; arguments?: unknown } };
       try { rpc = JSON.parse(body.toString("utf8")); if (!rpc || Array.isArray(rpc)) throw new Error(); }
       catch { sendJson(response, 400, { message: "A single JSON-RPC request is required." }); return true; }
+      // Forward exactly the request parsed for review, including when a
+      // client sent duplicate keys that upstream parsers may read differently.
+      if (credential.toolRules) body = Buffer.from(JSON.stringify(rpc));
       if (rpc.method === "initialize" && rpc.id !== undefined) {
         await this.forward(request, response, target, credential, body, localSession, localPrefix + randomUUID());
         return true;
       }
       if (rpc.method === "tools/list" || rpc.method === "tools/call") {
+        if (response.destroyed) return true;
         const abort = new AbortController();
         const close = () => { if (!response.writableEnded) abort.abort(); };
         response.on("close", close);
@@ -246,7 +255,7 @@ export class McpProxy {
               if (active() !== route || !route.canPublish(auth)) throw new Error("The tool route changed during discovery.");
             };
             check();
-            return route.discover(auth, () => policy.discover(appId, identity, auth.url, auth.token, check), rpc.method === "tools/list");
+            return route.discover(auth, accept => policy.discover(appId, identity, auth.url, auth.token, check, accept), rpc.method === "tools/list");
           };
           if (rpc.method === "tools/list") {
             const tools = await discover(access, credential);
@@ -256,8 +265,20 @@ export class McpProxy {
             if (typeof rpc.params?.name !== "string") throw new Error("A tool name is required.");
             if (this.allowedTool && !this.allowedTool(sessionId, appId, rpc.params.name)) throw new Error("This tool is outside the admitted run selection.");
             if ((await this.deniedTools?.(appId) ?? []).includes(rpc.params.name)) throw new Error("Core has disabled this tool.");
-            await discover(access, credential);
             const toolName = rpc.params.name;
+            const args = rpc.params.arguments === undefined ? {} : rpc.params.arguments;
+            const rule = credential.toolRules?.find(item => item.name === toolName);
+            if (credential.toolRules && !rule) throw new Error("Core has not granted this tool.");
+            const requireTool = async (route: McpAccess, auth: McpCredential) => {
+              const tools = await discover(route, auth);
+              if (rule && !tools.some(tool => tool.name === toolName)) throw new Error("Tool disabled, missing or changed. Discover tools again.");
+            };
+            await requireTool(access, credential);
+            let approvedToken: string | undefined;
+            const coreApproval = rule?.mode === "ask" ? async () => {
+              if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("An argument object is required.");
+              approvedToken = await access.approve(credential, toolName, args, abort.signal);
+            } : undefined;
             const revalidate = async () => {
               if (active()?.admissionRef !== access.admissionRef || identity !== (await this.identity?.(appId) ?? credential.url)
                 || (this.allowedTool && !this.allowedTool(sessionId, appId, toolName)))
@@ -265,29 +286,40 @@ export class McpProxy {
               if ((await this.deniedTools?.(appId) ?? []).includes(toolName)) throw new Error("Core has disabled this tool.");
             };
             const dispatchGuard = await this.policy.authorize(sessionId, appId, identity, JSON.stringify([clientId ?? "", rpc.id]),
-              toolName, rpc.params.arguments ?? {}, abort.signal, revalidate);
+              toolName, args, abort.signal, revalidate, coreApproval);
             const route = active();
-            if (!route || route.admissionRef !== access.admissionRef || abort.signal.aborted) throw new Error("Session ended before dispatch.");
+            if (!route || route.admissionRef !== access.admissionRef || abort.signal.aborted || (approvedToken && route !== access))
+              throw new Error("Session ended before dispatch.");
             const refresh = !dispatchGuard.automatic || route !== access;
             const dispatchCredential = async (fresh = false) => {
               const next = await route.credential(fresh);
-              if (next.url !== credential.url || next.catalogRevision !== credential.catalogRevision)
+              const nextRule = next.toolRules?.find(item => item.name === toolName);
+              if (next.url !== credential.url || next.catalogRevision !== credential.catalogRevision || next.toolRevision !== credential.toolRevision
+                || nextRule?.mode !== rule?.mode || nextRule?.digest !== rule?.digest)
                 throw new Error("MCP target changed before dispatch. Discover its tools again.");
               return next;
             };
             // A human decision can outlive a credential or a tool definition.
-            if (refresh) await discover(route, await dispatchCredential(true));
+            if (refresh) await requireTool(route, await dispatchCredential(true));
             await this.beforeDispatch?.(sessionId);
             const current = await dispatchCredential();
             await dispatchGuard();
-            const coordinated = appId === "hosty:core" ? await this.platformCall?.(sessionId, rpc.params.name, rpc.params.arguments ?? {}, dispatchGuard) : null;
+            const coordinated = !credential.toolRules && appId === "hosty:core" ? await this.platformCall?.(sessionId, toolName, args, dispatchGuard) : null;
             if (coordinated) sendJson(response, 200, { jsonrpc: "2.0", id: rpc.id,
               result: { content: [{ type: "text", text: JSON.stringify(coordinated.result) }] } });
             else {
-              const forward = () => {
+              const forward = async () => {
                 const registered = registration.targets.get(appId);
                 if (!registered || active() !== route || abort.signal.aborted) throw new Error("The tool route ended before dispatch.");
-                return this.forward(request, response, registered, current, body, localSession);
+                // Only Core may redeem a reviewed app call. App introspection
+                // cannot bind an approval to the exact argument object.
+                if (approvedToken && !route.core) {
+                  const { result } = await route.dispatchApproved(approvedToken, toolName, args, abort.signal);
+                  if (!response.destroyed) sendJson(response, 200, { jsonrpc: "2.0", id: rpc.id, result });
+                  return;
+                }
+                const grant = approvedToken ? { ...current, token: approvedToken } : current;
+                return this.forward(request, response, registered, grant, body, localSession);
               };
               await (this.dispatch ? this.dispatch(sessionId, forward) : forward());
             }

@@ -51,7 +51,7 @@ export class ProviderMcp {
       if (this.workspaceConnectorRouting && selected.target.kind === "core") workspaceServer = key;
       const mint = () => this.authority.mcp(admissionRef, selected.target, selected.tools);
       const minted = await mint();
-      const access = new McpAccess(admissionRef, selected.target.kind === "core", mint, minted);
+      const access = new McpAccess(admissionRef, selected.target.kind === "core", mint, minted, this.authority);
       prepared.push({ key, target: { runId, admissionRef, target: selected.target, tools: selected.tools }, policy: selected.policy });
       keys.add(key); targets.push({ appId: key, url: minted.url, access });
     }
@@ -76,6 +76,7 @@ export class ProviderMcp {
     const token = this.proxy.register(runId, targets);
     return { servers: Object.fromEntries(targets.map(target => [target.appId, { type: "http", url: `${this.origin()}/internal/mcp/${encodeURIComponent(runId)}/${target.appId}`,
       ...(target.appId === workspaceServer ? { workspacePreparation: true } : {}),
+      ...(target.access?.managed ? { timeout: 240_000 } : {}),
       ...(target.gitSkillTools && this.gitSkillWorkflowTimeoutMs ? { timeout: this.gitSkillWorkflowTimeoutMs } : {}), headers: { Authorization: `Bearer ${token}` } }])),
       prefixes: targets.map(target => `mcp__${target.appId}__`) };
   }

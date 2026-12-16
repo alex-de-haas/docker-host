@@ -156,7 +156,8 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
     AppRegistryStore apps, CoreCapabilityAuthorization authorization, AppSessionGrantStore grants,
     CoreAgentAuthorizationStore store, DelegatedTokenSigningKey signing, IClock clock,
     AgentPolicyStore policies, HostyCoreRuntimeConfig config, DevelopmentWorkspaceService workspaces, AgentSkillLibrary skills,
-    CoreTaskAdapter tasks, CoreProviderOperationStore operations, UserDirectoryStore users, CoreProviderMediation mediation)
+    CoreTaskAdapter tasks, CoreProviderOperationStore operations, UserDirectoryStore users, CoreProviderMediation mediation,
+    McpToolAccess toolAccess)
 {
     internal const string Prefix = "hosty_agent.2.";
     internal const string ExecutionHeader = "X-Hosty-Agent-Execution";

@@ -187,8 +187,9 @@ public sealed class ContinuousAccessHttpTests
         using var app = await AppManagementHttpTests.CreateAppClient(host, "assistant", [CoreAppPermissions.ReadApps]);
         var apps = host.Services.GetRequiredService<AppRegistryStore>();
         var caller = (await apps.GetAppAsync("assistant"))!;
+        // Exercise the existing background grant for an assistant without apps.mcp.use.
         caller = caller with { ConfirmedRoles = ["assistant"], Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>>
-            { ["assistant"] = [new("default", null, "/assistant")] } };
+            { ["assistant"] = [new("default", null, "/assistant")] }, OptionalCorePermissions = [CoreAppPermissions.ReadApps] };
         var target = AssistantMcpAccessHttpTests.Record("target", caller.InstalledAt) with
             { Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { ["mcp"] = [new("default", null, "/mcp")] } };
         await apps.UpsertAppAsync(caller); await apps.UpsertAppAsync(target);

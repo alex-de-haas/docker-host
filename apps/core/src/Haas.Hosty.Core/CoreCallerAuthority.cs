@@ -115,7 +115,7 @@ internal sealed partial class CoreCapabilityAuthorization
                     scope => scope.AllowsProvider(kind, provider.AppId, provider.Key, provider.ImplementationId), ct, requireActivity: !retainedTask && origin.TaskWorkflow is null);
                 if (actor.UserId != user.Id) throw new AppIdentityException("permission_denied", "The originating user changed.");
             }
-            caller = new(user, AppPrincipal(app), app, null) { Authority = origin, EffectivePermissions = currentAssistant?.EffectivePermissions, PermissionSource = currentAssistant?.PermissionSource, AgentExecution = currentAssistant?.AgentExecution };
+            caller = new(user, AppPrincipal(app), app, null) { Authority = origin, EffectivePermissions = currentAssistant?.PermissionsFor(origin.InvokedTool), PermissionSource = currentAssistant?.PermissionSource, AgentExecution = currentAssistant?.AgentExecution };
         }
         else
         {

@@ -404,6 +404,7 @@ internal static class AuthEndpoints
               path[21..].IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyz0123456789._-") < 0) ||
              (path.StartsWith("/settings/confirm/", StringComparison.Ordinal) && path.Length == 50 &&
               path[18..].IndexOfAnyExcept("0123456789abcdef") < 0) ||
+             McpInvocationApproval.IsConfirmationPath(path) ||
              (path.StartsWith("/install/confirm/", StringComparison.Ordinal) && path.Length == 65 &&
               path[17..].IndexOfAnyExcept("0123456789abcdef") < 0));
 

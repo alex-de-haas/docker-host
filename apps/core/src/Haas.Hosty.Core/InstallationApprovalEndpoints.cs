@@ -10,7 +10,8 @@ internal sealed record InstallationCaller(string UserId, string? AppId, string? 
 internal sealed class InstallationApprovalService(
     InstallationApprovalStore approvals, CoreLifecycleService lifecycle, AppRegistryStore apps,
     AppIdentityService identity, AppServiceTokenService serviceTokens, AuditStore audit, IClock clock,
-    PrivateSourceService? privateSources = null, AppManifestService? manifests = null, HostPathApprovalService? hostPaths = null, AgentMcpDirectory? agents = null, CoreEnvironmentConsentService? environments = null, UserDirectoryStore? userDirectory = null)
+    PrivateSourceService? privateSources = null, AppManifestService? manifests = null, HostPathApprovalService? hostPaths = null, AgentMcpDirectory? agents = null, CoreEnvironmentConsentService? environments = null, UserDirectoryStore? userDirectory = null,
+    McpToolAccess? mcpTools = null)
 {
     public async Task<InstallationCaller> AuthenticateAppAsync(string appId, HttpRequest request, CancellationToken ct)
     {
@@ -25,14 +26,15 @@ internal sealed class InstallationApprovalService(
         return new(actor.UserId, appId, token, app.DisplayName);
     }
 
-    public async Task RequirePermissionAsync(InstallationCaller caller, string permission, CancellationToken ct)
+    public async Task<AppRecord?> RequirePermissionAsync(InstallationCaller caller, string permission, CancellationToken ct)
     {
         // A direct full Core session is the operator interface. App-delegated callers always need
         // a persisted grant; neither role:system nor an app's ID supplies it.
-        if (caller.AppId is null) return;
+        if (caller.AppId is null) return null;
         var app = await apps.GetAppAsync(caller.AppId, ct);
         if (app?.GrantedCorePermissions?.Contains(permission, StringComparer.Ordinal) != true)
             throw new AppIdentityException("app_permission_required", $"The app has not been granted '{permission}'. Approve its permission change through a reviewed update.");
+        return app;
     }
 
     private async Task RequireSourceConnectionsAsync(InstallationCaller caller, CancellationToken ct)
@@ -46,12 +48,36 @@ internal sealed class InstallationApprovalService(
 
     public async Task<InstallationApproval> PrepareAsync(InstallationCaller caller, InstallationPrepare input, CancellationToken ct)
     {
-        if (input.AssistantAccess is { } mcpChange)
+        if (input.AssistantAccess is not null || input.McpTools is not null)
         {
             if (input.ManifestPath is not null || input.FeedsUrl is not null || input.FeedId is not null || input.SelectedRuntime is not null ||
                 input.UpdateAppId is not null || input.PlanDigest is not null || input.SourceConnections is not null || input.PermissionsAppId is not null ||
-                input.RemoveAppId is not null || input.RemovalOptions is not null || input.HostPathChange is not null || input.WorkspaceManifest is not null)
+                input.RemoveAppId is not null || input.RemovalOptions is not null || input.HostPathChange is not null || input.WorkspaceManifest is not null ||
+                (input.AssistantAccess is not null && input.McpTools is not null))
                 throw new AppLifecycleException("mcp_change_invalid", "Submit MCP access separately from other changes.");
+        }
+        if (input.McpTools is { } toolChange)
+        {
+            // The authenticated app is the only possible consumer. An operator session alone
+            // can confirm on the isolated Core origin but cannot select a consumer here.
+            var consumer = await RequirePermissionAsync(caller, CoreAppPermissions.UseMcp, ct)
+                ?? throw new AppIdentityException("app_access_denied", "Request MCP tool access from the consuming app.");
+            var digest = AgentMcpDirectory.Digest(CoreJson.Text(toolChange));
+            if (approvals.FindMcpRequest(caller.UserId, consumer.Id, toolChange.RequestId, digest, consumer.InstalledAt) is { } existing)
+                return existing;
+            var review = await (mcpTools ?? throw new InvalidOperationException()).ReviewAsync(consumer.Id, caller.UserId, toolChange, ct);
+            if (review.InstalledAt != consumer.InstalledAt)
+                throw new AppLifecycleException("agent_policy_changed", "The requesting app changed. Prepare a new request.");
+            var toolEntry = approvals.Add(new InstallationApproval
+            {
+                UserId = caller.UserId, CallerAppId = consumer.Id, IdentityToken = caller.Token, CallerName = consumer.DisplayName,
+                ExpiresAt = clock.UtcNow.Add(InstallationApprovalStore.Lifetime), McpRequestDigest = digest, McpTools = review,
+            });
+            await RecordAsync(toolEntry, "requested", ct);
+            return toolEntry;
+        }
+        if (input.AssistantAccess is { } mcpChange)
+        {
             await RequirePermissionAsync(caller, caller.AppId == mcpChange.AssistantId ? CoreAppPermissions.RequestMcpAccess : CoreAppPermissions.ConfigureCore, ct);
             var digest = AgentMcpDirectory.Digest(CoreJson.Text(mcpChange));
             if (approvals.FindMcpRequest(caller.UserId, caller.AppId, mcpChange.RequestId, digest) is { } existing) return existing;
@@ -206,20 +232,25 @@ internal sealed class InstallationApprovalService(
 
     public async Task RequireRequestPermissionsAsync(InstallationCaller caller, InstallationApproval entry, CancellationToken ct)
     {
-        if (entry.Permission is { } permission) await RequirePermissionAsync(caller, permission, ct);
+        if (entry.Permission is { } permission)
+        {
+            var app = await RequirePermissionAsync(caller, permission, ct);
+            if (entry.McpTools is { } review && (app is null || app.Id != review.AppId || app.InstalledAt != review.InstalledAt))
+                throw new AppIdentityException("app_access_denied", "The requesting app installation changed.");
+        }
         if (entry.WorkspaceManifest is not null) await RequirePermissionAsync(caller, CoreAppPermissions.Sources, ct);
         if (entry.RequiresSources) await RequireSourceConnectionsAsync(caller, ct);
     }
 
     public Task RecordAsync(InstallationApproval entry, string outcome, CancellationToken ct)
-        => audit.AppendAsync(new AuditRecord($"audit_{Guid.NewGuid():N}", entry.EnvironmentPlan is not null ? "core.environment.approval" : (entry.AssistantAccessPlan is not null || entry.AssistantAccessBatch is not null) ? "app.mcp.approval" : entry.PermissionPlan is null ? "app.installation.approval" : "app.permissions.approval", "app",
-            entry.AssistantAccessBatch?.AssistantId ?? entry.WorkspaceManifest?.AppId ?? entry.EnvironmentPlan?.AppId ?? entry.AssistantAccessPlan?.AssistantId ?? entry.HostPathPlan?.Change.AppId ?? entry.PermissionPlan?.AppId ?? entry.RemovalPlan?.AppId ?? entry.InstallPlan?.AppId ?? entry.UpdatePlan?.AppId, outcome, entry.UserId, clock.UtcNow,
+        => audit.AppendAsync(new AuditRecord($"audit_{Guid.NewGuid():N}", entry.EnvironmentPlan is not null ? "core.environment.approval" : (entry.AssistantAccessPlan is not null || entry.McpRequestId is not null) ? "app.mcp.approval" : entry.PermissionPlan is null ? "app.installation.approval" : "app.permissions.approval", "app",
+            entry.McpTools?.AppId ?? entry.AssistantAccessBatch?.AssistantId ?? entry.WorkspaceManifest?.AppId ?? entry.EnvironmentPlan?.AppId ?? entry.AssistantAccessPlan?.AssistantId ?? entry.HostPathPlan?.Change.AppId ?? entry.PermissionPlan?.AppId ?? entry.RemovalPlan?.AppId ?? entry.InstallPlan?.AppId ?? entry.UpdatePlan?.AppId, outcome, entry.UserId, clock.UtcNow,
             new Dictionary<string, string> { ["requestId"] = entry.Id, ["caller"] = entry.CallerAppId ?? "operator",
                 ["hostPathChange"] = entry.HostPathPlan is { } path ? CoreJson.Text(path.Change) : "",
                 ["environmentConsentSaved"] = entry.SaveEnvironmentConsent.ToString(),
                 ["workspaceCandidate"] = entry.WorkspaceManifest?.CandidateDigest ?? "",
                 ["workspaceReview"] = entry.WorkspaceManifest?.PlanDigest ?? "",
-                ["operation"] = entry.AssistantAccessBatch is not null ? "mcp-access-batch" : entry.WorkspaceManifest is not null ? "workspace-access" : entry.EnvironmentPlan is not null ? "core-environment" : entry.AssistantAccessPlan is not null ? "mcp-access" : entry.HostPathPlan?.Change.Kind ?? (entry.RemovalPlan is not null ? "remove" : entry.PermissionPlan is not null ? "permissions" : entry.UpdatePlan is not null ? "update" : "install"),
+                ["operation"] = entry.McpTools is not null ? "mcp-tools" : entry.AssistantAccessBatch is not null ? "mcp-access-batch" : entry.WorkspaceManifest is not null ? "workspace-access" : entry.EnvironmentPlan is not null ? "core-environment" : entry.AssistantAccessPlan is not null ? "mcp-access" : entry.HostPathPlan?.Change.Kind ?? (entry.RemovalPlan is not null ? "remove" : entry.PermissionPlan is not null ? "permissions" : entry.UpdatePlan is not null ? "update" : "install"),
                 ["removalOptions"] = entry.RemovalPlan is { } removal ? CoreJson.Text(removal.Options) : "",
                 ["assistantTarget"] = entry.AssistantAccessPlan?.Target.Id ?? "",
                 ["assistantAccessEnabled"] = entry.AgentEnabled.ToString(),
@@ -264,17 +295,20 @@ internal sealed class InstallationApprovalService(
                     throw new AppIdentityException("admin_required", "The requesting administrator no longer has access.");
                 await RequireRequestPermissionsAsync(new(entry.UserId, appId, entry.IdentityToken, entry.CallerName), entry, ct);
             }
-            if (entry.AssistantAccessBatch is { } batch)
-                await (agents ?? throw new InvalidOperationException()).ApplyBatchAsync(batch, entry.UserId, ct, async () =>
-                {
-                    if (userDirectory is not null && (await userDirectory.ReadAsync(ct)).Users.FirstOrDefault(u => u.Id == entry.UserId) is not { Disabled: false, Role: "host.admin" })
-                        throw new AppIdentityException("admin_required", "The requesting administrator no longer has access.");
-                    if (entry.CallerAppId is not { } callerAppId) return;
-                    var current = await identity.RevalidateAsync(entry.IdentityToken, callerAppId, ct);
-                    if (current.UserId != entry.UserId || current.HostRole != "host.admin")
-                        throw new AppIdentityException("admin_required", "The requesting administrator no longer has access.");
-                    await RequireRequestPermissionsAsync(new(entry.UserId, callerAppId, entry.IdentityToken, entry.CallerName), entry, ct);
-                });
+            async Task RevalidateMcpAsync()
+            {
+                if (userDirectory is not null && (await userDirectory.ReadAsync(ct)).Users.FirstOrDefault(u => u.Id == entry.UserId) is not { Disabled: false, Role: "host.admin" })
+                    throw new AppIdentityException("admin_required", "The requesting administrator no longer has access.");
+                if (entry.CallerAppId is not { } callerAppId) return;
+                var current = await identity.RevalidateAsync(entry.IdentityToken, callerAppId, ct);
+                if (current.UserId != entry.UserId || current.HostRole != "host.admin")
+                    throw new AppIdentityException("admin_required", "The requesting administrator no longer has access.");
+                await RequireRequestPermissionsAsync(new(entry.UserId, callerAppId, entry.IdentityToken, entry.CallerName), entry, ct);
+            }
+            if (entry.McpTools is { } toolReview)
+                await (mcpTools ?? throw new InvalidOperationException()).ApplyAsync(toolReview, entry.UserId, ct, RevalidateMcpAsync);
+            else if (entry.AssistantAccessBatch is { } batch)
+                await (agents ?? throw new InvalidOperationException()).ApplyBatchAsync(batch, entry.UserId, ct, RevalidateMcpAsync);
             else if (entry.WorkspaceManifest is { } workspacePlan)
                 await lifecycle.ApproveWorkspaceManifestAsync(workspacePlan, entry.UserId, entry.SelectedOptionalPermissions ?? [], ct);
             else if (entry.EnvironmentPlan is { } environmentPlan)
@@ -593,8 +627,8 @@ internal static class InstallationApprovalEndpoints
     {
         static string E(string? text) => WebUtility.HtmlEncode(text ?? "");
         var installing = entry.InstallPlan is not null;
-        var title = entry.AssistantAccessBatch is not null ? "Confirm MCP access" : entry.WorkspaceManifest is not null ? "Approve workspace access" : entry.EnvironmentPlan is not null ? "Approve trusted Core launch" : entry.AssistantAccessPlan is not null ? "Review assistant MCP access" : entry.HostPathPlan is not null ? "Confirm host path access" : entry.RemovalPlan is not null ? "Confirm app removal" : entry.PermissionPlan is not null ? "Review app permissions" : installing ? "Confirm app installation" : "Confirm app update";
-        var name = entry.AssistantAccessBatch?.DisplayName ?? entry.WorkspaceManifest?.DisplayName ?? entry.EnvironmentPlan?.DisplayName ?? entry.AssistantAccessPlan?.DisplayName ?? entry.HostPathPlan?.DisplayName ?? entry.RemovalPlan?.DisplayName ?? entry.PermissionPlan?.DisplayName ?? entry.InstallPlan?.DisplayName ?? entry.UpdatePlan?.DisplayName ?? entry.UpdatePlan?.AppId;
+        var title = entry.McpRequestId is not null ? "Confirm MCP access" : entry.WorkspaceManifest is not null ? "Approve workspace access" : entry.EnvironmentPlan is not null ? "Approve trusted Core launch" : entry.AssistantAccessPlan is not null ? "Review assistant MCP access" : entry.HostPathPlan is not null ? "Confirm host path access" : entry.RemovalPlan is not null ? "Confirm app removal" : entry.PermissionPlan is not null ? "Review app permissions" : installing ? "Confirm app installation" : "Confirm app update";
+        var name = entry.McpTools?.AppId ?? entry.AssistantAccessBatch?.DisplayName ?? entry.WorkspaceManifest?.DisplayName ?? entry.EnvironmentPlan?.DisplayName ?? entry.AssistantAccessPlan?.DisplayName ?? entry.HostPathPlan?.DisplayName ?? entry.RemovalPlan?.DisplayName ?? entry.PermissionPlan?.DisplayName ?? entry.InstallPlan?.DisplayName ?? entry.UpdatePlan?.DisplayName ?? entry.UpdatePlan?.AppId;
         var permissions = entry.WorkspaceManifest?.RequiredPermissions ?? entry.PermissionPlan?.Required ?? entry.InstallPlan?.CorePermissions ?? entry.UpdatePlan?.TargetCorePermissions ?? [];
         var before = entry.WorkspaceManifest?.BaseGrantedPermissions ?? entry.PermissionPlan?.Granted ?? entry.UpdatePlan?.CurrentCorePermissions ?? [];
         var optional = entry.WorkspaceManifest?.OptionalPermissions ?? entry.PermissionPlan?.Optional ?? entry.InstallPlan?.OptionalCorePermissions ?? entry.UpdatePlan?.TargetOptionalCorePermissions ?? [];
@@ -651,7 +685,8 @@ internal static class InstallationApprovalEndpoints
                 + $"<p class=source>Manifest: {E(feedInstall.ManifestPath)}</p>";
         var sourceAndRoles = entry.PermissionPlan is not null ? "" : sourceReview
             + (roles.Count == 0 && previousRoles.Count == 0 ? "" : $"<h2>Provider roles</h2><ul>{roleItems}</ul>");
-        var review = entry.AssistantAccessBatch is { } accessBatch ? RenderMcpBatch(accessBatch) : entry.WorkspaceManifest is { } workspaceReview
+        var review = entry.McpTools is { } toolReview ? RenderMcpTools(toolReview)
+            : entry.AssistantAccessBatch is { } accessBatch ? RenderMcpBatch(accessBatch) : entry.WorkspaceManifest is { } workspaceReview
             ? sourceReview + "<ul>" + string.Join("", workspaceReview.Changes.Select(change => $"<li>{E(change)}</li>")) + "</ul><p>Allow this exact workspace manifest to use the listed additional access. The installed package stays unchanged.</p>"
             : entry.EnvironmentPlan is { } environment ? RenderEnvironmentConsent(environment) : entry.AssistantAccessPlan is not null ? "" : entry.HostPathPlan is { } pathPlan ? "<ul>" + string.Join("", pathPlan.Details.Select(d => $"<li>{E(d)}</li>")) + "</ul>" : entry.RemovalPlan is { } removal ? RenderRemoval(removal, entry.CallerAppId)
             : $"{sourceAndRoles}{(permissions.Count == 0 && !removed.Any() ? "" : $"<h2>Core permissions</h2><ul class=permission-list>{rights}{string.Join("", removed)}</ul>")}{warning}{accessReview}";
@@ -668,13 +703,46 @@ internal static class InstallationApprovalEndpoints
         var unavailableRuntime = entry.InstallPlan is { RuntimeChoices.Count: > 0 } runtimePlan &&
             !runtimePlan.RuntimeChoices.Any(choice => choice.Key == runtimePlan.TargetRuntime && choice.Available);
         if (entry.AssistantAccessPlan is { } agentPlan) optionalReview = RenderAssistantAccess(agentPlan);
-        var action = entry.AssistantAccessBatch is not null ? "Save MCP access" : entry.WorkspaceManifest is not null ? "Allow workspace access" : entry.EnvironmentPlan is not null ? "Allow launch" : entry.AssistantAccessPlan is not null ? "Save MCP access" : entry.HostPathPlan is not null ? "Approve change" : entry.RemovalPlan is not null ? "Remove app" : entry.PermissionPlan is not null ? "Save permissions" : installing ? "Install app" : "Apply update";
+        var action = entry.McpRequestId is not null ? "Save MCP access" : entry.WorkspaceManifest is not null ? "Allow workspace access" : entry.EnvironmentPlan is not null ? "Allow launch" : entry.AssistantAccessPlan is not null ? "Save MCP access" : entry.HostPathPlan is not null ? "Approve change" : entry.RemovalPlan is not null ? "Remove app" : entry.PermissionPlan is not null ? "Save permissions" : installing ? "Install app" : "Apply update";
         var buttonClass = entry.RemovalPlan is null ? "primary" : "danger";
         var body = entry.Status == "pending"
             ? $"{(notice is null ? "" : $"<p role=status>{E(notice)}</p>")}{review}<form method=post>{installChoices}{removalChoices}{optionalReview}<div class=actions><input type=hidden name=nonce value=\"{E(nonce)}\"><button name=decision value=deny>Cancel</button><button class={buttonClass} name=decision value=approve{(unavailableRuntime || unavailableRemoval || storageConflict || entry.UpdatePlan?.Error is not null ? " disabled" : "")}>{action}</button></div></form>"
             : RenderOutcome(entry);
         if (closeWindow) body += $"<script>{CloseWindowScript}</script>";
-        return CoreBrowserPages.Approval(title, name, version, entry.CallerName, body);
+        return CoreBrowserPages.Approval(title, name, version, entry.CallerName, body,
+            entry.McpTools is null ? "" : McpToolStyles);
+    }
+
+    private const string McpToolStyles = """
+        table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+        th, td { padding: 8px 8px 8px 0; border-bottom: 1px solid var(--soft-line); text-align: left; }
+        thead th { font-size: 13px; color: var(--muted); }
+        th:first-child { width: 46%; }
+        @media (max-width: 520px) { th:first-child { width: 38%; } table { font-size: 13px; } }
+        """;
+
+    private static string RenderMcpTools(McpToolReview review)
+    {
+        static string E(string text) => WebUtility.HtmlEncode(text);
+        static string Label(string? mode) => mode switch
+        {
+            null => "Disabled (new)",
+            "disabled" => "Disabled",
+            "ask" => "Ask each time",
+            "run" => "Always allow",
+            _ => throw new AppLifecycleException("mcp_change_invalid", "Unknown tool permission."),
+        };
+        var body = new StringBuilder("<p>This changes access for the entire app installation. All other tools keep their current rules.</p>");
+        foreach (var group in review.Changes.GroupBy(c => (c.Tool.TargetId, c.Tool.Key)))
+        {
+            body.Append($"<h2><bdi>{E(group.Key.TargetId)}</bdi> · <bdi>{E(group.Key.Key)}</bdi> ({group.Count()})</h2>")
+                .Append("<table><thead><tr><th>Tool</th><th>Current</th><th>Requested</th></tr></thead><tbody>");
+            foreach (var change in group)
+                body.Append($"<tr><th scope=row><code><bdi>{E(change.Tool.Name)}</bdi></code></th>")
+                    .Append($"<td>{Label(change.Before)}</td><td><strong>{Label(change.Tool.Mode)}</strong></td></tr>");
+            body.Append("</tbody></table>");
+        }
+        return body.ToString();
     }
 
     private static string RenderMcpBatch(AssistantAccessBatchPlan plan)

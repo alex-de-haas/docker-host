@@ -15,17 +15,20 @@ internal sealed class WorkspaceActivationAccess(UserDirectoryStore users, OAuthS
             IReadOnlyList<string>? effective = null;
             if (actor.Mcp is { } origin)
             {
-                if (assistants is null || actor.Installation is null) throw Denied();
+                if (assistants is null || actor.Installation is null ||
+                    origin.Ticket is { } ticket && (ticket.RelayOnly || ticket.Name != origin.Tool)) throw Denied();
+                // Admission consumed this ticket. Only revalidate the retained operation and its current grant.
                 var current = await assistants.ValidateClaimsAsync(new(appId, AgentMcpDirectory.CoreId, actor.UserId,
                     origin.GrantHash, actor.Installation.Value, null, origin.GrantRevision, origin.Expires,
                     origin.SessionId, origin.LeaseRevision, AgentAdmissionRef: origin.AgentAdmissionRef,
-                    AgentTargetKey: origin.AgentTargetKey, AgentAllowedTools: origin.AgentAllowedTools), AgentMcpDirectory.CoreId, ct, retainedOperation: true);
+                    AgentTargetKey: origin.AgentTargetKey, AgentAllowedTools: origin.AgentAllowedTools, Ticket: origin.Ticket),
+                    AgentMcpDirectory.CoreId, ct, retainedOperation: true);
+                effective = current?.PermissionsFor(origin.Tool);
                 if (current is null || current.DiscoveryOnly || current.DeniedTools?.Contains(origin.Tool) == true ||
                     current.AllowedTools is { } allowed && !allowed.Contains(origin.Tool) ||
-                    (current.EffectivePermissions is { } selected
+                    (effective is { } selected
                         ? CoreMcpCatalog.AppPermission(origin.Tool) is not { } permission || !selected.Contains(permission)
                         : !McpEndpoints.HasAppToolPermission(current.Caller, origin.Tool))) throw Denied();
-                effective = current.EffectivePermissions;
             }
             else if (actor.AppIdentityHash is null || (await identity.RequireActivityHashAsync(actor.AppIdentityHash, appId, ct)).UserId != actor.UserId) throw Denied();
             var app = await apps.GetAppAsync(appId, ct);

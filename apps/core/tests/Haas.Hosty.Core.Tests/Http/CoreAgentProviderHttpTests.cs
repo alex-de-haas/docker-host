@@ -250,6 +250,176 @@ public sealed class CoreAgentProviderHttpTests
     }
 
     [Fact]
+    public async Task ManagedMcpRulesOverrideAgentAllowDefaultsAndRevokeLiveBearers()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await using var host = await CoreHttpHarness.StartAsync(new TestClock(now));
+        var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        await host.Services.GetRequiredService<UserDirectoryStore>().WriteAsync(new(1,
+            [new("owner", "owner@example.test", "Owner", "host.admin", false, now, now)], [], [], []));
+        var consumer = Record("managed.consumer", now) with {
+            GrantedCorePermissions = [CoreAppPermissions.AgentProviders, CoreAppPermissions.UseMcp] };
+        var provider = Record("managed.agent", now) with { RuntimeState = "running", ConfirmedRoles = ["agent"],
+            Endpoints = [new("api", "http", "http://127.0.0.1:3999", true)],
+            Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { ["agent"] = [new("native", "api", "/agent", 2, [])] } };
+        await apps.UpsertAppAsync(consumer);
+        await apps.UpsertAppAsync(provider);
+        // A pre-migration blanket grant must never turn on an unreviewed tool.
+        await host.Services.GetRequiredService<AgentPolicyStore>().ChangeAsync(AgentMcpDirectory.CoreId,
+            new(null, true, new Dictionary<string, string>(), new Dictionary<string, AssistantTargetGrant> {
+                [consumer.Id] = new(consumer.InstalledAt, "legacy") }));
+        var credential = await BrowserAuthorityFixture.Grant(host, consumer.Id, "owner");
+        var access = host.Services.GetRequiredService<McpToolAccess>();
+        var catalog = await access.CatalogAsync(consumer.Id, "owner", AgentMcpDirectory.CoreId, "default", default);
+        string Definition(string name) => McpToolAccess.Hash(catalog.Single(t => t.Name == name).Definition);
+        McpToolChange Change(string name, string mode) => new(AgentMcpDirectory.CoreId, "default", name,
+            catalog.Single(t => t.Name == name).Digest, mode);
+        async Task Approve(params McpToolChange[] changes)
+        {
+            var review = await access.ReviewAsync(consumer.Id, "owner", new(Guid.NewGuid().ToString(), changes), default);
+            await access.ApplyAsync(review, "owner", default);
+        }
+
+        var session = Guid.NewGuid().ToString();
+        var run = Guid.NewGuid().ToString();
+        var target = new { kind = "core" };
+        var tools = new[] { "list_apps", "get_host_status", "get_app", "task_list", "workspace_activation", "environment_consent" };
+        var policy = new { @default = "run", autoAllowReadOnly = true,
+            tools = tools.ToDictionary(name => name, name => new { mode = "run", definition = Definition(name) }) };
+        var input = new CoreAgentAuthorizeRequest(new(provider.Id, PanelIdentity.Installation(provider), "native"),
+            "runs.start", "PUT", $"/sessions/{session}/runs/{run}", new string('a', 64), SessionId: session, RunId: run,
+            Ceiling: JsonSerializer.SerializeToElement(new { mcp = new { targets = new[] { new { target, tools, policy } } } }));
+        var agents = host.Services.GetRequiredService<CoreAgentExecution>();
+        var binding = await agents.Authorize(consumer, credential.AccessToken, input, default);
+        await agents.Admit(provider, binding.AdmissionRef, default);
+        var services = host.Services.GetRequiredService<AppServiceTokenService>();
+        using var http = host.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new("Bearer", services.CreateToken(provider.Id));
+        var route = $"/api/internal/apps/{provider.Id}/agent/mcp/token";
+        async Task<JsonElement> Issue()
+        {
+            using var response = await http.PostAsJsonAsync(route, new { binding.AdmissionRef, target, toolPolicyVersion = 1 });
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        async Task<HttpResponseMessage> Call(JsonElement issued, string name, object? arguments = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/mcp") {
+                Content = JsonContent.Create(new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name, arguments = arguments ?? new { } } }) };
+            request.Headers.Authorization = new("Bearer", issued.GetProperty("token").GetString());
+            request.Headers.Accept.ParseAdd("application/json, text/event-stream");
+            return await http.SendAsync(request);
+        }
+
+        using var legacy = await http.PostAsJsonAsync(route, new { binding.AdmissionRef, target });
+        Assert.InRange((int)legacy.StatusCode, 400, 499);
+        var empty = await Issue();
+        Assert.Empty(empty.GetProperty("toolRules").EnumerateArray());
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(empty, "list_apps")).StatusCode);
+        await Approve(Change("list_apps", "run"), Change("get_host_status", "ask"), Change("get_app", "disabled"),
+            Change("task_list", "run"), Change("workspace_activation", "ask"), Change("environment_consent", "run"));
+        var issued = await Issue();
+        Assert.NotEqual(empty.GetProperty("toolRevision").GetString(), issued.GetProperty("toolRevision").GetString());
+        var rules = issued.GetProperty("toolRules").EnumerateArray().ToDictionary(t => t.GetProperty("name").GetString()!);
+        Assert.Equal("run", rules["list_apps"].GetProperty("mode").GetString());
+        Assert.Equal(Definition("list_apps"), rules["list_apps"].GetProperty("digest").GetString());
+        Assert.False(rules.ContainsKey("get_app"));
+        Assert.Equal("ask", rules["get_host_status"].GetProperty("mode").GetString());
+        var assistant = host.Services.GetRequiredService<AssistantMcpAccess>();
+        var claims = assistant.ReadVerifiedClaims(issued.GetProperty("token").GetString()!)!;
+        foreach (var retained in new[] { false, true })
+        {
+            var actor = await assistant.ValidateClaimsAsync(claims, AgentMcpDirectory.CoreId, default, retained);
+            Assert.NotNull(actor);
+            var permissions = actor.PermissionsFor("task_list")!;
+            Assert.Contains(CoreAppPermissions.TaskProviders, permissions);
+            Assert.Contains(CoreAppPermissions.TasksRead, permissions);
+            Assert.DoesNotContain(CoreAppPermissions.TasksWrite, permissions);
+            Assert.DoesNotContain(CoreAppPermissions.TaskProviders, actor.PermissionsFor("list_apps")!);
+            Assert.DoesNotContain(CoreAppPermissions.TasksRead, actor.PermissionsFor("task_edit")!);
+        }
+        using var preview = await Call(issued, "environment_consent",
+            new { input = new CoreEnvironmentCreate(Guid.NewGuid().ToString(), "MCP preview") });
+        preview.EnsureSuccessStatusCode();
+        Assert.Contains("current-caller", await preview.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "environment_create")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "get_host_status")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "get_app")).StatusCode);
+        await host.Services.GetRequiredService<UserDirectoryStore>().UpdateAsync(s => s with {
+            Sessions = s.Sessions.Select(v => v with { BrowserOrigin = "http://localhost" }).ToArray() });
+        var askRoute = $"/api/internal/apps/{provider.Id}/agent/mcp/ask";
+        var altered = await ApproveManagedCall(host, http, askRoute, issued);
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(altered, "get_host_status", new { changed = true })).StatusCode);
+        var once = await ApproveManagedCall(host, http, askRoute, issued);
+        using var status = await Call(once, "get_host_status");
+        status.EnsureSuccessStatusCode();
+        Assert.Contains("coreVersion", await status.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(once, "get_host_status")).StatusCode);
+        // An admitted activation must survive durable revalidation without admitting another invocation.
+        const string activate = "workspace_activation";
+        var approved = await ApproveManagedCall(host, http, askRoute, issued, activate);
+        var activationClaims = assistant.ReadVerifiedClaims(approved.GetProperty("token").GetString()!)!;
+        var tickets = host.Services.GetRequiredService<McpCallTickets>();
+        Assert.True(tickets.Consume(activationClaims.Ticket!, activate, JsonElement.Parse("{}")));
+        var caller = new ExternalWorkspaceMcpCaller("owner", "app:" + provider.Id, "Agent", provider,
+            new("assistant", Mcp: activationClaims, InvokedTool: activate));
+        var info = CoreJson.TypeInfo<Haas.Hosty.Launch.WorkspaceActivationActor>();
+        var retainedActor = JsonSerializer.Deserialize(JsonSerializer.Serialize(caller.ActivationActor(), info), info)!;
+        var activation = host.Services.GetRequiredService<WorkspaceActivationAccess>();
+        await activation.ValidateAsync(retainedActor, false, default);
+        await Assert.ThrowsAsync<AppIdentityException>(() => activation.ValidateAsync(retainedActor, true, default));
+        await Assert.ThrowsAsync<AppIdentityException>(() => activation.ValidateAsync(
+            retainedActor with { Mcp = retainedActor.Mcp! with { Ticket = null } }, false, default));
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(approved, activate)).StatusCode);
+        using var listed = await Call(issued, "list_apps");
+        listed.EnsureSuccessStatusCode();
+        Assert.Contains(consumer.Id, await listed.Content.ReadAsStringAsync());
+        // Tool approval conveys neither the underlying REST permission nor access to another
+        // MCP tool (get_app) that happens to use that same permission.
+        using var direct = new HttpRequestMessage(HttpMethod.Get, "/api/apps");
+        direct.Headers.Authorization = new("Bearer", services.CreateToken(consumer.Id));
+        direct.Headers.Add(AppManagementAuthorization.IdentityHeader, credential.AccessToken);
+        Assert.Equal(HttpStatusCode.Forbidden, (await http.SendAsync(direct)).StatusCode);
+        await Approve(Change("list_apps", "disabled"), Change(activate, "disabled"));
+        await Assert.ThrowsAsync<AppIdentityException>(() => activation.ValidateAsync(retainedActor, false, default));
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "list_apps")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(await Issue(), "list_apps")).StatusCode);
+    }
+
+    private static async Task<JsonElement> ApproveManagedCall(CoreHttpHarness host, HttpClient provider, string route, JsonElement issued,
+        string name = "get_host_status")
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var events = host.Services.GetRequiredService<CoreEventHub>().Subscribe("owner", true);
+        var request = new { token = issued.GetProperty("token").GetString(), name, arguments = new { } };
+        var pending = provider.PostAsJsonAsync(route, request, timeout.Token);
+        var notice = events.Reader.ReadAsync(timeout.Token).AsTask();
+        if (await Task.WhenAny(pending, notice) == pending)
+        {
+            using var unexpected = await pending;
+            Assert.Fail($"MCP approval did not wait for a decision ({unexpected.StatusCode}).");
+        }
+        var message = await notice;
+        Assert.Equal(CoreEventHub.NotificationEvent, message.Name);
+        using var notification = JsonDocument.Parse(message.Data);
+        var path = new Uri(notification.RootElement.GetProperty("link").GetString()!).AbsolutePath;
+        using var browser = host.CreateClient();
+        browser.DefaultRequestHeaders.Add("Cookie", "hosty_session=browser-session");
+        var page = await browser.GetStringAsync(path, timeout.Token);
+        Assert.Contains(request.name, page);
+        var nonce = System.Text.RegularExpressions.Regex.Match(page, "name=\"nonce\" value=\"([^\"]+)\"").Groups[1].Value;
+        Assert.NotEmpty(nonce);
+        using var post = new HttpRequestMessage(HttpMethod.Post, path) {
+            Headers = { { "Origin", "http://localhost" } },
+            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["nonce"] = nonce, ["decision"] = "approve" }) };
+        using var decision = await browser.SendAsync(post, timeout.Token);
+        decision.EnsureSuccessStatusCode();
+        using var response = await pending;
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token);
+    }
+
+    [Fact]
     public async Task AgentAuthorizationBindsNamedImplementationAndExactOperationWithoutCategoryToken()
     {
         var now = DateTimeOffset.UtcNow;

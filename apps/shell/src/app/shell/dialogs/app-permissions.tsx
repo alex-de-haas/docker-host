@@ -24,6 +24,7 @@ const permissionLabels: Record<string, string> = {
   "apps.workspaces.read": "Development workspace information",
   "apps.workspaces.cleanup": "Clean up completed workspaces",
   "apps.mcp.access.request": "Request reviewed MCP access",
+  "apps.mcp.use": "Discover MCP tools and use individually approved tools",
   "core.environments.read": "Owned Core environments",
   "core.environments.manage": "Create and manage owned Core environments",
   "core.environments.inspect": "Inspect your Core environments across apps",
