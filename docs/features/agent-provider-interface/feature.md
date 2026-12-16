@@ -346,9 +346,15 @@ The provider's own Decisions permissions still govern its question records.
   execution. Empty selection uses an exclusive provider-owned empty directory. Pinned snapshots
   preserve selected bytes across library updates; removal of a selected package or permission
   revocation blocks reuse. Renewals check current package availability without rereading every body.
-- MCP tokens bind the current exact target installation/interface and selected tools. Core dispatch
-  enforces that ceiling and disabled policies; UI filtering is not authorization. Native children
-  use the provider-owned tool proxy, which obtains fresh Core credentials for dispatch.
+- MCP tokens bind the current exact target installation/interface and selected tools. Core checks
+  the original admission, current rights and disabled policies on every request. Native children
+  use the provider-owned tool proxy. For Core targets, an optional `catalogRevision` in the token
+  response binds the signed bearer to the Core instance serving the tool definitions. A restart
+  invalidates those bearers. Previously accepted operations retain their original grant revision.
+  The proxy shares the credential and completed catalog within one run and target registration,
+  renews near expiry and refreshes after a human approval. Explicit discovery still reaches Core.
+  A rejected bearer is discarded without replaying the operation. App targets and older Core
+  versions keep fresh discovery and endpoint validation before dispatch.
 - Resource references identify execution context rather than a new collection permission allowlist.
   Initial worktree resolution checks the expected declared context. Existing reviewed collection
   authority also supports MCP-created workspaces. Durable lease intents precede workspace effects;
@@ -873,6 +879,9 @@ working account. A synthetic protocol check does not establish real OpenAI accou
 - Claude child-history fixtures cover the SDK's normalized live UUIDs, preserved API message IDs,
   exact native agent/session/parent/input binding, ordered error terminals, missing or ambiguous
   identities, bounded history, metadata changes, native-close barriers and helper deadlines.
+- MCP proxy tests count upstream requests for a single-page catalog. After discovery an automatic
+  Core tool call needs one request. Cover concurrent calls, late discovery, approval waits, expiry,
+  endpoint changes, revocation and renewal across Core restarts.
 - Local packaging tests cover concurrent independent providers, preserved source dependencies,
   cache reuse, source changes, damaged/failed generations and direct-SDK dependency selection.
   Cover compact published paths, legacy generation pointers, malformed pointer rejection and actual

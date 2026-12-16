@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { AgentMcpPolicy, AgentMcpSelection, AgentMcpTarget } from "@hosty-sdk/app/agent";
 import { AgentApiError } from "@hosty-sdk/app/agent";
 import { McpProxy } from "./internal/mcp/proxy.js";
+import { McpAccess } from "./internal/mcp/access.js";
 import { McpToolPolicy } from "./internal/mcp/policy.js";
 import type { AssistantSettings } from "./internal/settings/store.js";
 import type { ProviderAuthority } from "./core.js";
@@ -33,14 +34,7 @@ export class ProviderMcp {
       }
     } }, notify, settled, 24 * 60 * 60 * 1000);
     this.workflow = new ProviderWorkflow(authority, notify, settled);
-    this.proxy = new McpProxy(async (runId, key) => {
-      const target = this.targets.get(key); if (!target || target.runId !== runId) return null;
-      const minted = await authority.mcp(target.admissionRef, target.target, target.tools);
-      return { token: minted.token, expiresAtMs: Date.parse(minted.expiresAt) };
-    }, 120_000, async key => {
-      const target = this.targets.get(key); if (!target) return null;
-      return (await authority.mcp(target.admissionRef, target.target, target.tools)).url;
-    });
+    this.proxy = new McpProxy();
     this.proxy.policy = this.policy;
     this.proxy.identity = async key => this.targets.has(key) ? mcpTargetKey(this.targets.get(key)!.target) : "unavailable";
     this.proxy.allowedTool = (runId, key, name) => { const target = this.targets.get(key); return !!target && target.runId === runId && (!target.tools || target.tools.includes(name))
@@ -55,9 +49,11 @@ export class ProviderMcp {
     for (const selected of selection?.targets ?? []) {
       const key = "target_" + createHash("sha256").update(JSON.stringify([runId, mcpTargetKey(selected.target)])).digest("hex").slice(0, 24);
       if (this.workspaceConnectorRouting && selected.target.kind === "core") workspaceServer = key;
-      const minted = await this.authority.mcp(admissionRef, selected.target, selected.tools);
+      const mint = () => this.authority.mcp(admissionRef, selected.target, selected.tools);
+      const minted = await mint();
+      const access = new McpAccess(admissionRef, selected.target.kind === "core", mint, minted);
       prepared.push({ key, target: { runId, admissionRef, target: selected.target, tools: selected.tools }, policy: selected.policy });
-      keys.add(key); targets.push({ appId: key, url: minted.url });
+      keys.add(key); targets.push({ appId: key, url: minted.url, access });
     }
     // A configuration replaces this run's policy, including removed exceptions and derived grants.
     // Wait for every credential before changing policy, and preserve other runs' latest preferences.

@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentMcpPolicy, AgentMcpSelection, AgentMcpTarget } from "@hosty-sdk/app/agent";
-import type { ProviderAuthority } from "./core.js";
+import type { McpCredential, ProviderAuthority } from "./core.js";
 import type { UpstreamTool } from "./internal/mcp/upstream.js";
 import { ProviderMcp, mcpTargetKey } from "./mcp.js";
 
@@ -25,7 +25,7 @@ afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 function fixture(workspaceEditing = false, workspaceConnectorRouting = false) {
   const notify = vi.fn(async (_run: string, _event: { approvalId: string }) => {});
   const settled = vi.fn(async () => {});
-  const credential = { url: "http://unrelated.invalid/mcp", token: "test-only-token", expiresAt: "2099-01-01T00:00:00Z" };
+  const credential: McpCredential = { url: "http://unrelated.invalid/mcp", token: "test-only-token", expiresAt: "2099-01-01T00:00:00Z" };
   const mint = vi.fn(async () => credential);
   const authority = { mcp: mint } as unknown as ProviderAuthority;
   const mcp = new ProviderMcp(authority, () => "http://provider.invalid", notify, settled, undefined, workspaceEditing, workspaceConnectorRouting), runs = new Set<string>();
@@ -40,6 +40,161 @@ function fixture(workspaceEditing = false, workspaceConnectorRouting = false) {
   const authorize = (run: string, key: string, tool = "write") => mcp.policy.authorize(run, key, mcpTargetKey(target), randomUUID(), tool, {}, new AbortController().signal);
   return { mcp, mint, credential, notify, settled, configure, catalog, mode, authorize };
 }
+
+async function listen(server: Server) {
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  return "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+}
+
+async function traffic(selected = target, revision: string | null = "core-1", mode: "run" | "ask" = "run") {
+  const f = fixture(), run = randomUUID();
+  const methods: string[] = [], tokens: string[] = [];
+  const state = { tools, status: 200, beforeList: vi.fn(async () => {}) };
+  const start = async (server: Server) => {
+    const url = await listen(server);
+    cleanups.push(() => { server.closeAllConnections(); server.close(); });
+    return url;
+  };
+  f.credential.url = await start(createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const { method, id } = JSON.parse(Buffer.concat(chunks).toString());
+    methods.push(method);
+    tokens.push(req.headers.authorization!);
+    if (method === "notifications/initialized") { res.writeHead(202).end(); return; }
+    const result = method === "tools/list" ? { tools: state.tools } : { content: [] };
+    if (method === "tools/list") await state.beforeList();
+    res.writeHead(state.status, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  }));
+  const origin = await start(createServer((req, res) => { void f.mcp.proxy.handle(req, res, req.url!); }));
+  if (revision) f.credential.catalogRevision = revision;
+  f.mint.mockImplementation(async () => ({ ...f.credential }));
+  const selection = { targets: [{ target: selected, policy: { default: mode } }] };
+  const configure = () => f.mcp.configure(run, "original-admission", selection);
+  const server = Object.values((await configure()).servers)[0] as { headers: Record<string, string>; url: string };
+  cleanups.push(() => f.mcp.close(run));
+  const url = new URL(new URL(server.url).pathname, origin);
+  let nextId = 0;
+  const rpc = async (method = "tools/call") => {
+    const response = await fetch(url, { method: "POST", headers: { ...server.headers, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method, params: { name: "write", arguments: {} } }) });
+    return { status: response.status, body: await response.json() };
+  };
+  const approve = async () => {
+    await vi.waitFor(() => expect(f.notify).toHaveBeenCalledOnce());
+    expect(f.mcp.resolve(run, f.notify.mock.calls[0]![1].approvalId, true)).toBe(true);
+  };
+  return { ...f, run, state, rpc, methods, tokens, configure, approve };
+}
+
+const discovery = ["initialize", "notifications/initialized", "tools/list"];
+
+it("shares Core discovery within a registration and sends only the actual RPC on warm calls", async () => {
+  const f = await traffic();
+  const responses = await Promise.all([f.rpc(), f.rpc(), f.rpc()]);
+  for (const response of responses) expect(response).toMatchObject({ status: 200, body: { result: { content: [] } } });
+  expect(f.methods).toEqual([...discovery, "tools/call", "tools/call", "tools/call"]);
+  f.methods.length = 0;
+  await f.rpc();
+  expect(f.methods).toEqual(["tools/call"]);
+  expect(f.mint).toHaveBeenCalledOnce();
+  await f.rpc("tools/list");
+  expect(f.methods).toEqual(["tools/call", ...discovery]);
+  f.methods.length = 0;
+  f.credential.token = "new-selection";
+  await f.configure();
+  await f.rpc();
+  expect(f.methods).toEqual([...discovery, "tools/call"]);
+  expect(f.tokens.at(-1)).toBe("Bearer new-selection");
+});
+
+it("invalidates a rejected credential without replaying a potentially completed operation", async () => {
+  const f = await traffic();
+  await f.rpc("tools/list");
+  f.state.status = 403;
+  expect((await f.rpc()).status).toBe(403);
+  f.mint.mockRejectedValueOnce(new Error("revoked"));
+  expect((await f.rpc()).status).toBe(503);
+  expect(f.methods).toEqual([...discovery, "tools/call"]);
+  expect(f.mint).toHaveBeenCalledTimes(2);
+});
+
+it("renews near expiry, shares the refresh and refuses an expired replacement", async () => {
+  const f = await traffic();
+  const now = vi.spyOn(Date, "now");
+  try {
+    now.mockReturnValue(Date.parse(f.credential.expiresAt) - 2000);
+    f.credential.expiresAt = "2099-01-01T00:05:00Z";
+    f.credential.token = "renewed";
+    await Promise.all([f.rpc(), f.rpc()]);
+    expect(f.mint).toHaveBeenCalledTimes(2);
+    expect(f.methods).toEqual([...discovery, "tools/call", "tools/call"]);
+    expect(new Set(f.tokens)).toEqual(new Set(["Bearer renewed"]));
+    now.mockReturnValue(Date.parse(f.credential.expiresAt));
+    expect((await f.rpc()).status).toBe(503);
+    expect(f.methods).toHaveLength(5);
+  } finally { now.mockRestore(); }
+});
+
+it("keeps a late tools/list from replacing the new Core catalog after renewal", async () => {
+  const f = await traffic();
+  let release!: () => void;
+  f.state.tools = tools.slice(1);
+  f.state.beforeList.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+  const stale = f.rpc("tools/list");
+  await vi.waitFor(() => expect(f.state.beforeList).toHaveBeenCalledOnce());
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse(f.credential.expiresAt));
+  try {
+    f.credential.expiresAt = "2099-01-01T00:05:00Z";
+    f.credential.catalogRevision = "core-2";
+    f.state.tools = tools;
+    expect((await f.rpc("tools/list")).body).toHaveProperty("result");
+  } finally { now.mockRestore(); release(); }
+  expect((await stale).body).toMatchObject({ error: { code: -32001 } });
+  expect((await f.rpc()).body).toHaveProperty("result");
+  expect(f.methods).toEqual([...discovery, ...discovery, "tools/call"]);
+});
+
+it.each([target, other])("keeps live discovery and checks the final URL on an unversioned $kind route", async selected => {
+  const f = await traffic(selected, null);
+  await f.rpc();
+  expect(f.mint).toHaveBeenCalledTimes(3); // configure, discovery, dispatch
+  expect(f.methods).toEqual([...discovery, "tools/call"]);
+  f.mint.mockResolvedValueOnce(f.credential).mockResolvedValueOnce({ ...f.credential, url: "http://moved.invalid/mcp" });
+  expect((await f.rpc()).body).toMatchObject({ error: { code: -32001 } });
+  expect(f.methods).toEqual([...discovery, "tools/call", ...discovery]);
+});
+
+it("uses fresh authority after a delayed approval without sending the old token", async () => {
+  const f = await traffic(target, "before", "ask");
+  const pending = f.rpc();
+  f.credential.token = "after-approval";
+  await f.approve();
+  expect((await pending).body).toHaveProperty("result");
+  expect(f.mint).toHaveBeenCalledTimes(2);
+  expect(f.methods).toEqual([...discovery, ...discovery, "tools/call"]);
+  expect(f.tokens.at(-1)).toBe("Bearer after-approval");
+});
+
+it("refreshes authority after a human approval and rejects a different Core catalog", async () => {
+  const f = await traffic(target, "before", "ask");
+  const pending = f.rpc();
+  f.credential.catalogRevision = "after";
+  await f.approve();
+  expect((await pending).body).toMatchObject({ error: { code: -32001 } });
+  expect(f.mint).toHaveBeenCalledTimes(2);
+  expect(f.methods).toEqual(discovery);
+});
+
+it("rejects an app definition changed during approval even at the same address", async () => {
+  const f = await traffic(other, null, "ask");
+  const pending = f.rpc();
+  await vi.waitFor(() => expect(f.notify).toHaveBeenCalledOnce());
+  f.state.tools = [{ ...tools[0]!, description: "different operation" }];
+  await f.approve();
+  expect((await pending).body).toMatchObject({ error: { code: -32001 } });
+  expect(f.methods).toEqual([...discovery, ...discovery]);
+});
 
 it("identifies only the run's reviewed Core workspace route, including when its policy omits preparation", async () => {
   const { mcp } = fixture(true, true), run = randomUUID();
@@ -88,10 +243,6 @@ it("isolates restarted RPC counters on stateless targets and recovers a lost wri
   });
   const proxy = createServer((req, res) => { void f.mcp.proxy.handle(req, res, req.url!); });
   const reconnected = new Client({ name: "native-client", version: "1" });
-  const listen = async (server: Server) => {
-    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-    return "http://127.0.0.1:" + (server.address() as AddressInfo).port;
-  };
   try {
     f.credential.url = await listen(upstream);
     const origin = await listen(proxy);

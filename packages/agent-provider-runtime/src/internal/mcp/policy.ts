@@ -61,11 +61,12 @@ export class McpToolPolicy {
     return [...this.catalogs.values()].map(catalog => catalog.provider === "hosty:development" && this.canonicalCore
       ? { ...catalog, localOwner: this.localOwner, tools: catalog.tools.filter(t => !Object.hasOwn(coreAliases, t.name)) } : catalog);
   }
-  async catalog(provider: string, identity: string, tools: UpstreamTool[]): Promise<UpstreamTool[]> {
+  async catalog(provider: string, identity: string, tools: UpstreamTool[], checkCurrent?: () => void): Promise<UpstreamTool[]> {
     if (tools.length > 1000 || new Set(tools.map(t => t.name)).size !== tools.length ||
         tools.some(t => typeof t.name !== "string" || !t.name || t.name.length > 200 || /[\x00-\x1f]/.test(t.name)))
       throw new Error("Tool discovery is invalid; existing policy was preserved.");
     const change = (current: Awaited<ReturnType<SettingsStore["read"]>>) => {
+      checkCurrent?.();
       const rules = { ...current.mcpToolRules };
       // Preserve exceptions for temporarily missing tools. A changed definition asks again;
       // genuinely new tools inherit the operator's provider default.
@@ -89,6 +90,7 @@ export class McpToolPolicy {
       return { mcpCoreMigration, mcpToolRules: rules, mcpPolicyMigrated: [...new Set([...(current.mcpPolicyMigrated ?? []), `provider:${provider}`])].slice(-2000) };
     };
     const settings = await this.settings?.transform(change);
+    checkCurrent?.();
     this.catalogs.set(provider, { provider, identity, tools });
     return tools.filter(t => {
       const migrated = migratedTool(settings, provider, identity, t.name);
@@ -107,7 +109,7 @@ export class McpToolPolicy {
     }
     await this.settings?.transform(current => ({ mcpToolRules: { ...current.mcpToolRules, ...rules } }));
   }
-  async discover(provider: string, identity: string, url: string, token: string): Promise<UpstreamTool[]> {
+  async discover(provider: string, identity: string, url: string, token: string, checkCurrent?: () => void): Promise<UpstreamTool[]> {
     const session = await openSession(url, token);
     if (!session) throw new Error("Tool discovery is unavailable; existing policy was preserved.");
     const tools: UpstreamTool[] = []; let cursor: string | undefined;
@@ -116,7 +118,7 @@ export class McpToolPolicy {
       if (!result) throw new Error("Tool discovery is incomplete; existing policy was preserved.");
       tools.push(...result.tools);
       if (tools.length > 1000) throw new Error("Tool catalog exceeds the supported limit.");
-      if (!result.nextCursor) return this.catalog(provider, identity, tools);
+      if (!result.nextCursor) return this.catalog(provider, identity, tools, checkCurrent);
       cursor = result.nextCursor;
     }
     throw new Error("Tool catalog pagination is incomplete.");
@@ -153,7 +155,7 @@ export class McpToolPolicy {
   }
 
   async authorize(session: string, provider: string, identity: string, requestId: string, tool: string, input: unknown, signal: AbortSignal,
-    revalidate?: () => Promise<void>): Promise<() => Promise<void>> {
+    revalidate?: () => Promise<void>): Promise<(() => Promise<void>) & { automatic: boolean }> {
     const scope = JSON.stringify([session, provider]);
     const generation = this.generations.get(scope) ?? Symbol();
     this.generations.set(scope, generation);
@@ -197,7 +199,7 @@ export class McpToolPolicy {
           observedEffectiveDefinition !== currentEffectiveDefinition || currentMode === "disabled" || !automaticAllowed)
         throw new Error("Tool policy changed or the request was canceled before dispatch. Retry with a new MCP request.");
     };
-    const issuedGuard = () => { this.issuedGuards.set(dispatchGuard, issued); return dispatchGuard; };
+    const issuedGuard = () => { this.issuedGuards.set(dispatchGuard, issued); return Object.assign(dispatchGuard, { automatic }); };
     const name = `${provider}: ${tool}`;
     if (automatic) { await this.settled(session, "", name, true, true); await dispatchGuard(); return issuedGuard(); }
     const id = randomUUID();
