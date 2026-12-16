@@ -183,10 +183,13 @@ internal static class CoreMcpCatalog
         new("get_app_execution_targets", Development, Workspace, CoreAppPermissions.Sources),
         new("get_app_execution_selection", Development, Workspace, CoreAppPermissions.Sources),
         new("get_workspace_execution_selection", Development, Workspace, CoreAppPermissions.Sources),
-        new("select_app_execution_target", Development, WorkspaceLifecycle, CoreAppPermissions.Sources),
-        new("select_workspace_execution", Development, WorkspaceLifecycle, CoreAppPermissions.Sources),
+        new("select_app_execution_target", Development, WorkspaceLifecycle, CoreAppPermissions.Sources,
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.AppLifecycle]),
+        new("select_workspace_execution", Development, WorkspaceLifecycle, CoreAppPermissions.Sources,
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.AppLifecycle]),
         new("configure_workspace_runtime", Development, Workspace, CoreAppPermissions.Sources),
-        new("workspace_activation", Development, WorkspaceLifecycle, CoreAppPermissions.Sources, Conditions: [CoreCondition]),
+        new("workspace_activation", Development, WorkspaceLifecycle, CoreAppPermissions.Sources, Conditions: [CoreCondition],
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.AppLifecycle]),
     }.ToFrozenDictionary(tool => tool.Name, StringComparer.Ordinal);
 
     private static CoreMcpToolDefinition ProviderTool(string name, CoreMcpFeature feature, string kind, string operation)
@@ -202,7 +205,7 @@ internal static class CoreMcpCatalog
         };
         return new(name, feature, [AccessTokenScopes.McpRead, .. policy.Scopes], policy.Permissions.Last(),
             Conditions: name == "task_action" ? [new("executor-dispatch-or-cancel", [AccessTokenScopes.McpTasksExecute])] : null,
-            ProviderPermissions: permissions);
+            InvocationPermissions: permissions);
     }
 
     internal static string? AppPermission(string name) => Tools.GetValueOrDefault(name)?.AppPermission;
@@ -355,4 +358,4 @@ internal static class CoreMcpCatalog
 internal sealed record CoreMcpFeature(string Id, string Title);
 internal sealed record CoreMcpScopeCondition(string When, string[] DirectScopes);
 internal sealed record CoreMcpToolDefinition(string Name, CoreMcpFeature Feature, string[] DirectScopes,
-    string? AppPermission = null, bool DirectOnly = false, CoreMcpScopeCondition[]? Conditions = null, string[]? ProviderPermissions = null);
+    string? AppPermission = null, bool DirectOnly = false, CoreMcpScopeCondition[]? Conditions = null, string[]? InvocationPermissions = null);

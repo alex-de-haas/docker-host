@@ -283,7 +283,7 @@ public sealed class CoreAgentProviderHttpTests
         var session = Guid.NewGuid().ToString();
         var run = Guid.NewGuid().ToString();
         var target = new { kind = "core" };
-        var tools = new[] { "list_apps", "get_host_status", "get_app", "task_list" };
+        var tools = new[] { "list_apps", "get_host_status", "get_app", "task_list", "workspace_activation" };
         var policy = new { @default = "run", autoAllowReadOnly = true,
             tools = tools.ToDictionary(name => name, name => new { mode = "run", definition = Definition(name) }) };
         var input = new CoreAgentAuthorizeRequest(new(provider.Id, PanelIdentity.Installation(provider), "native"),
@@ -316,7 +316,8 @@ public sealed class CoreAgentProviderHttpTests
         var empty = await Issue();
         Assert.Empty(empty.GetProperty("toolRules").EnumerateArray());
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(empty, "list_apps")).StatusCode);
-        await Approve(Change("list_apps", "run"), Change("get_host_status", "ask"), Change("get_app", "disabled"), Change("task_list", "run"));
+        await Approve(Change("list_apps", "run"), Change("get_host_status", "ask"), Change("get_app", "disabled"),
+            Change("task_list", "run"), Change("workspace_activation", "ask"));
         var issued = await Issue();
         Assert.NotEqual(empty.GetProperty("toolRevision").GetString(), issued.GetProperty("toolRevision").GetString());
         var rules = issued.GetProperty("toolRules").EnumerateArray().ToDictionary(t => t.GetProperty("name").GetString()!);
@@ -349,6 +350,22 @@ public sealed class CoreAgentProviderHttpTests
         status.EnsureSuccessStatusCode();
         Assert.Contains("coreVersion", await status.Content.ReadAsStringAsync());
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(once, "get_host_status")).StatusCode);
+        // An admitted activation must survive durable revalidation without admitting another invocation.
+        const string activate = "workspace_activation";
+        var approved = await ApproveManagedCall(host, http, askRoute, issued, activate);
+        var activationClaims = assistant.ReadVerifiedClaims(approved.GetProperty("token").GetString()!)!;
+        var tickets = host.Services.GetRequiredService<McpCallTickets>();
+        Assert.True(tickets.Consume(activationClaims.Ticket!, activate, JsonElement.Parse("{}")));
+        var caller = new ExternalWorkspaceMcpCaller("owner", "app:" + provider.Id, "Agent", provider,
+            new("assistant", Mcp: activationClaims, InvokedTool: activate));
+        var info = CoreJson.TypeInfo<Haas.Hosty.Launch.WorkspaceActivationActor>();
+        var retainedActor = JsonSerializer.Deserialize(JsonSerializer.Serialize(caller.ActivationActor(), info), info)!;
+        var activation = host.Services.GetRequiredService<WorkspaceActivationAccess>();
+        await activation.ValidateAsync(retainedActor, false, default);
+        await Assert.ThrowsAsync<AppIdentityException>(() => activation.ValidateAsync(retainedActor, true, default));
+        await Assert.ThrowsAsync<AppIdentityException>(() => activation.ValidateAsync(
+            retainedActor with { Mcp = retainedActor.Mcp! with { Ticket = null } }, false, default));
+        Assert.Equal(HttpStatusCode.Forbidden, (await Call(approved, activate)).StatusCode);
         using var listed = await Call(issued, "list_apps");
         listed.EnsureSuccessStatusCode();
         Assert.Contains(consumer.Id, await listed.Content.ReadAsStringAsync());
@@ -358,16 +375,18 @@ public sealed class CoreAgentProviderHttpTests
         direct.Headers.Authorization = new("Bearer", services.CreateToken(consumer.Id));
         direct.Headers.Add(AppManagementAuthorization.IdentityHeader, credential.AccessToken);
         Assert.Equal(HttpStatusCode.Forbidden, (await http.SendAsync(direct)).StatusCode);
-        await Approve(Change("list_apps", "disabled"));
+        await Approve(Change("list_apps", "disabled"), Change(activate, "disabled"));
+        await Assert.ThrowsAsync<AppIdentityException>(() => activation.ValidateAsync(retainedActor, false, default));
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "list_apps")).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(await Issue(), "list_apps")).StatusCode);
     }
 
-    private static async Task<JsonElement> ApproveManagedCall(CoreHttpHarness host, HttpClient provider, string route, JsonElement issued)
+    private static async Task<JsonElement> ApproveManagedCall(CoreHttpHarness host, HttpClient provider, string route, JsonElement issued,
+        string name = "get_host_status")
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var events = host.Services.GetRequiredService<CoreEventHub>().Subscribe("owner", true);
-        var request = new { token = issued.GetProperty("token").GetString(), name = "get_host_status", arguments = new { } };
+        var request = new { token = issued.GetProperty("token").GetString(), name, arguments = new { } };
         var pending = provider.PostAsJsonAsync(route, request, timeout.Token);
         var notice = events.Reader.ReadAsync(timeout.Token).AsTask();
         if (await Task.WhenAny(pending, notice) == pending)

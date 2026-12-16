@@ -1,10 +1,10 @@
 using System.Text.Json;
+using Haas.Hosty.Launch;
 
 namespace Haas.Hosty.Core;
 
 internal sealed record McpAskRequest(string Token, string Name, JsonElement Arguments);
 internal sealed record McpAskResponse(string Token);
-internal sealed record McpCallTicket(string Id, string Name, string ArgumentHash, bool RelayOnly = false);
 
 // A pending approval never changes a stored rule. Only the waiting provider receives a
 // short-lived signed credential. Introspection and dispatch share the same single-use fence.

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Haas.Hosty.Launch;
 
 namespace Haas.Hosty.Core;
 
@@ -14,7 +15,7 @@ internal sealed record AssistantMcpActor(string UserId, string Role, AppRecord C
     internal IReadOnlyList<string>? PermissionsFor(string? name) =>
         ToolScope is not null && name is not null && AllowedTools?.Contains(name) == true
             && CoreMcpCatalog.Tools.GetValueOrDefault(name) is { AppPermission: { } permission } tool
-            ? [.. EffectivePermissions ?? [], .. tool.ProviderPermissions ?? [permission]] : EffectivePermissions;
+            ? [.. EffectivePermissions ?? [], .. tool.InvocationPermissions ?? [permission]] : EffectivePermissions;
 }
 
 // A separate signed format is never accepted by session, delegated-token or app API validators.

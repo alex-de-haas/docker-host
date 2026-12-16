@@ -142,6 +142,64 @@ public sealed class DependencyStartupHttpTests
         }
     }
 
+    [Theory]
+    [InlineData("start_app", false)]
+    [InlineData("restart_app", false)]
+    [InlineData("start_app", true)]
+    public async Task ReviewedToolSurvivesDeferralOnlyWithinItsCurrentScope(string name, bool revoke)
+    {
+        var adapter = new Adapter();
+        await using var host = await Host(adapter);
+        var now = DateTimeOffset.UtcNow;
+        var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        var caller = AssistantMcpAccessHttpTests.Record("example.reader", now) with
+        { GrantedCorePermissions = [CoreAppPermissions.UseMcp] };
+        await apps.UpsertAppAsync(caller);
+        await host.Services.GetRequiredService<UserDirectoryStore>().WriteAsync(new(1,
+            [new("admin", "admin@example.test", "Admin", "host.admin", false, now, now)], [], [], []));
+        var parent = await BrowserAuthorityFixture.Grant(host, caller.Id, "admin");
+        await Install(host, "example.consumer", "example.provider");
+        await Install(host, "example.provider");
+        const string core = AgentMcpDirectory.CoreId;
+        var tools = host.Services.GetRequiredService<McpToolAccess>();
+        var catalog = await tools.CatalogAsync(caller.Id, "admin", core, "default", default);
+        var digest = catalog.Single(t => t.Name == name).Digest;
+        async Task SetMode(string mode)
+        {
+            var change = new McpToolChangeRequest(Guid.NewGuid().ToString(), [new(core, "default", name, digest, mode)]);
+            var review = await tools.ReviewAsync(caller.Id, "admin", change, default);
+            await tools.ApplyAsync(review, "admin", default);
+        }
+        await SetMode("ask");
+        var scope = await tools.ScopeAsync(caller, null, "default", default);
+        // Feed the approved, single-use direct call to the in-memory MCP endpoint.
+        var arguments = JsonElement.Parse("""{"appId":"example.consumer"}""");
+        var claims = new AssistantMcpClaims(caller.Id, core, "admin", AppIdentityService.HashToken(parent.AccessToken),
+            caller.InstalledAt, null, "direct:" + scope.Revision, now.AddMinutes(1).ToUnixTimeSeconds(),
+            AgentTargetKey: "default", Ticket: new(Guid.NewGuid().ToString("N"), name, McpToolAccess.ArgumentHash(arguments)));
+        host.Services.GetRequiredService<McpCallTickets>().Register(claims.Ticket!, claims.Expires);
+        using var client = host.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/mcp")
+        { Content = JsonContent.Create(new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name, arguments } }) };
+        request.Headers.Authorization = new("Bearer", host.Services.GetRequiredService<AssistantMcpAccess>().Sign(claims));
+        request.Headers.Accept.ParseAdd("application/json, text/event-stream");
+        using var response = await client.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        Assert.Contains("waiting", await response.Content.ReadAsStringAsync());
+        Assert.Equal(name, (await apps.GetAppAsync("example.consumer"))!.DependencyStart!.Authority.InvokedTool);
+        if (revoke) await SetMode("disabled");
+        var lifecycle = host.Services.GetRequiredService<CoreLifecycleService>();
+        await lifecycle.ResumeWaitingAppsAsync();
+        if (name == "restart_app")
+        {
+            // Restart alone cannot launch the provider, but may resume once it is ready.
+            Assert.Equal(0, adapter.Starts);
+            await lifecycle.StartAsync("example.provider");
+            await lifecycle.ResumeWaitingAppsAsync();
+        }
+        Assert.Equal(revoke ? 0 : 2, adapter.Starts);
+    }
+
     private static Task<CoreHttpHarness> Host(Adapter adapter) => CoreHttpHarness.StartAsync(configure: services =>
     {
         services.RemoveAll<IAppRuntimeAdapter>();
