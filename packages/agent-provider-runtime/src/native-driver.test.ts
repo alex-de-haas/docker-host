@@ -166,13 +166,21 @@ describe("native execution behind the public lifecycle", () => {
     expect((await f.controller.snapshot(id)).pending[0]!.title).toBe(fullTitle);
     expect(create.mock.calls[0]![0].input.title).toBe(fullTitle.startsWith("a") ? "a".repeat(159) : "Agent needs your answer");
   });
-  it("automatically parks after five durable minutes and reserves an explicitly authorized strict-resume turn", async () => {
+  it.each([
+    { linked: true, legacy: false }, { linked: false, legacy: false }, { linked: false, legacy: true },
+  ])("automatically parks after five durable minutes and strictly resumes (linked=$linked, legacy=$legacy)", async ({ linked, legacy }) => {
     vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-11-12T12:00:00Z"));
     const f = await setup(true), id = randomUUID(), command: AgentRunInput = { expectedSessionRevision: "1", configurationRevision: "1", continuation: "start", input: { text: "Ask before acting" } };
     await f.controller.startRun(f.sessionId, id, command, JSON.stringify(command), actor);
     const waiting = await until(() => f.controller.snapshot(id), snapshot => snapshot.pending.length === 1 && snapshot.phase === "waiting");
     const oldDecision = waiting.pending[0]!, saved = await f.store.run(id), since = Date.parse(saved.record.blockingQuestionSince![oldDecision.revision]!);
-    await f.store.exclusive(async () => { const current = await f.store.run(id); current.record.decisionLinks = { [oldDecision.id]: "original-core-question" }; await f.store.save(current.session); });
+    const links = linked ? { [oldDecision.id]: "original-core-question" } : undefined;
+    if (links || legacy) await f.store.exclusive(async () => {
+      const current = await f.store.run(id);
+      if (links) current.record.decisionLinks = links;
+      if (legacy) current.session.configurations["1"]!.configuration.approvalMode = "normal";
+      await f.store.save(current.session);
+    });
     const park = vi.spyOn(f.driver.engine, "park");
     vi.setSystemTime(since + 5 * 60_000 - 1); await f.driver.maintain();
     expect(park).not.toHaveBeenCalled(); expect(f.counts().stops).toBe(0);
@@ -181,8 +189,10 @@ describe("native execution behind the public lifecycle", () => {
     expect(park).toHaveBeenCalledTimes(1); expect(f.counts()).toEqual({ stops: 1, claims: 0 });
     expect(parked.pending[0]).toMatchObject({ id: oldDecision.id, delivery: "next_turn" });
     expect(parked.pending[0]!.revision).not.toBe(oldDecision.revision);
-    expect((await f.store.run(id)).record.decisionLinks).toEqual({ [oldDecision.id]: "original-core-question" });
+    expect((await f.store.run(id)).record.decisionLinks).toEqual(links);
     await f.driver.maintain(); expect(park).toHaveBeenCalledTimes(1);
+    // Without a Core link, admitting the continuation now removes the source from the due index.
+    await until(() => f.store.run(id), value => value.record.workspaceRelease?.state === "released");
     const response = { requestId: randomUUID(), expectedGeneration: parked.generation, expectedRevision: parked.revision,
       decisionId: oldDecision.id, decisionRevision: parked.pending[0]!.revision, response: { kind: "question" as const, answers: { choice: "yes" } } };
     const receipt = await f.controller.respond(id, response, JSON.stringify(response), actor);
@@ -191,9 +201,11 @@ describe("native execution behind the public lifecycle", () => {
     const next: AgentRunInput = { expectedSessionRevision: session.session.revision, configurationRevision: session.session.configurationRevision,
       continuation: "resume", input: { decisionResponseRef: { runId: id, requestId: response.requestId } } };
     await f.controller.startRun(f.sessionId, nextId, next, JSON.stringify(next), { ...actor, admissionRef: "new-exact-authorization" });
-    await until(() => f.controller.snapshot(nextId), snapshot => snapshot.pending.length === 1);
+    const resumed = await until(() => f.controller.snapshot(nextId), snapshot => snapshot.pending.length === 1 || snapshot.stopConfirmed);
+    expect(resumed.pending).toHaveLength(1);
     expect(f.starts).toHaveLength(2); expect(f.starts[1]).toMatchObject({ resumeHarnessSessionId: "native-fixture-session", requireNativeResume: true });
-    expect(f.authority.admit).toHaveBeenCalledWith("new-exact-authorization", (await f.controller.snapshot(nextId)).generation);
+    expect(f.sent[1]).toContain(JSON.stringify({ choice: "Yes" }));
+    expect(f.authority.admit).toHaveBeenCalledWith("new-exact-authorization", resumed.generation);
   });
   it("does not release an awaiting native callback until cancellation confirms the known execution stop", async () => {
     const f = await setup(true), id = randomUUID(), command: AgentRunInput = { expectedSessionRevision: "1", configurationRevision: "1", continuation: "start", input: { text: "Ask before acting" } };
