@@ -123,7 +123,7 @@ export class NativeExecution implements ExecutionDriver {
       if (record.decisionsFenced || record.snapshot.phase === "cancelling") { await this.failBeforeStart(runId, "Cancelled before native admission.", true); return; }
       await this.mcp.workflow.configure(runId, record.admissionRef, admittedAuthority?.ceiling?.workflow);
       const input = record.input!, configuration = session.configurations[input.configurationRevision]!;
-      requireNativeExecutionPolicy(session, input, runId);
+      const response = requireNativeExecutionPolicy(this.store, session, input, runId);
       this.controller.requireCapabilities(input.requiredCapabilities);
       if (this.ownedAttempt && input.resources?.some(item => item.kind === "worktree"))
         this.controller.requireCapabilities(["workspace.edit"]);
@@ -163,7 +163,6 @@ export class NativeExecution implements ExecutionDriver {
       let text: string;
       if ("text" in input.input) text = input.input.text;
       else {
-        const source = session.runs[input.input.decisionResponseRef.runId], response = source?.controls[input.input.decisionResponseRef.requestId];
         if (!response?.response || response.receipt.continuation?.run.id !== runId) throw new AgentApiError("decision_continuation_missing", "The original decision response is unavailable.", 409);
         text = "The user answered your previous question:\n" + JSON.stringify(response.decision ? questionAnswers(response.decision, response.response as AgentResponseInput["response"]) : response.response);
       }

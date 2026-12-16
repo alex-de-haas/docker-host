@@ -26,14 +26,14 @@ export interface ExecutionDriver {
 }
 // An old client can replay a configuration mutation, but cannot start fresh work under Normal.
 // A reserved answer must resume the original question at its immutable configuration revision.
-export function requireNativeExecutionPolicy(session: SessionRecord, input: AgentRunInput, runId: string): void {
-  if (session.configurations[input.configurationRevision]?.configuration.approvalMode !== "normal") return;
-  if ("decisionResponseRef" in input.input) {
-    const { runId: source, requestId } = input.input.decisionResponseRef;
-    const control = session.runs[source]?.controls[requestId];
-    if (control?.decision?.kind === "question" && control.receipt.continuation?.run.id === runId) return;
-  }
-  throw new AgentApiError("unsupported_capability", "Select the current provider configuration to run native tools without confirmation.", 422);
+export function requireNativeExecutionPolicy(store: ProviderStore, session: SessionRecord, input: AgentRunInput, runId: string) {
+  // Admission clears the reservation. Its source may already be absent from a partial session.
+  const ref = "decisionResponseRef" in input.input ? input.input.decisionResponseRef : undefined;
+  const control = ref && store.continuationTarget(session, ref.runId)?.controls[ref.requestId];
+  if (session.configurations[input.configurationRevision]?.configuration.approvalMode === "normal"
+    && (control?.decision?.kind !== "question" || control.receipt.continuation?.run.id !== runId))
+    throw new AgentApiError("unsupported_capability", "Select the current provider configuration to run native tools without confirmation.", 422);
+  return control;
 }
 
 const conflict = (message: string, code = "stale_revision"): never => { throw new AgentApiError(code, message, 409); };
@@ -237,7 +237,7 @@ export class ProviderController {
         const original = session.runs[old.reservedFor.runId]?.controls[old.reservedFor.requestId];
         if (original?.receipt.continuation?.state !== "awaiting_authorization") conflict("This decision continuation was superseded or admitted.", "decision_continuation_stale");
       } else if ("decisionResponseRef" in input.input) conflict("Use the provider-reserved continuation run identity.", "decision_continuation_missing");
-      requireNativeExecutionPolicy(session, input, runId);
+      requireNativeExecutionPolicy(this.store, session, input, runId);
       const occupied = this.store.occupiedSlots();
       const ownReservation = Object.values(session.runs).some(run => run.reservedFor);
       if (!ownReservation && occupied >= (await this.connections.concurrencyLimit?.read() ?? this.capacity))
