@@ -25,6 +25,53 @@ const stream = (value: string, split = 19): Response => {
 };
 const collect = async <T>(items: AsyncIterable<T>): Promise<T[]> => { const result: T[] = []; for await (const item of items) result.push(item); return result; };
 
+describe("tool diagnostic previews", () => {
+  const tool = { id: "tool", name: "Command", state: "completed" };
+  const metrics = (text: string) => ({ bytes: Buffer.byteLength(text), tokens: 42, tokenSource: "estimated", sha256: hash(text) });
+  const validate = (data: Record<string, unknown>, kind: "tool.started" | "tool.completed") => {
+    validateAgentRunSnapshot({ ...snapshot(), tools: [{ ...tool, ...data }] });
+    validateAgentEvent(event("1", kind, { toolCallId: tool.id, ...data }));
+  };
+  it("preserves legacy payloads and permits complete 8192-byte outputs and zero counters", () => {
+    validate({ input: { truncated: true } }, "tool.started");
+    validate({ output: "old preview", truncated: true }, "tool.completed");
+    validate({ output: "", outputMetrics: { ...metrics(""), tokens: 0, tokenSource: "reported" } }, "tool.completed");
+    const output = "я".repeat(4096);
+    validate({ output, outputMetrics: { ...metrics(output), tokenSource: "tokenizer" } }, "tool.completed");
+    const input = { command: "echo ok" };
+    validate({ input, inputMetrics: metrics(JSON.stringify(input)) }, "tool.started");
+  });
+  it("preserves both UTF-8 fragments and pre-clip metrics across SSE replay", async () => {
+    const head = '["' + "я".repeat(3070), tail = "z".repeat(2045) + '"]';
+    const original = head + "🌐🌐" + tail;
+    const measured = { ...metrics(original), headBytes: Buffer.byteLength(head) };
+    const start = { input: { truncated: true }, inputPreview: head + tail, inputMetrics: measured };
+    const end = { output: head + tail, outputMetrics: measured, truncated: true };
+    validate({ ...start, ...end }, "tool.completed");
+    const frames = [event("1", "tool.started", { ...start, toolCallId: tool.id }), event("2", "tool.completed", { ...end, toolCallId: tool.id })];
+    const records = await collect(parseAgentSse(stream(frames.map(item => encodeAgentSseEvent(item, "cursor-" + item.sequence)).join(""))));
+    expect(records.map(record => JSON.parse(record.data))).toEqual(frames);
+  });
+  it("rejects malformed counters, digests, clip markers and non-UTF-8 split boundaries on both paths", () => {
+    const clipped = { ...metrics("x".repeat(8193)), headBytes: 6144 };
+    const output = "x".repeat(8192);
+    const bothReject = (data: Record<string, unknown>, type: "tool.started" | "tool.completed") => {
+      expect(() => validateAgentRunSnapshot({ ...snapshot(), tools: [{ ...tool, ...data }] })).toThrow();
+      expect(() => validateAgentEvent(event("1", type, { toolCallId: tool.id, ...data }))).toThrow();
+    };
+    for (const change of [{ bytes: -1 }, { tokens: 1.5 }, { tokens: 2 ** 53 }, { sha256: "A".repeat(64) }, { tokenSource: "unknown" },
+      { headBytes: undefined }, { headBytes: 6145 }, { headBytes: 6143 }, { bytes: 8192 }])
+      bothReject({ output, outputMetrics: { ...clipped, ...change } }, "tool.completed");
+    bothReject({ output: "x".repeat(6143) + "я", outputMetrics: clipped }, "tool.completed");
+    bothReject({ output: "x".repeat(6144) + "\ud800", outputMetrics: clipped }, "tool.completed");
+    bothReject({ output: "я", outputMetrics: metrics("a") }, "tool.completed");
+    bothReject({ inputMetrics: metrics("{}") }, "tool.started");
+    bothReject({ input: { truncated: true }, inputMetrics: clipped }, "tool.started");
+    bothReject({ input: {}, inputMetrics: clipped, inputPreview: output }, "tool.started");
+    bothReject({ input: { truncated: true }, inputPreview: output }, "tool.started");
+  });
+});
+
 describe("run outputs", () => {
   const path = `/runs/${runId}/outputs/${requestId}`;
   const bytes = new Uint8Array(1024 * 1024 + 1).fill(0xa5);

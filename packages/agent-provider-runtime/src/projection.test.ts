@@ -1,7 +1,8 @@
 import { fixtureCapabilities } from "./test-support/provider.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { sanitizeToolResult, toolResult } from "./internal/harness/tool-result.js";
 import path from "node:path";
 import os from "node:os";
 import { validateAgentEvent, validateAgentRunSnapshot } from "@hosty-sdk/app/agent/server";
@@ -17,16 +18,100 @@ afterEach(async () => { await Promise.all(paths.splice(0).map(value => rm(value,
 const provider = { appId: "independent.example.agent", installationId: "installation", key: "default" };
 const actor: VerifiedOperation = { userId: "user", principalId: "principal", callerAppId: "third.party.consumer", callerInstallation: "consumer-installation", admissionRef: "admission", operation: "runs.start", provider };
 const child: HarnessEventSource = { agentId: "native-child:private", parentAgentId: "root", parentToolCallId: "native-parent:private" };
-async function fixture() {
+async function fixture(tokenize?: (text: string) => number | undefined) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hosty-projection-test-")); paths.push(directory);
   const store = new ProviderStore(directory, provider); await store.initialize();
   const id = randomUUID(), configuration = { connection: { id: "account", revision: "1" } };
   await store.create(id, actor, "{}", { configuration }, { configuration, digest: "a".repeat(64), resolvedSkills: [] });
   const session = await store.load(id), record = store.makeRun(session, randomUUID(), actor, "{}"); session.runs[record.snapshot.ref.id] = record;
   let sequence = 0;
-  return { store, session, record, append: (event: HarnessEvent) => projectEvent(store, session, record, { runId: record.snapshot.ref.id, generation: "native-generation", sequence: ++sequence, event }) };
+  return { store, session, record, append: (event: HarnessEvent) => projectEvent(store, session, record, { runId: record.snapshot.ref.id, generation: "native-generation", sequence: ++sequence, event }, tokenize) };
 }
 describe("bounded public native projection", () => {
+  it("measures complete UTF-8 input JSON and output before cutting the same head and tail in replay and snapshot", async () => {
+    const calls: string[] = [], f = await fixture(text => { calls.push(text); return 42; });
+    const head = "x".repeat(6143), tail = "z".repeat(2046);
+    const input = head.slice(1) + "📌" + "middle".repeat(500) + "📌" + tail.slice(1);
+    const output = head + "📌" + "middle".repeat(500) + "📌" + tail;
+    const metric = (text: string) => ({ bytes: Buffer.byteLength(text), tokens: 42, tokenSource: "tokenizer",
+      sha256: createHash("sha256").update(text).digest("hex"), headBytes: 6143 });
+    f.append({ type: "tool_use", toolUseId: "call", toolName: "Read", input, source: child });
+    f.append({ ...toolResult("call", "completed", output), source: child });
+    expect(calls).toEqual([JSON.stringify(input), output]);
+    const start = { input: { truncated: true }, inputPreview: '"' + head.slice(1) + tail.slice(1) + '"', inputMetrics: metric(JSON.stringify(input)) };
+    const end = { output: head + tail, truncated: true, outputMetrics: metric(output) };
+    expect(f.record.events.map(event => event.data)).toMatchObject([start, end]);
+    expect(f.record.snapshot.tools).toMatchObject([{ ...start, ...end }]);
+    expect(f.record.snapshot.coverage?.tools).not.toBe("truncated");
+    for (const event of f.record.events) validateAgentEvent(event);
+    validateAgentRunSnapshot(f.record.snapshot);
+  });
+  it("keeps complete small values and uses a byte estimate if the tokenizer fails", async () => {
+    const f = await fixture(() => { throw new Error("unavailable"); }), input = { path: "📂" }, output = "я".repeat(4096);
+    f.append({ type: "tool_use", toolUseId: "read", toolName: "Read", input });
+    f.append(toolResult("read", "completed", output));
+    const block = f.record.snapshot.tools![0]!;
+    expect(block).toMatchObject({ input, output, inputMetrics: { bytes: Buffer.byteLength(JSON.stringify(input)), tokenSource: "estimated" },
+      outputMetrics: { bytes: 8192, tokens: 2048, tokenSource: "estimated" } });
+    expect(block.inputPreview).toBeUndefined(); expect(block.outputMetrics?.headBytes).toBeUndefined();
+    expect(block.truncated).toBe(false);
+  });
+  it("carries the original digest across the native result limit without exposing envelopes or tokenizing huge payloads", async () => {
+    const f = await fixture(() => { throw new Error("not needed"); });
+    const text = "begin" + "a".repeat(50000) + "end", value = { text, _meta: { private: "secret" } };
+    const full = JSON.stringify({ text }, null, 2);
+    const native = sanitizeToolResult(JSON.parse(JSON.stringify(toolResult("read", "completed", value))))!;
+    expect(native.output.length).toBe(32768);
+    f.append({ type: "tool_use", toolUseId: "read", toolName: "Read", input: {} });
+    f.append(native);
+    const metrics = { bytes: full.length, tokens: Math.ceil(full.length / 4), tokenSource: "estimated", headBytes: 6144,
+      sha256: createHash("sha256").update(full).digest("hex") };
+    expect(f.record.snapshot.tools![0]).toMatchObject({ output: full.slice(0, 6144) + full.slice(-2048), outputMetrics: metrics });
+    expect(f.record.events.at(-1)?.data.outputMetrics).toEqual(metrics);
+    expect(JSON.stringify(f.record.events)).not.toContain("secret");
+    expect(f.record.snapshot.coverage?.tools).not.toBe("truncated");
+  });
+  it("never measures an already truncated native prefix or publishes unclassified output", async () => {
+    const f = await fixture();
+    f.append({ type: "tool_use", toolUseId: "old", toolName: "Read", input: { truncated: true } });
+    f.append({ type: "tool_result", toolUseId: "old", status: "completed", output: "partial", truncated: true });
+    expect(f.record.snapshot.tools![0]?.inputMetrics).toBeUndefined();
+    expect(f.record.snapshot.tools![0]?.outputMetrics).toBeUndefined();
+    expect(f.record.snapshot.coverage?.tools).toBe("truncated");
+    f.append({ type: "tool_use", toolUseId: "partial", toolName: "Command", input: {} });
+    f.append(toolResult("partial", "completed", { output: "small part", truncated: true }));
+    expect(f.record.snapshot.tools![1]?.truncated).toBe(true);
+    expect(f.record.snapshot.tools![1]?.outputMetrics).toBeUndefined();
+    f.append(toolResult("unclassified", "completed", "private"));
+    expect(f.record.events.at(-1)?.data).toEqual({ toolCallId: publicToolId("unclassified"), name: "unknown", state: "completed" });
+  });
+  it("streams a large structured result including escaped Unicode and keeps only bounded public parts", async () => {
+    const f = await fixture();
+    const text = ("x".repeat(8191) + "📌\r\n").repeat(85);
+    const value = { content: [{ type: "text", text }], structuredContent: { end: "end", secret: "[redacted]" } };
+    const full = JSON.stringify(value, null, 2);
+    f.append({ type: "tool_use", toolUseId: "read", toolName: "Read", input: {} });
+    const result = toolResult("read", "completed", { ...value, _meta: { private: "excluded" } });
+    expect(result.output).toBe(full.slice(0, 32768));
+    f.append(sanitizeToolResult(JSON.parse(JSON.stringify(result)))!);
+    const block = f.record.snapshot.tools![0]!;
+    const bytes = Buffer.from(full);
+    expect(block.output).toBe(bytes.subarray(0, 6144).toString() + bytes.subarray(-2048).toString());
+    expect(block.outputMetrics).toMatchObject({ bytes: Buffer.byteLength(full), tokenSource: "estimated",
+      sha256: createHash("sha256").update(full).digest("hex"), headBytes: 6144 });
+    validateAgentRunSnapshot(f.record.snapshot);
+  });
+  it("evicts complete calls when escaped input and output would exceed the snapshot budget", async () => {
+    const f = await fixture();
+    for (let index = 0; index < 16; ++index) {
+      f.append({ type: "tool_use", toolUseId: "x" + index, toolName: "Read", input: "\\".repeat(9000) });
+      f.append(toolResult("x" + index, "completed", "\0".repeat(9000)));
+    }
+    expect(f.record.snapshot.coverage?.tools).toBe("truncated");
+    expect(f.record.snapshot.tools!.at(-1)?.outputMetrics?.bytes).toBe(9000);
+    f.store.lifecycle(f.record);
+    validateAgentRunSnapshot(f.record.snapshot);
+  });
   it.each(["cancelled", "failed", "completed"] as const)("closes pending output cards on native exit (%s)", async state => {
     const f = await fixture(), id = randomUUID();
     f.append({ type: "output", output: { id, kind: "image", state: "generating" } });

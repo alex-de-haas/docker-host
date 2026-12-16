@@ -959,7 +959,8 @@ class ClaudeRun implements HarnessRun {
               ? claudeCommandResult(command.id, block, resultBlocks.length === 1 ? message.tool_use_result : undefined)?.status ?? "unknown"
               : block.is_error === true ? "failed" : deferred ? "unknown"
                 : block.is_error === false || block.is_error === undefined ? "completed" : "unknown";
-            emit(toolResult(tool.id, status, block.content, deferred ? undefined : tool.durationMs));
+            emit(toolResult(tool.id, status, block.content, deferred ? undefined : tool.durationMs,
+              { incomplete: block.truncated === true || structuredResult.truncated === true }));
           }
           this.commandCalls.delete(key);
           this.toolCalls.delete(key);

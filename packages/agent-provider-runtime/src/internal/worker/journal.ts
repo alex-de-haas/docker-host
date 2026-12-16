@@ -6,7 +6,8 @@ import path from "node:path";
 import { MAX_EVENT_BYTES, REPLAY_MS, WorkerApiError, safeIdentity, terminal, type WorkerEvent, type WorkerReceipt, type WorkerRecovery, type WorkerRunRequest } from "./contracts.js";
 import { readHarnessEventSource, nativeEventIdentity } from "../harness/adapter.js";
 import type { HarnessEvent } from "../harness/adapter.js";
-import { sanitizeToolResult } from "../harness/tool-result.js";
+import { sanitizeToolResult, shouldRetainToolOutput } from "../harness/tool-result.js";
+import { MAX_TOKENIZE_BYTES, toolInput } from "../harness/tool-metrics.js";
 import { installOutputSchema, stageOutput } from "../harness/output.js";
 import { sanitizeCommandResult } from "../harness/command-result.js";
 import { compactProjected, digest, installNativeSchema, legacyRun, readFrames, readHead, transaction, writeHead, type NativeHead, type StoredRun } from "./native-journal-storage.js";
@@ -36,6 +37,15 @@ function normalizedWorkerEvent(event: HarnessEvent): HarnessEvent | null {
     && ["hosty:development: environment_setup", "mcp__hosty-workspaces__environment_setup"].includes(event.toolName)
     && event.input && typeof event.input === "object" && !Array.isArray(event.input))
     event = { ...event, input: { ...event.input, password: "[redacted]" } };
+  if (event.type === "tool_use") {
+    // Keep huge patches out of native frames too. Measure after redaction, and
+    // never accept adapter-supplied previews alongside a different argument.
+    const { inputPreview: _preview, inputMetrics: _metrics, ...call } = event;
+    const json = JSON.stringify(call.input);
+    if (json && Buffer.byteLength(json) > MAX_TOKENIZE_BYTES)
+      return { ...call, ...(shouldRetainToolOutput(call.toolName) ? toolInput(call.input) : { input: { truncated: true } }) };
+    return call;
+  }
   return event;
 }
 

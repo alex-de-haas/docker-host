@@ -599,6 +599,7 @@ export type NativeContextRemoval = (target: NativeContextTarget, mode: "preview"
   beforeDelete?: (snapshot: NativeContextSnapshot) => Promise<void>, resume?: NativeContextSnapshot) => Promise<NativeContextSnapshot>;
 
 export type ProviderConnections = Pick<AgentConnections, "list" | "binding" | "reserve" | "adapter" | "prepareAdapter" | "models" | "usage" | "shutdown"> & {
+  tokenizeToolText?: (text: string) => number | undefined;
   concurrencyLimit?: { read(): Promise<number>; update(value: number, expected: number): Promise<void> };
   nativeContextHasReaderCustody?: true;
   eraseNativeContext?: NativeContextRemoval;

@@ -137,6 +137,7 @@ it("recovers evicted tool names for isolated live and range completions without 
   const before = store.history.currentBoundary(alice);
   append({ type: "tool_result", toolUseId: "long", output: "public result", status: "completed" });
   append({ type: "tool_result", toolUseId: "long", output: "private setup result", status: "completed", source: child });
+  expect(run.events.at(-1)?.data).toEqual({ name: setup, toolCallId: publicToolId("long", publicSource(child).agentId), state: "completed" });
   // A v1 completion can omit its name. A matching call ID from another agent cannot identify it.
   const otherSource = { agentId: "another-agent" }, id = publicToolId("long");
   store.emit(run, "tool.completed", { toolCallId: id, output: "unclassified result", state: "failed" }, otherSource);
@@ -144,7 +145,8 @@ it("recovers evicted tool names for isolated live and range completions without 
   store.emit(run, "tool.completed", { toolCallId: id, output: "named from start", state: "completed" });
   await store.save(session);
   const live = store.history.page(alice, before, undefined, 10, true, true).observations;
-  expect(live[0]?.item).toMatchObject({ event: { data: { toolCallId: id, name: "Command", output: "public result" } } });
+  expect(live[0]?.item).toMatchObject({ event: { data: { toolCallId: id, name: "Command", output: "public result",
+    outputMetrics: { bytes: 13, tokenSource: "estimated" } } } });
   expect(live[1]?.item).toMatchObject({ event: { source: publicSource(child), data: { name: setup, state: "completed" } } });
   expect(live[2]?.item).toMatchObject({ event: { source: otherSource, data: { state: "failed" } } });
   expect(live[4]?.item).toMatchObject({ event: { data: { name: "Command", output: "named from start" } } });

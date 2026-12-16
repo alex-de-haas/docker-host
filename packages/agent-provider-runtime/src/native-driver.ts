@@ -228,7 +228,7 @@ export class NativeExecution implements ExecutionDriver {
             throw error;
           });
           if (!native || record.nativeRevision === native.receipt.revision) return;
-          for (const frame of native.events) projectEvent(this.store, session, record, frame);
+          for (const frame of native.events) projectEvent(this.store, session, record, frame, this.connections.tokenizeToolText);
           projectReceipt(this.store, session, record, native.receipt);
           await this.store.save(session, undefined, { runId: id, through: record.nativeSequence });
         });

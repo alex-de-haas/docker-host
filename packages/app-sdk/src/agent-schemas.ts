@@ -10,6 +10,7 @@ const sequence: Schema = { type: "string", pattern: "^(0|[1-9][0-9]{0,39})$" };
 const digest: Schema = { type: "string", pattern: "^[a-f0-9]{64}$" };
 const boolean: Schema = { type: "boolean" };
 const positive: Schema = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
+const count: Schema = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 const nullableText: Schema = { type: ["string", "null"], maxLength: 256 };
 const list = (items: Schema, maxItems = 128): Schema => ({ type: "array", maxItems, items });
 const unique = (items: Schema, maxItems = 128): Schema => ({ ...list(items, maxItems), uniqueItems: true });
@@ -19,6 +20,10 @@ const refProperties = { appId: text(), installationId: text(), key: text() };
 const baseControl = { requestId: uuid, expectedGeneration: uuid, expectedRevision: revision };
 const terminalStates = ["queued", "running", "waiting_for_input", "succeeded", "failed", "cancelled", "unknown"];
 const phases = ["preparing", "executing", "waiting", "finalizing", "cancelling", "parked", "interrupted", "terminal"];
+const toolDiagnostics = {
+  inputMetrics: ref("ToolMetrics"), outputMetrics: ref("ToolMetrics"),
+  inputPreview: { ...text(8192), description: "UTF-8 head and tail of oversized JSON with no separator. The input field contains only the truncation marker." },
+};
 
 const historyObservation = {
   sessionId: id, runId: id, generation: uuid, principalId: text(512), userId: text(512),
@@ -72,8 +77,24 @@ export const AGENT_SCHEMAS: Record<string, Schema> = {
       options: list(object({ id, label: text(8192), description: text(8192), preview: text(65536) }, ["id", "label"]), 128) }, ["id", "text"]), 128) }, ["id", "revision", "kind", "delivery"], true),
   Result: object({ status: { enum: ["succeeded", "failed", "cancelled"] }, messageId: id, text: { type: "string", maxLength: 1048576 }, value: {}, schemaValid: boolean, error: ref("ErrorDetail") }, ["status"], true),
   Message: object({ id, source: ref("Source"), role: { enum: ["assistant", "user", "system"] }, text: { type: "string", maxLength: 1048576 }, state: { enum: ["streaming", "complete", "interrupted"] } }, ["id", "role", "text", "state"], true),
-  Tool: object({ id, source: ref("Source"), name: text(), input: {}, output: { type: "string", maxLength: 1048576 }, state: { enum: ["running", "completed", "failed", "cancelled", "unknown"] }, truncated: boolean,
+  ToolMetrics: {
+    description: "Metrics of the original UTF-8 input JSON or output text before diagnostic clipping.",
+    ...object({ bytes: count, tokens: count, tokenSource: { enum: ["reported", "tokenizer", "estimated"] }, sha256: digest,
+      headBytes: { type: "integer", minimum: 1, maximum: 6144, description: "Actual UTF-8 split offset in the retained preview. The suffix is at most 2048 bytes." } },
+      ["bytes", "tokens", "tokenSource", "sha256"], true),
+    if: { properties: { bytes: { exclusiveMinimum: 8192 } } }, then: { required: ["headBytes"] }, else: { not: { required: ["headBytes"] } },
+  },
+  ToolPreviewRules: {
+    type: "object",
+    if: { required: ["inputMetrics"], properties: { inputMetrics: { required: ["headBytes"] } } },
+    then: { required: ["inputPreview", "input"], properties: { input: { const: { truncated: true } } } },
+    else: { not: { required: ["inputPreview"] } },
+    dependentRequired: { inputMetrics: ["input"], outputMetrics: ["output"] },
+  },
+  Tool: { ...object({ id, source: ref("Source"), name: text(), input: {}, output: { type: "string", maxLength: 1048576 }, ...toolDiagnostics,
+    state: { enum: ["running", "completed", "failed", "cancelled", "unknown"] }, truncated: boolean,
     command: object({ status: { enum: ["completed", "failed", "cancelled", "unknown"] }, exitCode: { type: "integer" }, durationMs: { type: "integer", minimum: 0 }, summary: text(65536) }, ["status"]) }, ["id", "name", "state"], true),
+    allOf: [ref("ToolPreviewRules")] },
   Output: {
     ...object({ id: outputId, kind: { enum: ["file", "image", "audio", "video"] },
       state: { enum: ["generating", "ready", "failed", "cancelled", "expired"] }, messageId: id,
@@ -131,7 +152,9 @@ AGENT_SCHEMAS.Event = { ...object({ schemaVersion: { const: "agent-event.1" }, r
   allOf: eventNames.map(name => ({ if: { properties: { type: { const: name } } }, then: { properties: { data:
     name === "run.updated" ? object({ snapshot: ref("RunSnapshot") }, ["snapshot"], true)
       : name.startsWith("message.") ? object({ messageId: id, text: { type: "string" } }, name === "message.delta" ? ["messageId", "text"] : ["messageId"], true)
-      : name.startsWith("tool.") ? object({ toolCallId: id, name: text(), output: { type: "string" } }, name === "tool.output" ? ["toolCallId", "output"] : ["toolCallId"], true)
+      : name === "tool.output" ? object({ toolCallId: id, name: text(), output: { type: "string" } }, ["toolCallId", "output"], true)
+      : name === "tool.started" || name === "tool.completed" ? { ...object({ toolCallId: id, name: text(), input: {}, output: { type: "string" }, ...toolDiagnostics }, ["toolCallId"], true),
+        allOf: [ref("ToolPreviewRules")] }
       : name.startsWith("decision.") ? object({ decisionId: id, decision: ref("PendingDecision") }, ["decisionId"], true)
       : name === "control.updated" ? object({ requestId: uuid, receipt: ref("ControlReceipt") }, ["requestId"], true)
       : name === "session.bound" ? object({ sessionId: id }, ["sessionId"], true)

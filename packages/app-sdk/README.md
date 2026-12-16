@@ -330,6 +330,21 @@ The SDK verifies the size (up to 32 MiB) and SHA-256 digest. Store the bytes und
 key and commit the metadata before calling `await client.ackOutput(runId, entry.id, entry.sha256)`.
 The provider can then release its copy. Retry an uncertain acknowledgement with the same digest.
 
+## Agent tool diagnostics
+
+Tool snapshots and `tool.started` / `tool.completed` events can include `inputMetrics` and
+`outputMetrics`. Each describes the input JSON or output text before the provider clips its
+diagnostic copy. `bytes` and `sha256` cover that UTF-8 content. `tokens` has an explicit
+`tokenSource` of `reported`, `tokenizer` or `estimated`. These counts describe the tool payload
+and can differ from billed usage. Older providers can omit the metrics.
+
+For content over 8192 bytes, the provider concatenates a UTF-8 prefix of up to 6144 bytes
+and a suffix of up to 2048 bytes. Split the retained bytes at `headBytes` before decoding the
+two fragments for display. A clipped output uses `output` directly. A clipped input keeps
+`input` equal to `{ "truncated": true }` and puts the fragments in `inputPreview`. Treat that preview
+as text. It can contain incomplete JSON. A native tool can also truncate its own output earlier,
+so `truncated` alone does not establish that the provider clipped the diagnostic copy.
+
 ## Tasks And Execution Providers
 
 Core 0.159.0 and SDK 0.36.0 support independent `tasks` and `task-executor` categories. Request

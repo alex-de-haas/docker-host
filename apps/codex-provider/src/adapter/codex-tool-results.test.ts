@@ -3,8 +3,26 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, vi } from "vitest";
 import { CodexHarnessAdapter } from "./codex.js";
+import { tokenizeToolText } from "./local-context-estimator.js";
+import { sanitizeToolResult, toolResult } from "@hosty/agent-provider-runtime/harness/tool-result";
+import { toolInput, toolOutput } from "@hosty/agent-provider-runtime/harness/tool-metrics";
 import type { HarnessEvent } from "@hosty/agent-provider-runtime/harness/adapter";
 const fake = fileURLToPath(new URL("../../test/fake-tool-result-server.mjs", import.meta.url));
+it("uses full o200k tokens on compact JSON past the worker cutoff and bounds expensive runs", () => {
+  const json = JSON.stringify(Array.from({ length: 2050 }, () => ({ status: "ok" })));
+  expect(json.length).toBeGreaterThan(32768);
+  const original = toolResult("read", "completed", json, undefined, { tokenizer: tokenizeToolText });
+  const result = sanitizeToolResult(JSON.parse(JSON.stringify(original)))!;
+  const metrics = { bytes: json.length, tokens: tokenizeToolText(json), tokenSource: "tokenizer", headBytes: 6144 };
+  expect(metrics.tokens).toBeGreaterThan(0);
+  expect(toolOutput(result, tokenizeToolText).outputMetrics).toMatchObject(metrics);
+  expect(toolInput(JSON.parse(json), tokenizeToolText).inputMetrics).toMatchObject(metrics);
+  expect(tokenizeToolText("test")).toBe(1);
+  expect(tokenizeToolText("a".repeat(8192))).toBeUndefined();
+  expect(tokenizeToolText("中".repeat(50000))).toBeUndefined();
+  expect(toolOutput(toolResult("read", "completed", "x".repeat(50000), undefined, { tokenizer: tokenizeToolText }), tokenizeToolText).outputMetrics)
+    .toMatchObject({ bytes: 50000, tokens: 12500, tokenSource: "estimated" });
+});
 it("records scoped MCP errors and dynamic output once, omits envelopes and binary payloads, and isolates later turns", async () => {
   const events: HarnessEvent[] = [];
   const run = new CodexHarnessAdapter({ dataDir: path.dirname(fake) }).start({ sessionId: "fixture", cwd: path.dirname(fake), onEvent: event => events.push(event),

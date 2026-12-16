@@ -14,6 +14,7 @@ import type { ConnectionSecrets } from "@hosty/agent-provider-runtime/connection
 import type { HarnessAdapter } from "@hosty/agent-provider-runtime/harness/adapter";
 import { absentUsage, type ProviderUsage } from "@hosty/agent-provider-runtime/harness/provider-usage";
 import { CodexChildren } from "./adapter/codex-children.js";
+import { tokenizeToolText } from "./adapter/local-context-estimator.js";
 import type { ProviderConnections } from "@hosty/agent-provider-runtime/connections/registry";
 import { CodexHarnessAdapter } from "./adapter/codex.js";
 import { CodexLogin, CodexLoginError, codexLoginFailure } from "./connections/codex-login.js";
@@ -45,6 +46,7 @@ type LoginState = {
   timer: ReturnType<typeof setTimeout>;
 };
 export class CodexConnections extends AgentConnections {
+  readonly tokenizeToolText = tokenizeToolText;
   private concurrentRunLimit(state: RegistryState): number {
     const limit = state.maxConcurrentRuns ?? Number(process.env.AGENT_MAX_CONCURRENCY ?? 4);
     // Older installations can pause all new admissions with an environment limit of zero.

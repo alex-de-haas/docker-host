@@ -1,13 +1,19 @@
+import { createHash } from "node:crypto";
+import { MAX_TOKENIZE_BYTES, readOverflow, suffix, toolOverflow, type Tokenizer, type ToolOverflow } from "./tool-metrics.js";
+
 export interface ToolResult {
   type: "tool_result";
   toolUseId: string;
   status: "completed" | "failed" | "cancelled" | "unknown";
   output: string;
   truncated?: true;
+  original?: ToolOverflow;
+  incomplete?: true;
   durationMs?: number;
 }
 
 export const MAX_TOOL_OUTPUT_CHARS = 32_768;
+const MAX_RENDER_NODES = 65_536;
 /** Optional provider execution time; malformed timing must not discard a valid outcome. */
 export const toolDuration = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 604_800_000 ? value : undefined;
@@ -27,23 +33,30 @@ export function shouldRetainToolOutput(toolName: string): boolean {
 }
 
 /** Rebuild the display payload at each persistence/transport boundary; never copy its envelope. */
-export function sanitizeToolResult(value: unknown): ToolResult | null {
+export function sanitizeToolResult(value: unknown, tokenizer?: Tokenizer): ToolResult | null {
   const source = fields(value);
   if (!source || source.type !== "tool_result" || !safeId(source.toolUseId)
     || typeof source.status !== "string" || !statuses.includes(source.status) || typeof source.output !== "string"
     || source.truncated !== undefined && source.truncated !== true) return null;
+  const original = source.incomplete === true ? undefined
+    : source.truncated === true && source.output.length >= MAX_TOOL_OUTPUT_CHARS - 1
+      ? readOverflow(source.original, source.output)
+      : !source.truncated && source.output.length > MAX_TOOL_OUTPUT_CHARS ? toolOverflow(source.output, tokenizer) : undefined;
   return { type: "tool_result", toolUseId: source.toolUseId, status: source.status as ToolResult["status"],
     output: clippedText(source.output, MAX_TOOL_OUTPUT_CHARS),
+    ...(original ? { original } : {}),
+    ...(source.incomplete === true ? { incomplete: true } : {}),
     ...(toolDuration(source.durationMs) !== undefined ? { durationMs: toolDuration(source.durationMs) } : {}),
     ...(source.truncated === true || source.output.length > MAX_TOOL_OUTPUT_CHARS ? { truncated: true } : {}) };
 }
 
 /** Only provider tool content belongs here, never an SDK response or transport configuration. */
-export function toolResult(toolUseId: string, status: ToolResult["status"], content: unknown, durationMs?: unknown): ToolResult {
+export function toolResult(toolUseId: string, status: ToolResult["status"], content: unknown, durationMs?: unknown,
+  options?: { tokenizer?: Tokenizer; incomplete?: boolean }): ToolResult {
   if (!safeId(toolUseId) || !statuses.includes(status)) throw new TypeError("Invalid tool result identity or status.");
-  const rendered = renderContent(content);
-  return { type: "tool_result", toolUseId, status, ...rendered,
-    ...(toolDuration(durationMs) !== undefined ? { durationMs: toolDuration(durationMs) } : {}) };
+  const rendered = typeof content === "string" ? { output: content } : renderContent(content);
+  return sanitizeToolResult({ type: "tool_result", toolUseId, status, ...rendered, durationMs,
+    incomplete: options?.incomplete || content === undefined || fields(content)?.truncated === true }, options?.tokenizer)!;
 }
 
 function binaryPlaceholder(value: unknown): string | null {
@@ -57,24 +70,45 @@ function binaryPlaceholder(value: unknown): string | null {
   return null;
 }
 
-function renderContent(content: unknown): Pick<ToolResult, "output" | "truncated"> {
-  let output = "", truncated = false;
+function renderContent(content: unknown): Pick<ToolResult, "output" | "truncated" | "original"> {
+  let output = "", truncated = false, remainingNodes = MAX_RENDER_NODES;
   const seen = new Set<object>();
+  // Keep the entire value only while it might fit the tokenizer budget.
+  // Beyond that point hash rendered chunks and retain the two ends only.
+  let hash: ReturnType<typeof createHash> | undefined, bytes = 0, pending = "", tail = "";
+  const flush = () => {
+    if (!pending) return;
+    hash!.update(pending);
+    bytes += Buffer.byteLength(pending);
+    tail = (tail + pending.slice(-2048)).slice(-2048);
+    pending = "";
+  };
   const write = (text: string) => {
     if (truncated) return;
-    const remaining = MAX_TOOL_OUTPUT_CHARS - output.length;
-    output += clippedText(text, remaining);
-    if (text.length > remaining) truncated = true;
+    if (!hash) {
+      if (output.length + text.length <= MAX_TOKENIZE_BYTES) { output += text; return; }
+      hash = createHash("sha256");
+      pending = output;
+      output = clippedText(output + text.slice(0, MAX_TOOL_OUTPUT_CHARS + 1), MAX_TOOL_OUTPUT_CHARS);
+      flush();
+    }
+    if (text.length > 8192) flush();
+    pending += text;
+    if (pending.length >= 8192) flush();
   };
   const quoted = (text: string) => {
-    // Limit the temporary escaped string as well as the final retained text.
-    const remaining = MAX_TOOL_OUTPUT_CHARS - output.length;
-    const head = clippedText(text, remaining + 1);
-    write(JSON.stringify(head));
-    if (head.length < text.length) truncated = true;
+    if (text.length <= 8192) { write(JSON.stringify(text)); return; }
+    write('"');
+    for (let start = 0; start < text.length;) {
+      const chunk = clippedText(text.slice(start, start + 8193), 8192);
+      write(JSON.stringify(chunk).slice(1, -1));
+      start += chunk.length;
+    }
+    write('"');
   };
   const json = (value: unknown, depth: number): void => {
     if (truncated) return;
+    if (--remainingNodes < 0) { truncated = true; return; }
     const omitted = binaryPlaceholder(value);
     if (omitted) { quoted(omitted); return; }
     if (value === null) { write("null"); return; }
@@ -107,7 +141,15 @@ function renderContent(content: unknown): Pick<ToolResult, "output" | "truncated
     else if (value !== undefined) json(value, 0);
   };
   if (Array.isArray(content) && content.every(item => typeof item === "string" || typeof fields(item)?.type === "string")) {
-    for (let index = 0; index < content.length && !truncated; index++) { if (index) write("\n"); block(content[index]); }
+    for (let index = 0; index < content.length && !truncated; index++) {
+      if (--remainingNodes < 0) { truncated = true; break; }
+      if (index) write("\n");
+      block(content[index]);
+    }
   } else block(content);
+  if (hash && !truncated) {
+    flush();
+    return { output, truncated: true, original: { bytes, sha256: hash.digest("hex"), tail: suffix(tail) } };
+  }
   return { output, ...(truncated ? { truncated: true } : {}) };
 }
