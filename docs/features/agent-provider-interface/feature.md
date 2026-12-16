@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-12-14
+updated: 2026-12-16
 summary: Independent Local agent apps expose installation-qualified HTTP/SSE execution with provider-owned native state and Core-scoped authority.
 components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -371,6 +371,9 @@ expiry while the current provider installation, user access, Decisions grants an
 still match. Those operations authorize no native work. Creating questions, answering them or
 starting another native attempt still requires the relevant current authority. A parked/next-turn
 answer can reserve a public continuation identity while reporting `awaiting_authorization`.
+After admission, the provider reads the exact response from the original run in the same
+session. This works even if the original run has left the maintenance queue and its Core
+question link is absent or retired.
 
 ## Native State, Events And Stop Evidence
 
@@ -806,7 +809,8 @@ working account. A synthetic protocol check does not establish real OpenAI accou
   sources, bounded streams, duplicate controls and changed inputs/installations.
 - Provider tests cover lazy creation, strict resume, account/configuration compatibility, the fixed
   five-minute parking deadline with a controlled clock, revised next-turn delivery, lost
-  admission/cancellation races, interrupted storage, decision delivery, process evidence and stdin
+  admission/cancellation races, interrupted storage, decision delivery with and without a Core
+  question link after workspace release, process evidence and stdin
   protocol preservation. Unconfirmed physical closure retains writer claims. Missing tool results retain their uncertainty after physical closure. Storage
   tests exercise independent admission, attachment upload, streaming and Stop during a
   retained write failure, along with exact request and history replay after SQLite publication
