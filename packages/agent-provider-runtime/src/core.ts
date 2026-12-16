@@ -4,12 +4,19 @@ import { DecisionClient } from "@hosty-sdk/app/decisions";
 import type { VerifiedOperation } from "./store.js";
 import type { HistoryAuthority } from "./history.js";
 
+export interface McpCredential {
+  url: string;
+  token: string;
+  expiresAt: string;
+  catalogRevision?: string;
+}
+
 export interface ProviderAuthority {
   history(token: string, key: string): Promise<HistoryAuthority>;
   introspect(token: string, operation: AgentOperation, method: string, path: string, bodyHash: string): Promise<VerifiedOperation>;
   admit(admissionRef: string, generation?: string): Promise<unknown>;
   renew(admissionRef: string): Promise<unknown>;
-  mcp(admissionRef: string, target: AgentMcpTarget, tools?: string[]): Promise<{ url: string; token: string; expiresAt: string }>;
+  mcp(admissionRef: string, target: AgentMcpTarget, tools?: string[]): Promise<McpCredential>;
   workspace<T>(admissionRef: string, operation: string, input: unknown): Promise<T>;
   skills(admissionRef: string, requestId: string, configurationId: string, skills: Array<{ skillId: string; expectedDigest?: string }>): Promise<{ id: string; path: string; digest: string; skills: Array<{ skillId: string; digest: string }> }>;
   decisions(admissionRef: string): DecisionClient;
@@ -45,7 +52,7 @@ export class CoreAuthority implements ProviderAuthority {
   history(token: string, key: string) { return this.json<HistoryAuthority>("/history/introspect", { token, key }); }
   admit(admissionRef: string, generation?: string) { return this.json("/admit", { admissionRef, generation }); }
   renew(admissionRef: string) { return this.json("/renew", { admissionRef }); }
-  mcp(admissionRef: string, target: AgentMcpTarget, tools?: string[]) { return this.json<{ url: string; token: string; expiresAt: string }>("/mcp/token", { admissionRef, target, tools }); }
+  mcp(admissionRef: string, target: AgentMcpTarget, tools?: string[]) { return this.json<McpCredential>("/mcp/token", { admissionRef, target, tools }); }
   workspace<T>(admissionRef: string, operation: string, input: unknown) { return this.json<T>("/workspace", { admissionRef, operation, input }); }
   async workflow<T>(admissionRef: string, action: string, input: Record<string, unknown>, source?: AgentSessionWorkflowRequest["source"]): Promise<T> {
     const timeout = action === "skill-discover" || action === "skill-install" ? 180_000 : 120_000;

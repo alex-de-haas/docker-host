@@ -8,16 +8,16 @@
 // minutes then releases a call carrying a dead credential, which is exactly the pause an approval
 // gate exists to allow.
 //
-// The shape: the harness is handed a loopback URL on the gateway itself plus a per-session key that
-// does not expire while the session lives. Each request through it obtains a delegated token for the
-// target app *at the moment the request goes out*, so the TTL becomes a property of the hop the
-// gateway makes and never of the connection the harness holds.
+// The native client uses a loopback URL and a per-session key. The proxy owns the
+// short-lived upstream credentials, including renewal after an approval wait.
 //
 // This is deliberately a transparent forwarder rather than a JSON-RPC re-implementation: an app may
 // serve plain POST JSON-RPC (demo-app does) or full streamable HTTP with SSE and `Mcp-Session-Id`,
 // and the proxy has no business knowing which.
 
 import type { McpToolPolicy } from "./policy.js";
+import type { McpAccess } from "./access.js";
+import type { McpCredential } from "../../core.js";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -60,17 +60,10 @@ export interface ProxyTarget {
   gitSkillTools?: boolean;
   /** The app's resolved MCP URL, as Core reported it. */
   url: string;
+  access?: McpAccess;
   /** Provider-owned bounded protocol adapter; never an upstream URL or caller-supplied callback. */
   local?: (request: { method: string; body?: Buffer; requestId: string; signal: AbortSignal; guard: () => Promise<void> }) => Promise<{ status: number; body?: unknown; headers?: { "mcp-session-id": string } }>;
 }
-
-export interface MintedToken {
-  token: string;
-  expiresAtMs: number;
-}
-
-/** Obtains a token for `appId` on behalf of `sessionId`, or null when the chain has run out. */
-export type TokenMinter = (sessionId: string, appId: string) => Promise<MintedToken | null>;
 
 interface Registration {
   key: string;
@@ -90,10 +83,8 @@ export class McpProxy {
   private readonly sessions = new Map<string, Registration>();
 
   constructor(
-    private readonly mint: TokenMinter,
     /** Overridden only by tests, which cannot wait two minutes to prove the timer stops. */
     private readonly responseTimeoutMs: number = UPSTREAM_RESPONSE_TIMEOUT_MS,
-    private readonly resolveOffered?: (appId: string) => Promise<string | null>,
   ) {}
 
   /**
@@ -101,7 +92,7 @@ export class McpProxy {
    *
    * The key is stable for the life of the session: a provider toggle rewrites the target list, and
    * re-keying there would break every MCP connection the harness already holds for providers that
-   * were not touched. Each request still needs a fresh Core token.
+   * were not touched. The registered targets own their own access state.
    */
   register(sessionId: string, targets: readonly ProxyTarget[], recoveredKey?: string): string {
     const existing = this.sessions.get(sessionId);
@@ -166,7 +157,7 @@ export class McpProxy {
 
     const [sessionId, appId] = decoded;
     const registration = this.sessions.get(sessionId);
-    let target = registration?.targets.get(appId);
+    const target = registration?.targets.get(appId);
 
     // One answer for an unknown session, an unknown app, and a wrong key. They are distinguishable
     // to an attacker only if the gateway distinguishes them, and the caller can act on none of them.
@@ -204,23 +195,21 @@ export class McpProxy {
       return true;
     }
 
-    let token: MintedToken | null;
+    const active = () => this.sessions.get(sessionId) === registration ? registration.targets.get(appId)?.access : undefined;
+    const access = target.access;
+    if (!access || active() !== access) {
+      sendChainExpired(response, body);
+      return true;
+    }
+    let credential: McpCredential;
     try {
-      if (this.resolveOffered) {
-        const url = await this.resolveOffered(appId);
-        if (!url) {
-          sendJson(response, 403, { code: "agent_target_disabled", message: "This target is not offered to agents." });
-          return true;
-        }
-        target = { appId, url };
-      }
-      token = await this.mint(sessionId, appId);
+      credential = await access.credential();
     }
     catch {
       sendJson(response, 503, { code: "core_unavailable", message: "Core is temporarily unavailable. Retry after reconnecting; this request was not forwarded." });
       return true;
     }
-    if (!token) {
+    if (active() !== access) {
       sendChainExpired(response, body);
       return true;
     }
@@ -241,7 +230,7 @@ export class McpProxy {
       try { rpc = JSON.parse(body.toString("utf8")); if (!rpc || Array.isArray(rpc)) throw new Error(); }
       catch { sendJson(response, 400, { message: "A single JSON-RPC request is required." }); return true; }
       if (rpc.method === "initialize" && rpc.id !== undefined) {
-        await this.forward(request, response, target, token.token, body, localSession, localPrefix + randomUUID());
+        await this.forward(request, response, target, credential, body, localSession, localPrefix + randomUUID());
         return true;
       }
       if (rpc.method === "tools/list" || rpc.method === "tools/call") {
@@ -250,36 +239,56 @@ export class McpProxy {
         response.on("close", close);
         try {
           if (rpc.id === undefined || typeof rpc.id !== "string" && typeof rpc.id !== "number") throw new Error("A tool request ID is required.");
-          const identity = await this.identity?.(appId) ?? target.url;
+          const policy = this.policy;
+          const identity = await this.identity?.(appId) ?? credential.url;
+          const discover = (route: McpAccess, auth: McpCredential) => {
+            const check = () => {
+              if (active() !== route || !route.canPublish(auth)) throw new Error("The tool route changed during discovery.");
+            };
+            check();
+            return route.discover(auth, () => policy.discover(appId, identity, auth.url, auth.token, check), rpc.method === "tools/list");
+          };
           if (rpc.method === "tools/list") {
-            const tools = await this.policy.discover(appId, identity, target.url, token.token);
+            const tools = await discover(access, credential);
             const denied = await this.deniedTools?.(appId) ?? [];
             sendJson(response, 200, { jsonrpc: "2.0", id: rpc.id, result: { tools: tools.filter(tool => !denied.includes(tool.name) && (!this.allowedTool || this.allowedTool(sessionId, appId, tool.name))) } });
           } else {
             if (typeof rpc.params?.name !== "string") throw new Error("A tool name is required.");
             if (this.allowedTool && !this.allowedTool(sessionId, appId, rpc.params.name)) throw new Error("This tool is outside the admitted run selection.");
             if ((await this.deniedTools?.(appId) ?? []).includes(rpc.params.name)) throw new Error("Core has disabled this tool.");
-            await this.policy.discover(appId, identity, target.url, token.token);
+            await discover(access, credential);
             const toolName = rpc.params.name;
             const revalidate = async () => {
-              const currentUrl = this.resolveOffered ? await this.resolveOffered(appId) : target.url;
-              if (!currentUrl || currentUrl !== target.url || identity !== (await this.identity?.(appId) ?? target.url)) throw new Error("Provider changed while the call waited. Discover its tools again.");
+              if (active()?.admissionRef !== access.admissionRef || identity !== (await this.identity?.(appId) ?? credential.url)
+                || (this.allowedTool && !this.allowedTool(sessionId, appId, toolName)))
+                throw new Error("Provider changed while the call waited. Discover its tools again.");
               if ((await this.deniedTools?.(appId) ?? []).includes(toolName)) throw new Error("Core has disabled this tool.");
             };
             const dispatchGuard = await this.policy.authorize(sessionId, appId, identity, JSON.stringify([clientId ?? "", rpc.id]),
               toolName, rpc.params.arguments ?? {}, abort.signal, revalidate);
-            token = await this.mint(sessionId, appId);
-            if (!token) throw new Error("Session delegation expired before dispatch.");
-            if (!this.sessions.has(sessionId) || abort.signal.aborted) throw new Error("Session ended before dispatch.");
-            if ((await this.deniedTools?.(appId) ?? []).includes(rpc.params.name)) throw new Error("Core has disabled this tool.");
+            const route = active();
+            if (!route || route.admissionRef !== access.admissionRef || abort.signal.aborted) throw new Error("Session ended before dispatch.");
+            const refresh = !dispatchGuard.automatic || route !== access;
+            const dispatchCredential = async (fresh = false) => {
+              const next = await route.credential(fresh);
+              if (next.url !== credential.url || next.catalogRevision !== credential.catalogRevision)
+                throw new Error("MCP target changed before dispatch. Discover its tools again.");
+              return next;
+            };
+            // A human decision can outlive a credential or a tool definition.
+            if (refresh) await discover(route, await dispatchCredential(true));
             await this.beforeDispatch?.(sessionId);
+            const current = await dispatchCredential();
             await dispatchGuard();
             const coordinated = appId === "hosty:core" ? await this.platformCall?.(sessionId, rpc.params.name, rpc.params.arguments ?? {}, dispatchGuard) : null;
             if (coordinated) sendJson(response, 200, { jsonrpc: "2.0", id: rpc.id,
               result: { content: [{ type: "text", text: JSON.stringify(coordinated.result) }] } });
             else {
-              const bearer = token.token;
-              const forward = () => this.forward(request, response, target, bearer, body, localSession);
+              const forward = () => {
+                const registered = registration.targets.get(appId);
+                if (!registered || active() !== route || abort.signal.aborted) throw new Error("The tool route ended before dispatch.");
+                return this.forward(request, response, registered, current, body, localSession);
+              };
               await (this.dispatch ? this.dispatch(sessionId, forward) : forward());
             }
           }
@@ -289,7 +298,7 @@ export class McpProxy {
         return true;
       }
     }
-    await this.forward(request, response, target, token.token, body, localSession);
+    await this.forward(request, response, target, credential, body, localSession);
     return true;
   }
 
@@ -297,12 +306,12 @@ export class McpProxy {
     request: IncomingMessage,
     response: ServerResponse,
     target: ProxyTarget,
-    token: string,
+    credential: McpCredential,
     body: Buffer | undefined,
     localSession: boolean,
     handshakeId?: string,
   ): Promise<void> {
-    const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+    const headers: Record<string, string> = { authorization: `Bearer ${credential.token}` };
     for (const name of FORWARDED_REQUEST_HEADERS) {
       if (localSession && name === "mcp-session-id") continue;
       const value = request.headers[name];
@@ -317,7 +326,7 @@ export class McpProxy {
     const responseTimeout = setTimeout(() => abort.abort(), this.responseTimeoutMs);
     let upstream: Response;
     try {
-      upstream = await fetch(target.url, {
+      upstream = await fetch(credential.url, {
         method: request.method ?? "POST",
         redirect: "error",
         headers,
@@ -327,6 +336,7 @@ export class McpProxy {
     } catch {
       // The app is unreachable or too slow. 502 rather than 500: the gateway is fine, the hop is not,
       // and the harness should read this as the tool failing rather than the session breaking.
+      target.access?.invalidate(credential);
       sendJson(response, 502, {
         code: "proxy_upstream_unreachable",
         message: `The app ${target.appId} did not answer its MCP endpoint.`,
@@ -336,6 +346,10 @@ export class McpProxy {
       clearTimeout(responseTimeout);
     }
 
+    // Let the next request obtain fresh authority. A failed operation may
+    // already have taken effect, so never replay the original request here.
+    if (upstream.status === 401 || upstream.status === 403 || upstream.status === 404)
+      target.access?.invalidate(credential);
     const outgoing: Record<string, string> = {};
     for (const name of FORWARDED_RESPONSE_HEADERS) {
       const value = upstream.headers.get(name);

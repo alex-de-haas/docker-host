@@ -1,14 +1,19 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Haas.Hosty.Core;
 
 internal sealed record CoreAgentMcpTarget(string Kind, string? AppId = null, string? InstallationId = null, string? Key = null);
 internal sealed record CoreAgentMcpRequest(string AdmissionRef, CoreAgentMcpTarget Target, string[]? Tools = null);
-internal sealed record CoreAgentMcpToken(string Url, string Token, DateTimeOffset ExpiresAt);
+internal sealed record CoreAgentMcpToken(string Url, string Token, DateTimeOffset ExpiresAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CatalogRevision = null);
 
 internal sealed partial class CoreAgentExecution
 {
+    // Core's tool catalog is fixed for the lifetime of this singleton.
+    internal string CoreMcpCatalogRevision { get; } = Guid.NewGuid().ToString("N");
+
     private async Task<(CoreAgentAuthorization Record, CoreCapabilityCaller Origin, AppRecord? Target,
         AssistantTargetGrant Grant, string[]? Allowed)> McpScope(AppRecord provider, string reference,
         string targetId, string? installation, string key, string[]? requested, CancellationToken ct)
@@ -69,7 +74,12 @@ internal sealed partial class CoreAgentExecution
             target?.InstalledAt, grant.Revision, expires.ToUnixTimeSeconds(), record.Request.SessionId,
             AgentAdmissionRef: record.Id, AgentTargetKey: key, AgentAllowedTools: allowed);
         var data = AssistantMcpAccess.Prefix + Encode(JsonSerializer.SerializeToUtf8Bytes(claims, CoreJson.TypeInfo<AssistantMcpClaims>()));
-        return new(url, data + "." + Encode(signing.Sign(Encoding.UTF8.GetBytes(data))), expires);
+        // Bind only the bearer to this catalog. Retained workflows persist the
+        // claims and must still revalidate their grant across Core restarts.
+        // Older Core releases reject the extra signed segment on rollback.
+        var catalogRevision = targetId == AgentMcpDirectory.CoreId ? CoreMcpCatalogRevision : null;
+        if (catalogRevision is not null) data += "." + catalogRevision;
+        return new(url, data + "." + Encode(signing.Sign(Encoding.UTF8.GetBytes(data))), expires, catalogRevision);
     }
     internal async Task<AssistantMcpActor?> ValidateMcp(AssistantMcpClaims claims, CancellationToken ct)
     {

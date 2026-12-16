@@ -1,7 +1,7 @@
 ---
 status: In Progress
 created: 2026-10-10
-updated: 2026-11-25
+updated: 2026-12-16
 summary: Extract independent local agent-provider apps consumed by Docker-hosted Harness, with explicit discovery, authority, recovery and host-tool readiness.
 components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -869,9 +869,10 @@ connection/session ownership to that authorization before persisting acceptance.
 Core retains only the originating authority reference, caller/user/principal, provider installation,
 permission revisions, run/request/digest and bounded grant/expiry metadata needed for revalidation.
 The provider retains execution records and obtains scoped MCP/workspace and addressed-Decision
-authority directly for that admitted run. It owns the per-session MCP proxy, obtains target-specific
-credentials from Core at dispatch and rechecks after a delayed approval; static headers cannot safely renew
-an already waiting tool call. Core retains credential signing/issuance. Renewal revalidates the original caller, provider, user, target grants, enabled
+authority directly for that admitted run. It owns the per-session MCP proxy and obtains target-specific
+credentials from Core. Only Core credentials bound to an immutable catalog can be reused within
+one registration. The proxy refreshes after a delayed approval and Core checks each invocation.
+Core retains credential signing/issuance. Renewal revalidates the original caller, provider, user, target grants, enabled
 relationships/exclusions and resource rights; it cannot substitute the provider's administrator, turn app identity into user authority or create
 an indefinite/background grant. Define bounded continuation expiry and exact-binding cleanup/release
 authority after revocation. An execution context is not a new agent principal or a general bearer.
@@ -1028,6 +1029,8 @@ unknown-stop capacity accounting remain authoritative until that extension is ap
 - [x] D31. Show native subagents in a collapsed chat disclosure with individual status, parent, delegated prompt and final reply where observed. Preserve attribution through live updates and replay, including older conversations with partial evidence.
 
 - [x] D32. Let explicit owner-confirmed session deletion retire an exact provider run with proved native exit and unresolved tool outcomes, including retained terminal journals. Retain unknown outcomes and source, fence continuation, release only the original execution claims, and verify retry and refusal behavior.
+
+- [x] D33. Reduce repeated MCP authorization and catalog requests. Bind reusable Core credentials to a stable catalog, preserve live validation at dispatch and verify request counts, expiry, revocation and delayed approvals.
 
 ### Implementation Order
 

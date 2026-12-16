@@ -165,6 +165,91 @@ public sealed class CoreAgentProviderHttpTests
     }
 
     [Fact]
+    public async Task OnlyCoreAgentTokensAreBoundToTheCurrentCatalogAndAllUsesRecheckTheGrant()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await using var host = await CoreHttpHarness.StartAsync(new TestClock(now));
+        var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        await host.Services.GetRequiredService<UserDirectoryStore>().WriteAsync(new(1,
+            [new("owner", "owner@example.test", "Owner", "host.admin", false, now, now)], [], [], []));
+        var consumer = Record("independent.consumer", now) with { GrantedCorePermissions = [CoreAppPermissions.AgentProviders, CoreAppPermissions.ReadCore] };
+        var provider = Record("independent.agent", now) with { RuntimeState = "running", ConfirmedRoles = ["agent"],
+            Endpoints = [new("api", "http", "http://127.0.0.1:3999", true)],
+            Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { ["agent"] = [new("native", "api", "/agent", 2, [])] } };
+        var app = Record("independent.tools", now) with { RuntimeState = "running",
+            Endpoints = [new("api", "http", "http://127.0.0.1:3998", true)],
+            Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { ["mcp"] = [new("default", "api", "/mcp")] } };
+        await apps.UpsertAppAsync(consumer); await apps.UpsertAppAsync(provider); await apps.UpsertAppAsync(app);
+        var policies = host.Services.GetRequiredService<AgentPolicyStore>();
+        var policy = new AgentTargetPolicy(null, true, new Dictionary<string, string>(),
+            new Dictionary<string, AssistantTargetGrant> { [consumer.Id] = new(consumer.InstalledAt, "reviewed") });
+        await policies.ChangeAsync(AgentMcpDirectory.CoreId, policy);
+        await policies.ChangeAsync(app.Id, policy with { InstalledAt = app.InstalledAt });
+        var session = Guid.NewGuid().ToString(); var run = Guid.NewGuid().ToString();
+        var coreTarget = new CoreAgentMcpTarget("core");
+        var appTarget = new CoreAgentMcpTarget("app", app.Id, PanelIdentity.Installation(app), "default");
+        var input = new CoreAgentAuthorizeRequest(new(provider.Id, PanelIdentity.Installation(provider), "native"),
+            "runs.start", "PUT", $"/sessions/{session}/runs/{run}", new string('a', 64), SessionId: session, RunId: run,
+            Ceiling: JsonSerializer.SerializeToElement(new { mcp = new { targets = new[] { new { target = coreTarget }, new { target = appTarget } } } }, JsonSerializerOptions.Web));
+        var credential = await BrowserAuthorityFixture.Grant(host, consumer.Id, "owner");
+        var agents = host.Services.GetRequiredService<CoreAgentExecution>();
+        var binding = await agents.Authorize(consumer, credential.AccessToken, input, default);
+        await agents.Admit(provider, binding.AdmissionRef, default);
+        using var http = host.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new("Bearer", host.Services.GetRequiredService<AppServiceTokenService>().CreateToken(provider.Id));
+        async Task<JsonElement> Issue(CoreAgentMcpTarget target)
+        {
+            using var response = await http.PostAsJsonAsync($"/api/internal/apps/{provider.Id}/agent/mcp/token",
+                new CoreAgentMcpRequest(binding.AdmissionRef, target));
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+
+        var core = await Issue(coreTarget);
+        var revision = core.GetProperty("catalogRevision").GetString();
+        Assert.Matches("^[a-f0-9]{32}$", revision);
+        Assert.Equal(revision, (await Issue(coreTarget)).GetProperty("catalogRevision").GetString());
+        Assert.EndsWith("/api/mcp", core.GetProperty("url").GetString());
+        Assert.Equal(now.AddMinutes(5), core.GetProperty("expiresAt").GetDateTimeOffset());
+        var token = core.GetProperty("token").GetString()!;
+        var access = host.Services.GetRequiredService<AssistantMcpAccess>();
+        var claims = access.ReadVerifiedClaims(token)!;
+        Assert.Equal("reviewed", claims.GrantRevision);
+        var parts = token[AssistantMcpAccess.Prefix.Length..].Split('.');
+        Assert.Equal(3, parts.Length);
+        Assert.Equal(revision, parts[1]);
+        Assert.NotNull(await access.ValidateAsync(token, AgentMcpDirectory.CoreId, default));
+
+        string Sign(string body) => body + "." + Microsoft.AspNetCore.WebUtilities.WebEncoders.Base64UrlEncode(
+            host.Services.GetRequiredService<DelegatedTokenSigningKey>().Sign(System.Text.Encoding.UTF8.GetBytes(body)));
+        var legacyBody = AssistantMcpAccess.Prefix + parts[0];
+        Assert.Null(access.ReadVerifiedClaims(legacyBody + "." + parts[2]));
+        Assert.NotNull(await access.ValidateAsync(Sign(legacyBody), AgentMcpDirectory.CoreId, default));
+
+        var external = await Issue(appTarget);
+        Assert.False(external.TryGetProperty("catalogRevision", out _));
+        var appToken = external.GetProperty("token").GetString()!;
+        Assert.Equal(2, appToken[AssistantMcpAccess.Prefix.Length..].Split('.').Length);
+        Assert.Null(access.ReadVerifiedClaims(Sign(appToken[..appToken.LastIndexOf('.')] + "." + revision)));
+
+        var restarted = ActivatorUtilities.CreateInstance<CoreAgentExecution>(host.Services);
+        await using var runtime = new ServiceCollection().AddSingleton(restarted).BuildServiceProvider();
+        var restartedAccess = ActivatorUtilities.CreateInstance<AssistantMcpAccess>(host.Services, runtime);
+        Assert.Null(restartedAccess.ReadVerifiedClaims(token));
+        Assert.Null(await restartedAccess.ValidateAsync(token, AgentMcpDirectory.CoreId, default));
+        Assert.NotNull(await restartedAccess.ValidateAsync(appToken, app.Id, default));
+        Assert.NotNull(await restartedAccess.ValidateClaimsAsync(claims, AgentMcpDirectory.CoreId, default, retainedOperation: true));
+        var fresh = await restarted.McpToken(provider, new(binding.AdmissionRef, coreTarget), default);
+        Assert.NotEqual(revision, fresh.CatalogRevision);
+        Assert.NotNull(await restartedAccess.ValidateAsync(fresh.Token, AgentMcpDirectory.CoreId, default));
+
+        await policies.ChangeAsync(AgentMcpDirectory.CoreId, policy with
+        { Assistants = new Dictionary<string, AssistantTargetGrant> { [consumer.Id] = new(consumer.InstalledAt, "reapproved") } });
+        Assert.Null(await access.ValidateAsync(token, AgentMcpDirectory.CoreId, default));
+        Assert.Null(await restartedAccess.ValidateClaimsAsync(claims, AgentMcpDirectory.CoreId, default, retainedOperation: true));
+    }
+
+    [Fact]
     public async Task AgentAuthorizationBindsNamedImplementationAndExactOperationWithoutCategoryToken()
     {
         var now = DateTimeOffset.UtcNow;

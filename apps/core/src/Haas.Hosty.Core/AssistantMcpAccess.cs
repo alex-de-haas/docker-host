@@ -99,17 +99,8 @@ internal sealed class AssistantMcpAccess(AppRegistryStore apps, AppServiceTokenS
 
     internal async Task<AssistantMcpActor?> ValidateAsync(string token, string audience, CancellationToken ct)
     {
-        try
-        {
-            if (token.Length > 8192 || !token.StartsWith(Prefix, StringComparison.Ordinal)) return null;
-            var parts = token[Prefix.Length..].Split('.');
-            if (parts.Length != 2 || !signing.Verify(Encoding.UTF8.GetBytes(Prefix + parts[0]), Decode(parts[1]))) return null;
-            var claims = JsonSerializer.Deserialize(Decode(parts[0]), CoreJson.TypeInfo<AssistantMcpClaims>());
-            if (claims is null || claims.Audience != audience || claims.Expires <= clock.UtcNow.ToUnixTimeSeconds()) return null;
-            return await ValidateClaimsAsync(claims, audience, ct);
-        }
-        catch (Exception ex) when (ex is FormatException or JsonException or CryptographicException or ArgumentException or AppIdentityException or CoreProviderException)
-        { return null; }
+        var claims = ReadVerifiedClaims(token);
+        return claims is null ? null : await ValidateClaimsAsync(claims, audience, ct);
     }
 
     internal AssistantMcpClaims? ReadVerifiedClaims(string token)
@@ -118,8 +109,12 @@ internal sealed class AssistantMcpAccess(AppRegistryStore apps, AppServiceTokenS
         {
             if (token.Length > 8192 || !token.StartsWith(Prefix, StringComparison.Ordinal)) return null;
             var parts = token[Prefix.Length..].Split('.');
-            if (parts.Length != 2 || !signing.Verify(Encoding.UTF8.GetBytes(Prefix + parts[0]), Decode(parts[1]))) return null;
-            return JsonSerializer.Deserialize(Decode(parts[0]), CoreJson.TypeInfo<AssistantMcpClaims>());
+            if (parts.Length is not (2 or 3)
+                || !signing.Verify(Encoding.UTF8.GetBytes(token[..token.LastIndexOf('.')]), Decode(parts[^1]))) return null;
+            var claims = JsonSerializer.Deserialize(Decode(parts[0]), CoreJson.TypeInfo<AssistantMcpClaims>());
+            if (parts.Length == 3 && (claims?.AgentAdmissionRef is null || claims.Audience != AgentMcpDirectory.CoreId
+                || parts[1] != runtime?.GetService<CoreAgentExecution>()?.CoreMcpCatalogRevision)) return null;
+            return claims;
         }
         catch (Exception ex) when (ex is FormatException or JsonException or CryptographicException or ArgumentException)
         { return null; }
