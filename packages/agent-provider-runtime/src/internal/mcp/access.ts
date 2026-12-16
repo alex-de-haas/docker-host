@@ -5,6 +5,13 @@ import type { UpstreamTool } from "./upstream.js";
 // Core supplies the digest of each reviewed app definition. Serialize sorted keys
 // directly so JSON.stringify cannot reorder integer-like property names.
 function canonical(value: unknown): string {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("The MCP definition contains an out-of-range number.");
+    // Match Core's unquoted binary64 token independently of the source's JSON number spelling.
+    const bytes = Buffer.alloc(8);
+    bytes.writeDoubleBE(value === 0 ? 0 : value);
+    return "#" + bytes.toString("hex");
+  }
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
   if (value && typeof value === "object") return "{" + Object.keys(value).sort()
     .map(key => JSON.stringify(key) + ":" + canonical((value as Record<string, unknown>)[key])).join(",") + "}";

@@ -22,7 +22,7 @@ internal sealed class McpCallTickets(AssistantMcpAccess access, McpInvocationApp
         var actor = await access.ValidateClaimsAsync(claims, claims.Audience, ct);
         if (actor?.PermissionSource is not { } source ||
             actor.ToolScope?.Rules.Any(r => r.Name == request.Name && r.Mode == "ask") != true) throw Denied();
-        var ticket = new McpCallTicket(Guid.NewGuid().ToString("N"), request.Name, McpToolAccess.Hash(request.Arguments),
+        var ticket = new McpCallTicket(Guid.NewGuid().ToString("N"), request.Name, McpToolAccess.ArgumentHash(request.Arguments),
             claims.Audience != AgentMcpDirectory.CoreId);
         await approvals.RequireApprovalAsync(actor.UserId, source.AppId, claims.Audience, claims.AgentTargetKey ?? "default",
             request.Name, request.Arguments, ct);
@@ -49,7 +49,7 @@ internal sealed class McpCallTickets(AssistantMcpAccess access, McpInvocationApp
 
     internal bool Consume(McpCallTicket ticket, string name, JsonElement? arguments)
     {
-        if (ticket.Name != name || (arguments is { } args && McpToolAccess.Hash(args) != ticket.ArgumentHash)) return false;
+        if (ticket.Name != name || (arguments is { } args && McpToolAccess.ArgumentHash(args) != ticket.ArgumentHash)) return false;
         lock (tickets) return tickets.Remove(ticket.Id, out var expires) && expires > clock.UtcNow.ToUnixTimeSeconds();
     }
 }

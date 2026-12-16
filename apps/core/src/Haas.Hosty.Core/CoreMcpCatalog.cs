@@ -192,8 +192,17 @@ internal static class CoreMcpCatalog
     private static CoreMcpToolDefinition ProviderTool(string name, CoreMcpFeature feature, string kind, string operation)
     {
         var policy = CoreProviderPolicy.For(kind, operation);
+        // These entry points may also request the executor-specific variant of the
+        // same operation. Keep its prerequisites scoped to this reviewed tool.
+        var permissions = name switch
+        {
+            "task_options" => policy.Permissions.Union(CoreProviderPolicy.For("task-executor", "options").Permissions).ToArray(),
+            "task_action" => CoreProviderPolicy.For("tasks", "execute").Permissions,
+            _ => policy.Permissions,
+        };
         return new(name, feature, [AccessTokenScopes.McpRead, .. policy.Scopes], policy.Permissions.Last(),
-            Conditions: name == "task_action" ? [new("executor-dispatch-or-cancel", [AccessTokenScopes.McpTasksExecute])] : null);
+            Conditions: name == "task_action" ? [new("executor-dispatch-or-cancel", [AccessTokenScopes.McpTasksExecute])] : null,
+            ProviderPermissions: permissions);
     }
 
     internal static string? AppPermission(string name) => Tools.GetValueOrDefault(name)?.AppPermission;
@@ -346,4 +355,4 @@ internal static class CoreMcpCatalog
 internal sealed record CoreMcpFeature(string Id, string Title);
 internal sealed record CoreMcpScopeCondition(string When, string[] DirectScopes);
 internal sealed record CoreMcpToolDefinition(string Name, CoreMcpFeature Feature, string[] DirectScopes,
-    string? AppPermission = null, bool DirectOnly = false, CoreMcpScopeCondition[]? Conditions = null);
+    string? AppPermission = null, bool DirectOnly = false, CoreMcpScopeCondition[]? Conditions = null, string[]? ProviderPermissions = null);

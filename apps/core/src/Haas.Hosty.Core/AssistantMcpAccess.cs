@@ -13,8 +13,8 @@ internal sealed record AssistantMcpActor(string UserId, string Role, AppRecord C
     // Project the reviewed capability only inside this tool's own MCP execution.
     internal IReadOnlyList<string>? PermissionsFor(string? name) =>
         ToolScope is not null && name is not null && AllowedTools?.Contains(name) == true
-            && CoreMcpCatalog.AppPermission(name) is { } permission
-            ? [.. EffectivePermissions ?? [], permission] : EffectivePermissions;
+            && CoreMcpCatalog.Tools.GetValueOrDefault(name) is { AppPermission: { } permission } tool
+            ? [.. EffectivePermissions ?? [], .. tool.ProviderPermissions ?? [permission]] : EffectivePermissions;
 }
 
 // A separate signed format is never accepted by session, delegated-token or app API validators.

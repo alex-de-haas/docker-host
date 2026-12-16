@@ -283,7 +283,7 @@ public sealed class CoreAgentProviderHttpTests
         var session = Guid.NewGuid().ToString();
         var run = Guid.NewGuid().ToString();
         var target = new { kind = "core" };
-        var tools = new[] { "list_apps", "get_host_status", "get_app" };
+        var tools = new[] { "list_apps", "get_host_status", "get_app", "task_list" };
         var policy = new { @default = "run", autoAllowReadOnly = true,
             tools = tools.ToDictionary(name => name, name => new { mode = "run", definition = Definition(name) }) };
         var input = new CoreAgentAuthorizeRequest(new(provider.Id, PanelIdentity.Installation(provider), "native"),
@@ -316,7 +316,7 @@ public sealed class CoreAgentProviderHttpTests
         var empty = await Issue();
         Assert.Empty(empty.GetProperty("toolRules").EnumerateArray());
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(empty, "list_apps")).StatusCode);
-        await Approve(Change("list_apps", "run"), Change("get_host_status", "ask"), Change("get_app", "disabled"));
+        await Approve(Change("list_apps", "run"), Change("get_host_status", "ask"), Change("get_app", "disabled"), Change("task_list", "run"));
         var issued = await Issue();
         Assert.NotEqual(empty.GetProperty("toolRevision").GetString(), issued.GetProperty("toolRevision").GetString());
         var rules = issued.GetProperty("toolRules").EnumerateArray().ToDictionary(t => t.GetProperty("name").GetString()!);
@@ -324,6 +324,19 @@ public sealed class CoreAgentProviderHttpTests
         Assert.Equal(Definition("list_apps"), rules["list_apps"].GetProperty("digest").GetString());
         Assert.False(rules.ContainsKey("get_app"));
         Assert.Equal("ask", rules["get_host_status"].GetProperty("mode").GetString());
+        var assistant = host.Services.GetRequiredService<AssistantMcpAccess>();
+        var claims = assistant.ReadVerifiedClaims(issued.GetProperty("token").GetString()!)!;
+        foreach (var retained in new[] { false, true })
+        {
+            var actor = await assistant.ValidateClaimsAsync(claims, AgentMcpDirectory.CoreId, default, retained);
+            Assert.NotNull(actor);
+            var permissions = actor.PermissionsFor("task_list")!;
+            Assert.Contains(CoreAppPermissions.TaskProviders, permissions);
+            Assert.Contains(CoreAppPermissions.TasksRead, permissions);
+            Assert.DoesNotContain(CoreAppPermissions.TasksWrite, permissions);
+            Assert.DoesNotContain(CoreAppPermissions.TaskProviders, actor.PermissionsFor("list_apps")!);
+            Assert.DoesNotContain(CoreAppPermissions.TasksRead, actor.PermissionsFor("task_edit")!);
+        }
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "get_host_status")).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await Call(issued, "get_app")).StatusCode);
         await host.Services.GetRequiredService<UserDirectoryStore>().UpdateAsync(s => s with {

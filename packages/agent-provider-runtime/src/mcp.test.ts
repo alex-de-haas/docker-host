@@ -97,6 +97,19 @@ const reviewedWrite = { name: "write", mode: "run" as const,
   digest: createHash("sha256").update('{"inputSchema":{"type":"object"},"name":"write"}').digest("hex") };
 const askWrite = { ...reviewedWrite, mode: "ask" as const };
 
+// Shared vectors with McpAppToolHttpTests. The upstream serializes parsed numbers again,
+// so Core and the provider see different spellings of the same schema.
+it.each([
+  ["[1.0,-0,1e-3,1e-7,1e21,5e-324,1.7976931348623157e308,-12.5]", "81e0d15676f73b6ad0620c9e9c6f0d9124d4b056ff67fd8f2998418f475b5153"],
+  ["[1e0,0.000001,1e20,-1e+23,9007199254740992]", "caa053336e6915e82c23ea5f370430159cfa26bf083b095f429b8f70a38368fe"],
+])("matches Core's reviewed numeric schema digest for %s", async (json, digest) => {
+  const f = await traffic(other, null, "run", [{ ...reviewedWrite, digest }]);
+  f.state.tools = [{ name: "write", inputSchema: { type: "object", enum: JSON.parse(json) } }];
+  expect((await f.rpc("tools/list")).body).toMatchObject({ result: { tools: [{ name: "write" }] } });
+  f.state.tools = [{ name: "write", inputSchema: { type: "object", enum: [2] } }];
+  expect((await f.rpc("tools/list")).body).toMatchObject({ result: { tools: [] } });
+});
+
 it("filters managed discovery and rejects unreviewed calls without adding requests on warm run calls", async () => {
   const f = await traffic(target, "catalog", "run", [reviewedWrite]);
   expect((await f.rpc("tools/list")).body).toMatchObject({ result: { tools: [tools[0]] } });

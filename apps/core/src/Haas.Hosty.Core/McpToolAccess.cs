@@ -65,15 +65,27 @@ internal sealed class McpToolAccess(CoreDataPaths paths, AppRegistryStore apps, 
     private string CoreDigest(string name, JsonElement definition) =>
         coreDigests.GetOrAdd(name, static (_, tool) => Hash(tool), definition);
 
-    // Same compact, ordinal-key JSON as the provider. The settings digest also binds the source installation.
-    private static string Canonical(JsonElement value) => value.ValueKind switch
+    // Managed definition digests use ordinal keys and the same binary64 number tokens as the
+    // provider. Invocation approvals must retain exact numbers, including high-precision inputs.
+    private static string Canonical(JsonElement value, bool definition) => value.ValueKind switch
     {
         JsonValueKind.Object => "{" + string.Join(",", value.EnumerateObject().OrderBy(p => p.Name, StringComparer.Ordinal)
-            .Select(p => Quote(p.Name) + ":" + Canonical(p.Value))) + "}",
-        JsonValueKind.Array => "[" + string.Join(",", value.EnumerateArray().Select(Canonical)) + "]",
+            .Select(p => Quote(p.Name) + ":" + Canonical(p.Value, definition))) + "}",
+        JsonValueKind.Array => "[" + string.Join(",", value.EnumerateArray().Select(item => Canonical(item, definition))) + "]",
         JsonValueKind.String => Quote(value.GetString()!),
+        JsonValueKind.Number when definition => DefinitionNumber(value),
         _ => value.GetRawText()
     };
+
+    private static string DefinitionNumber(JsonElement value)
+    {
+        if (!value.TryGetDouble(out var number) || !double.IsFinite(number))
+            throw new AppLifecycleException("mcp_catalog_unavailable", "The MCP definition contains an out-of-range number.");
+        // An unquoted marker distinguishes numbers from strings. Fold signed zero as JSON.stringify does.
+        var bits = number == 0 ? 0UL : BitConverter.DoubleToUInt64Bits(number);
+        return "#" + bits.ToString("x16", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     private static string Quote(string text)
     {
         var result = new StringBuilder("\"");
@@ -91,7 +103,9 @@ internal sealed class McpToolAccess(CoreDataPaths paths, AppRegistryStore apps, 
             }
         return result.Append('"').ToString();
     }
-    internal static string Hash(JsonElement value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Canonical(value))));
+    internal static string Hash(JsonElement definition) => Digest(Canonical(definition, definition: true));
+    internal static string ArgumentHash(JsonElement arguments) => Digest(Canonical(arguments, definition: false));
+    private static string Digest(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
     private static string Binding(AppRecord? target, string key, string digest) =>
         AgentMcpDirectory.Digest($"{target?.Id ?? AgentMcpDirectory.CoreId}\n{target?.InstalledAt:O}\n{key}\n{digest}");
 

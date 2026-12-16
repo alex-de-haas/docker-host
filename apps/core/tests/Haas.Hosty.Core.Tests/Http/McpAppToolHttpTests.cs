@@ -7,6 +7,25 @@ namespace Haas.Hosty.Core.Tests.Http;
 
 public sealed class McpAppToolHttpTests
 {
+    // Same definition vectors as the managed provider discovery tests in mcp.test.ts.
+    [Theory]
+    [InlineData("[1.0,-0,1e-3,1e-7,1e21,5e-324,1.7976931348623157e308,-12.5]", "81e0d15676f73b6ad0620c9e9c6f0d9124d4b056ff67fd8f2998418f475b5153")]
+    [InlineData("[1e0,0.000001,1e20,-1e+23,9007199254740992]", "caa053336e6915e82c23ea5f370430159cfa26bf083b095f429b8f70a38368fe")]
+    public void DefinitionNumbersMatchTheProvider(string numbers, string digest)
+    {
+        var tool = JsonElement.Parse("{\"name\":\"write\",\"inputSchema\":{\"type\":\"object\",\"enum\":" + numbers + "}}");
+        Assert.Equal(digest, McpToolAccess.Hash(tool));
+    }
+
+    [Fact]
+    public void OnlyDefinitionNumbersUseBinary64()
+    {
+        var first = JsonElement.Parse("""{"nested":[9007199254740992]}""");
+        var second = JsonElement.Parse("""{"nested":[9007199254740993]}""");
+        Assert.NotEqual(McpToolAccess.ArgumentHash(first), McpToolAccess.ArgumentHash(second));
+        Assert.NotEqual(McpToolAccess.Hash(first), McpToolAccess.Hash(JsonElement.Parse("""{"nested":["#4340000000000000"]}""")));
+    }
+
     [Fact]
     public async Task DiscoveryGrantsNoExecutionAndDirectCallsRequireTheReviewedAppToolDefinition()
     {
@@ -35,6 +54,7 @@ public sealed class McpAppToolHttpTests
         }
 
         var description = "Read a public catalog";
+        var schema = JsonElement.Parse("""{"type":"object"}""");
         var calls = 0;
         string? discoveryToken = null, invocationToken = null;
         await using var server = LoopbackHttpServer.Start(async ctx =>
@@ -57,7 +77,7 @@ public sealed class McpAppToolHttpTests
                 Assert.True(identity.Active);
                 Assert.Contains("mcp:read", identity.Scopes);
                 discoveryToken ??= token;
-                result = new { tools = new[] { new { name = tool, description, inputSchema = new { type = "object" } } } };
+                result = new { tools = new[] { new { name = tool, description, inputSchema = schema } } };
             }
             else
             {
@@ -120,5 +140,8 @@ public sealed class McpAppToolHttpTests
         using var reinstalled = await Call();
         Assert.Equal(HttpStatusCode.Forbidden, reinstalled.StatusCode);
         Assert.Equal(1, calls);
+        schema = JsonElement.Parse("""{"type":"object","minimum":1e309}""");
+        using var malformed = await app.GetAsync($"{root}/tools/{sourceId}");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, malformed.StatusCode);
     }
 }

@@ -42,7 +42,7 @@ internal sealed class McpToolInvoker(McpToolAccess tools, AssistantMcpAccess acc
         if (actor.UserId != caller.UserId || actor.HostRole != "host.admin") throw Denied();
         if (rule.Mode == "ask")
             await approvals.RequireApprovalAsync(actor.UserId, consumer.Id, input.TargetId, input.Key, input.Name, input.Arguments, ct);
-        var ticket = new McpCallTicket(Guid.NewGuid().ToString("N"), input.Name, McpToolAccess.Hash(input.Arguments));
+        var ticket = new McpCallTicket(Guid.NewGuid().ToString("N"), input.Name, McpToolAccess.ArgumentHash(input.Arguments));
         var claims = new AssistantMcpClaims(consumer.Id, input.TargetId, actor.UserId, hash, consumer.InstalledAt,
             target?.InstalledAt, "direct:" + scope.Revision, clock.UtcNow.AddSeconds(30).ToUnixTimeSeconds(),
             AgentTargetKey: input.Key, Ticket: ticket);
