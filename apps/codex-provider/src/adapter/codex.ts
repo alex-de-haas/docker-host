@@ -11,6 +11,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { toCodexMcpConfig, workspaceConnectorPolicy } from "./codex-mcp.js";
 import { codexContextUsage } from "./context-usage.js";
 import { toolResult } from "@hosty/agent-provider-runtime/harness/tool-result";
+import { tokenizeToolText } from "./local-context-estimator.js";
 import { randomUUID } from "node:crypto";
 import { codexPredictionSupport } from "./prediction-support.js";
 import { CodexChildren, CODEX_CHILD_METADATA_TIMEOUT_MS } from "./codex-children.js";
@@ -893,6 +894,7 @@ class CodexRun implements HarnessRun {
       }
       const toolUseId = scopedTool && this.completedToolCalls.size < 2048
         ? commandToolUseId(this.commandRun, this.commandTurn, item.id, params.turnId as string) : undefined;
+      const diagnostics = { tokenizer: tokenizeToolText, incomplete: item.truncated === true || item.aggregatedOutputTruncated === true };
       if (toolUseId) this.completedToolCalls.add(item.id as string);
       if (type === "agentMessage") {
         const question = this.asyncQuestion(item, params);
@@ -923,7 +925,8 @@ class CodexRun implements HarnessRun {
             : item.status === "completed" && hasResult ? "completed" : "unknown";
           // Project public tool content only. Provider _meta, app identity and configuration stay private.
           this.emit(toolResult(toolUseId, status, typeof error.message === "string" ? error.message
-            : hasResult ? { content: result.content, structuredContent: result.structuredContent } : undefined, item.durationMs));
+            : hasResult ? { content: result.content, structuredContent: result.structuredContent } : undefined, item.durationMs,
+            { ...diagnostics, incomplete: diagnostics.incomplete || result.truncated === true }));
         }
       } else if (type === "dynamicToolCall") {
         const toolName = typeof item.namespace === "string" && item.namespace ? `${item.namespace}: ${String(item.tool ?? "Tool")}` : String(item.tool ?? "Tool");
@@ -936,7 +939,7 @@ class CodexRun implements HarnessRun {
           }) : undefined;
           const status = item.status === "failed" || item.success === false ? "failed"
             : item.status === "completed" && item.success === true && content !== undefined ? "completed" : "unknown";
-          this.emit(toolResult(toolUseId, status, content, item.durationMs));
+          this.emit(toolResult(toolUseId, status, content, item.durationMs, diagnostics));
         }
       } else if (type === "commandExecution" || type === "fileChange") {
         // Codex reports a refused item as completed too; reporting it as a tool use would tell the
@@ -968,7 +971,7 @@ class CodexRun implements HarnessRun {
         if (toolUseId) {
           const result = codexCommandResult(toolUseId, item);
           if (result) this.emit(result);
-          this.emit(toolResult(toolUseId, result?.status ?? "unknown", item.aggregatedOutput));
+          this.emit(toolResult(toolUseId, result?.status ?? "unknown", item.aggregatedOutput, undefined, diagnostics));
         }
         if (type === "commandExecution") for (const observe of this.commandDrainWaiters) observe();
       }

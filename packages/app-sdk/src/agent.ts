@@ -92,7 +92,23 @@ export type AgentPendingDecision = {
   questions?: Array<{ id: string; text: string; header?: string; allowText?: boolean; options?: Array<{ id: string; label: string; description?: string; preview?: string }>; multiple?: boolean; required?: boolean }>;
 };
 export type AgentMessageBlock = { id: string; source?: AgentSource; role: "assistant" | "user" | "system"; text: string; state: "streaming" | "complete" | "interrupted" };
-export type AgentToolBlock = { id: string; source?: AgentSource; name: string; input?: unknown; output?: string; state: "running" | "completed" | "failed" | "cancelled" | "unknown"; truncated?: boolean;
+/** Measures the original UTF-8 input JSON or output text before diagnostic clipping. */
+export interface AgentToolMetrics {
+  bytes: number;
+  tokens: number;
+  tokenSource: "reported" | "tokenizer" | "estimated";
+  sha256: string;
+  /** Present only for clipped content. Split the preview at this UTF-8 byte offset. */
+  headBytes?: number;
+}
+/** Optional on retained tools and on tool.started / tool.completed data. */
+export type AgentToolDiagnostics = {
+  inputMetrics?: AgentToolMetrics;
+  outputMetrics?: AgentToolMetrics;
+  /** Concatenated head and tail of oversized JSON. The structured input remains { truncated: true }. */
+  inputPreview?: string;
+};
+export type AgentToolBlock = AgentToolDiagnostics & { id: string; source?: AgentSource; name: string; input?: unknown; output?: string; state: "running" | "completed" | "failed" | "cancelled" | "unknown"; truncated?: boolean;
   command?: { status: "completed" | "failed" | "cancelled" | "unknown"; exitCode?: number; durationMs?: number; summary?: string } };
 export type AgentResult = { status: "succeeded" | "failed" | "cancelled"; messageId?: string; text?: string; value?: unknown; schemaValid?: boolean; error?: AgentErrorDetail };
 export const AGENT_OUTPUT_MAX_BYTES = 32 * 1024 * 1024;
@@ -163,7 +179,7 @@ export type AgentEventType = "run.updated" | "session.bound" | "selection.update
   | "result.available" | "usage.updated" | "context.updated" | "agent.updated" | "warning" | "extension";
 export type AgentEvent = {
   schemaVersion: typeof AGENT_EVENT_VERSION; runId: string; generation: string; sequence: Revision; revision: Revision;
-  occurredAt: string; type: AgentEventType; source: AgentSource; data: Record<string, unknown>;
+  occurredAt: string; type: AgentEventType; source: AgentSource; data: Record<string, unknown> & AgentToolDiagnostics;
 };
 export type AgentWatchItem = { kind: "snapshot"; snapshot: AgentRunSnapshot } | { kind: "event"; event: AgentEvent; cursor: string };
 /** One installation feed receipt. Its cursor is independent of the per-run replay position. */

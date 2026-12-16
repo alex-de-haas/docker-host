@@ -213,6 +213,25 @@ export class InstallationHistory {
     if (previous !== position)
       this.db.prepare("UPDATE history_scopes SET position=?,marker=? WHERE scope=?").run(position, marker, scope);
   }
+  /** Classify late results before public replay, including starts evicted in the current transaction. */
+  toolName(session: SessionRecord, run: RunRecord, agentId: string, toolCallId: string): string | undefined {
+    const staged = run.historyOutbox ?? [];
+    for (let i = staged.length - 1; i >= 0; i--) {
+      const item = staged[i]!;
+      if (item.kind === "event" && item.event.type === "tool.started" && item.event.source.agentId === agentId
+        && item.event.data.toolCallId === toolCallId) return typeof item.event.data.name === "string" ? item.event.data.name : undefined;
+    }
+    return this.withDatabase(() => this.lookupToolName(this.scope(session.owner), session.id, run.snapshot.ref.id,
+      run.snapshot.generation, agentId, toolCallId, Number.MAX_SAFE_INTEGER));
+  }
+  private lookupToolName(scope: string, session: string, run: string, generation: string, agent: string, tool: string, before: number) {
+    const start = this.db.prepare(`
+      SELECT json_extract(body,'$.item.event.data.name') AS name FROM history_facts
+      WHERE scope=? AND session=? AND run=? AND generation=? AND json_extract(body,'$.item.event.type')='tool.started'
+        AND json_extract(body,'$.item.event.source.agentId')=? AND json_extract(body,'$.item.event.data.toolCallId')=?
+        AND position<? ORDER BY position DESC LIMIT 1`).get(scope, session, run, generation, agent, tool, before);
+    return typeof start?.name === "string" && start.name ? start.name : undefined;
+  }
   /** Read the public name from the earlier start even when neither the page nor the run snapshot contains it. */
   private readObservation(scope: string, position: number, body: string): HistoryObservation {
     const observation = JSON.parse(body) as HistoryObservation;
@@ -221,13 +240,9 @@ export class InstallationHistory {
     const { event } = item, { toolCallId, state } = event.data;
     let name = event.data.name;
     if ((!name || name === "unknown") && typeof toolCallId === "string") {
-      const start = this.db.prepare(`
-        SELECT json_extract(body,'$.item.event.data.name') AS name FROM history_facts
-        WHERE scope=? AND session=? AND run=? AND generation=? AND json_extract(body,'$.item.event.type')='tool.started'
-          AND json_extract(body,'$.item.event.source.agentId')=? AND json_extract(body,'$.item.event.data.toolCallId')=?
-          AND position<? ORDER BY position DESC LIMIT 1`)
-        .get(scope, observation.sessionId, observation.runId, observation.generation, event.source.agentId, toolCallId, position);
-      if (typeof start?.name === "string" && start.name) event.data.name = name = start.name;
+      const found = this.lookupToolName(scope, observation.sessionId, observation.runId, observation.generation,
+        event.source.agentId, toolCallId, position);
+      if (found) event.data.name = name = found;
     }
     if (typeof name !== "string" || !name || name === "unknown" || !shouldRetainToolOutput(name)) {
       // Keep the outcome while withholding output and command summaries for unclassified or private tools.

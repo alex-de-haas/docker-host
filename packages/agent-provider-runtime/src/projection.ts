@@ -3,6 +3,8 @@ import { AgentApiError, isAgentDisplayName } from "@hosty-sdk/app/agent";
 import type { AgentPendingDecision, AgentToolBlock, AgentSource, AgentRunState } from "@hosty-sdk/app/agent";
 import type { HarnessEventSource } from "./internal/harness/adapter.js";
 import { MAX_RUN_OUTPUTS } from "./internal/harness/output.js";
+import { toolInput, toolOutput } from "./internal/harness/tool-metrics.js";
+import { shouldRetainToolOutput } from "./internal/harness/tool-result.js";
 import type { WorkerEvent, WorkerReceipt } from "./internal/worker/contracts.js";
 import { ProviderStore, increment, valueHash, type RunRecord, type SessionRecord } from "./store.js";
 
@@ -50,7 +52,7 @@ export function projectAppliedDecisionControls(store: ProviderStore, record: Run
   }
   return changed;
 }
-export function projectEvent(store: ProviderStore, session: SessionRecord, record: RunRecord, frame: WorkerEvent): void {
+export function projectEvent(store: ProviderStore, session: SessionRecord, record: RunRecord, frame: WorkerEvent, tokenize?: (text: string) => number | undefined): void {
   if (frame.sequence <= record.nativeSequence) return;
   record.nativeSequence = frame.sequence;
   const event = frame.event, snapshot = record.snapshot, source = publicSource(event.source), child = source.agentId !== "root";
@@ -84,6 +86,27 @@ export function projectEvent(store: ProviderStore, session: SessionRecord, recor
     while (messages.length > 32) { truncated("messages"); messages.shift(); }
     let size = messages.reduce((sum, item) => sum + Buffer.byteLength(item.text), 0);
     for (const item of messages) if (size > 128 * 1024) { truncated("messages"); const before = Buffer.byteLength(item.text), keep = Math.max(0, before - (size - 128 * 1024)); item.text = clipped(item.text, keep); size -= before - Buffer.byteLength(item.text); }
+  };
+  const fitTools = () => {
+    const tools = snapshot.tools;
+    if (!tools) return;
+    // Escaping control characters can multiply the wire size of a preview.
+    // Evict whole old calls, keeping each preview and its byte offsets together.
+    let remaining = 384 * 1024;
+    for (let i = tools.length - 1; i >= 0; i--) {
+      remaining -= Buffer.byteLength(JSON.stringify(tools[i]));
+      if (tools.length - i > 16 || remaining < 0) {
+        // A caller can acknowledge and retire the start before a slow
+        // operation completes. Preserve only its agent-qualified ID and name.
+        for (const old of tools.splice(0, i + 1)) {
+          if (old.state !== "running" || old.name.length > 1024) continue;
+          const names = record.pendingToolNames ??= {};
+          if (Object.keys(names).length < 1024) names[old.id] = old.name;
+        }
+        truncated("tools");
+        break;
+      }
+    }
   };
   const agent = (state: AgentRunState, confirmed = false) => {
     const agents = snapshot.agents ??= []; let entry = agents.find(item => item.agentId === source.agentId);
@@ -158,20 +181,36 @@ export function projectEvent(store: ProviderStore, session: SessionRecord, recor
     }
     case "tool_use": {
       const id = publicToolId(event.toolUseId ?? `unidentified-${frame.sequence}`, source.agentId);
-      const block: AgentToolBlock = { id, source, name: event.toolName, input: bounded(event.input), state: "running" };
-      (snapshot.tools ??= []).push(block); if (snapshot.tools.length > 16) { truncated("tools"); snapshot.tools.shift(); }
-      if (JSON.stringify(block.input) === '{"truncated":true}') truncated("tools");
-      emit("tool.started", { toolCallId: id, name: block.name, input: block.input, state: block.state }); break;
+      const input = !shouldRetainToolOutput(event.toolName) ? { input: bounded(event.input) }
+        : event.inputMetrics && event.inputPreview
+          ? { input: event.input, inputMetrics: event.inputMetrics, inputPreview: event.inputPreview }
+          : toolInput(event.input, tokenize);
+      const block: AgentToolBlock = { id, source, name: event.toolName, ...input, state: "running" };
+      (snapshot.tools ??= []).push(block); fitTools();
+      if (!block.inputMetrics && JSON.stringify(block.input) === '{"truncated":true}') truncated("tools");
+      emit("tool.started", { toolCallId: id, name: block.name, ...input, state: block.state }); break;
     }
-    case "tool_result": { const block = tool(record, publicToolId(event.toolUseId, source.agentId)); if (block) { block.state = event.status; block.output = clipped(event.output, 8 * 1024); block.truncated = event.truncated || Buffer.byteLength(event.output) > 8 * 1024; if (block.truncated) truncated("tools"); }
-      emit("tool.completed", { toolCallId: publicToolId(event.toolUseId, source.agentId), name: block?.name ?? "unknown", output: event.output, state: event.status, truncated: event.truncated }); break; }
+    case "tool_result": {
+      const toolCallId = publicToolId(event.toolUseId, source.agentId), block = tool(record, toolCallId);
+      const name = block?.name ?? record.pendingToolNames?.[toolCallId]
+        ?? store.history.toolName(session, record, source.agentId, toolCallId) ?? "unknown";
+      if (record.pendingToolNames) delete record.pendingToolNames[toolCallId];
+      const output = name !== "unknown" && shouldRetainToolOutput(name) ? toolOutput(event, tokenize) : {};
+      if (block) {
+        Object.assign(block, { state: event.status }, output);
+        fitTools();
+        if (block.truncated && !block.outputMetrics) truncated("tools");
+      }
+      emit("tool.completed", { toolCallId, name, ...output, state: event.status });
+      break;
+    }
     case "command_result": {
       const toolCallId = publicToolId(event.toolUseId, source.agentId), block = tool(record, toolCallId);
       const command = { status: event.status,
         ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
         ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
         ...(event.summary ? { summary: clipped(event.summary, 8192) } : {}) };
-      if (block) { block.state = event.status; block.command = command; }
+      if (block) { block.state = event.status; block.command = command; fitTools(); }
       emit("tool.completed", { toolCallId, name: block?.name ?? "unknown", state: event.status,
         command, exitCode: event.exitCode, durationMs: event.durationMs, summary: event.summary });
       break;

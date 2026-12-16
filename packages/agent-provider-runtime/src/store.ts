@@ -26,6 +26,8 @@ export type RunRecord = {
   decisionDeliveries?: Record<string, import("./decision-continuation.js").DecisionDelivery>;
   readonly events: AgentEvent[]; replayBytes: number; firstSequence: string; controls: Record<string, ControlRecord>;
   nativeMessageIds?: Record<string, string>;
+  /** Public IDs and names only, scoped to this run across worker checkpoints. */
+  pendingToolNames?: Record<string, string>;
   blockingQuestionSince?: Record<string, string>;
   workspaceRelease?: { requestId: string; state: "pending" | "released" };
   nativeSequence: number; nativeRevision: number; nativeGeneration?: string; privateRequest?: unknown;
@@ -439,6 +441,7 @@ export class ProviderStore {
     return event;
   }
   lifecycle(record: RunRecord): void {
+    if (record.snapshot.stopConfirmed) delete record.pendingToolNames;
     for (const entry of record.snapshot.decisions ?? []) if (entry.state === "pending" && !record.snapshot.pending.some(item => item.id === entry.decision.id)) {
       const applied = Object.values(record.controls).find(control => control.decisionId === entry.decision.id && control.receipt.state === "applied");
       if (applied) { entry.state = "resolved"; const response = applied.response as AgentApprovalResponse | AgentQuestionResponse | undefined; if (response?.kind === "approval" || response?.kind === "question") entry.response = structuredClone(response); }

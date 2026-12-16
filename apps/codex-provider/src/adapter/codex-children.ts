@@ -3,6 +3,7 @@ import { isAgentDisplayName } from "@hosty-sdk/app/agent";
 import type { HarnessEvent, HarnessEventSource, NativeObservationCheckpoint } from "@hosty/agent-provider-runtime/harness/adapter";
 import { codexCommandResult, commandToolUseId } from "./command-result.js";
 import { toolResult } from "@hosty/agent-provider-runtime/harness/tool-result";
+import { tokenizeToolText } from "./local-context-estimator.js";
 
 const object = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const identity = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value);
@@ -253,7 +254,9 @@ export class CodexChildren {
     this.emit({ type: "tool_use", toolUseId: id, toolName: name,
       input: type === "commandExecution" ? { command: item.command ?? null } : type === "fileChange" ? { changes: item.changes ?? null } : item.arguments ?? { query: item.query }, source });
     if (command) this.emit({ ...command, source });
-    if (shouldRetainToolOutput(name)) this.emit({ ...toolResult(id, status, output, item.durationMs), source });
+    if (shouldRetainToolOutput(name)) this.emit({ ...toolResult(id, status, output, item.durationMs, {
+      tokenizer: tokenizeToolText, incomplete: item.truncated === true || item.aggregatedOutputTruncated === true || object(item.result)?.truncated === true,
+    }), source });
     this.emit({ type: "native_effect", id, state: status === "unknown" ? "unknown" : "settled", source });
   }
 

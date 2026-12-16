@@ -123,6 +123,37 @@ it("recovers three offline conversations for two owners through one installation
   expect(reopened.history.page({ ...alice, callerAppId: "different.app" }).observations).toEqual([]);
 });
 
+it("classifies late results after the caller has acknowledged and pruned their starts", async () => {
+  const store = await openStore(), { run, session, runId } = await admitted(store);
+  const child = { agentId: "child", parentAgentId: "root" };
+  const append = (event: HarnessEvent) => projectEvent(store, session, run, {
+    runId, generation: "native", sequence: run.nativeSequence + 1, event,
+  });
+  append({ type: "tool_use", toolUseId: "slow", toolName: "Read", input: {} });
+  append({ type: "tool_use", toolUseId: "slow", toolName: "mcp__hosty-workspaces__environment_setup", input: {}, source: child });
+  for (let i = 0; i < 260; i++) append({ type: "tool_use", toolUseId: "other-" + i, toolName: "Command", input: {} });
+  await store.save(session);
+  const state = store.history.states(alice).sessions[0]!;
+  store.history.acknowledgeThrough(alice, session.id, state.epoch, state.head);
+  const resumed = await store.load(session.id, alice);
+  const active = resumed.runs[runId]!;
+  const before = store.history.currentBoundary(alice);
+  for (const source of [undefined, child]) projectEvent(store, resumed, active, {
+    runId, generation: "native", sequence: active.nativeSequence + 1,
+    event: { type: "tool_result", toolUseId: "slow", status: "completed", output: source ? "secret" : "answer", source },
+  });
+  await store.save(resumed);
+  const live = store.history.page(alice, before, undefined, 10, true, true).observations;
+  expect(live[0]?.item).toMatchObject({ event: { data: { name: "Read", output: "answer", outputMetrics: { bytes: 6 } } } });
+  expect(live[1]?.item).toMatchObject({ event: { data: { name: "mcp__hosty-workspaces__environment_setup", state: "completed" } } });
+  expect(JSON.stringify(live[1])).not.toMatch(/secret|outputMetrics/);
+  expect(active.pendingToolNames?.[publicToolId("slow")]).toBeUndefined();
+  expect(active.pendingToolNames?.[publicToolId("slow", publicSource(child).agentId)]).toBeUndefined();
+  active.snapshot.stopConfirmed = true;
+  store.lifecycle(active);
+  expect(active.pendingToolNames).toBeUndefined();
+});
+
 it("recovers evicted tool names for isolated live and range completions without copying protected output", async () => {
   const store = await openStore(), { run, session, runId } = await admitted(store);
   const append = (event: HarnessEvent) => projectEvent(store, session, run, {
@@ -137,6 +168,7 @@ it("recovers evicted tool names for isolated live and range completions without 
   const before = store.history.currentBoundary(alice);
   append({ type: "tool_result", toolUseId: "long", output: "public result", status: "completed" });
   append({ type: "tool_result", toolUseId: "long", output: "private setup result", status: "completed", source: child });
+  expect(run.events.at(-1)?.data).toEqual({ name: setup, toolCallId: publicToolId("long", publicSource(child).agentId), state: "completed" });
   // A v1 completion can omit its name. A matching call ID from another agent cannot identify it.
   const otherSource = { agentId: "another-agent" }, id = publicToolId("long");
   store.emit(run, "tool.completed", { toolCallId: id, output: "unclassified result", state: "failed" }, otherSource);
@@ -144,7 +176,8 @@ it("recovers evicted tool names for isolated live and range completions without 
   store.emit(run, "tool.completed", { toolCallId: id, output: "named from start", state: "completed" });
   await store.save(session);
   const live = store.history.page(alice, before, undefined, 10, true, true).observations;
-  expect(live[0]?.item).toMatchObject({ event: { data: { toolCallId: id, name: "Command", output: "public result" } } });
+  expect(live[0]?.item).toMatchObject({ event: { data: { toolCallId: id, name: "Command", output: "public result",
+    outputMetrics: { bytes: 13, tokenSource: "estimated" } } } });
   expect(live[1]?.item).toMatchObject({ event: { source: publicSource(child), data: { name: setup, state: "completed" } } });
   expect(live[2]?.item).toMatchObject({ event: { source: otherSource, data: { state: "failed" } } });
   expect(live[4]?.item).toMatchObject({ event: { data: { name: "Command", output: "named from start" } } });

@@ -250,6 +250,27 @@ and holds its acknowledgement until it can persist the finalized message. A prio
 commit order. Source history reconstructed from partial evidence carries `sourceHistoryIncomplete`.
 Rolling message and tool limits constrain the run summary independently of this journal.
 
+Tool diagnostics use the same bounded representation in snapshots and events. `tool.started`
+measures the JSON serialization of the public input. `tool.completed` measures rendered public
+output after excluding private transport metadata and replacing binary content. Optional
+`inputMetrics` and `outputMetrics` contain UTF-8 bytes, lowercase SHA-256, token count and
+`tokenSource`. The Codex adapter uses o200k_base on complete text within a 128 KiB and BPE work
+budget. Larger or expensive values and providers without a matching tokenizer use
+`ceil(bytes / 4)` marked `estimated`. These counts describe the tool payload only.
+
+Above 8192 bytes the public value joins a UTF-8 prefix up to 6144 bytes and a suffix up to
+2048 bytes. `headBytes` gives the exact split. Input keeps `{ "truncated": true }` and places the
+text in `inputPreview`. Output uses `output` with `truncated: true`. A measured preview alone keeps
+tool inventory coverage complete. Evicted calls and known incomplete fragments still mark
+coverage as truncated. The native worker preserves its existing output prefix for model use
+and task barriers. Large structured outputs are hashed as they render. If traversal exceeds
+65,536 values or only an older clipped fragment is available, the provider omits measurements
+and flags the incomplete result. A 384 KiB serialized budget can evict whole calls from the
+16-entry summary when escaping would otherwise exhaust the lifecycle event allowance.
+For up to 1024 running tools evicted from a snapshot, the run keeps only the public call ID
+and name so later results can be classified after delivery acknowledgement. This lookup is
+cleared on completion. Unclassified and private tool results stay hidden.
+
 The provider's SQLite history journal holds completed messages, observed tool results, decisions
 and execution transitions for delivery. Harness appends each chat's finalized records to its own transcript in position order and saves
 the handled position before acknowledging it for the provider session and epoch.
@@ -840,6 +861,8 @@ working account. A synthetic protocol check does not establish real OpenAI accou
   only from a matching native terminal, with no duplicate launch result.
   Native SDK tests use an empty temporary home and a deterministic loopback model fixture; these
   establish SDK/process behavior separately from hosted-model quality or account authorization.
+- Projection, native journal, history and Codex fixtures verify UTF-8 preview boundaries, original
+  digests and token counts across worker clipping, private setup filtering, and estimate fallback.
 - Harness reducer/manager and browser checks cover child attribution, actionable child decisions,
   independent text streams, unknown status, same-cursor recovery, bounded snapshot gaps and replay
   without duplicate groups. Timestamp checks cover local time, old history and keyboard/mobile access.

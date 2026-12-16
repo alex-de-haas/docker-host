@@ -1,7 +1,7 @@
 import { AgentApiError, AGENT_EVENT_VERSION, AGENT_OUTPUT_MAX_BYTES, AGENT_OUTPUT_MAX_COUNT, isAgentDisplayName, type AgentAttachmentChunk, type AgentCancelInput, type AgentCapabilities, type AgentConfiguration,
   type AgentConfigurationCreate, type AgentControlReceipt, type AgentEvent, type AgentMcpSelection, type AgentOperation,
   type AgentPendingDecision, type AgentProviderRef, type AgentResponseInput, type AgentRunControlInput, type AgentRunInput,
-  type AgentRunSnapshot, type AgentSession, type AgentSessionCreate } from "./agent.js";
+  type AgentRunSnapshot, type AgentSession, type AgentSessionCreate, type AgentToolMetrics } from "./agent.js";
 
 export const AGENT_COMMAND_MAX_BYTES = 1024 * 1024;
 type ObjectValue = Record<string, unknown>;
@@ -299,6 +299,35 @@ function validateOutputs(outputs: unknown): void {
       responseProblem("Invalid output metadata.");
   }
 }
+function validateToolMetrics(metrics: unknown, preview: unknown): asserts metrics is AgentToolMetrics {
+  if (!object(metrics) || !integer(metrics.bytes, 0) || !integer(metrics.tokens, 0)
+    || !["reported", "tokenizer", "estimated"].some(source => source === metrics.tokenSource)
+    || !digest(metrics.sha256)) responseProblem("Invalid tool diagnostics.");
+  if (metrics.bytes <= 8192) {
+    if (metrics.headBytes !== undefined) responseProblem("Unclipped tool diagnostics cannot include a split offset.");
+    return;
+  }
+  if (!integer(metrics.headBytes, 1, 6144) || typeof preview !== "string" || preview.length > 8192 || /[\ud800-\udfff]/u.test(preview))
+    responseProblem("Missing or invalid clipped tool preview.");
+  const bytes = Buffer.from(preview);
+  // A continuation byte at the split would cut a multibyte character in two.
+  if (bytes.length <= metrics.headBytes || bytes.length - metrics.headBytes > 2048
+    || (bytes[metrics.headBytes]! & 0xc0) === 0x80) responseProblem("Invalid UTF-8 tool preview split.");
+}
+function validateToolDiagnostics(tool: ObjectValue): void {
+  if (tool.inputMetrics !== undefined || tool.inputPreview !== undefined) {
+    validateToolMetrics(tool.inputMetrics, tool.inputPreview);
+    if (tool.input === undefined) responseProblem("Missing measured tool input.");
+    if (tool.inputPreview !== undefined && (!object(tool.input) || tool.input.truncated !== true
+      || Object.keys(tool.input).length !== 1 || tool.inputMetrics.headBytes === undefined))
+      responseProblem("Only clipped tool input can include a preview.");
+  }
+  if (tool.outputMetrics !== undefined) {
+    validateToolMetrics(tool.outputMetrics, tool.output);
+    if (typeof tool.output !== "string" || tool.outputMetrics.headBytes === undefined && Buffer.byteLength(tool.output) !== tool.outputMetrics.bytes)
+      responseProblem("Invalid measured tool output.");
+  }
+}
 export function validateAgentRunSnapshot(value: unknown): asserts value is AgentRunSnapshot {
   if (!object(value)) responseProblem("A run snapshot is required.");
   if (value.outputs !== undefined) validateOutputs(value.outputs);
@@ -330,6 +359,7 @@ export function validateAgentRunSnapshot(value: unknown): asserts value is Agent
   }
   for (const tool of (value.tools ?? []) as ObjectValue[]) {
     if (!["running", "completed", "failed", "cancelled", "unknown"].includes(String(tool.state))) responseProblem("Invalid snapshot tool state.");
+    validateToolDiagnostics(tool);
     if (tool.source !== undefined) source(tool.source);
     if (tool.command !== undefined) {
       const command = tool.command;
@@ -357,6 +387,7 @@ export function validateAgentEvent(value: unknown): asserts value is AgentEvent 
   else if (value.type === "context.updated" && (!Object.hasOwn(data, "usage") || !contextUsage(data.usage))) responseProblem("Context events require nullable JSON observation data.");
   else if (value.type === "extension" && (!bounded(data.namespace, 256) || data.required === true)) responseProblem("Extensions cannot carry required protocol semantics.");
   if (value.type === "agent.updated" && data.agent !== undefined) validateChildAgent(data.agent);
+  if (value.type === "tool.started" || value.type === "tool.completed") validateToolDiagnostics(data);
   if (data.decision !== undefined) validateAgentPendingDecision(data.decision);
   if (data.response !== undefined) { try { decisionResponse(data.response); } catch { responseProblem("Invalid event decision response."); } }
   if (value.type === "usage.updated" && data.execution !== undefined && (!object(data.execution) || !decimal(data.execution.sequence, true) || !integer(data.execution.activeMs, 0) || typeof data.execution.unknown !== "boolean")) responseProblem("Invalid event execution usage.");

@@ -84,7 +84,8 @@ export type HarnessEvent = (
   | { type: "assistant_text"; text: string }
   /** Bounded tool content for the expandable transcript; separate from command metadata. */
   | import("./tool-result.js").ToolResult
-  | { type: "tool_use"; toolName: string; input: unknown; toolUseId?: string; cwd?: string; mcp?: { server: string; tool: string } }
+  | { type: "tool_use"; toolName: string; input: unknown; toolUseId?: string; cwd?: string; mcp?: { server: string; tool: string };
+      inputMetrics?: import("@hosty-sdk/app/agent").AgentToolMetrics; inputPreview?: string }
   /** Bounded command completion metadata. Absence or unknown never establishes success. */
   | { type: "command_result"; toolUseId: string; status: "completed" | "failed" | "cancelled" | "unknown"; exitCode?: number; durationMs?: number; summary?: string }
   /**

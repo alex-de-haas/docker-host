@@ -6,6 +6,7 @@ import { WorkerJournal } from "./journal.js";
 import { WorkerClient } from "../../test-support/worker/client.js";
 import type { HarnessEvent } from "../harness/adapter.js";
 import { MAX_TOOL_OUTPUT_CHARS } from "../harness/tool-result.js";
+import { createHash } from "node:crypto";
 import type { WorkerEvent, WorkerReceipt, WorkerRunRequest } from "./contracts.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -23,12 +24,24 @@ const receipt = (extra: Partial<WorkerReceipt> = {}): WorkerReceipt => ({ runId:
 const frame = (sequence: number, event: HarnessEvent, extra = {}): WorkerEvent => ({ runId: "run-1", generation: "generation-1", sequence, event, ...extra });
 const sse = (type: string, value: unknown) => `event: ${type}\ndata: ${JSON.stringify(value)}\n\n`;
 const client = () => new WorkerClient("http://127.0.0.1:9000", { version: 1, installation: "installation-1", secret: "fixture-service-secret" });
+const overflow = (bytes: number) => ({ bytes, sha256: createHash("sha256").update("x".repeat(bytes)).digest("hex"), tail: "x".repeat(2048) });
 it("bounds tool content before Worker retention accounting and never persists envelope fields", async () => {
-  const f = await fixture(MAX_TOOL_OUTPUT_CHARS + 2048);
+  const f = await fixture(MAX_TOOL_OUTPUT_CHARS + 4096);
   const written = await f.journal.append("run-1", result({ output: "x".repeat(MAX_TOOL_OUTPUT_CHARS * 3), credential: "transport-secret", _meta: { token: "transport-secret" } }));
-  expect(written?.event).toEqual(result({ output: "x".repeat(MAX_TOOL_OUTPUT_CHARS), truncated: true }));
+  expect(written?.event).toEqual(result({ output: "x".repeat(MAX_TOOL_OUTPUT_CHARS), truncated: true, original: overflow(MAX_TOOL_OUTPUT_CHARS * 3) }));
   expect(await readFile(f.file, "utf8")).not.toContain("transport-secret");
   const record = await f.journal.load("run-1"); expect(record.events).toEqual([written]); expect(record.receipt.pending).toBeUndefined(); expect(record.receipt.snapshot?.result).toBeUndefined();
+});
+it("measures large input before the worker frame limit and never measures private setup material", async () => {
+  const f = await fixture(), payload = { data: "a".repeat(1_100_000) + "📌" }, json = JSON.stringify(payload);
+  const call = { type: "tool_use" as const, toolName: "Write", input: payload };
+  const written = await f.journal.append("run-1", call);
+  expect(written?.event).toMatchObject({ input: { truncated: true }, inputPreview: json.slice(0, 6144) + json.slice(-2046),
+    inputMetrics: { bytes: Buffer.byteLength(json), sha256: createHash("sha256").update(json).digest("hex"), headBytes: 6144, tokenSource: "estimated" } });
+  const privateCall = await f.journal.append("run-1", { ...call, toolName: "mcp__hosty-workspaces__environment_setup",
+    input: { password: "my-secret", ...payload }, inputPreview: "my-secret" });
+  expect(privateCall?.event).toEqual({ type: "tool_use", toolName: "mcp__hosty-workspaces__environment_setup", input: { truncated: true } });
+  expect(await readFile(f.file, "utf8")).not.toContain("my-secret");
 });
 it.each([{ output: null }, { output: {} }, { toolUseId: "bad\nid" }, { status: "unexpected" }, { truncated: false }])("rejects malformed tool results without advancing the durable cursor: %j", async invalid => {
   const f = await fixture(); expect(await f.journal.append("run-1", result(invalid))).toBeNull();
@@ -40,7 +53,7 @@ it("normalizes retained output at journal read and recovery without restoring it
   raw.events = [unsafe, frame(2, result({ output: null })), { ...frame(3, result()), sequence: "3" }];
   raw.receipt.revision = 3; raw.receipt.pending = [unsafe]; raw.receipt.snapshot = { result: unsafe.event, contextUsage: unsafe };
   await writeFile(f.file, JSON.stringify(raw));
-  const loaded = await f.journal.load("run-1"); expect(loaded.events).toEqual([frame(1, result({ output: "x".repeat(MAX_TOOL_OUTPUT_CHARS), truncated: true }))]);
+  const loaded = await f.journal.load("run-1"); expect(loaded.events).toEqual([frame(1, result({ output: "x".repeat(MAX_TOOL_OUTPUT_CHARS), truncated: true, original: overflow(MAX_TOOL_OUTPUT_CHARS + 1) }))]);
   expect(loaded.receipt.pending).toEqual([]); expect(loaded.receipt.snapshot).toEqual({}); expect(loaded.receipt.revision).toBe(3);
   expect(JSON.stringify(loaded)).not.toContain("transport-secret");
   await new WorkerJournal(f.directory).initialize(); expect(await readFile(f.file, "utf8")).not.toContain("transport-secret");
@@ -50,7 +63,7 @@ it("validates client frames, consumes invalid payload cursors and deduplicates t
     frame(2, result({ output: null })), frame(3, result({ output: "" })), frame(4, result({ output: "x".repeat(MAX_TOOL_OUTPUT_CHARS + 1) }))];
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(values.map(value => sse("run", value)).join("") + sse("state", receipt()))));
   const events: WorkerEvent[] = []; await client().events("run-1", event => { events.push(event); }, AbortSignal.timeout(2000));
-  expect(events).toEqual([frame(1, result()), frame(3, result({ output: "" })), frame(4, result({ output: "x".repeat(MAX_TOOL_OUTPUT_CHARS), truncated: true }))]);
+  expect(events).toEqual([frame(1, result()), frame(3, result({ output: "" })), frame(4, result({ output: "x".repeat(MAX_TOOL_OUTPUT_CHARS), truncated: true, original: overflow(MAX_TOOL_OUTPUT_CHARS + 1) }))]);
   expect(JSON.stringify(events)).not.toContain("transport-secret");
 });
 it.each([{ sequence: "1" }, { sequence: 0 }, { generation: "bad\ngeneration" }, { runId: "bad run" }])("rejects malformed tool frame envelopes: %j", async altered => {
