@@ -1031,6 +1031,7 @@ unknown-stop capacity accounting remain authoritative until that extension is ap
 - [x] D32. Let explicit owner-confirmed session deletion retire an exact provider run with proved native exit and unresolved tool outcomes, including retained terminal journals. Retain unknown outcomes and source, fence continuation, release only the original execution claims, and verify retry and refusal behavior.
 
 - [x] D33. Reduce repeated MCP authorization and catalog requests. Bind reusable Core credentials to a stable catalog, preserve live validation at dispatch and verify request counts, expiry, revocation and delayed approvals.
+- [x] D34. Introduce opt-in `apps.mcp.use` with Core-owned, installation-bound per-tool grants. Verify default denial, explicit disabled acknowledgements, a trusted review of the diff, revocation, provider enforcement and single-use approval of a specific invocation.
 
 ### Implementation Order
 

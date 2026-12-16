@@ -37,6 +37,7 @@ internal static class CoreAppPermissions
     public const string LegacySources = "apps.sources";
     public const string SourceConnections = "sources.connections";
     public const string RequestMcpAccess = "apps.mcp.access.request";
+    public const string UseMcp = "apps.mcp.use";
     public const string ManageSkills = "skills.manage";
     public const string ReadSkills = "apps.skills.read";
     public const string TextToSpeechProviders = "providers.text-to-speech";
@@ -62,7 +63,7 @@ internal static class CoreAppPermissions
     public const string AgentSessionsRead = "core.agent-sessions.read";
     public const string AgentSessionsStart = "core.agent-sessions.start";
     public const string AgentSessionsControl = "core.agent-sessions.control";
-    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, AgentSessionsStart, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, WorkspaceCore, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ResetApps, ReadCore, ReadStorage, CleanupStorage, ManageStoragePolicies, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TextToSpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
+    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, AgentSessionsStart, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, UseMcp, WorkspaceCore, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ResetApps, ReadCore, ReadStorage, CleanupStorage, ManageStoragePolicies, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TextToSpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
 
     // The old name grants exactly the same authority. Other retired permissions remain unsupported.
     public static string Normalize(string permission) => permission == LegacySources ? Sources : permission;
@@ -141,6 +142,7 @@ internal static class CoreAppPermissions
         TaskProviders => "Create, read and manage tasks through authorized task providers",
         TaskExecutors => "Submit tasks to authorized executors and observe or cancel their executions",
         AssistantProviders => "Create draft assistant conversations on your behalf",
+        UseMcp => "List MCP tools and request access. Each tool stays disabled until you approve it in Core.",
         RequestMcpAccess => "Request user-reviewed changes to this assistant installation’s MCP access; cannot approve changes",
         ReadSkills => "Read shared agent skills and prepare native skill exports",
         ManageSkills => "Manage the shared skill library as an administrator",
@@ -164,7 +166,8 @@ internal sealed class InstallationApprovalStore(IClock clock)
         {
             foreach (var id in entries.Where(pair => pair.Value.ExpiresAt <= clock.UtcNow && pair.Value.Status != "executing").Select(pair => pair.Key).ToArray())
                 entries.Remove(id);
-            if (entry.AssistantAccessBatch is { } batch && FindMcpRequest(entry.UserId, entry.CallerAppId, batch.RequestId, entry.McpRequestDigest!) is { } previous)
+            if (entry.McpRequestId is { } requestId &&
+                FindMcpRequest(entry.UserId, entry.CallerAppId, requestId, entry.McpRequestDigest!, entry.McpTools?.InstalledAt) is { } previous)
                 return previous;
             if (entries.Count >= Capacity)
                 throw new AppLifecycleException("approval_limit", "Too many pending requests. Try again later.");
@@ -173,12 +176,13 @@ internal sealed class InstallationApprovalStore(IClock clock)
         }
     }
 
-    internal InstallationApproval? FindMcpRequest(string userId, string? callerAppId, string requestId, string digest)
+    internal InstallationApproval? FindMcpRequest(string userId, string? callerAppId, string requestId, string digest, DateTimeOffset? installation = null)
     {
         lock (gate)
         {
             var entry = entries.Values.FirstOrDefault(e => e.UserId == userId && e.CallerAppId == callerAppId &&
-                e.AssistantAccessBatch?.RequestId == requestId && (e.ExpiresAt > clock.UtcNow || e.Status == "executing"));
+                e.McpRequestId is not null && e.McpRequestId == requestId && e.McpTools?.InstalledAt == installation &&
+                (e.ExpiresAt > clock.UtcNow || e.Status == "executing"));
             if (entry is not null && entry.McpRequestDigest != digest)
                 throw new AppLifecycleException("mcp_replay_conflict", "Reuse the request ID only with the original changes.");
             return entry;
@@ -347,6 +351,8 @@ internal sealed class InstallationApproval
     public AppDevelopmentAccessPlan? WorkspaceManifest { get; init; }
     public AssistantAccessPlan? AssistantAccessPlan { get; init; }
     public AssistantAccessBatchPlan? AssistantAccessBatch { get; init; }
+    public McpToolReview? McpTools { get; init; }
+    internal string? McpRequestId => McpTools?.RequestId ?? AssistantAccessBatch?.RequestId;
     public string? McpRequestDigest { get; init; }
     public bool AgentEnabled { get; set; }
     public IReadOnlyList<string> AgentSkills { get; set; } = [];
@@ -364,12 +370,14 @@ internal sealed class InstallationApproval
     internal string? DecisionNonce { get; set; }
     internal string? DecisionSession { get; set; }
     public bool RequiresSources { get; init; }
-    public string? Permission => AssistantAccessBatch is { } batch ? (CallerAppId == batch.AssistantId ? CoreAppPermissions.RequestMcpAccess : CoreAppPermissions.ConfigureCore) : WorkspaceManifest is not null ? CoreAppPermissions.AppLifecycle : EnvironmentPlan is not null ? CoreAppPermissions.CoreEnvironmentsManage : PermissionPlan is not null || AssistantAccessPlan is not null ? null : HostPathPlan?.Change.Permission ?? CoreAppPermissions.Install;
+    public string? Permission => McpTools is not null ? CoreAppPermissions.UseMcp
+        : AssistantAccessBatch is { } batch ? (CallerAppId == batch.AssistantId ? CoreAppPermissions.RequestMcpAccess : CoreAppPermissions.ConfigureCore) : WorkspaceManifest is not null ? CoreAppPermissions.AppLifecycle : EnvironmentPlan is not null ? CoreAppPermissions.CoreEnvironmentsManage : PermissionPlan is not null || AssistantAccessPlan is not null ? null : HostPathPlan?.Change.Permission ?? CoreAppPermissions.Install;
 }
 
 internal sealed record InstallationPrepare(string? ManifestPath = null, string? FeedsUrl = null,
     string? FeedId = null, string? SelectedRuntime = null, string? UpdateAppId = null, string? PlanDigest = null, PrivateSourceChoice? SourceConnections = null, string? PermissionsAppId = null,
-    string? RemoveAppId = null, AppRemoveRequest? RemovalOptions = null, HostPathChange? HostPathChange = null, AppDevelopmentAccessPlan? WorkspaceManifest = null, AssistantAccessChange? AssistantAccess = null);
+    string? RemoveAppId = null, AppRemoveRequest? RemovalOptions = null, HostPathChange? HostPathChange = null, AppDevelopmentAccessPlan? WorkspaceManifest = null, AssistantAccessChange? AssistantAccess = null,
+    McpToolChangeRequest? McpTools = null);
 internal sealed record InstallationSubmit(IReadOnlyDictionary<string, string?>? Settings = null, bool? Autostart = null);
 internal sealed record InstallationRequestView(string Id, string Status, AppInstallPlan? Plan, AppUpdatePlan? UpdatePlan,
     string ApprovalUrl, DateTimeOffset ExpiresAt, string? Error, AppPermissionPlan? PermissionPlan = null, AppRemovalPlan? RemovalPlan = null, HostPathApprovalPlan? HostPathPlan = null, CoreEnvironmentConsentPlan? EnvironmentPlan = null, AppDevelopmentAccessPlan? WorkspaceManifest = null);

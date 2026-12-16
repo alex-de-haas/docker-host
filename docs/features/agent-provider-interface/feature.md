@@ -346,6 +346,13 @@ The provider's own Decisions permissions still govern its question records.
   execution. Empty selection uses an exclusive provider-owned empty directory. Pinned snapshots
   preserve selected bytes across library updates; removal of a selected package or permission
   revocation blocks reuse. Renewals check current package availability without rereading every body.
+- For consumers declaring [reviewed MCP tools](../agent-mcp-directory/feature.md), providers send
+  `toolPolicyVersion: 1` on token issuance. Core supplies `toolRevision` and an explicit `toolRules`
+  list. A missing entry cannot be called. The provider filters discovery and checks app definitions
+  against the reviewed SHA-256 digest. The execution ceiling can only narrow access. For `ask`,
+  the provider waits at `/agent/mcp/ask` for one Core confirmation, refreshes the admission and
+  checks the route before dispatch. App-target approvals use `/agent/mcp/dispatch` so Core can
+  verify the complete arguments and send them itself. A failed dispatch is never retried automatically.
 - MCP tokens bind the current exact target installation/interface and selected tools. Core checks
   the original admission, current rights and disabled policies on every request. Native children
   use the provider-owned tool proxy. For Core targets, an optional `catalogRevision` in the token

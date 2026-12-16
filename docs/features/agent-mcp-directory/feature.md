@@ -1,7 +1,7 @@
 ---
 created: 2026-09-26
-updated: 2026-11-12
-summary: Core enforces installation-bound assistant MCP access and tool exclusions; Harness owns invocation preferences and independent skill selections.
+updated: 2026-12-16
+summary: Core reviews installation-bound MCP tool grants and checks the active rule and caller before execution.
 components: [apps/core, apps/harness, apps/shell]
 ---
 
@@ -12,7 +12,41 @@ relationships in Settings → MCP access; there is no fleet-wide Shell Agents ta
 starts without provider grants, including `hosty:core`. Current user assignments and role further
 restrict every invocation. The [settings experience](../settings-experience/feature.md) owns navigation.
 
-## Access And Reviews
+## Reviewed tool access
+
+Declare `apps.mcp.use` for an MCP consumer. This single permission allows catalog discovery and
+requests for changes. Every tool starts disabled. A missing rule means new, including after a
+source reinstall or a definition change. An explicit `disabled` rule acknowledges a tool.
+Only `run` and `ask` allow execution. No source default grants future tools.
+
+The app backend sends its service bearer and the active administrator's `X-Hosty-App-Identity`.
+All paths below are relative to `/api/internal/apps/{consumerId}`.
+
+- `GET /mcp/sources` returns the Core and installed app interfaces, keys, installation IDs,
+  readiness, enabled names and grant revisions. It performs no remote tool discovery.
+- `GET /mcp/tools/{targetId}?key=default` returns each current protocol definition, name,
+  source-bound digest, effective mode and `isNew`. Only Core sends the read-only discovery
+  credential to registered app endpoints. Unavailability does not clear rules.
+- `POST /installations` accepts `{mcpTools:{requestId,changes:[{targetId,key,name,digest,mode}]}}`.
+  Use a fresh UUID per batch. Submit and observe the ordinary installation review. Core renders
+  the changed entries and previous modes on its own origin. Confirmation rechecks current rights,
+  installations, definitions and revisions before replacing the policy in one owner-only write.
+  Denial, stale reviews and expiry leave the previous rules intact.
+- `POST /mcp/call` accepts `{targetId,key,name,arguments}` for a direct, interactive app request.
+  Core selects the registered endpoint and forwards the reviewed invocation. This grants no
+  corresponding direct HTTP API permission. The current user's rights and resource checks apply.
+
+The [agent provider runtime](../agent-provider-interface/feature.md) receives the same rules for
+the originating installation. Core and the receiving apps enforce the active tool selection at
+dispatch. For `ask`, Core sends a notification linking to an isolated confirmation page for the
+specific user, consumer, source, tool and arguments. Only a signed-in user can confirm, within two
+minutes. The full arguments must fit the 16 KiB confirmation limit. Credentials are short-lived
+and single-use. Answering a generic Decision cannot release a call.
+
+## Legacy access and reviews
+
+The following target-wide model remains for consumers that have not opted into reviewed tools.
+Declaring `apps.mcp.use` prevents falling back to these grants even if the permission is revoked.
 
 Each assistant/provider relationship binds both installations and carries a revision, enabled
 state and explicit denied-tool names. Enabled relationships include future tools automatically.

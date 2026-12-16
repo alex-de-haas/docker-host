@@ -28,6 +28,7 @@ internal static class TokenIntrospectionEndpoints
             TokenIntrospectionRequest? input,
             AppServiceTokenService serviceTokens,
             AssistantMcpAccess assistantMcp,
+            McpCallTickets tickets,
             AppRegistryStore apps,
             UserDirectoryStore users,
             OAuthStore oauth,
@@ -69,6 +70,7 @@ internal static class TokenIntrospectionEndpoints
                 if (input.Tool is not null && actor?.DeniedTools?.Contains(input.Tool, StringComparer.Ordinal) == true) actor = null;
                 if (actor?.AllowedTools is { } allowed && input.Tool is not null
                     && !allowed.Contains(input.Tool, StringComparer.Ordinal)) actor = null;
+                if (actor?.Ticket is { } ticket && (ticket.RelayOnly || input.Tool is not null && !tickets.Consume(ticket, input.Tool, null))) actor = null;
                 await WriteAuditAsync(audit, clock, actor is null ? "refused" : "succeeded", appId, tool, actor?.UserId, cancellationToken);
                 return actor is null ? Inactive() : CoreJson.Json(new TokenIntrospectionResponse(true, actor.UserId, actor.Role,
                     actor.DiscoveryOnly || (actor.AllowedTools is not null && tool is null)

@@ -6,8 +6,16 @@ namespace Haas.Hosty.Core;
 
 internal sealed record AssistantMcpTokenRequest(string TargetAppId, string? SessionId = null);
 internal sealed record AssistantMcpClaims(string Caller, string Audience, string UserId, string GrantHash,
-    DateTimeOffset CallerInstallation, DateTimeOffset? TargetInstallation, string GrantRevision, long Expires, string? SessionId = null, string? LeaseRevision = null, bool DiscoveryOnly = false, CoreTaskMcpBinding? Task = null, string? AgentAdmissionRef = null, string? AgentTargetKey = null, string[]? AgentAllowedTools = null);
-internal sealed record AssistantMcpActor(string UserId, string Role, AppRecord Caller, bool DiscoveryOnly = false, IReadOnlyList<string>? AllowedTools = null, IReadOnlyList<string>? DeniedTools = null, IReadOnlyList<string>? EffectivePermissions = null, string? AgentExecution = null, CoreAppPermissionSource? PermissionSource = null);
+    DateTimeOffset CallerInstallation, DateTimeOffset? TargetInstallation, string GrantRevision, long Expires, string? SessionId = null, string? LeaseRevision = null, bool DiscoveryOnly = false, CoreTaskMcpBinding? Task = null, string? AgentAdmissionRef = null, string? AgentTargetKey = null, string[]? AgentAllowedTools = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] McpCallTicket? Ticket = null);
+internal sealed record AssistantMcpActor(string UserId, string Role, AppRecord Caller, bool DiscoveryOnly = false, IReadOnlyList<string>? AllowedTools = null, IReadOnlyList<string>? DeniedTools = null, IReadOnlyList<string>? EffectivePermissions = null, string? AgentExecution = null, CoreAppPermissionSource? PermissionSource = null, McpToolScope? ToolScope = null, McpCallTicket? Ticket = null)
+{
+    // Project the reviewed capability only inside this tool's own MCP execution.
+    internal IReadOnlyList<string>? PermissionsFor(string? name) =>
+        ToolScope is not null && name is not null && AllowedTools?.Contains(name) == true
+            && CoreMcpCatalog.AppPermission(name) is { } permission
+            ? [.. EffectivePermissions ?? [], permission] : EffectivePermissions;
+}
 
 // A separate signed format is never accepted by session, delegated-token or app API validators.
 // Receiving MCP handlers introspect every call, so policy and parent-session revocation apply online.
@@ -16,10 +24,25 @@ internal sealed class AssistantMcpAccess(AppRegistryStore apps, AppServiceTokenS
 {
     internal const string Prefix = "hosty_mcp.1.";
 
+    internal string Sign(AssistantMcpClaims claims, string? catalog = null)
+    {
+        var data = Prefix + Encode(JsonSerializer.SerializeToUtf8Bytes(claims, CoreJson.TypeInfo<AssistantMcpClaims>()));
+        if (catalog is not null) data += "." + catalog;
+        return data + "." + Encode(signing.Sign(Encoding.UTF8.GetBytes(data)));
+    }
+
+    internal string CatalogToken(AppRecord caller, AppRecord target, string userId, string key) =>
+        Sign(new(caller.Id, target.Id, userId, "", caller.InstalledAt, target.InstalledAt,
+            "catalog-only", clock.UtcNow.AddSeconds(30).ToUnixTimeSeconds(), DiscoveryOnly: true, AgentTargetKey: key));
+
     private async Task<(AppRecord Caller, AppRecord? Target, AssistantTargetGrant Grant)> RequireLinkAsync(
         string callerId, string targetId, CancellationToken ct, bool preview = false)
     {
         var caller = await apps.GetAppAsync(callerId, ct);
+        if (caller is not null && McpToolAccess.Managed(caller))
+        {
+            throw new AppIdentityException("mcp_access_denied", "Use the reviewed MCP tool interface.");
+        }
         if (caller is null || !AgentMcpDirectory.IsAssistant(caller))
             throw new AppIdentityException("mcp_assistant_required", "An installed, confirmed assistant is required.");
         var target = targetId == AgentMcpDirectory.CoreId ? null : await apps.GetAppAsync(targetId, ct);
@@ -127,6 +150,17 @@ internal sealed class AssistantMcpAccess(AppRegistryStore apps, AppServiceTokenS
             if (claims.Audience != audience || !retainedOperation && claims.Expires <= clock.UtcNow.ToUnixTimeSeconds()) return null;
             if (claims.AgentAdmissionRef is not null)
                 return runtime is null ? null : await runtime.GetRequiredService<CoreAgentExecution>().ValidateMcp(claims, ct);
+            if (claims.DiscoveryOnly && claims.GrantRevision == "catalog-only")
+            {
+                var consumer = await apps.GetAppAsync(claims.Caller, ct);
+                var target = await apps.GetAppAsync(audience, ct);
+                if (consumer is null || consumer.InstalledAt != claims.CallerInstallation || !McpToolAccess.HasAccess(consumer)
+                    || target is null || target.InstalledAt != claims.TargetInstallation || target.Interfaces?.ContainsKey("mcp") != true) return null;
+                var (user, _) = await identity.RequireAccessibleUserAsync(audience, claims.UserId, ct);
+                return AppAccessPolicy.IsAdmin(user) ? new(claims.UserId, user.Role, consumer, DiscoveryOnly: true) : null;
+            }
+            if (claims.GrantRevision.StartsWith("direct:", StringComparison.Ordinal) && runtime is not null)
+                return await runtime.GetRequiredService<McpToolInvoker>().ValidateDirectAsync(claims, ct);
             var link = await RequireLinkAsync(claims.Caller, audience, ct, claims.DiscoveryOnly);
             if (link.Caller.InstalledAt != claims.CallerInstallation || link.Target?.InstalledAt != claims.TargetInstallation
                 || link.Grant.Revision != claims.GrantRevision) return null;

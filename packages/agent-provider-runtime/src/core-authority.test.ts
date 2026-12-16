@@ -24,6 +24,39 @@ it("sends only provider service identity and the exact admitted business workflo
   expect(request).toHaveBeenCalledOnce();
   expect(timeout).toHaveBeenCalledWith(120000);
 });
+it("advertises Core tool policy support and asks Core for one exact invocation with cancellation", async () => {
+  const request = vi.fn(async () => Response.json({ token: "granted" }));
+  vi.stubGlobal("fetch", request);
+  const authority = new CoreAuthority("http://core.test", provider.appId, "provider-token");
+  await authority.mcp("active", { kind: "core" }, ["write"]);
+  expect(request.mock.calls[0]).toEqual(["http://core.test/api/internal/apps/independent.provider/agent/mcp/token", expect.objectContaining({
+    body: JSON.stringify({ admissionRef: "active", target: { kind: "core" }, tools: ["write"], toolPolicyVersion: 1 }),
+  })]);
+  const controller = new AbortController();
+  const args = { title: "user-visible", values: [1, 2] };
+  await expect(authority.mcpAsk("original", "write", args, controller.signal)).resolves.toEqual({ token: "granted" });
+  controller.abort();
+  expect(request.mock.calls[1]).toEqual(["http://core.test/api/internal/apps/independent.provider/agent/mcp/ask", expect.objectContaining({
+    method: "POST", redirect: "error", headers: { authorization: "Bearer provider-token", "content-type": "application/json" },
+    body: JSON.stringify({ token: "original", name: "write", arguments: args }), signal: expect.objectContaining({ aborted: true }),
+  })]);
+});
+it("redeems an app invocation only at Core and treats a lost dispatch as an uncertain outcome", async () => {
+  const result = { content: [{ type: "text", text: "done" }], structuredContent: { saved: true } };
+  const request = vi.fn(async () => Response.json({ result }));
+  vi.stubGlobal("fetch", request);
+  const authority = new CoreAuthority("http://core.test", provider.appId, "provider-token");
+  const args = { title: "user-visible", values: [1, 2] };
+  const dispatch = () => authority.mcpDispatch("ticket", "write", args, new AbortController().signal);
+  await expect(dispatch()).resolves.toEqual({ result });
+  expect(request.mock.calls[0]).toEqual(["http://core.test/api/internal/apps/independent.provider/agent/mcp/dispatch", expect.objectContaining({
+    method: "POST", redirect: "error", headers: { authorization: "Bearer provider-token", "content-type": "application/json" },
+    body: JSON.stringify({ token: "ticket", name: "write", arguments: args }),
+  })]);
+  request.mockRejectedValueOnce(new Error("network lost"));
+  await expect(dispatch()).rejects.toMatchObject({ code: "mcp_outcome_unknown", retryable: false });
+  expect(request).toHaveBeenCalledTimes(2);
+});
 it("allows Git fetch and publication time and reports a lost install response as uncertain", async () => {
   const timeout = vi.spyOn(AbortSignal, "timeout");
   vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("connection closed")));

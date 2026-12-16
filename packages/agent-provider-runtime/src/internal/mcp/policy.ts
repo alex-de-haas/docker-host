@@ -61,10 +61,14 @@ export class McpToolPolicy {
     return [...this.catalogs.values()].map(catalog => catalog.provider === "hosty:development" && this.canonicalCore
       ? { ...catalog, localOwner: this.localOwner, tools: catalog.tools.filter(t => !Object.hasOwn(coreAliases, t.name)) } : catalog);
   }
-  async catalog(provider: string, identity: string, tools: UpstreamTool[], checkCurrent?: () => void): Promise<UpstreamTool[]> {
+  async catalog(provider: string, identity: string, tools: UpstreamTool[], checkCurrent?: () => void,
+    accept?: (tool: UpstreamTool) => boolean): Promise<UpstreamTool[]> {
     if (tools.length > 1000 || new Set(tools.map(t => t.name)).size !== tools.length ||
-        tools.some(t => typeof t.name !== "string" || !t.name || t.name.length > 200 || /[\x00-\x1f]/.test(t.name)))
+        tools.some(t => typeof t.name !== "string" || !t.name || t.name.length > 256 || /[\x00-\x1f]/.test(t.name)))
       throw new Error("Tool discovery is invalid; existing policy was preserved.");
+    // Validate the raw page set (including duplicate names) before filtering.
+    // A denied or changed tool must never enter the dispatch guard's catalog.
+    if (accept) tools = tools.filter(accept);
     const change = (current: Awaited<ReturnType<SettingsStore["read"]>>) => {
       checkCurrent?.();
       const rules = { ...current.mcpToolRules };
@@ -109,7 +113,8 @@ export class McpToolPolicy {
     }
     await this.settings?.transform(current => ({ mcpToolRules: { ...current.mcpToolRules, ...rules } }));
   }
-  async discover(provider: string, identity: string, url: string, token: string, checkCurrent?: () => void): Promise<UpstreamTool[]> {
+  async discover(provider: string, identity: string, url: string, token: string, checkCurrent?: () => void,
+    accept?: (tool: UpstreamTool) => boolean): Promise<UpstreamTool[]> {
     const session = await openSession(url, token);
     if (!session) throw new Error("Tool discovery is unavailable; existing policy was preserved.");
     const tools: UpstreamTool[] = []; let cursor: string | undefined;
@@ -118,7 +123,7 @@ export class McpToolPolicy {
       if (!result) throw new Error("Tool discovery is incomplete; existing policy was preserved.");
       tools.push(...result.tools);
       if (tools.length > 1000) throw new Error("Tool catalog exceeds the supported limit.");
-      if (!result.nextCursor) return this.catalog(provider, identity, tools, checkCurrent);
+      if (!result.nextCursor) return this.catalog(provider, identity, tools, checkCurrent, accept);
       cursor = result.nextCursor;
     }
     throw new Error("Tool catalog pagination is incomplete.");
@@ -155,7 +160,7 @@ export class McpToolPolicy {
   }
 
   async authorize(session: string, provider: string, identity: string, requestId: string, tool: string, input: unknown, signal: AbortSignal,
-    revalidate?: () => Promise<void>): Promise<(() => Promise<void>) & { automatic: boolean }> {
+    revalidate?: () => Promise<void>, coreApproval?: () => Promise<void>): Promise<(() => Promise<void>) & { automatic: boolean }> {
     const scope = JSON.stringify([session, provider]);
     const generation = this.generations.get(scope) ?? Symbol();
     this.generations.set(scope, generation);
@@ -186,7 +191,7 @@ export class McpToolPolicy {
       const explicitAsk = rule?.identity === (migrated?.identity ?? identity) && rule.mode === "ask";
       return effective === "run" || this.runInherited(session, tool) && !explicitAsk;
     };
-    const automatic = await canRunAutomatically(mode);
+    const automatic = !coreApproval && await canRunAutomatically(mode);
     const issued: IssuedGuard = { session, scope, generation, signal };
     const dispatchGuard = async () => {
       await revalidate?.();
@@ -201,6 +206,9 @@ export class McpToolPolicy {
     };
     const issuedGuard = () => { this.issuedGuards.set(dispatchGuard, issued); return Object.assign(dispatchGuard, { automatic }); };
     const name = `${provider}: ${tool}`;
+    // Reserve the RPC ID before waiting. A Core-owned confirmation also
+    // satisfies a stricter local ask, but never overrides a local denial.
+    if (coreApproval) { await coreApproval(); await dispatchGuard(); return issuedGuard(); }
     if (automatic) { await this.settled(session, "", name, true, true); await dispatchGuard(); return issuedGuard(); }
     const id = randomUUID();
     let finish!: (value: boolean) => void;
