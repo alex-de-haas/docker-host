@@ -267,6 +267,9 @@ and task barriers. Large structured outputs are hashed as they render. If traver
 65,536 values or only an older clipped fragment is available, the provider omits measurements
 and flags the incomplete result. A 384 KiB serialized budget can evict whole calls from the
 16-entry summary when escaping would otherwise exhaust the lifecycle event allowance.
+For up to 1024 running tools evicted from a snapshot, the run keeps only the public call ID
+and name so later results can be classified after delivery acknowledgement. This lookup is
+cleared on completion. Unclassified and private tool results stay hidden.
 
 The provider's SQLite history journal holds completed messages, observed tool results, decisions
 and execution transitions for delivery. Harness appends each chat's finalized records to its own transcript in position order and saves

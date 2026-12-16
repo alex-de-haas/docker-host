@@ -96,7 +96,13 @@ export function projectEvent(store: ProviderStore, session: SessionRecord, recor
     for (let i = tools.length - 1; i >= 0; i--) {
       remaining -= Buffer.byteLength(JSON.stringify(tools[i]));
       if (tools.length - i > 16 || remaining < 0) {
-        tools.splice(0, i + 1);
+        // A caller can acknowledge and retire the start before a slow
+        // operation completes. Preserve only its agent-qualified ID and name.
+        for (const old of tools.splice(0, i + 1)) {
+          if (old.state !== "running" || old.name.length > 1024) continue;
+          const names = record.pendingToolNames ??= {};
+          if (Object.keys(names).length < 1024) names[old.id] = old.name;
+        }
         truncated("tools");
         break;
       }
@@ -186,7 +192,9 @@ export function projectEvent(store: ProviderStore, session: SessionRecord, recor
     }
     case "tool_result": {
       const toolCallId = publicToolId(event.toolUseId, source.agentId), block = tool(record, toolCallId);
-      const name = block?.name ?? store.history.toolName(session, record, source.agentId, toolCallId) ?? "unknown";
+      const name = block?.name ?? record.pendingToolNames?.[toolCallId]
+        ?? store.history.toolName(session, record, source.agentId, toolCallId) ?? "unknown";
+      if (record.pendingToolNames) delete record.pendingToolNames[toolCallId];
       const output = name !== "unknown" && shouldRetainToolOutput(name) ? toolOutput(event, tokenize) : {};
       if (block) {
         Object.assign(block, { state: event.status }, output);
