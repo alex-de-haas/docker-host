@@ -5,6 +5,15 @@ internal static class CoreAgentEndpoints
     internal static void Map(WebApplication app)
     {
         const string root = "/api/internal/apps/{appId}/agent";
+        app.MapPost(root + "/launch/retain", (string appId, RetainAgentLaunch input, HttpRequest request,
+            ProviderAccessService access, CoreProviderMediation mediation, CancellationToken ct) => Handle(async () =>
+                await mediation.RetainLaunchAsync(await AuthenticateInstallation(appId, request, access, ct), input, ct)));
+        app.MapPost(root + "/launch/renew", (string appId, AgentLaunchRef input, HttpRequest request,
+            ProviderAccessService access, CoreProviderMediation mediation, CancellationToken ct) => Handle(async () =>
+                await mediation.RenewLaunchAsync(await AuthenticateInstallation(appId, request, access, ct), input, ct)));
+        app.MapPost(root + "/launch/release", (string appId, AgentLaunchRef input, HttpRequest request,
+            ProviderAccessService access, CoreProviderMediation mediation, CancellationToken ct) => Handle(async () =>
+                await mediation.ReleaseLaunchAsync(await AuthenticateInstallation(appId, request, access, ct), input, ct)));
         app.MapPost(root + "/replay/token", (string appId, CoreAgentCleanupRequest input, HttpRequest request,
             ProviderAccessService access, CoreAgentExecution service, CancellationToken ct) => Handle(async () =>
                 await service.AuthorizeReplay(await AuthenticateInstallation(appId, request, access, ct), input, ct)));

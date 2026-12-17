@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-12-10
+updated: 2026-12-17
 summary: Canonical Core tools group platform features and mediate provider-owned tasks, sessions and history with current authority and conservative Harness policy migration.
 components: [apps/core, apps/harness]
 ---
@@ -332,6 +332,20 @@ resubmitted by retrying the launch. A potentially dispatched opening retains its
 For a named launch interface, the grant and request replay are bound to its reviewed implementation
 incarnation. The conversation reference points to a separately declared history interface.
 
+The receiving installation may retain a validated opening through
+`POST /api/internal/apps/{appId}/agent/launch/retain` before the two-minute request credential
+expires. Only the installation can use its run reference with the sibling `renew` and `release`
+operations. The reference survives restarts and queue delays. It is not a bearer token. No
+browser session, access token or transcript is saved in this grant. Renewal rechecks the caller,
+the original scope ceiling, installation and live permissions. Routine OAuth access-token rotation
+does not end a grant. Revoking the underlying access prevents further renewal.
+
+The first execution binds the launch to one native provider implementation and one opening run.
+Short-lived credentials allow delivery, recovery, status, cancellation and output processing for
+that run only. Existing admission fences still apply. The installation releases the reference
+after terminal processing, including pending output acknowledgements. A released reference cannot
+be reactivated by replaying the opening request.
+
 The `agent-sessions` provider interface exposes minimal native-session references, current run
 observations, read/control capabilities, cancellation receipts and subject-bound notifications through
 `/api/agent-sessions/v1`. Conversation, native-session and run IDs are separate, provider-qualified
@@ -367,6 +381,10 @@ restart or an uncertain native stop requires explicit recovery. Core contains no
 conversation dependency for these canonical operations.
 
 ## Testing Expectations
+
+- Exercise retained launches beyond the original credential lifetime, including a busy retry,
+  OAuth rotation and revocation, different installation, provider and run IDs, replay after release
+  and cancellation without browser authentication.
 
 - Exercise an external scoped client against an isolated Core, installed Harness and independent
   agent provider. Verify profile discovery, exact launch replay, a conflicting prompt under the

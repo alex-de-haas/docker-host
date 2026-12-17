@@ -23,7 +23,8 @@ internal sealed record CoreAgentInvocation(int Version, string UserId, string Ho
 internal sealed record CoreAgentAuthorization(string Id, CoreCallerAuthority Origin, string UserId, string PrincipalId,
     string CallerAppId, DateTimeOffset CallerInstallation, string? CallerRevision,
     CoreAgentAuthorizeRequest Request, string? ProviderRevision, DateTimeOffset ExpiresAt, bool Admitted = false,
-    CoreAgentLease[]? Leases = null, CoreAgentTaskAuthority? Authority = null, bool WorkspaceLeasesClosed = false, string? Generation = null, string? ImplementationIncarnation = null, int ProtocolVersion = 1, string? GrantEpoch = null, bool WriterScopeClosed = false, HostyProviderRef? ExternalSessionProvider = null, string? ExternalSessionPrincipal = null, string? ExternalSessionIncarnation = null, bool ExternalProfileRead = false, string? ExternalDiscoveryOperation = null);
+    CoreAgentLease[]? Leases = null, CoreAgentTaskAuthority? Authority = null, bool WorkspaceLeasesClosed = false, string? Generation = null, string? ImplementationIncarnation = null, int ProtocolVersion = 1, string? GrantEpoch = null, bool WriterScopeClosed = false, HostyProviderRef? ExternalSessionProvider = null, string? ExternalSessionPrincipal = null, string? ExternalSessionIncarnation = null, bool ExternalProfileRead = false, string? ExternalDiscoveryOperation = null,
+    AgentLaunchRef? ExternalLaunch = null);
 internal sealed record CoreAgentLease(string WorkspaceId, string WorktreeId, string SessionId, string LeaseId, string? RequestId = null, bool Released = false, long? Revision = null);
 
 // Only authorization metadata is retained. Prompts, native histories and bearer secrets never enter this store.
@@ -44,7 +45,7 @@ internal sealed partial class CoreAgentAuthorizationStore(CoreDataPaths paths)
     internal async Task<CoreAgentAuthorization> Get(string id, CancellationToken ct)
         => await JsonStorage.ReadAsync<CoreAgentAuthorization>(File(id), ct)
             ?? throw new CoreProviderException("not_found", "Agent authorization not found.", 404);
-    internal async Task<CoreAgentAuthorization> Put(CoreAgentAuthorization value, CancellationToken ct, CoreAgentAuthorization? expired = null)
+    internal async Task<CoreAgentAuthorization> Put(CoreAgentAuthorization value, CancellationToken ct, CoreAgentAuthorization? expired = null, DateTimeOffset? checkedAt = null)
     {
         await gate.WaitAsync(ct);
         try
@@ -54,9 +55,25 @@ internal sealed partial class CoreAgentAuthorizationStore(CoreDataPaths paths)
             if (previous is not null)
             {
                 RequireSameConversation(previous.Request.Conversation, value.Request.Conversation);
+                if (previous.ExternalLaunch != value.ExternalLaunch)
+                    throw new CoreProviderException("execution_conflict", "This run belongs to a different authorization.", 409);
                 if (value.Request.Operation == "runs.start" && CoreJson.Text(previous.Request with { Conversation = null })
                     != CoreJson.Text(value.Request with { Conversation = null }))
                     throw new CoreProviderException("execution_conflict", "Recover this run with its original input and workflow binding.", 409);
+                // A poll can recur after expiry. A provider may also have been busy
+                // before admission: only renew the exact same retained command above,
+                // never an admitted writer or an out-of-date implementation.
+                if (value.ExternalSessionProvider is not null && checkedAt is { } now
+                    && previous.ExpiresAt <= now && !previous.Admitted
+                    && (value.Request.Operation != "runs.start" ||
+                        value.ExternalLaunch is not null && previous.ImplementationIncarnation == value.ImplementationIncarnation
+                        && previous.ProviderRevision == value.ProviderRevision && previous.CallerRevision == value.CallerRevision
+                        && previous.CallerInstallation == value.CallerInstallation && previous.UserId == value.UserId))
+                {
+                    value = value with { GrantEpoch = Guid.NewGuid().ToString("N") };
+                    await JsonStorage.WriteOwnerFileAsync(file, value, ct);
+                    return value;
+                }
                 // A fresh sign-in can resume the exact unadmitted command. Admitted work retains its
                 // original authority and replacement provider implementations have a distinct lifecycle.
                 if (expired is null || previous.GrantEpoch != expired.GrantEpoch || value.Request.Operation != "runs.start"
@@ -239,6 +256,7 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         HostyProviderRef? externalSessionProvider = null;
         string? externalSessionPrincipal = null;
         string? externalSessionIncarnation = null;
+        AgentLaunchRef? retained = null;
         var externalProfileRead = false;
         string? externalDiscoveryOperation = null;
         if (input.Authority is { } task)
@@ -252,6 +270,8 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
             externalProfileRead = launch.Operation != "sessions.start";
             if (launch.Operation == "launch.options") externalDiscoveryOperation = launch.Operation;
             var sessionId = launch.ResourceIds.SingleOrDefault();
+            if (launch.LaunchRef is { } reference) retained = new(reference, sessionId!);
+            else if (!externalProfileRead) await mediation.RequireUnretainedAsync(consumer, sessionId!, ct);
             var permitted = input.Operation switch
             {
                 "capabilities" or "connections.list" or "connections.models" => true,
@@ -259,6 +279,8 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
                 "sessions.create" or "sessions.configure" => input.SessionId == sessionId,
                 "runs.start" => input.SessionId == sessionId && input.RunId == sessionId && input.Conversation?.SessionId == sessionId,
                 "runs.read" or "runs.events" or "runs.closure" => input.RunId == sessionId,
+                "runs.cancel" or "runs.outputs.read" or "runs.outputs.ack" =>
+                    retained is not null && input.RunId == sessionId,
                 _ => false,
             };
             if (!permitted || externalProfileRead && input.Operation is not ("connections.list" or "capabilities") || Workflow(input) is not null)
@@ -286,6 +308,9 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         await identity.RequireAccessibleUserAsync(input.Provider.AppId, caller.User.Id, ct);
         var provider = await apps.GetAppAsync(input.Provider.AppId, ct) ?? throw new CoreProviderException("provider_unavailable", "Provider unavailable.", 503);
         var descriptor = Descriptor(provider, input.Provider);
+        if (retained is not null)
+            await mediation.RequireExecutorAsync(consumer, retained, input, descriptor.Incarnation,
+                provider.PermissionRevision, bind: true, ct);
         var deadline = expires;
         if (input.Ceiling is { } c && c.TryGetProperty("deadline", out var requested) && requested.ValueKind != JsonValueKind.Null)
         {
@@ -302,12 +327,13 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
             : Hash($"operation-v3:{CoreJson.Text(consumer.PermissionRevision)}:{CoreJson.Text(provider.PermissionRevision)}:{requestIdentity}");
         if (input.Operation != "runs.start" && externalSessionProvider is not null)
             id = Hash(CoreJson.Text(new[] { id, CoreJson.Text(externalSessionProvider), externalSessionIncarnation, externalProfileRead.ToString() }));
+        if (input.Operation != "runs.start" && retained is not null) id = Hash($"{id}:{retained.LaunchRef}");
         if (externalDiscoveryOperation is not null) id = Hash($"{id}:{externalDiscoveryOperation}");
         if (input.Operation != "runs.start" && descriptor.Incarnation is { } generation) id = Hash($"{id}:{generation}");
         var proposed = new CoreAgentAuthorization(id, origin, caller.User.Id, caller.PrincipalId,
             consumer.Id, consumer.InstalledAt, consumer.PermissionRevision, input, provider.PermissionRevision, expires, Authority: input.Authority, ImplementationIncarnation: descriptor.Incarnation, ProtocolVersion: 2, ExternalSessionProvider: externalSessionProvider, ExternalSessionPrincipal: externalSessionPrincipal,
-            ExternalSessionIncarnation: externalSessionIncarnation, ExternalProfileRead: externalProfileRead, ExternalDiscoveryOperation: externalDiscoveryOperation);
-        var record = await store.Put(proposed, ct);
+            ExternalSessionIncarnation: externalSessionIncarnation, ExternalProfileRead: externalProfileRead, ExternalDiscoveryOperation: externalDiscoveryOperation, ExternalLaunch: retained);
+        var record = await store.Put(proposed, ct, checkedAt: clock.UtcNow);
         try { await ValidateRecord(provider, record, ct, admitted: false); }
         catch (AppIdentityException) when (input.Operation == "runs.start" && !record.Admitted && record.Authority is null && record.Origin != origin)
         {
@@ -350,6 +376,9 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         }
         else if (record.ExternalSessionProvider is { } external)
         {
+            if (record.ExternalLaunch is { } retained)
+                await mediation.RequireExecutorAsync(consumer, retained, record.Request,
+                    record.ImplementationIncarnation, record.ProviderRevision, bind: false, ct);
             var current = ProviderAccessService.Find(consumer, "agent-sessions", external.Key, external.ImplementationId);
             var policy = CoreProviderPolicy.For("agent-sessions", record.ExternalDiscoveryOperation ?? (record.ExternalProfileRead ? "profiles.list" : "sessions.start"));
             if (current is not { Available: true, Version: 1 } || current.Incarnation != record.ExternalSessionIncarnation
