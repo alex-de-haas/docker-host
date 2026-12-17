@@ -7,10 +7,29 @@ namespace Haas.Hosty.Core;
 internal sealed record CoreCallerAuthority(string Kind, string? CredentialHash = null, string? AppId = null,
     DateTimeOffset? Installation = null, string? PermissionRevision = null, string? IdentityHash = null,
     AssistantMcpClaims? Mcp = null, string? InvokedTool = null, string? ExportGrantId = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskWorkflowBinding? TaskWorkflow = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] StoragePolicyOrigin? StoragePolicy = null);
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] StoragePolicyOrigin? StoragePolicy = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] CoreLaunchOAuth? LaunchOAuth = null);
+
+internal sealed record CoreLaunchOAuth(string GrantId, HostyProviderRef Provider, string[] Scopes);
 
 internal sealed partial class CoreCapabilityAuthorization
 {
+    // Called only after validating the signed opening request. Keep the approved grant
+    // and the narrower access-token scopes across rotation. No bearer is retained.
+    internal async Task<CoreCallerAuthority> RetainLaunchOriginAsync(CoreProviderClaims claims, CancellationToken ct)
+    {
+        const string prefix = "oauth:";
+        if (claims.Origin.Kind != "scoped" || claims.Kind != "agent-sessions" || claims.Operation != "sessions.start"
+            || !claims.PrincipalId.StartsWith(prefix, StringComparison.Ordinal))
+            return claims.Origin;
+        var policy = CoreProviderPolicy.For(claims.Kind, claims.Operation);
+        var caller = await RevalidateAsync(claims.Origin, claims.UserId, claims.PrincipalId,
+            claims.Kind, claims.Provider, policy.ToolName, ct);
+        policy.Require(caller);
+        return new("agent-session-oauth", LaunchOAuth: new(caller.PrincipalId[prefix.Length..],
+            claims.Provider, caller.Scopes!.ToArray()));
+    }
+
     internal async Task<CoreCapabilityCaller> StoragePolicyCallerAsync(StoragePolicyEntry entry, CancellationToken ct)
     {
         var user = (await users.ReadAsync(ct)).Users.SingleOrDefault(user => user.Id == entry.Approval.UserId && !user.Disabled)
@@ -44,7 +63,20 @@ internal sealed partial class CoreCapabilityAuthorization
         var user = state.Users.SingleOrDefault(u => u.Id == expectedUser && !u.Disabled)
             ?? throw new AppIdentityException("permission_denied", "The originating user is unavailable.");
         CoreCapabilityCaller caller;
-        if (origin.Kind == "storage-policy")
+        if (origin.Kind == "agent-session-oauth")
+        {
+            var policy = CoreProviderPolicy.For("agent-sessions", "sessions.start");
+            if (kind != policy.Kind || toolName != policy.ToolName || origin.LaunchOAuth is not { } launch
+                || provider != launch.Provider || expectedPrincipal != "oauth:" + launch.GrantId
+                || await oauth.ReadLiveCoreGrantAsync(launch.GrantId, user.Id, ct) is not { } current
+                || !AccessTokenScopes.IsSubset(launch.Scopes, current.Grant.Scopes))
+                throw new AppIdentityException("permission_denied", "The originating OAuth launch grant changed or is unavailable.");
+            caller = new(user, expectedPrincipal, null, launch.Scopes) { Authority = origin };
+            caller.Require(AccessTokenScopes.McpRead, "");
+            policy.Require(caller);
+            caller = caller with { Scopes = [AccessTokenScopes.McpRead, .. policy.Scopes] };
+        }
+        else if (origin.Kind == "storage-policy")
         {
             if (kind != PlatformCapabilities.StorageMaintenance || toolName is not ("storage_cleanup_policy-preview" or "storage_cleanup_policy-apply")
                 || origin.StoragePolicy is not { } grant || grant.AppId != provider.AppId || grant.InstallationId != provider.InstallationId)

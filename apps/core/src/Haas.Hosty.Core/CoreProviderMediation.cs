@@ -112,7 +112,8 @@ internal sealed record CoreProviderPolicy(string Kind, string Operation, string 
 }
 internal sealed record CoreProviderClaims(int Version, string UserId, string PrincipalId, CoreCallerAuthority Origin,
     HostyProviderRef Provider, string? ProviderRevision, string Kind, string Operation, string Method, string Path,
-    string BodyHash, string[] ResourceIds, long Expires, CoreHistoryExportScope? Export = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskExecutorDelegation? TaskDelegation = null, CoreAgentWorkflowGrant? AgentWorkflow = null, string? ImplementationIncarnation = null);
+    string BodyHash, string[] ResourceIds, long Expires, CoreHistoryExportScope? Export = null, CoreTaskDispatchRef? TaskDispatch = null, CoreTaskExecutorDelegation? TaskDelegation = null, CoreAgentWorkflowGrant? AgentWorkflow = null, string? ImplementationIncarnation = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? LaunchRef = null);
 internal sealed record CoreProviderIntrospectionRequest(string Token, string Kind, string Key, string Operation,
     string Method, string Path, string BodyHash);
 internal sealed record CoreProviderInvocation(int Version, string UserId, string HostRole, string PrincipalId,
@@ -205,7 +206,7 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
     internal async Task<CoreProviderInvocation> IntrospectAsync(AppRecord provider, CoreProviderIntrospectionRequest input, CancellationToken ct)
     {
         var claims = ReadClaims(input.Token);
-        if (claims.Version != 2 || claims.Expires <= clock.UtcNow.ToUnixTimeSeconds() || claims.Provider.AppId != provider.Id
+        if (claims.LaunchRef is not null || claims.Version != 2 || claims.Expires <= clock.UtcNow.ToUnixTimeSeconds() || claims.Provider.AppId != provider.Id
             || claims.Provider.InstallationId != PanelIdentity.Installation(provider) || claims.ProviderRevision != provider.PermissionRevision
             || claims.Kind != input.Kind || claims.Provider.Key != input.Key || claims.Operation != input.Operation
             || claims.Method != input.Method || claims.Path != input.Path || claims.BodyHash != input.BodyHash)
@@ -217,7 +218,7 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
     {
         try
         {
-            if (token.Length > 32768 || !token.StartsWith(Prefix, StringComparison.Ordinal)) throw new FormatException();
+            if (string.IsNullOrEmpty(token) || token.Length > 32768 || !token.StartsWith(Prefix, StringComparison.Ordinal)) throw new FormatException();
             var parts = token[Prefix.Length..].Split('.');
             if (parts.Length != 2 || !signing.Verify(Encoding.UTF8.GetBytes(Prefix + parts[0]), Decode(parts[1]))) throw new FormatException();
             return JsonSerializer.Deserialize(Decode(parts[0]), CoreJson.TypeInfo<CoreProviderClaims>()) ?? throw new FormatException();
@@ -239,6 +240,9 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
                 ? claims.ResourceIds.Length != 1 || !Guid.TryParseExact(claims.ResourceIds[0], "D", out _)
                 : claims.ResourceIds.Length != 0))
             throw new AppIdentityException("token_invalid", "The credential does not authorize an external session start for this installation.");
+        if (claims.LaunchRef is { } reference &&
+            (await ReadLaunchAsync(consumer, new(reference, claims.ResourceIds.Single()), ct)).Claims is null)
+            throw LaunchDenied();
         await InspectClaims(consumer, claims, new(token, claims.Kind, claims.Provider.Key, claims.Operation,
             claims.Method, claims.Path, claims.BodyHash), ct);
         return claims;
@@ -256,6 +260,9 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         var caller = await authorization.RevalidateAsync(claims.Origin, claims.UserId, claims.PrincipalId, claims.Kind, claims.Provider, policy.ToolName, ct);
         policy.Require(caller);
         var descriptor = await ResolveAsync(caller, claims.Provider, claims.Kind, ct);
+        if (claims.LaunchRef is not null && !descriptor.Available && descriptor.Incarnation == claims.ImplementationIncarnation
+            && descriptor.Version == 1 && (policy.Capability is null || descriptor.Capabilities.Contains(policy.Capability)))
+            throw new CoreProviderException("provider_unavailable", "The launching installation is temporarily unavailable.", 503, true);
         if (!descriptor.Available || descriptor.Incarnation != claims.ImplementationIncarnation || descriptor.Version != 1 || policy.Capability is { } capability && !descriptor.Capabilities.Contains(capability))
             throw new AppIdentityException("provider_unavailable", "The reviewed provider interface changed or is unavailable.");
         if (policy.Kind == PlatformCapabilities.StorageMaintenance)
