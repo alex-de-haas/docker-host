@@ -33,6 +33,29 @@ explicitly in CLI operations. Do not edit Core's private registry or stop/remove
 raw Docker commands. A refused operation explains a missing permission or unavailable capability;
 report it and preserve work, rather than changing credentials or clients to bypass the refusal.
 
+## Optional workspace progress
+
+Use the logical `workspaceId` for the whole workspace. Read `workspace_progress_get` to
+recover after a fresh start. Treat the checklist as shared work data. Check relevant code,
+artifacts and test evidence before relying on an old result. A recorded assignment alone
+does not establish that its session is still running.
+
+- Carry the observed `allocation` as `expectedAllocation` on every progress mutation.
+  If it changes, recheck which workspace and steps the task belongs to before continuing.
+- For substantial work, use `workspace_progress_create` with a goal and stable step IDs.
+  Reuse repository deliverable IDs where practical. Group related steps by phase if useful.
+  Use `workspace_progress_update` with the latest plan revision to add or edit pending steps.
+- Use `workspace_progress_step` with the observed step revision for `in_progress`, then
+  `completed` with the result and verification. Keep other sessions' steps intact.
+  Use `blocked` or `waiting_for_input` with a reason and a next action when work stalls.
+  Skip a step only for an agreed scope decision and record why. Keep required unrun tests open.
+- On a conflict, read again. Check participants and the work itself before deliberately
+  taking over a stale assignment. After a lost response retry the identical request and UUID.
+- Call `workspace_progress_complete` when all steps are accounted for. Preserve the
+  repository's own plan and closeout rules. Check `workflow_status` before workspace
+  completion and review deletion details before deletion. Relay any progress warning.
+  Cleanup still needs its own authorization.
+
 ## Source And Preview
 
 Runtime source, a registered development workspace and an agent's current directory are different

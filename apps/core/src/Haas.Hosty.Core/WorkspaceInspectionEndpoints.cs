@@ -15,6 +15,10 @@ internal sealed class WorkspaceInspectionAuthorization(AppServiceTokenService se
     }
 
     public async Task<string> RequireAsync(HttpRequest request, string appId, CancellationToken ct, bool manage = false)
+        => (await RequireCallerAsync(request, appId, ct, manage)).UserId;
+
+    internal async Task<(AppRecord App, string UserId)> RequireCallerAsync(
+        HttpRequest request, string appId, CancellationToken ct, bool manage)
     {
         if (!services.ValidateToken(appId, CoreSessionAuthorization.ReadBearerToken(request) ?? ""))
             throw new AppIdentityException("token_invalid", "An app service token is required.");
@@ -30,7 +34,7 @@ internal sealed class WorkspaceInspectionAuthorization(AppServiceTokenService se
         var userId = (await identity.RequireActivityAsync(token, appId, ct)).UserId;
         if (!(await users.ReadAsync(ct)).Users.Any(u => u.Id == userId && !u.Disabled && u.Role == "host.admin"))
             throw new AppIdentityException("admin_required", "Workspace inspection requires a current administrator.");
-        return userId;
+        return (app, userId);
     }
 }
 
@@ -153,7 +157,7 @@ internal static class WorkspaceInspectionEndpoints
             await Handle(async () => await service.DiffAsync(workspaceId, id, await auth.RequireAsync(request, appId, ct),
                 new(request.Query["path"].ToString(), request.Query["view"].ToString() is { Length: > 0 } view ? view : "session"), ct)));
     }
-    private static async Task<IResult> Handle<T>(Func<Task<T>> action)
+    internal static async Task<IResult> Handle<T>(Func<Task<T>> action)
     {
         try { return CoreJson.Json(await action()); }
         catch (PublicationException ex)

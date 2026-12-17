@@ -105,7 +105,7 @@ internal sealed partial class WorkspaceInspectionService(DevelopmentWorkspaceSer
         WorkspaceWorkflowCommand? input, CancellationToken ct)
     {
         var owner = await WorkflowOwnerAsync(workspaceId, userId, ct);
-        if (kind is null) return await workspaces.WorkflowAsync(owner, ct);
+        if (kind is null) return await workspaces.ObservedWorkflowAsync(owner, ct);
         var heads = kind is "complete" or "delete" && publications is not null
             ? await publications.MergedWorkspaceHeadsAsync(owner, ct, userId) : new Dictionary<string, string>();
         return await workspaces.ChangeWorkflowAsync(owner, userId, kind is "pause-confirm" or "close-confirm" or "defer-confirm" ? kind[..^8] : kind, input!, heads, ct, prepareOnly: kind is "pause" or "close");

@@ -36,6 +36,14 @@ Use a short English description of the task when naming a new workspace for Git 
 when the conversation is in another language. Core derives its branch from that name.
 For example, use `Fix sign-in` for «Исправить вход». Use the exact branch Core returns.
 
+Workspace progress is optional. For multi-step work in a registered workspace, use
+`workspace_progress_get` when available. Reuse an existing checklist, or create one when
+it helps. Small fixes can skip tracking. Claim your step, record verified results as you go
+and leave blockers with a concrete next action. Check the actual work before resuming.
+Independent steps may run in parallel. Finishing progress leaves the workspace open.
+Before completing or deleting a workspace, surface any unfinished progress warning to the
+operator. The warning itself requires no extra approval.
+
 The `hosty-platform` package contains more operating guidance. Select `hosty-app-skill` for app
 creation, SDK integration and development. Optional packages load through the native agent's skill
 mechanism; this introduction is standing context supplied separately by Harness.

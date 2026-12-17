@@ -4,7 +4,11 @@ internal sealed record WorkspaceWorkflowCommand(string RequestId, long ExpectedR
 internal sealed record WorkspaceWorkflowOperation(string Id, string Kind, long ExpectedRevision, string State, string? Error = null);
 internal sealed record WorkspaceWorkflow(string State = "in-progress", long Revision = 0,
     DateTimeOffset? CompletedAt = null, string? ChangedBy = null, Dictionary<string, string>? Heads = null,
-    WorkspaceWorkflowOperation[]? Operations = null, string? Closure = null, DateTimeOffset? UpdatedAt = null);
+    WorkspaceWorkflowOperation[]? Operations = null, string? Closure = null, DateTimeOffset? UpdatedAt = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public WorkspaceProgressWarning? ProgressWarning { get; init; }
+}
 
 internal sealed partial class DevelopmentWorkspaceService
 {
@@ -61,12 +65,16 @@ internal sealed partial class DevelopmentWorkspaceService
             // Detaching the creator removes its conversation's workflow association, but does
             // not change the retained allocation owner or grant access to its former source.
             if (await SessionDetachedAsync(actor, ct)) return new WorkspaceWorkflow();
-            return await WorkflowAsync(await SessionResourceOwnerAsync(actor, ct), ct);
+            return await ObservedWorkflowAsync(await SessionResourceOwnerAsync(actor, ct), ct);
         }, ct);
 
     private string WorkflowPath(WorkspaceOwner owner) => System.IO.Path.Combine(Root, "workflows", Hash(OwnerIdentity(owner)) + ".json");
     internal async Task<WorkspaceWorkflow> WorkflowAsync(WorkspaceOwner owner, CancellationToken ct)
         => await recordCache.ReadAsync<WorkspaceWorkflow>(WorkflowPath(owner), ct) ?? new();
+    // Progress is a separate observation. Never persist its warning in workflow receipts or use
+    // it for revision comparisons, admission checks or the background source observer.
+    internal async Task<WorkspaceWorkflow> ObservedWorkflowAsync(WorkspaceOwner owner, CancellationToken ct)
+        => (await WorkflowAsync(owner, ct)) with { ProgressWarning = await ProgressWarningAsync(owner, ct) };
     private async Task SaveWorkflow(WorkspaceOwner owner, WorkspaceWorkflow value)
     {
         var previous = await WorkflowAsync(owner, default);
@@ -109,11 +117,12 @@ internal sealed partial class DevelopmentWorkspaceService
             RequestId(input.RequestId);
             if (kind is not ("complete" or "resume" or "pause" or "defer" or "delete" or "close")) throw Error("operation_invalid", "Unknown workspace workflow action.");
             var state = await WorkflowAsync(owner, ct);
+            var warning = await ProgressWarningAsync(owner, ct);
             var prior = state.Operations?.FirstOrDefault(o => o.Id == input.RequestId);
             if (prior is not null)
             {
                 if (prior.Kind != kind || prior.ExpectedRevision != input.ExpectedRevision) throw Error("request_conflict", "Reuse the original workspace action and revision.");
-                if (prior.State == "succeeded") return state;
+                if (prior.State == "succeeded") return state with { ProgressWarning = warning };
             }
             else if (state.Operations?.Any(o => o.State == "pending") == true)
                 throw Error("operation_pending", "Recover the pending workspace action with its original requestId and revision.");
@@ -130,7 +139,8 @@ internal sealed partial class DevelopmentWorkspaceService
             }
             var trees = all.ToArray();
             if (trees.Length == 0) throw Error("not_found", "There is no workspace to complete.");
-            if (IsPauseAction(kind)) return await CloseWorkflow(owner, actor, kind, input, state, trees, prepareOnly, ct);
+            if (IsPauseAction(kind))
+                return (await CloseWorkflow(owner, actor, kind, input, state, trees, prepareOnly, ct)) with { ProgressWarning = warning };
             if (trees.Any(w => w.Operations.Any(o => o.State is "pending" or "unknown" && o.Kind != "cleanup")))
                 throw Error("operation_pending", "Resolve outstanding source operations before changing workspace state.");
             if (trees.Any(w => w.Leases.Length > 0)) throw Error("in_use", "An agent still holds an activity lease. Stop it and verify its exit first.");
@@ -192,7 +202,7 @@ internal sealed partial class DevelopmentWorkspaceService
                     var op = new WorkspaceWorkflowOperation(input.RequestId, kind, input.ExpectedRevision, "pending");
                     state = state with { Operations = [.. (state.Operations ?? []).Where(o => o.Id != op.Id), op] };
                     await SaveWorkflow(owner, state);
-                    if (prepareOnly) return state;
+                    if (prepareOnly) return state with { ProgressWarning = warning };
                     try
                     {
                         foreach (var original in trees)
@@ -219,6 +229,6 @@ internal sealed partial class DevelopmentWorkspaceService
             state = state with { Revision = state.Revision + 1, ChangedBy = actor,
                 Operations = [.. (state.Operations ?? []).Where(o => o.Id != input.RequestId), new(input.RequestId, kind, input.ExpectedRevision, "succeeded")] };
             await SaveWorkflow(owner, state);
-            return state;
+            return state with { ProgressWarning = warning };
         }, ct);
 }

@@ -8,7 +8,11 @@ internal sealed record WorkspaceDiscardTree(string Id, string Repository, string
     string Fingerprint, string[] ChangedFiles, string[] UntrackedFiles, string[] IgnoredFiles, int UnmergedCommits);
 internal sealed record WorkspaceDiscardResource(string Id, string Kind, string Name, string? DataPath, string State, long Revision);
 internal sealed record WorkspaceDiscardPlan(string WorkspaceId, string Name, long Revision, string Digest,
-    DateTimeOffset ExpiresAt, WorkspaceDiscardTree[] Trees, WorkspaceDiscardResource[] Resources, string[] Blockers, string[]? RemovedTrees = null, string[]? Warnings = null, WorkspaceDeleteReturn[]? ReturnTargets = null);
+    DateTimeOffset ExpiresAt, WorkspaceDiscardTree[] Trees, WorkspaceDiscardResource[] Resources, string[] Blockers, string[]? RemovedTrees = null, string[]? Warnings = null, WorkspaceDeleteReturn[]? ReturnTargets = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public WorkspaceProgressWarning? ProgressWarning { get; init; }
+}
 internal sealed record WorkspaceDiscardItem(string Id, string State, string? Kind = null);
 internal sealed record WorkspaceDiscardProgress(string WorkspaceId, string RequestId, string State, WorkspaceDiscardApply Command,
     WorkspaceDiscardItem[] Trees, WorkspaceDiscardItem[] Resources, string? Error = null, WorkspaceDeleteActivity[]? Activity = null, string? AttachedChatDelivery = null);
@@ -115,8 +119,19 @@ internal sealed partial class DevelopmentWorkspaceService
             var plan = await BuildDiscardPlan(owner, resources, ct);
             plan = plan with { Digest = Hash(actor + "\n" + CoreJson.Text(owner) + "\n" + CoreJson.Text(plan)) };
             await JsonStorage.WriteAsync(DiscardReviewPath(plan.Digest), new WorkspaceDiscardReview(actor, owner, plan), restrictToOwner: true);
-            return plan;
+            // The warning is display-only, outside the persisted review and its digest.
+            return await WithProgressWarningAsync(owner, plan, ct);
         }, ct);
+
+    private async Task<WorkspaceDiscardPlan> WithProgressWarningAsync(WorkspaceOwner owner, WorkspaceDiscardPlan plan, CancellationToken ct)
+    {
+        var warning = await ProgressWarningAsync(owner, ct);
+        return warning is null ? plan : plan with
+        {
+            ProgressWarning = warning,
+            Warnings = [.. plan.Warnings ?? [], warning.Message]
+        };
+    }
 
     private static void RequireDiscardActor(WorkspaceOwner owner, string actor)
     {

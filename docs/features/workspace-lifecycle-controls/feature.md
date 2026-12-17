@@ -1,6 +1,6 @@
 ---
 created: 2026-10-16
-updated: 2026-12-11
+updated: 2026-12-17
 summary: Core coordinates pause, verified completion and explicit workspace deletion while protecting source used by Core or ordinary applications.
 components: [apps/core, apps/harness]
 ---
@@ -16,6 +16,10 @@ activity. A new empty or fully merged workspace remains in progress until an exp
 The `list_workspaces` tool and `/api/workspaces/v1/query` return the logical `workflowState` and
 available `completedAt` on each authorized worktree row. An optional `workflowState` filter selects
 matching workspaces while preserving their worktree rows and allocation `state`.
+
+When an optional [workspace checklist](../workspace-progress/feature.md) remains open, workflow
+observations and deletion previews include a `progressWarning`. Clients can display it before
+the operator acts. It adds no admission condition and leaves the workflow revision unchanged.
 
 An authorized operator or Harness agent requests completion. Core reobserves every owned repository,
 refuses dirty/conflicted/unavailable source, active writer leases and unresolved source operations,
