@@ -28,11 +28,18 @@ internal sealed partial class DevelopmentWorkspaceService
     }
 
     // Authorization and group lookup happen in the caller, including for a read with no checklist.
-    internal async Task<WorkspaceProgressView> GetProgressAsync(WorkspaceOwner owner, CancellationToken ct)
-    {
-        var record = await ReadProgressAsync(owner, ct);
-        return new(WorkspaceIdFor(owner), record?.Revision ?? 0, record?.Progress);
-    }
+    internal Task<WorkspaceProgressView> GetProgressAsync(WorkspaceOwner owner, CancellationToken ct)
+        => Locked(Hash(OwnerIdentity(owner)), async () =>
+        {
+            var record = await ReadProgressAsync(owner, ct);
+            return new WorkspaceProgressView(WorkspaceIdFor(owner), record?.Revision ?? 0, record?.Progress,
+                await ProgressAllocationAsync(owner, ct));
+        }, ct);
+
+    // Re-creating a deleted workspace can reuse its logical ID. Bind requests to this
+    // allocation, even before a checklist exists and when a session changes workspace.
+    private async Task<string> ProgressAllocationAsync(WorkspaceOwner owner, CancellationToken ct)
+        => Hash(WorkspaceIdFor(owner) + "\n" + await JsonStorage.ReadAsync<string>(AllocationGenerationPath(owner), ct));
 
     internal async Task<WorkspaceProgressWarning?> ProgressWarningAsync(WorkspaceOwner owner, CancellationToken ct)
     {
@@ -61,6 +68,9 @@ internal sealed partial class DevelopmentWorkspaceService
             var trees = (await ListAsync(null, true, ct)).Workspaces.Where(t => t.WorkspaceId == workspaceId).ToArray();
             if (trees.Length == 0) throw Error("not_found", "Workspace not found.");
 
+            var allocation = await ProgressAllocationAsync(owner, ct);
+            if (input.ExpectedAllocation != allocation)
+                throw Error("allocation_conflict", "Workspace allocation changed. Read progress again before deciding what applies.");
             var snapshot = await ReadProgressAsync(owner, ct);
             var actorId = Hash(OwnerIdentity(actor));
             var requestId = Guid.Parse(input.RequestId).ToString("N");
@@ -78,7 +88,7 @@ internal sealed partial class DevelopmentWorkspaceService
             {
                 if (prior.Fingerprint != fingerprint)
                     throw Error("request_conflict", "Reuse the original actor, action and arguments with this requestId.");
-                return new WorkspaceProgressView(workspaceId, snapshot!.Revision, snapshot.Progress);
+                return new WorkspaceProgressView(workspaceId, snapshot!.Revision, snapshot.Progress, allocation);
             }
 
             await RequireOpenWorkflow(owner, ct);
@@ -93,7 +103,7 @@ internal sealed partial class DevelopmentWorkspaceService
             await JsonStorage.WriteAsync(ProgressPath(owner), next, restrictToOwner: true);
             // The inspection stream filters by worktree ID. Any one child invalidates this group.
             observationState?.Publish(trees[0].Id);
-            return new WorkspaceProgressView(workspaceId, next.Revision, progress);
+            return new WorkspaceProgressView(workspaceId, next.Revision, progress, allocation);
         }, ct);
 
     private static WorkspaceProgress ApplyProgress(WorkspaceProgressRecord? record, WorkspaceProgressCommand input,

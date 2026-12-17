@@ -17,7 +17,10 @@ infer success from a finished turn or require progress for a small fix.
 
 Use the aggregate `workspaceId` returned by preparation. Each [Core MCP](../core-mcp/feature.md)
 mutation accepts `workspaceId` and an `input` object containing a UUID `requestId` and the
-operation fields. The matching HTTP endpoints use the input object directly, under
+operation fields. Read progress first and pass its opaque `allocation` as `expectedAllocation`
+on every mutation. It remains stable across changes to the checklist and attached repositories.
+A request from a previous allocation or a different workspace fails even if the same step ID
+and revision exist. The matching HTTP endpoints use the input object directly, under
 `/api/workspaces/v1/{workspaceId}/progress`.
 
 | Tool | HTTP | Input and behavior |

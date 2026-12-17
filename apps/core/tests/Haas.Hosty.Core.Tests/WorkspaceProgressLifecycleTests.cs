@@ -10,12 +10,13 @@ public sealed partial class CoreLifecycleServiceTests
         using var f = await DiscardFixtureAsync();
         var service = f.Service;
         var owner = f.Owner;
+        var allocation = (await service.GetProgressAsync(owner, default)).Allocation;
         var inspection = new WorkspaceInspectionService(service, f.F.Apps, f.F.Clock);
         var initial = await inspection.WorkflowAsync(f.Tree.WorkspaceId, owner.UserId, null, null, default);
         Assert.DoesNotContain("progressWarning", CoreJson.Text(initial));
-        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(),
+        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(), allocation,
             "Deliver a change", [new("D1", "Verify replay"), new("D2", "Update the documentation")]), default);
-        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressStep(Guid.NewGuid().ToString(),
+        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation,
             "D1", 1, "blocked", "Missing input", "Provide a fixture"), default);
 
         var observed = await inspection.WorkflowAsync(f.Tree.WorkspaceId, owner.UserId, null, null, default);
@@ -44,10 +45,14 @@ public sealed partial class CoreLifecycleServiceTests
         using var f = await DiscardFixtureAsync(external: true);
         var service = f.Service;
         var owner = f.Owner;
+        var allocation = (await service.GetProgressAsync(owner, default)).Allocation;
         var cleanup = DeleteCleanup(f);
         var id = f.Tree.WorkspaceId;
-        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(),
-            "Deliver a change", [new("D1", "Verify replay")]), default);
+        var create = new WorkspaceProgressCreate(Guid.NewGuid().ToString(), allocation,
+            "Deliver a change", [new("D1", "Verify replay"), new("D2", "Document the result")]);
+        await service.ChangeProgressAsync(owner, owner, create, default);
+        var done = new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "D1", 1, "completed", "Original tests passed");
+        await service.ChangeProgressAsync(owner, owner, done, default);
         var heads = new Dictionary<string, string>();
         var paused = await service.ChangeWorkflowAsync(owner, owner.UserId, "pause", new(Guid.NewGuid().ToString(), 0), heads, default);
         Assert.Equal("closed", paused.Closure);
@@ -65,8 +70,18 @@ public sealed partial class CoreLifecycleServiceTests
         var replacement = await service.PrepareAsync(owner, ExternalPrepare(), default);
         Assert.Equal(id, replacement.WorkspaceId);
         Assert.NotEqual(f.Tree.Id, replacement.Id);
-        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(),
-            "A new goal", [new("D1", "A new task")]), default);
+        var fresh = await service.GetProgressAsync(owner, default);
+        Assert.NotEqual(allocation, fresh.Allocation);
+        Assert.Equal("workspace_allocation_conflict", (await Assert.ThrowsAsync<AppLifecycleException>(() =>
+            service.ChangeProgressAsync(owner, owner, create, default))).Code);
+        Assert.Null((await service.GetProgressAsync(owner, default)).Progress);
+
+        // A new step can reuse both the ID and the revision of the previous allocation.
+        var current = await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(),
+            fresh.Allocation, "A new goal", [new("D1", "A new task")]), default);
+        Assert.Equal("workspace_allocation_conflict", (await Assert.ThrowsAsync<AppLifecycleException>(() =>
+            service.ChangeProgressAsync(owner, owner, done, default))).Code);
+        Assert.Equal(CoreJson.Text(current), CoreJson.Text(await service.GetProgressAsync(owner, default)));
         Assert.Equal("removed", (await cleanup.ApplyDeleteAsync(id, owner.UserId, null, request, default)).State);
         Assert.NotNull(await service.ProgressWarningAsync(owner, default));
     }
@@ -77,9 +92,10 @@ public sealed partial class CoreLifecycleServiceTests
         using var f = await DiscardFixtureAsync();
         var service = f.Service;
         var owner = f.Owner;
+        var allocation = (await service.GetProgressAsync(owner, default)).Allocation;
         var id = f.Tree.WorkspaceId;
         var cleanup = DeleteCleanup(f);
-        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(),
+        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(), allocation,
             "Deliver a change", [new("D1", "Verify replay")]), default);
         var path = Path.Combine(f.F.Paths.CoreRoot, "development", "progress", id + ".json");
         await File.WriteAllTextAsync(path, "{");
@@ -103,12 +119,13 @@ public sealed partial class CoreLifecycleServiceTests
         using var f = await DiscardFixtureAsync();
         var service = f.Service;
         var owner = f.Owner;
-        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(),
+        var allocation = (await service.GetProgressAsync(owner, default)).Allocation;
+        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(), allocation,
             "Deliver a change", [new("D1", "Verify replay")]), default);
         var review = await service.PrepareDiscardAsync(owner, owner.UserId, [], default);
         Assert.NotNull(review.ProgressWarning);
         Assert.Empty(review.Blockers);
-        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressStep(Guid.NewGuid().ToString(),
+        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation,
             "D1", 1, "blocked", "Missing input", "Provide a fixture"), default);
         var command = DiscardInput(review);
         await service.AdmitDiscardAsync(owner, owner.UserId, command, [], default);

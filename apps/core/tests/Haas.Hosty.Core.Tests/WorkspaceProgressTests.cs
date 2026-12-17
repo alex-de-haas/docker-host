@@ -15,16 +15,17 @@ public sealed partial class CoreLifecycleServiceTests
         var other = owner with { SessionId = "second-session" };
         var tree = await service.PrepareAsync(owner, WorkspaceRequest(), default);
         var before = await service.GetProgressAsync(owner, default);
+        var allocation = before.Allocation;
         Assert.Equal(0, before.Revision);
         Assert.Null(before.Progress);
         using var listener = events.Subscribe(owner.UserId, false, workspaces: true);
-        var create = new WorkspaceProgressCreate(Guid.NewGuid().ToString(), "Deliver the workspace change",
+        var create = new WorkspaceProgressCreate(Guid.NewGuid().ToString(), allocation, "Deliver the workspace change",
             [new("D1", "Build", "Implementation"), new("D2", "Verify", "Acceptance")]);
         await service.ChangeProgressAsync(owner, owner, create, default);
         Assert.True(listener.Reader.TryRead(out var notification));
         Assert.Equal(tree.Id, notification.Data);
-        var first = new WorkspaceProgressStep(Guid.NewGuid().ToString(), "D1", 1, "in_progress");
-        var second = new WorkspaceProgressStep(Guid.NewGuid().ToString(), "D2", 1, "in_progress");
+        var first = new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "D1", 1, "in_progress");
+        var second = new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "D2", 1, "in_progress");
         await Task.WhenAll(service.ChangeProgressAsync(owner, owner, first, default),
             service.ChangeProgressAsync(owner, other, second, default));
         var parallel = await service.GetProgressAsync(owner, default);
@@ -32,16 +33,16 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.Equal(owner.SessionId, parallel.Progress!.Steps[0].Actor!.SessionId);
         Assert.Equal(other.SessionId, parallel.Progress.Steps[1].Actor!.SessionId);
         Assert.All(parallel.Progress.Steps, step => Assert.Equal(2, step.Revision));
-        var transfer = new WorkspaceProgressStep(Guid.NewGuid().ToString(), "D1", 2, "in_progress");
+        var transfer = new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "D1", 2, "in_progress");
         Assert.Equal("workspace_step_conflict", (await Assert.ThrowsAsync<AppLifecycleException>(() =>
             service.ChangeProgressAsync(owner, other, transfer, default))).Code);
         await service.ChangeProgressAsync(owner, other, transfer with { TakeOver = true }, default);
         Assert.Equal("workspace_revision_conflict", (await Assert.ThrowsAsync<AppLifecycleException>(() =>
-            service.ChangeProgressAsync(owner, owner, new WorkspaceProgressStep(Guid.NewGuid().ToString(), "D1",
+            service.ChangeProgressAsync(owner, owner, new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "D1",
                 2, "completed", "Late result"), default))).Code);
-        var done = new WorkspaceProgressStep(Guid.NewGuid().ToString(), "D1", 3, "completed", "Build passed at head A");
+        var done = new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "D1", 3, "completed", "Build passed at head A");
         await service.ChangeProgressAsync(owner, other, done, default);
-        var blocked = new WorkspaceProgressStep(Guid.NewGuid().ToString(), "D2", 2, "blocked", "Fixture missing", "Rebuild the fixture");
+        var blocked = new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "D2", 2, "blocked", "Fixture missing", "Rebuild the fixture");
         await service.ChangeProgressAsync(owner, other, blocked, default);
 
         var restarted = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock);
@@ -57,12 +58,12 @@ public sealed partial class CoreLifecycleServiceTests
 
         var resume = owner with { SessionId = "new-session" };
         var resumed = await restarted.ChangeProgressAsync(owner, resume,
-            new WorkspaceProgressStep(Guid.NewGuid().ToString(), "D2", 3, "in_progress"), default);
+            new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "D2", 3, "in_progress"), default);
         Assert.Equal("Rebuild the fixture", resumed.Progress!.Steps[1].NextAction);
         var verified = await restarted.ChangeProgressAsync(owner, resume,
-            new WorkspaceProgressStep(Guid.NewGuid().ToString(), "D2", 4, "completed", "Fixture rebuilt and tested"), default);
+            new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "D2", 4, "completed", "Fixture rebuilt and tested"), default);
         var closed = await restarted.ChangeProgressAsync(owner, resume,
-            new WorkspaceProgressComplete(Guid.NewGuid().ToString(), verified.Revision, "All checks passed"), default);
+            new WorkspaceProgressComplete(Guid.NewGuid().ToString(), allocation, verified.Revision, "All checks passed"), default);
         Assert.NotNull(closed.Progress!.CompletedAt);
         Assert.Null(await restarted.ProgressWarningAsync(owner, default));
         var workflow = await restarted.WorkflowAsync(owner, default);
@@ -79,40 +80,41 @@ public sealed partial class CoreLifecycleServiceTests
         var service = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock);
         var owner = ExternalOwner();
         await service.PrepareAsync(owner, ExternalPrepare(), default);
+        var allocation = (await service.GetProgressAsync(owner, default)).Allocation;
         static string Id() => Guid.NewGuid().ToString();
         Task<WorkspaceProgressView> Send(WorkspaceProgressCommand command)
             => service.ChangeProgressAsync(owner, owner, command, default);
         async Task Fails(WorkspaceProgressCommand command, string code = "progress_invalid")
             => Assert.Equal("workspace_" + code, (await Assert.ThrowsAsync<AppLifecycleException>(() => Send(command))).Code);
 
-        await Fails(new WorkspaceProgressCreate(Id(), "Empty", []));
-        await Fails(new WorkspaceProgressCreate(Id(), "Duplicate", [new("X", "Step"), new("X", "Repeat")]));
-        await Fails(new WorkspaceProgressCreate(Id(), "Invalid", [new(" ", "Bad ID")]));
-        await Fails(new WorkspaceProgressCreate(Id(), "Invalid", [null!]));
-        await Fails(new WorkspaceProgressCreate(Id(), "Invalid", [new("X", new string('a', 301))]));
-        await Fails(new WorkspaceProgressCreate(Id(), "Invalid", null!));
-        var initial = new WorkspaceProgressCreate(Id(), "Goal", [new("X", "Prepare")]);
+        await Fails(new WorkspaceProgressCreate(Id(), allocation, "Empty", []));
+        await Fails(new WorkspaceProgressCreate(Id(), allocation, "Duplicate", [new("X", "Step"), new("X", "Repeat")]));
+        await Fails(new WorkspaceProgressCreate(Id(), allocation, "Invalid", [new(" ", "Bad ID")]));
+        await Fails(new WorkspaceProgressCreate(Id(), allocation, "Invalid", [null!]));
+        await Fails(new WorkspaceProgressCreate(Id(), allocation, "Invalid", [new("X", new string('a', 301))]));
+        await Fails(new WorkspaceProgressCreate(Id(), allocation, "Invalid", null!));
+        var initial = new WorkspaceProgressCreate(Id(), allocation, "Goal", [new("X", "Prepare")]);
         await Send(initial);
         await Fails(initial with { RequestId = Id() }, "progress_exists");
-        await Fails(new WorkspaceProgressStep(Id(), "X", 1, "completed"));
-        await Fails(new WorkspaceProgressStep(Id(), "X", 1, "skipped"));
-        await Fails(new WorkspaceProgressStep(Id(), "X", 1, "waiting_for_input", "Need confirmation"));
-        await Fails(new WorkspaceProgressStep(Id(), "X", 1, "bogus"));
-        await Fails(new WorkspaceProgressComplete(Id(), 1), "progress_incomplete");
-        var first = await Send(new WorkspaceProgressStep(Id(), "X", 1, "completed", "Verified setup"));
+        await Fails(new WorkspaceProgressStep(Id(), allocation, "X", 1, "completed"));
+        await Fails(new WorkspaceProgressStep(Id(), allocation, "X", 1, "skipped"));
+        await Fails(new WorkspaceProgressStep(Id(), allocation, "X", 1, "waiting_for_input", "Need confirmation"));
+        await Fails(new WorkspaceProgressStep(Id(), allocation, "X", 1, "bogus"));
+        await Fails(new WorkspaceProgressComplete(Id(), allocation, 1), "progress_incomplete");
+        var first = await Send(new WorkspaceProgressStep(Id(), allocation, "X", 1, "completed", "Verified setup"));
         Assert.Null(first.Progress!.Steps[0].Actor!.SessionId);
-        await Fails(new WorkspaceProgressUpdate(Id(), 1, "Stale edit"), "revision_conflict");
-        await Fails(new WorkspaceProgressUpdate(Id(), 2, "New goal", [new("Y", "Test"), new("X", "Replace")]), "step_conflict");
+        await Fails(new WorkspaceProgressUpdate(Id(), allocation, 1, "Stale edit"), "revision_conflict");
+        await Fails(new WorkspaceProgressUpdate(Id(), allocation, 2, "New goal", [new("Y", "Test"), new("X", "Replace")]), "step_conflict");
         Assert.Equal(CoreJson.Text(first), CoreJson.Text(await service.GetProgressAsync(owner, default)));
-        var added = await Send(new WorkspaceProgressUpdate(Id(), 2, "Updated goal", [new("Y", "Verify")]));
+        var added = await Send(new WorkspaceProgressUpdate(Id(), allocation, 2, "Updated goal", [new("Y", "Verify")]));
         Assert.Equal("Verified setup", added.Progress!.Steps[0].Result);
         Assert.Equal(2, added.Progress.Steps.Length);
-        await Send(new WorkspaceProgressUpdate(Id(), 3, Steps: [new("Y", "Check audio", "Optional")]));
-        await Fails(new WorkspaceProgressStep(Id(), "Y", 1, "completed", "Stale test"), "revision_conflict");
-        await Send(new WorkspaceProgressStep(Id(), "Y", 2, "skipped", "Owner excluded audio from the scope"));
-        await Fails(new WorkspaceProgressComplete(Id(), 4), "revision_conflict");
-        await Send(new WorkspaceProgressComplete(Id(), 5));
-        var reopened = await Send(new WorkspaceProgressStep(Id(), "Y", 3, "pending"));
+        await Send(new WorkspaceProgressUpdate(Id(), allocation, 3, Steps: [new("Y", "Check audio", "Optional")]));
+        await Fails(new WorkspaceProgressStep(Id(), allocation, "Y", 1, "completed", "Stale test"), "revision_conflict");
+        await Send(new WorkspaceProgressStep(Id(), allocation, "Y", 2, "skipped", "Owner excluded audio from the scope"));
+        await Fails(new WorkspaceProgressComplete(Id(), allocation, 4), "revision_conflict");
+        await Send(new WorkspaceProgressComplete(Id(), allocation, 5));
+        var reopened = await Send(new WorkspaceProgressStep(Id(), allocation, "Y", 3, "pending"));
         Assert.Null(reopened.Progress!.CompletedAt);
         Assert.Equal("pending", reopened.Progress.Steps[1].Status);
         Assert.Equal(1, (await service.ProgressWarningAsync(owner, default))!.RemainingSteps);

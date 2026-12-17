@@ -788,7 +788,7 @@ public sealed class ExternalWorkspaceMcpHttpTests
         Assert.Equal(expected.Order(StringComparer.Ordinal), tools.Select(tool => tool.GetProperty("name").GetString()!).Order(StringComparer.Ordinal));
         var progressSchema = tools.Single(tool => tool.GetProperty("name").GetString() == "workspace_progress_step").GetProperty("inputSchema");
         var stepProperties = progressSchema.GetProperty("properties").GetProperty("input").GetProperty("properties");
-        Assert.Equal(new[] { "expectedStepRevision", "nextAction", "requestId", "result", "status", "stepId", "takeOver" },
+        Assert.Equal(new[] { "expectedAllocation", "expectedStepRevision", "nextAction", "requestId", "result", "status", "stepId", "takeOver" },
             stepProperties.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
         var commitSchema = tools.Single(tool => tool.GetProperty("name").GetString() == "commit_workspace").GetProperty("inputSchema");
         Assert.True(commitSchema.GetProperty("properties").TryGetProperty("reviewId", out _));
@@ -970,6 +970,7 @@ public sealed class ExternalWorkspaceMcpHttpTests
         var workspaceId = tree.GetProperty("workspaceId").GetString()!;
         var route = $"/api/workspaces/v1/{workspaceId}/progress";
         var empty = await ToolAsync(client, token, "workspace_progress_get", new { workspaceId });
+        var allocation = empty.GetProperty("allocation").GetString()!;
         Assert.Equal(0, empty.GetProperty("revision").GetInt64());
         Assert.Equal(JsonValueKind.Null, empty.GetProperty("progress").ValueKind);
         var wrongId = await ToolAsync(client, token, "workspace_progress_get", new { workspaceId = tree.GetProperty("id").GetString() });
@@ -985,16 +986,16 @@ public sealed class ExternalWorkspaceMcpHttpTests
             return result;
         }
 
-        var created = await Change("create", new WorkspaceProgressCreate(Guid.NewGuid().ToString(),
+        var created = await Change("create", new WorkspaceProgressCreate(Guid.NewGuid().ToString(), allocation,
             "Ship the change", [new("check", "Run tests", "Verification")]));
         Assert.Equal(1, created.GetProperty("revision").GetInt64());
         var status = await ToolAsync(client, token, "workflow_status", new { input = new { workspaceId } });
         Assert.Equal(1, status.GetProperty("progressWarning").GetProperty("remainingSteps").GetInt32());
-        var updated = await Change("update", new WorkspaceProgressUpdate(Guid.NewGuid().ToString(), 1, "Verify the change"));
+        var updated = await Change("update", new WorkspaceProgressUpdate(Guid.NewGuid().ToString(), allocation, 1, "Verify the change"));
         Assert.Equal("Verify the change", updated.GetProperty("progress").GetProperty("goal").GetString());
         var step = updated.GetProperty("progress").GetProperty("steps")[0];
         Assert.Equal("Verification", step.GetProperty("phase").GetString());
-        var active = await Change("step", new WorkspaceProgressStep(Guid.NewGuid().ToString(), "check",
+        var active = await Change("step", new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "check",
             step.GetProperty("revision").GetInt64(), "in_progress"));
         step = active.GetProperty("progress").GetProperty("steps")[0];
         Assert.Equal("in_progress", step.GetProperty("status").GetString());
@@ -1003,11 +1004,11 @@ public sealed class ExternalWorkspaceMcpHttpTests
         Assert.DoesNotContain("manual:", actor.GetRawText());
         Assert.DoesNotContain(token, actor.GetRawText());
         using var refused = await client.PostAsJsonAsync(route + "/complete",
-            new WorkspaceProgressComplete(Guid.NewGuid().ToString(), active.GetProperty("revision").GetInt64()));
+            new WorkspaceProgressComplete(Guid.NewGuid().ToString(), allocation, active.GetProperty("revision").GetInt64()));
         Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-        var verified = await Change("step", new WorkspaceProgressStep(Guid.NewGuid().ToString(), "check",
+        var verified = await Change("step", new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "check",
             step.GetProperty("revision").GetInt64(), "completed", "All tests passed"));
-        var closed = await Change("complete", new WorkspaceProgressComplete(Guid.NewGuid().ToString(),
+        var closed = await Change("complete", new WorkspaceProgressComplete(Guid.NewGuid().ToString(), allocation,
             verified.GetProperty("revision").GetInt64(), "Verified"));
         Assert.Equal("Verified", closed.GetProperty("progress").GetProperty("summary").GetString());
         status = await ToolAsync(client, token, "workflow_status", new { input = new { workspaceId } });
@@ -1048,11 +1049,12 @@ public sealed class ExternalWorkspaceMcpHttpTests
             leaseId = Guid.NewGuid().ToString(), name = "Track a shared change" });
         var workspaceId = tree.GetProperty("workspaceId").GetString()!;
         var route = $"/api/workspaces/v1/{workspaceId}/progress";
+        var allocation = (await api.GetFromJsonAsync<WorkspaceProgressView>(route))!.Allocation;
         using var created = await api.PostAsJsonAsync(route + "/create", new WorkspaceProgressCreate(
-            Guid.NewGuid().ToString(), "Review a change", [new("review", "Review the code")]));
+            Guid.NewGuid().ToString(), allocation, "Review a change", [new("review", "Review the code")]));
         Assert.Equal(HttpStatusCode.OK, created.StatusCode);
 
-        var claim = new WorkspaceProgressStep(Guid.NewGuid().ToString(), "review", 1, "in_progress");
+        var claim = new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation, "review", 1, "in_progress");
         var active = await ToolAsync(client, first.Token, "workspace_progress_step", new { workspaceId, input = claim });
         var step = active.GetProperty("progress").GetProperty("steps")[0];
         Assert.Equal("first", step.GetProperty("actor").GetProperty("sessionId").GetString());

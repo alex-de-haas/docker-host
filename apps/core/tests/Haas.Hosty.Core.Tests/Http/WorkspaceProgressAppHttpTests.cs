@@ -11,7 +11,7 @@ public sealed class WorkspaceProgressAppHttpTests
     private const string First = Api + "/sessions/first/workspaces/progress";
     private const string Second = Api + "/sessions/second/workspaces/progress";
     private static string Id() => Guid.NewGuid().ToString();
-    private static WorkspaceProgressCreate Create() => new(Id(), "Verify delivery", [new("D1", "Run checks", "Verification")]);
+    private static WorkspaceProgressCreate Create(string allocation) => new(Id(), allocation, "Verify delivery", [new("D1", "Run checks", "Verification")]);
 
     [Fact]
     public async Task SessionsShareOneChecklistButClaimStepsAsTheAuthenticatedSession()
@@ -24,9 +24,10 @@ public sealed class WorkspaceProgressAppHttpTests
         var service = host.Services.GetRequiredService<DevelopmentWorkspaceService>();
         var second = tree.Owner with { SessionId = "second" };
 
-        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(Second)).StatusCode);
-        Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsJsonAsync(Second + "/create", Create())).StatusCode);
         var initial = await Read(client, First);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(Second)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsJsonAsync(Second + "/create", Create(initial.Allocation))).StatusCode);
+        var allocation = initial.Allocation;
         Assert.Equal(tree.WorkspaceId, initial.WorkspaceId);
         Assert.Equal(0, initial.Revision);
         Assert.Null(initial.Progress);
@@ -34,15 +35,15 @@ public sealed class WorkspaceProgressAppHttpTests
         var participation = await service.ParticipationAsync(tree.WorkspaceId, second.UserId, default);
         await service.ChangeSessionAsync(tree.WorkspaceId, second, "attach",
             new(Id(), participation.Revision, "Second session", "/chat/second"), default);
-        var created = await Send(client, First + "/create", Create());
+        var created = await Send(client, First + "/create", Create(allocation));
         Assert.Equal(created.Revision, (await Read(client, Second)).Revision);
-        var started = await Send(client, Second + "/step", new WorkspaceProgressStep(Id(), "D1", 1, "in_progress"));
+        var started = await Send(client, Second + "/step", new WorkspaceProgressStep(Id(), allocation, "D1", 1, "in_progress"));
         var step = Assert.Single(started.Progress!.Steps);
         Assert.Equal(second.SessionId, step.Actor!.SessionId);
         Assert.Equal(app.Id, step.Actor.AppId);
         Assert.Equal(step, Assert.Single((await Read(client, inspection)).Progress!.Steps));
 
-        var finish = new WorkspaceProgressStep(Id(), step.Id, step.Revision, "completed", "All checks passed.");
+        var finish = new WorkspaceProgressStep(Id(), allocation, step.Id, step.Revision, "completed", "All checks passed.");
         Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(First + "/step", finish)).StatusCode);
         Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(inspection + "/step", finish)).StatusCode);
         var taken = await Send(client, First + "/step", finish with { RequestId = Id(), TakeOver = true });
@@ -53,7 +54,7 @@ public sealed class WorkspaceProgressAppHttpTests
         participation = await service.ParticipationAsync(tree.WorkspaceId, second.UserId, default);
         await service.ChangeSessionAsync(tree.WorkspaceId, tree.Owner, "detach", new(Id(), participation.Revision), default);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(First)).StatusCode);
-        var complete = new WorkspaceProgressComplete(Id(), taken.Revision, "Verified.");
+        var complete = new WorkspaceProgressComplete(Id(), allocation, taken.Revision, "Verified.");
         Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsJsonAsync(First + "/complete", complete)).StatusCode);
         await Send(client, Second + "/complete", complete);
         Assert.NotNull((await Read(client, inspection)).Progress!.CompletedAt);
@@ -67,16 +68,18 @@ public sealed class WorkspaceProgressAppHttpTests
         using var client = host.CreateClient();
         var apps = host.Services.GetRequiredService<AppRegistryStore>();
         var inspection = $"{Api}/workspace-inspection/{tree.WorkspaceId}/progress";
-        var create = Create();
+        var service = host.Services.GetRequiredService<DevelopmentWorkspaceService>();
+        var allocation = (await service.GetProgressAsync(tree.Owner, default)).Allocation;
+        var create = Create(allocation);
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync(inspection)).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync(First + "/create", create)).StatusCode);
         await Authorize(host, client, app);
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"{Api}/workspace-inspection/{tree.Id}/progress")).StatusCode);
 
         var created = await Send(client, inspection + "/create", create);
-        var update = new WorkspaceProgressUpdate(Id(), created.Revision, "Verify both providers");
+        var update = new WorkspaceProgressUpdate(Id(), allocation, created.Revision, "Verify both providers");
         await Send(client, inspection + "/update", update);
-        var claimed = await Send(client, inspection + "/step", new WorkspaceProgressStep(Id(), "D1", 1, "in_progress"));
+        var claimed = await Send(client, inspection + "/step", new WorkspaceProgressStep(Id(), allocation, "D1", 1, "in_progress"));
         var actor = Assert.Single(claimed.Progress!.Steps).Actor!;
         Assert.Null(actor.SessionId);
         Assert.Null(actor.AppId);
@@ -92,6 +95,42 @@ public sealed class WorkspaceProgressAppHttpTests
         Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync(inspection + "/create", create)).StatusCode);
         await apps.UpsertAppAsync(app with { GrantedCorePermissions = [CoreAppPermissions.SourcesRead] });
         Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync(inspection)).StatusCode);
+    }
+
+    [Fact]
+    public async Task ReboundSessionCannotReplayAnOldStepAtTheSameRevision()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        var (app, tree) = await Prepare(host);
+        using var client = host.CreateClient();
+        await Authorize(host, client, app);
+        var service = host.Services.GetRequiredService<DevelopmentWorkspaceService>();
+        var first = await Read(client, First);
+        await Send(client, First + "/create", Create(first.Allocation));
+        var claim = new WorkspaceProgressStep(Id(), first.Allocation, "D1", 1, "in_progress");
+        await Send(client, First + "/step", claim);
+
+        var second = tree.Owner with { SessionId = "second" };
+        var other = await service.PrepareAsync(second,
+            new(Id(), second.SessionId, "example.source", "/chat/second", Name: "Other work"), default);
+        var target = await Read(client, Second);
+        Assert.NotEqual(first.Allocation, target.Allocation);
+        var untouched = await Send(client, Second + "/create", Create(target.Allocation));
+        var previous = await service.ParticipationAsync(tree.WorkspaceId, tree.Owner.UserId, default);
+        await service.ChangeSessionAsync(tree.WorkspaceId, tree.Owner, "detach", new(Id(), previous.Revision), default);
+        var current = await service.ParticipationAsync(other.WorkspaceId, tree.Owner.UserId, default);
+        await service.ChangeSessionAsync(other.WorkspaceId, tree.Owner, "attach",
+            new(Id(), current.Revision, "First session", "/chat/first"), default);
+
+        // A retry after a lost response still addresses the original allocation, even though
+        // the session URL, step ID and expected step revision all match the new checklist.
+        using var replay = await client.PostAsJsonAsync(First + "/step", claim);
+        Assert.Equal(HttpStatusCode.Conflict, replay.StatusCode);
+        Assert.Equal("workspace_allocation_conflict", (await replay.Content.ReadFromJsonAsync<ErrorResponse>())!.Code);
+        var observed = await Read(client, First);
+        Assert.Equal(target.Allocation, observed.Allocation);
+        Assert.Equal(untouched.Revision, observed.Revision);
+        Assert.Equal("pending", Assert.Single(observed.Progress!.Steps).Status);
     }
 
     private static async Task<WorkspaceProgressView> Send<T>(HttpClient client, string path, T input)

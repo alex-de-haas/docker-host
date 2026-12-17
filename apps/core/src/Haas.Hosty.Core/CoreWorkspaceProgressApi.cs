@@ -56,12 +56,12 @@ internal sealed class CoreWorkspaceProgressMcpTools(IHttpContextAccessor accesso
             await service.Execute(await authorization.RequireAsync(accessor.HttpContext, ct), workspaceId, input, ct));
 
     [McpServerTool(Name = "workspace_progress_get", ReadOnly = true, Destructive = false)]
-    [Description("Read the optional checklist for an aggregate workspaceId. Revision 0 means no checklist exists. Check current steps, their revisions, results and next actions before resuming. Requires workspace authority.")]
+    [Description("Read the optional checklist for an aggregate workspaceId. Revision 0 means no checklist exists. Pass allocation as expectedAllocation on every change. Check current steps, their revisions, results and next actions before resuming. Requires workspace authority.")]
     public Task<CallToolResult> Get(string workspaceId, CancellationToken cancellationToken)
         => Run(workspaceId, null, cancellationToken);
 
     [McpServerTool(Name = "workspace_progress_create", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Create one shared checklist for an aggregate workspaceId. Provide a goal and steps with stable ids, titles and optional phases. Reuse an existing checklist. Keep the same requestId UUID and input after an uncertain response.")]
+    [Description("Create one shared checklist for an aggregate workspaceId with expectedAllocation from workspace_progress_get. Provide a goal and steps with stable ids, titles and optional phases. Reuse an existing checklist. Keep the same requestId UUID and input after an uncertain response.")]
     public Task<CallToolResult> Create(string workspaceId, WorkspaceProgressCreate input, CancellationToken cancellationToken)
         => Run(workspaceId, input, cancellationToken);
 

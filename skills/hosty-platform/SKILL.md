@@ -40,6 +40,8 @@ recover after a fresh start. Treat the checklist as shared work data. Check rele
 artifacts and test evidence before relying on an old result. A recorded assignment alone
 does not establish that its session is still running.
 
+- Carry the observed `allocation` as `expectedAllocation` on every progress mutation.
+  If it changes, recheck which workspace and steps the task belongs to before continuing.
 - For substantial work, use `workspace_progress_create` with a goal and stable step IDs.
   Reuse repository deliverable IDs where practical. Group related steps by phase if useful.
   Use `workspace_progress_update` with the latest plan revision to add or edit pending steps.
