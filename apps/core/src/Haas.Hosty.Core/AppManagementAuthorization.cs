@@ -130,6 +130,9 @@ internal static class AppManagementAuthorization
             foreach (var route in routes) result.Add(route, [permission]);
         }
         Add(CoreAppPermissions.Sources, PullRequestEndpoints.Routes);
+        const string progress = CoreWorkspaceProgressApi.Root;
+        Add(CoreAppPermissions.Sources, "GET " + progress, "POST " + progress + "/create",
+            "POST " + progress + "/update", "POST " + progress + "/step", "POST " + progress + "/complete");
         foreach (var route in new[] { "POST /api/workspaces/v1/prepare", "POST /api/workspaces/v1/query",
             "GET /api/workspaces/v1/{worktreeId}", "POST /api/workspaces/v1/{worktreeId}/diff",
             "POST /api/workspaces/v1/{worktreeId}/commands/{kind}", "POST /api/workspaces/v1/{worktreeId}/commit-review",

@@ -86,6 +86,7 @@ public sealed class AgentSkillLibraryTests : IDisposable
         var intro = Assert.IsType<AgentPlatformIntroduction>(context.PlatformIntroduction);
         var file = await library.ContentAsync(intro.SkillId, intro.Path, default);
         Assert.Equal(intro.Text, Encoding.UTF8.GetString(file.Content));
+        Assert.Contains("workspace_progress_get", intro.Text);
         Assert.Equal(intro.Text, await File.ReadAllTextAsync(Path.Combine(context.Path, "hosty-platform", intro.Path)));
         var dev = catalog.Skills.Single(s => s.Name == "hosty-app-skill");
         var selected = await library.ExportAsync("app:unrelated.consumer", new("developer", [dev.Id, CoreAgentSkills.PlatformId], true), default);

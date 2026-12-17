@@ -65,6 +65,7 @@ internal static class HostyCoreApplication
         builder.Services.AddMcpServer().WithHttpTransport().WithTools<HostyCoreTools>().WithTools<ExternalWorkspaceMcpTools>(CoreJsonSerializerContext.Default.Options).WithTools<AppDevModeMcpTools>().WithTools<WorkspaceActivationMcpTools>(CoreJsonSerializerContext.Default.Options).WithTools<AppExecutionTargetMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<AppUpdateSourceMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreEnvironmentMcpTools>(CoreJsonSerializerContext.Default.Options)
+            .WithTools<CoreWorkspaceProgressMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreWorkflowMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreAppCreationMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CorePublicationMcpTools>(CoreJsonSerializerContext.Default.Options)
@@ -170,6 +171,7 @@ internal static class HostyCoreApplication
         builder.Services.AddSingleton<PublicationService>();
         builder.Services.AddSingleton<CorePublicationAdapter>();
         builder.Services.AddSingleton<CoreAppCreationAdapter>();
+        builder.Services.AddSingleton<CoreWorkspaceProgressApi>();
         builder.Services.AddSingleton<CoreWorkflowAdapter>();
         builder.Services.AddSingleton<InstalledPullRequestRepositories>();
         builder.Services.AddSingleton<PullRequestService>();
@@ -324,6 +326,7 @@ internal static class HostyCoreApplication
         CoreAgentEndpoints.Map(app);
         CoreProviderApi.Map(app);
         CoreSourceApi.Map(app);
+        CoreWorkspaceProgressApi.Map(app);
         CorePublicationApi.Map(app);
         CoreAppCreationApi.Map(app);
         CoreWorkflowApi.Map(app);

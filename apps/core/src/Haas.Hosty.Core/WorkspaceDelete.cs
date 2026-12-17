@@ -37,7 +37,8 @@ internal sealed partial class DevelopmentWorkspaceService
     }
 
     internal Task<WorkspaceDiscardPlan> DeleteDetailsAsync(WorkspaceOwner owner, WorkspaceDiscardResource[] resources, CancellationToken ct)
-        => Locked(Hash(OwnerIdentity(owner)), () => BuildDiscardPlan(owner, resources, ct, direct: true), ct);
+        => Locked(Hash(OwnerIdentity(owner)), async () =>
+            await WithProgressWarningAsync(owner, await BuildDiscardPlan(owner, resources, ct, direct: true), ct), ct);
 
     internal Task<WorkspaceDiscardJournal> AdmitDeleteAsync(WorkspaceOwner owner, string actor, string requestId,
         WorkspaceDiscardResource[] resources, CancellationToken ct, string[]? expectedAllocations = null, WorkspaceDeleteOwner? deleteOwner = null)

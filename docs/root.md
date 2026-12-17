@@ -247,6 +247,7 @@ Plans: 18 In Progress · 3 Blocked · 52 Draft · 8 On Hold.
 - [Workspace Event Observation](features/workspace-event-observation/feature.md) — Core observes workspace changes through filesystem and mutation events, while Harness consumes authorized SSE updates.
 - [Workspace Lifecycle Controls](features/workspace-lifecycle-controls/feature.md) — Core coordinates pause, verified completion and explicit workspace deletion while protecting source used by Core or ordinary applications. · [plan](features/workspace-lifecycle-controls/plan.md): On Hold, 0/6, updated 2026-11-04
 - [Core Source And Workspace Activation](features/workspace-live-activation/feature.md) — Select named app workspaces or installed package runtimes with scoped access review, retained package choices and recoverable Core-owned transitions. · [plan](features/workspace-live-activation/plan.md): Blocked, 4/5, updated 2026-11-20
+- [Workspace Progress](features/workspace-progress/feature.md) — Optional Core workspace checklists track parallel steps, session attribution and recovery notes independently of source completion and deletion.
 - [Multiple Sessions In A Shared Workspace](features/workspace-sessions/feature.md) — Core workspaces support concurrent private sessions, permission-based source access, attributable activity and independent conversation lifetimes.
 - [Workspaces App Retirement](features/workspaces-app/feature.md) — Retirement of the standalone Workspaces app; Core workspace inspection and Harness agent sandbox workflows remain available.
 

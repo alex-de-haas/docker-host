@@ -25,6 +25,7 @@ internal static class DevelopmentWorkspaceEndpoints
     public static void Map(WebApplication app)
     {
         WorkspaceNameEndpoints.Map(app);
+        WorkspaceProgressEndpoints.Map(app);
         WorkspaceParticipationEndpoints.Map(app);
         WorkspaceSessionActivityEndpoints.Map(app);
         var routes = app.MapGroup("").AddEndpointFilter(async (context, next) =>

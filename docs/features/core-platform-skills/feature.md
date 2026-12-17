@@ -1,6 +1,6 @@
 ---
 created: 2026-10-28
-updated: 2026-10-28
+updated: 2026-12-17
 summary: Core supplies portable platform and app-development skills, versioned catalog provenance and a platform introduction for every Harness agent.
 components: [apps/core, apps/cli, apps/harness, skills]
 ---
@@ -33,6 +33,10 @@ without a profile. It validates the returned introduction against the exported C
 then places its text before the mode-specific environment description and operator/role guidance.
 The package also remains available through normal Codex/Claude native discovery. Guaranteed
 introduction delivery does not imply that a native agent activates every reference on every turn.
+
+For multi-step work the introduction points agents to [workspace progress](../workspace-progress/feature.md).
+It keeps tracking optional for small fixes. The full skill covers how to recover a step, retain
+verification evidence and surface unfinished work before completing or deleting a workspace.
 
 The [profile editor](../agent-profiles/feature.md) shows the platform package checked and disabled,
 with “Included for every agent.” Development guidance remains selectable. Stored optional profile

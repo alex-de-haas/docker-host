@@ -180,6 +180,7 @@ internal sealed partial class DevelopmentWorkspaceService
             }
             await new FeedbackStore(paths, clock).DeleteWorkspaceAsync(id, ct);
             await RetireParticipationAsync(id, ct);
+            DeleteMetadata(ProgressPath(owner));
             DeleteMetadata(MetadataPath(owner));
             DeleteMetadata(WorkflowPath(owner));
             DeleteMetadata(DeletionPath(id)); // Last durable evidence; successful Delete retains nothing.

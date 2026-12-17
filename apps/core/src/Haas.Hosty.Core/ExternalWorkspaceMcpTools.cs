@@ -37,7 +37,7 @@ internal sealed class ExternalWorkspaceMcpTools
             caller, workspaces, cancellationToken)), authorization, accessor, cancellationToken);
 
     [McpServerTool(Name = "get_workspace", ReadOnly = true)]
-    [Description("Observe one registered workspace with current workspace authority, including uncommitted changes, branch/base and durable operations. Requires mcp:read and mcp:workspaces. For an aggregate workspace ID use deletionDetails=true for the current runtime replacement keys or deletionRequestId for confirmed cleanup progress. After an uncertain mutation, inspect its operation using the original UUID; do not retry with a new request ID.")]
+    [Description("Observe one registered workspace with current workspace authority, including uncommitted changes, branch/base and durable operations. Requires mcp:read and mcp:workspaces. For an aggregate workspace ID use deletionDetails=true for runtime replacement keys and any unfinished progress warning, or deletionRequestId for confirmed cleanup progress. After an uncertain mutation, inspect its operation using the original UUID; do not retry with a new request ID.")]
     public static Task<string> GetAsync(string workspaceId, ExternalWorkspaceMcpAuthorization authorization,
         DevelopmentWorkspaceService workspaces, WorkspaceCleanupService cleanup, IHttpContextAccessor accessor, CancellationToken cancellationToken,
         bool deletionDetails = false, string? deletionRequestId = null)
