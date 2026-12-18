@@ -459,6 +459,79 @@ public sealed class CoreAgentProviderHttpTests
     }
 
     [Fact]
+    public async Task RunEventPollsShareOneDurableGrantAndKeepExactCursorCredentialsAcrossRestart()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var clock = new TestClock(now);
+        await using var host = await CoreHttpHarness.StartAsync(clock);
+        var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        await host.Services.GetRequiredService<UserDirectoryStore>().WriteAsync(new(1,
+            [new("owner", "owner@example.test", "Owner", "host.admin", false, now, now)], [], [], []));
+        var consumer = Record("event.consumer", now) with { GrantedCorePermissions = [CoreAppPermissions.AgentProviders] };
+        var provider = Record("event.provider", now) with
+        {
+            RuntimeState = "running", ConfirmedRoles = ["agent"],
+            Endpoints = [new("api", "http", "http://127.0.0.1:3999", true)],
+            Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { ["agent"] = [new("native", "api", "/agent", 2, [])] },
+        };
+        await apps.UpsertAppAsync(consumer);
+        await apps.UpsertAppAsync(provider);
+        var credential = await BrowserAuthorityFixture.Grant(host, consumer.Id, "owner");
+        var service = host.Services.GetRequiredService<CoreAgentExecution>();
+        var paths = host.Services.GetRequiredService<CoreDataPaths>();
+        var run = Guid.NewGuid().ToString();
+        var events = new CoreAgentAuthorizeRequest(new(provider.Id, PanelIdentity.Installation(provider), "native"),
+            "runs.events", "GET", $"/runs/{run}/events", CoreProviderMediation.Hash([]), RunId: run);
+        var requests = new[] { "", "?after=1", "?after=%31", "?after=2", "?after=" + new string('x', 2048) }
+            .Select(query => events with { Path = events.Path + query }).ToArray();
+        var bindings = await Task.WhenAll(requests.Select(request => service.Authorize(consumer, credential.AccessToken, request, default)));
+        var id = bindings[0].AdmissionRef;
+        Assert.All(bindings, binding => Assert.Equal(id, binding.AdmissionRef));
+        Assert.Single(Directory.EnumerateFiles(Path.Combine(paths.CoreRoot, "agent-authorizations"), "*.json"));
+
+        var store = new CoreAgentAuthorizationStore(paths);
+        var saved = await store.Get(id, default);
+        Assert.Equal(events.Path, saved.Request.Path);
+        var signing = DelegatedTokenSigningKey.LoadOrCreate(paths);
+        var restarted = ActivatorUtilities.CreateInstance<CoreAgentExecution>(host.Services, store, signing);
+        CoreAgentIntrospection Inspect(int index) => new(bindings[index].Token, events.Operation, events.Method, requests[index].Path, events.BodyHash);
+        for (var i = 0; i < requests.Length; i++)
+        {
+            var exact = Inspect(i);
+            Assert.Equal(run, (await restarted.Introspect(provider, exact, default)).RunId);
+            var swapped = exact with { Path = requests[(i + 1) % requests.Length].Path };
+            await Assert.ThrowsAsync<AppIdentityException>(() => restarted.Introspect(provider, swapped, default));
+        }
+        await Assert.ThrowsAsync<AppIdentityException>(() => restarted.Introspect(provider, Inspect(1) with { Path = events.Path }, default));
+        await Assert.ThrowsAsync<AppIdentityException>(() => restarted.Introspect(provider, Inspect(0) with { BodyHash = new string('0', 64) }, default));
+        await Assert.ThrowsAsync<CoreProviderException>(() => restarted.Admit(provider, id, default));
+        await Assert.ThrowsAsync<CoreProviderException>(() => restarted.Authorize(consumer, credential.AccessToken,
+            events with { Path = events.Path + "?after=1&after=2" }, default));
+
+        // A pre-upgrade token carries no path digest. It must still match its original stored path literally.
+        var legacyId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+        await store.Put(saved with { Id = legacyId, Request = requests[1] }, default);
+        var payload = CoreAgentExecution.Prefix + Microsoft.AspNetCore.WebUtilities.WebEncoders.Base64UrlEncode(
+            JsonSerializer.SerializeToUtf8Bytes(new CoreAgentToken(legacyId, bindings[1].ExpiresAt.ToUnixTimeSeconds()),
+                CoreJson.TypeInfo<CoreAgentToken>()));
+        var legacy = Inspect(1) with { Token = payload + "." + Microsoft.AspNetCore.WebUtilities.WebEncoders.Base64UrlEncode(
+            signing.Sign(System.Text.Encoding.UTF8.GetBytes(payload))) };
+        Assert.Equal(legacyId, (await restarted.Introspect(provider, legacy, default)).AdmissionRef);
+        await Assert.ThrowsAsync<AppIdentityException>(() => restarted.Introspect(provider, legacy with { Path = events.Path }, default));
+
+        var another = await BrowserAuthorityFixture.Grant(host, consumer.Id, "owner", "other-browser");
+        Assert.NotEqual(id, (await restarted.Authorize(consumer, another.AccessToken, events, default)).AdmissionRef);
+        clock.UtcNow = bindings[0].ExpiresAt;
+        await Assert.ThrowsAsync<AppIdentityException>(() => restarted.Introspect(provider, Inspect(0), default));
+        var fresh = await restarted.Authorize(consumer, credential.AccessToken, requests[1], default);
+        Assert.Equal(id, fresh.AdmissionRef);
+        var current = Inspect(1) with { Token = fresh.Token };
+        Assert.Equal(run, (await restarted.Introspect(provider, current, default)).RunId);
+        await store.Change(id, row => row with { GrantEpoch = Guid.NewGuid().ToString("N") }, default);
+        await Assert.ThrowsAsync<AppIdentityException>(() => restarted.Introspect(provider, current, default));
+    }
+
+    [Fact]
     public async Task ProviderRevisionChangeAllowsFreshOperationsAndKeepsOldRunAdmissionFenced()
     {
         var now = DateTimeOffset.UtcNow;
@@ -496,6 +569,7 @@ public sealed class CoreAgentProviderHttpTests
         {
             new(reference, "capabilities", "GET", "/capabilities", bodyHash),
             new(reference, "connections.list", "GET", "/connections?limit=100", bodyHash),
+            new(reference, "runs.events", "GET", $"/runs/{outputRun}/events?after=1", bodyHash, RunId: outputRun),
             output, ack,
         };
         async Task<CoreAgentBinding> Authorize(CoreAgentAuthorizeRequest request)

@@ -13,7 +13,9 @@ internal sealed record CoreAgentAuthorizeRequest(HostyProviderRef Provider, stri
     CoreAgentConversation? Conversation = null);
 internal sealed record CoreAgentReference(string AdmissionRef, string? Generation = null);
 internal sealed record CoreAgentIntrospection(string Token, string Operation, string Method, string Path, string BodyHash);
-internal sealed record CoreAgentToken(string Id, long Expires, string? GrantEpoch = null);
+internal sealed record CoreAgentToken(string Id, long Expires, string? GrantEpoch = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? EventsPathHash = null);
 internal sealed record CoreAgentBinding(HostyProviderRef Provider, string BaseUrl, string Token,
     DateTimeOffset ExpiresAt, string AdmissionRef, DateTimeOffset AuthorityExpiresAt, string[] SupportedWorkflowCapabilities);
 internal sealed record CoreAgentInvocation(int Version, string UserId, string HostRole, string PrincipalId,
@@ -71,8 +73,7 @@ internal sealed partial class CoreAgentAuthorizationStore(CoreDataPaths paths)
                         && previous.CallerInstallation == value.CallerInstallation && previous.UserId == value.UserId))
                 {
                     value = value with { GrantEpoch = Guid.NewGuid().ToString("N") };
-                    await JsonStorage.WriteOwnerFileAsync(file, value, ct);
-                    return value;
+                    return await WriteLockedAsync(previous, value, ct);
                 }
                 // A fresh sign-in can resume the exact unadmitted command. Admitted work retains its
                 // original authority and replacement provider implementations have a distinct lifecycle.
@@ -83,7 +84,7 @@ internal sealed partial class CoreAgentAuthorizationStore(CoreDataPaths paths)
                     return previous;
                 value = previous with { Origin = value.Origin, ExpiresAt = value.ExpiresAt, GrantEpoch = Guid.NewGuid().ToString("N") };
             }
-            await JsonStorage.WriteOwnerFileAsync(file, value, ct); return value;
+            return await WriteLockedAsync(previous, value, ct);
         }
         finally { gate.Release(); }
     }
@@ -129,13 +130,8 @@ internal sealed partial class CoreAgentAuthorizationStore(CoreDataPaths paths)
             var value = await Get(id, ct);
             if (value.WorkspaceLeasesClosed)
                 throw new CoreProviderException("execution_conflict", "This execution's workspace leases are closed.", 409);
-            foreach (var file in Directory.EnumerateFiles(Path.GetDirectoryName(File(id))!, "*.json"))
-            {
-                var other = await JsonStorage.ReadAsync<CoreAgentAuthorization>(file, ct);
-                if (other is null || other.Id == id || other.UserId != value.UserId || (other.Request.Provider.AppId != value.Request.Provider.AppId || other.Request.Provider.InstallationId != value.Request.Provider.InstallationId)) continue;
-                if (other.Leases?.Any(l => l.SessionId == lease.SessionId && l.LeaseId == lease.LeaseId) == true)
-                    throw new CoreProviderException("execution_conflict", "A lease UUID cannot be reused by another execution.", 409);
-            }
+            var owners = await LeaseOwnersLockedAsync(ct);
+            if (owners.TryGetValue(Key(value, lease), out var owner) && owner != id) throw LeaseConflict();
             var leases = value.Leases ?? [];
             var previous = leases.SingleOrDefault(l => l.LeaseId == lease.LeaseId);
             if (previous is not null)
@@ -152,8 +148,7 @@ internal sealed partial class CoreAgentAuthorizationStore(CoreDataPaths paths)
                 if (leases.Length >= 100) throw new CoreProviderException("execution_conflict", "Execution source budget exceeded.", 409);
                 leases = [.. leases, lease];
             }
-            value = value with { Leases = leases };
-            await JsonStorage.WriteOwnerFileAsync(File(id), value, ct); return value;
+            return await WriteLockedAsync(value, value with { Leases = leases }, ct);
         }
         finally { gate.Release(); }
     }
@@ -162,8 +157,9 @@ internal sealed partial class CoreAgentAuthorizationStore(CoreDataPaths paths)
         await gate.WaitAsync(ct);
         try
         {
-            var value = change(await Get(id, ct));
-            await JsonStorage.WriteOwnerFileAsync(File(id), value, ct); return value;
+            var previous = await Get(id, ct);
+            var value = change(previous with { Leases = previous.Leases?.ToArray() });
+            return await WriteLockedAsync(previous, value, ct);
         }
         finally { gate.Release(); }
     }
@@ -177,6 +173,7 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
     McpToolAccess toolAccess)
 {
     internal const string Prefix = "hosty_agent.2.";
+    private const string EventsPrefix = "hosty_agent_events.2.";
     internal const string ExecutionHeader = "X-Hosty-Agent-Execution";
     internal static CoreProviderException Invalid(string message) => new("invalid_input", message, 400);
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
@@ -328,20 +325,28 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         }
         if (deadline < expires) expires = deadline;
         if (expires <= clock.UtcNow) throw Invalid("The requested execution deadline has expired.");
+        // Event cursors change on every poll. Share the durable authorization for
+        // this run and authority, but sign the exact validated path on each token.
+        var events = input.Operation == "runs.events";
+        var storedRequest = events ? input with { Path = $"/runs/{input.RunId}/events" } : input;
         // Conversation navigation is consumer metadata. Keep the original admission identity across upgrades and title changes.
-        var requestIdentity = CoreJson.Text(input with { Conversation = null }) + CoreJson.Text(origin) + caller.User.Id;
+        var requestIdentity = CoreJson.Text(storedRequest with { Conversation = null }) + CoreJson.Text(origin) + caller.User.Id;
         // A run submission retains its original admission, even if the provider is updated.
         // Other operations can get fresh authority without making old signed references valid again.
-        var id = input.Operation == "runs.start"
-            ? OriginalStartId(consumer, caller.User.Id, caller.PrincipalId, input.Provider, input.SessionId!, input.RunId!)
-            : Hash($"operation-v3:{CoreJson.Text(consumer.PermissionRevision)}:{CoreJson.Text(provider.PermissionRevision)}:{requestIdentity}");
+        var id = input.Operation switch
+        {
+            "runs.start" => OriginalStartId(consumer, caller.User.Id, caller.PrincipalId, input.Provider, input.SessionId!, input.RunId!),
+            "runs.events" => Hash(CoreJson.Text(new[] { "run-events-v1", consumer.Id, consumer.InstalledAt.ToString("O"),
+                consumer.PermissionRevision, provider.PermissionRevision, caller.PrincipalId, externalSessionPrincipal, requestIdentity })),
+            _ => Hash($"operation-v3:{CoreJson.Text(consumer.PermissionRevision)}:{CoreJson.Text(provider.PermissionRevision)}:{requestIdentity}"),
+        };
         if (input.Operation != "runs.start" && externalSessionProvider is not null)
             id = Hash(CoreJson.Text(new[] { id, CoreJson.Text(externalSessionProvider), externalSessionIncarnation, externalProfileRead.ToString() }));
         if (input.Operation != "runs.start" && retained is not null) id = Hash($"{id}:{retained.LaunchRef}");
         if (externalDiscoveryOperation is not null) id = Hash($"{id}:{externalDiscoveryOperation}");
         if (input.Operation != "runs.start" && descriptor.Incarnation is { } generation) id = Hash($"{id}:{generation}");
         var proposed = new CoreAgentAuthorization(id, origin, caller.User.Id, caller.PrincipalId,
-            consumer.Id, consumer.InstalledAt, consumer.PermissionRevision, input, provider.PermissionRevision, expires, Authority: input.Authority, ImplementationIncarnation: descriptor.Incarnation, ProtocolVersion: 2, ExternalSessionProvider: externalSessionProvider, ExternalSessionPrincipal: externalSessionPrincipal,
+            consumer.Id, consumer.InstalledAt, consumer.PermissionRevision, storedRequest, provider.PermissionRevision, expires, Authority: input.Authority, ImplementationIncarnation: descriptor.Incarnation, ProtocolVersion: 2, ExternalSessionProvider: externalSessionProvider, ExternalSessionPrincipal: externalSessionPrincipal,
             ExternalSessionIncarnation: externalSessionIncarnation, ExternalProfileRead: externalProfileRead, ExternalDiscoveryOperation: externalDiscoveryOperation, ExternalLaunch: retained);
         var record = await store.Put(proposed, ct, checkedAt: clock.UtcNow);
         try { await ValidateRecord(provider, record, ct, admitted: false); }
@@ -351,7 +356,8 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
             await ValidateRecord(provider, record, ct, admitted: false);
         }
         var tokenExpires = clock.UtcNow.AddMinutes(2); if (record.ExpiresAt < tokenExpires) tokenExpires = record.ExpiresAt;
-        var token = SignToken(Prefix, new CoreAgentToken(id, tokenExpires.ToUnixTimeSeconds(), record.GrantEpoch));
+        var token = SignToken(events ? EventsPrefix : Prefix, new CoreAgentToken(id, tokenExpires.ToUnixTimeSeconds(),
+            record.GrantEpoch, events ? Hash(input.Path) : null));
         var managementAvailable = input.Authority is null && descriptor.Capabilities.Contains("workflow.profile-management")
             && ProviderAccessService.Describe(consumer, "agent-sessions", named: true).Any(session =>
                 session is { Available: true, Version: 1 } && session.Capabilities.Contains(CoreProviderMediation.ProfileManagementCapability));
@@ -436,11 +442,19 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
     {
         if (input.Token?.StartsWith(CleanupPrefix, StringComparison.Ordinal) == true)
             return await IntrospectCleanup(provider, input, ct);
-        var token = ReadToken<CoreAgentToken>(Prefix, input.Token);
+        // A distinct signed prefix prevents old readers from treating a cursor
+        // token as a credential for the query-free path stored on disk.
+        var events = input.Token?.StartsWith(EventsPrefix, StringComparison.Ordinal) == true;
+        var token = ReadToken<CoreAgentToken>(events ? EventsPrefix : Prefix, input.Token);
         if (token.Expires <= clock.UtcNow.ToUnixTimeSeconds()) throw new AppIdentityException("token_invalid", "The operation credential expired.");
         var record = await store.Get(token.Id, ct);
-        if (record.GrantEpoch != token.GrantEpoch || record.Request.Operation != input.Operation || record.Request.Method != input.Method || record.Request.Path != input.Path
-            || record.Request.BodyHash != input.BodyHash) throw new AppIdentityException("permission_denied", "This credential is bound to another exact operation.");
+        var exactPath = events
+            ? record.Request is { Operation: "runs.events", Method: "GET" } && record.Request.Path == $"/runs/{record.Request.RunId}/events"
+                && input.Path is { Length: <= 4096 } && token.EventsPathHash == Hash(input.Path)
+            : token.EventsPathHash is null && record.Request.Path == input.Path;
+        if (!exactPath || record.GrantEpoch != token.GrantEpoch || record.Request.Operation != input.Operation
+            || record.Request.Method != input.Method || record.Request.BodyHash != input.BodyHash)
+            throw new AppIdentityException("permission_denied", "This credential is bound to another exact operation.");
         var (_, caller) = await ValidateRecord(provider, record, ct, admitted: false);
         return Invocation(record, caller);
     }

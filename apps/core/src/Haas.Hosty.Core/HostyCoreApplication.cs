@@ -289,6 +289,7 @@ internal static class HostyCoreApplication
         builder.Services.AddHostedService<AppPermissionObserver>();
         builder.Services.AddSingleton<ProviderAccessService>();
         builder.Services.AddSingleton<CoreAgentAuthorizationStore>();
+        builder.Services.AddHostedService<AgentAuthorizationMaintenance>();
         builder.Services.AddSingleton<CoreAgentExecution>();
         builder.Services.AddSingleton<ToolActivityService>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ToolActivityService>());
