@@ -48,8 +48,8 @@ internal sealed partial class DevelopmentWorkspaceService
 
     internal Task<WorkspaceParticipation> RepairPreparationAsync(DevelopmentWorkspace tree, WorkspaceOwner native,
         WorkspaceChatOrigin chat, string prepareId, string requestId, long revision, CancellationToken ct)
-        => Locked("workspace-participation", async () =>
-            await BindPreparationAsync(await Read(tree.Id, null, ct), native, chat, prepareId, requestId, revision, ct), ct);
+        => Locked("workspace-participation", () => WithParticipationAsync(tree.WorkspaceId, async () =>
+            await BindPreparationAsync(await Read(tree.Id, null, ct), native, chat, prepareId, requestId, revision, ct), ct), ct);
 
     private async Task<WorkspaceParticipation> BindPreparationAsync(DevelopmentWorkspace tree, WorkspaceOwner native,
         WorkspaceChatOrigin chat, string prepareId, string? recoveryRequestId, long? expectedRevision, CancellationToken ct)

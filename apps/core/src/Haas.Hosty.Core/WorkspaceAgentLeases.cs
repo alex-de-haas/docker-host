@@ -9,18 +9,19 @@ internal sealed partial class DevelopmentWorkspaceService
         var tree = await Read(id, actor, ct);
         if (input.LeaseId is null) throw Error("lease_invalid", "An execution lease is required.");
         RequireLeaseOwner(tree, actor, input.LeaseId);
-        if ((await SessionParticipationAsync(actor, ct))?.Id == tree.WorkspaceId) return await SessionActivityAsync(actor, input, ct);
+        var selected = await SessionParticipationAsync(actor, ct);
+        if (selected?.Id == tree.WorkspaceId) return await SessionActivityAsync(actor, input, ct, selected);
         var stop = false;
         try { await RequireOpenWorkflow(tree.Owner, ct); } catch (AppLifecycleException) { stop = true; }
         return new(tree.WorkspaceId, (await ReadParticipationAsync(tree.WorkspaceId, ct))?.Revision, stop, stop ? "stopping" : input.Status);
     }
     // The bridge authenticates the exact persisted tuple. Releasing one known consumer must remain
     // possible after revocation and must preserve independently active repository consumers.
-    internal Task<WorkspaceActivityReceipt> ReleaseAgentLeaseAsync(string worktreeId, WorkspaceOwner actor, string leaseId, CancellationToken ct)
-        => Locked("workspace-participation", async () =>
-        {
-            var initial = await Read(worktreeId, null, ct);
-            return await Locked(Hash(OwnerIdentity(initial.Owner)), async () =>
+    internal async Task<WorkspaceActivityReceipt> ReleaseAgentLeaseAsync(string worktreeId, WorkspaceOwner actor, string leaseId, CancellationToken ct)
+    {
+        var initial = await Read(worktreeId, null, ct);
+        return await WithParticipationAsync(initial.WorkspaceId,
+            () => Locked(Hash(OwnerIdentity(initial.Owner)), async () =>
             {
                 var tree = await Read(worktreeId, null, ct);
                 if (tree.Leases.Contains(leaseId))
@@ -42,6 +43,6 @@ internal sealed partial class DevelopmentWorkspaceService
                 var stop = false;
                 try { await RequireWorkspaceUserAsync(actor.UserId, ct); await RequireOpenWorkflow(tree.Owner, ct); } catch (AppLifecycleException) { stop = true; }
                 return new WorkspaceActivityReceipt(tree.WorkspaceId, participation?.Revision, stop, state);
-            }, ct);
-        }, ct);
+            }, ct), ct);
+    }
 }

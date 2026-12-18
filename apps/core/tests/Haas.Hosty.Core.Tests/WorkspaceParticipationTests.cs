@@ -4,6 +4,43 @@ namespace Haas.Hosty.Core.Tests;
 
 public sealed partial class CoreLifecycleServiceTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WorkspaceParticipation_PublicationDoesNotBlockAnotherWorkspacesHeartbeatOrRelease(bool admission)
+    {
+        var (f, _) = await SourceFixtureAsync();
+        var service = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock);
+        var publisher = WorkspaceTestOwner(f);
+        var first = await service.PrepareAsync(publisher, WorkspaceRequest(), default);
+        var agent = WorkspaceTestOwner(f, "parallel");
+        var lease = Guid.NewGuid().ToString();
+        var second = await service.PrepareAsync(agent, WorkspaceRequest("parallel") with { LeaseId = lease }, default);
+        Assert.NotEqual(first.WorkspaceId, second.WorkspaceId);
+        Assert.Equal(first.RepositoryId, second.RepositoryId);
+
+        // Hold either the cross-workspace binding gate or the Git publication gates.
+        async Task<bool> CheckActivity()
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var receipt = await service.AgentLeaseActivityAsync(second.Id, agent,
+                new("running", lease, Sequence: 1), timeout.Token);
+            Assert.False(receipt.StopRequested);
+            Assert.Equal("running", receipt.State);
+            var released = await service.ReleaseAgentLeaseAsync(second.Id, agent, lease, timeout.Token);
+            Assert.Equal("idle", released.State);
+            return true;
+        }
+        if (admission)
+            await service.WithPublicationAdmissionAsync(publisher, _ => CheckActivity(), default);
+        else
+            await service.WithPublicationAsync(first.Id, publisher, first.Observation!.Head!, _ => CheckActivity(), default);
+        Assert.Empty((await service.Read(second.Id, agent, default)).Leases);
+        var binding = Assert.Single((await service.ReadParticipationAsync(second.WorkspaceId, default))!.Sessions);
+        Assert.Equal(1L, binding.ActivitySequence);
+        Assert.Null(binding.LeaseId);
+    }
+
     [Fact]
     public async Task WorkspaceParticipation_OutcomeOrderingAndHeartbeatDoNotReleaseUnconfirmedExecution()
     {
@@ -247,7 +284,11 @@ public sealed partial class CoreLifecycleServiceTests
             service.CommandAsync(tree.Id, other, "lease", new(Guid.NewGuid().ToString(), LeaseId: secondLease), default));
         Assert.Equal(2, (await service.Read(tree.Id, owner, default)).Leases.Length);
         await Assert.ThrowsAsync<AppLifecycleException>(() => service.SessionActivityAsync(owner, new("idle", secondLease, true), default));
-        await service.SessionActivityAsync(other, new("running", secondLease), default);
+        await Task.WhenAll(service.SessionActivityAsync(owner, new("running", firstLease, Sequence: 1), default),
+            service.SessionActivityAsync(other, new("running", secondLease), default));
+        var active = (await service.ReadParticipationAsync(tree.WorkspaceId, default))!.Sessions;
+        Assert.Equal(firstLease, Assert.Single(active, s => s.Session == owner).LeaseId);
+        Assert.Equal(secondLease, Assert.Single(active, s => s.Session == other).LeaseId);
         await service.ChangeMemberAsync(state.Id, owner.UserId, "revoke", new(Guid.NewGuid().ToString(), state.Revision, other.UserId), default);
         Assert.False((await service.SessionActivityAsync(other, new("running", secondLease), default)).StopRequested);
         Assert.Contains(secondLease, (await service.Read(tree.Id, owner, default)).Leases);
