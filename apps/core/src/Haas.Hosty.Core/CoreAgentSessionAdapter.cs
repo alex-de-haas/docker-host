@@ -24,13 +24,16 @@ internal sealed record CoreAgentDirectLaunch(string ConnectionId, string Binding
         !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl)
         && System.Text.Encoding.UTF8.GetByteCount(value) <= maxBytes;
 }
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record CoreAgentSessionContinuation(string SessionId, string ExpectedRevision);
 // Keep the legacy serialized field order for retained operation fingerprints.
 internal sealed record CoreAgentSessionStart(HostyProviderRef Provider,
     [property: JsonPropertyOrder(3)] string Prompt,
     [property: JsonPropertyOrder(4)] string RequestId,
     [property: JsonPropertyOrder(1), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ProfileId = null,
     [property: JsonPropertyOrder(2), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? ProfileRevision = null,
-    [property: JsonPropertyOrder(5), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoreAgentDirectLaunch? Direct = null);
+    [property: JsonPropertyOrder(5), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoreAgentDirectLaunch? Direct = null,
+    [property: JsonPropertyOrder(6), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoreAgentSessionContinuation? Continuation = null);
 internal sealed record CoreAgentSessionStartReceipt(HostyConversationRef Conversation, HostyRunRef Run);
 internal sealed record CoreAgentSessionQuery(HostyProviderRef Provider, HostyConversationRef? Conversation = null, string? Cursor = null, int Limit = 50);
 internal sealed record CoreAgentSessionGet(HostyNativeSessionRef NativeSession);
@@ -49,7 +52,12 @@ internal sealed partial class CoreAgentSessionAdapter(CoreProviderMediation prov
     {
         if (caller.Authority?.Kind is not ("operator" or "scoped" or "app"))
             throw new AppIdentityException("permission_denied", "Start requires an external user credential or reviewed application authority.");
-        var validChoice = input.Direct is { } direct
+        var continuation = input.Continuation;
+        if (continuation is not null) Revision(continuation.ExpectedRevision);
+        var validChoice = continuation is not null
+            ? input.Direct is null && input.ProfileId is null && input.ProfileRevision is null
+                && Guid.TryParseExact(continuation.SessionId, "D", out var session) && session.ToString("D") == continuation.SessionId
+            : input.Direct is { } direct
             ? input.ProfileId is null && input.ProfileRevision is null
                 && direct.ConnectionId is { Length: > 0 and <= 128 } idValue
                 && char.IsAsciiLetterOrDigit(idValue[0])
@@ -59,14 +67,17 @@ internal sealed partial class CoreAgentSessionAdapter(CoreProviderMediation prov
                 && direct.ValidSelection()
             : Guid.TryParseExact(input.ProfileId, "D", out _) && input.ProfileRevision is >= 1 and <= 9007199254740991;
         if (!validChoice || string.IsNullOrWhiteSpace(input.Prompt) || input.Prompt.Length > 32768)
-            throw new CoreProviderException("invalid_input", "Select a saved profile revision or a reviewed connection. For model selection use the advertised provider, model and optional effort. Supply a non-empty prompt up to 32768 characters.", 400);
+            throw new CoreProviderException("invalid_input", "Select exactly one profile, direct connection or session continuation. For model selection use the advertised provider, model and optional effort. Supply a non-empty prompt up to 32768 characters.", 400);
         var requestId = CoreProviderOperationStore.Normalize(input.RequestId);
         var scope = CoreProviderMediation.Hash(System.Text.Encoding.UTF8.GetBytes(CoreJson.Text(new[] { caller.User.Id, caller.PrincipalId, requestId })));
         var id = Guid.ParseExact(scope[..32], "N").ToString("D");
+        if (id == continuation?.SessionId)
+            throw new CoreProviderException("request_conflict", "Each new turn needs a new request UUID.", 409);
         var result = await providers.SendAsync(caller, input.Provider, CoreProviderPolicy.For("agent-sessions", "sessions.start"), "POST", "/sessions/start",
-            input, [id], requestId, ct, requiredCapability: input.Direct is null ? null : "session.launch-options");
+            input, continuation is null ? [id] : [id, continuation.SessionId], requestId, ct,
+            requiredCapability: continuation is not null ? "session.continue" : input.Direct is null ? null : "session.launch-options");
         var receipt = result.Deserialize(CoreJson.TypeInfo<CoreAgentSessionStartReceipt>()) ?? throw Invalid();
-        if (receipt.Run != new HostyRunRef(input.Provider, id) || receipt.Conversation?.Id != id
+        if (receipt.Run != new HostyRunRef(input.Provider, id) || receipt.Conversation?.Id != (continuation?.SessionId ?? id)
             || receipt.Conversation.Provider?.AppId != input.Provider.AppId
             || receipt.Conversation.Provider?.InstallationId != input.Provider.InstallationId
             || !await providers.DeclaresConversationHistoryAsync(receipt.Conversation.Provider, ct))
