@@ -20,18 +20,33 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 const render = () => act(async () => root.render(<AppPermissions app={{ id: "legacy" } as CoreApp} />));
 const review = () => act(async () => [...container.querySelectorAll("button")].find(b => b.textContent === "Review permissions")!.click());
-it("distinguishes documentation access from full source access", async () => {
-  state = { ...state, required: ["apps.sources.read"], optional: ["apps.sources.full"], missingRequired: [] };
+it("shows exact permission codes with their status and manifest changes in each group", async () => {
+  state = { ...state, required: ["apps.sources.read"], optional: ["apps.sources.full"],
+    acceptedOptional: ["apps.sources.read"], acceptedRequired: ["apps.logs"], granted: ["apps.logs"],
+    missingRequired: ["apps.sources.read"] };
   await render();
-  expect(container.querySelector('[aria-label="Required permissions"]')?.textContent).toContain("Repository documentation and workspace changes");
-  expect(container.querySelector('[aria-label="Optional permissions"]')?.textContent).toContain("Source code and selected connections");
+  const required = container.querySelector('[aria-label="Required permissions"] li')!;
+  const optional = container.querySelector('[aria-label="Optional permissions"] li')!;
+  const previous = container.querySelector('[aria-label="Previously declared permissions"] li')!;
+  expect(required.querySelector("code")?.textContent).toBe("apps.sources.read");
+  expect(required.textContent).toContain("Optional → required");
+  expect(required.textContent).toContain("Approval needed");
+  expect(optional.querySelector("code")?.textContent).toBe("apps.sources.full");
+  expect(optional.textContent).toContain("New in manifest");
+  expect(optional.textContent).toContain("Not allowed");
+  expect(previous.querySelector("code")?.textContent).toBe("apps.logs");
+  expect(previous.textContent).toContain("Removal pending review");
+  expect(previous.textContent).toContain("Allowed");
+  expect(container.querySelector("details")).toBeNull();
 });
 it("shows permission grants read-only, including Shell's own optional permissions", async () => {
   state = { ...state, optional: ["providers.speech-to-text", "providers.assistant"],
     acceptedOptional: ["providers.speech-to-text"], granted: ["providers.speech-to-text"] };
   await render();
   expect(container.textContent).toContain("Required permissions need approval");
-  expect(container.textContent).toContain("Read skills");
+  expect(container.textContent).toContain("apps.skills.read");
+  expect(container.textContent).not.toContain("Read skills");
+  expect(container.textContent).not.toContain("Agent skills");
   expect(container.querySelector('[aria-label="Optional permissions"]')?.textContent).toContain("Allowed");
   expect(container.querySelector('[aria-label="Optional permissions"]')?.textContent).toContain("Not allowed");
   expect(container.querySelectorAll('[role="switch"], input[type="checkbox"]')).toHaveLength(0);
@@ -66,9 +81,12 @@ it("shows explicit empty and unavailable states", async () => {
 
 it("warns about unsupported requirements while allowing the ordinary Core review", async () => {
   const open = vi.spyOn(window, "open").mockReturnValue(null);
-  state = { ...state, required: ["removed.permission"], unsupportedRequired: ["removed.permission"], missingRequired: [] };
+  state = { ...state, required: ["removed.permission"], unsupportedRequired: ["removed.permission"], missingRequired: [],
+    descriptions: { "removed.permission": "removed.permission" } };
   await render();
   expect(container.textContent).toContain("Core does not support these requested permissions: removed.permission");
+  expect(container.querySelector('[aria-label="Required permissions"] li')?.textContent).toContain("Unsupported by Core");
+  expect(container.querySelector("[role=group] button")).toBeNull();
   expect(container.textContent).not.toContain("Required permissions need approval");
   const button = [...container.querySelectorAll("button")].find(b => b.textContent === "Review permissions")!;
   expect(button.disabled).toBe(false);
@@ -113,11 +131,28 @@ it("does not let an older read overwrite refreshed grant evidence", async () => 
   expect(container.querySelector('[aria-label="Required permissions"]')?.textContent).toContain("Allowed");
 });
 
-it("labels workspace, test-environment and Core development permissions in plain words with exact unknown fallback", async () => {
-  state = { ...state, required: ["apps.workspaces.read", "apps.mcp.access.request", "core.environments.manage", "core.workspace.activate", "new.unknown.permission"], optional: [], missingRequired: [] };
+it("uses Core's description on hover for a new permission without a Shell label", async () => {
+  const description = "Invoke independently installed agent providers on your behalf";
+  state = { ...state, required: ["providers.agent"], acceptedRequired: ["providers.agent"], granted: ["providers.agent"],
+    missingRequired: [], descriptions: { "providers.agent": description } };
   await render();
-  const group = container.querySelector('[aria-label="Required permissions"]')!;
-  expect(group.textContent).toContain("Development workspace information"); expect(group.textContent).toContain("Request reviewed MCP access");
-  expect(group.textContent).toContain("Create and manage owned Core environments"); expect(group.textContent).toContain("Run and return from a workspace Core build");
-  expect(group.textContent).toContain("new.unknown.permission");
+  const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Required permissions"] button')!;
+  expect(trigger.textContent).toBe("providers.agent");
+  expect(document.body.textContent).not.toContain(description);
+  await act(async () => trigger.dispatchEvent(new MouseEvent("pointermove", { bubbles: true })));
+  await vi.waitFor(() => expect(document.querySelector('[role="tooltip"]')?.textContent).toBe(description));
+  expect(trigger.getAttribute("aria-describedby")).toBe(document.querySelector('[role="tooltip"]')?.id);
+});
+
+it("shows the description on keyboard focus and lets a tap open it without expanding the row", async () => {
+  await render();
+  const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Required permissions"] button')!;
+  await act(async () => trigger.focus());
+  expect(document.querySelector('[role="tooltip"]')?.textContent).toBe("Read skills");
+  await act(async () => trigger.click());
+  expect(document.querySelector('[role="tooltip"]')).toBeNull();
+  expect(document.querySelector('[role="dialog"][aria-label="apps.skills.read"]')?.textContent).toBe("Read skills");
+  expect(container.textContent).not.toContain("Read skills");
+  await act(async () => root.render(<AppPermissions app={{ id: "legacy" } as CoreApp} active={false} />));
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
