@@ -43,11 +43,28 @@ internal sealed partial class CoreProviderMediation
         return stored;
     }
 
-    internal Task RequireUnretainedAsync(AppRecord consumer, string runId, CancellationToken ct)
+    private async Task<(CoreProviderClaims Claims, string Identity)> RetentionAsync(
+        CoreProviderClaims claims, string reference, CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
-        if (File.Exists(LaunchFile(LaunchId(consumer, runId)))) throw LaunchDenied();
-        return Task.CompletedTask;
+        var origin = await authorization.RetainLaunchOriginAsync(claims, ct);
+        var retained = claims with { Origin = origin, Expires = 0, LaunchRef = reference };
+        return (retained, Hash(JsonSerializer.SerializeToUtf8Bytes(retained, CoreJson.TypeInfo<CoreProviderClaims>())));
+    }
+
+    // A launcher can lose its local transaction after Core retained the opening. Permit
+    // the identical retry to repeat discovery only. Execution still requires a renewed token.
+    internal async Task<AgentLaunchRef?> MatchDiscoveryRetryAsync(AppRecord consumer,
+        CoreProviderClaims claims, string operation, CancellationToken ct)
+    {
+        var runId = claims.ResourceIds.Single();
+        var reference = LaunchId(consumer, runId);
+        if (!File.Exists(LaunchFile(reference))) return null;
+        if (operation is not ("connections.list" or "connections.models" or "capabilities")) throw LaunchDenied();
+        var handle = new AgentLaunchRef(reference, runId);
+        var stored = await ReadLaunchAsync(consumer, handle, ct);
+        if (stored.Claims is null || stored.Identity != (await RetentionAsync(claims, reference, ct)).Identity)
+            throw LaunchDenied();
+        return handle;
     }
 
     internal async Task<AgentLaunchRef> RetainLaunchAsync(AppRecord consumer, RetainAgentLaunch input, CancellationToken ct)
@@ -57,9 +74,7 @@ internal sealed partial class CoreProviderMediation
             !AppManagementAuthorization.HasPermission(consumer, CoreAppPermissions.AgentProviders))
             throw LaunchDenied();
         var reference = LaunchId(consumer, input.RunId);
-        var origin = await authorization.RetainLaunchOriginAsync(claims, ct);
-        var retained = claims with { Origin = origin, Expires = 0, LaunchRef = reference };
-        var identity = Hash(JsonSerializer.SerializeToUtf8Bytes(retained, CoreJson.TypeInfo<CoreProviderClaims>()));
+        var (retained, identity) = await RetentionAsync(claims, reference, ct);
         var file = LaunchFile(reference);
         await launchGate.WaitAsync(ct);
         try

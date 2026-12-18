@@ -53,7 +53,18 @@ public sealed class RetainedLaunchTests
         var ticket = await mediation.IssueAsync(caller, provider, policy, "POST", "/sessions/start", [1], [id], default);
         var request = new RetainAgentLaunch(ticket.Token, id);
         await Assert.ThrowsAsync<AppIdentityException>(() => mediation.RetainLaunchAsync(consumer, request with { RunId = wrong }, default));
+        var catalog = new CoreAgentAuthorizeRequest(executor, "connections.models", "GET",
+            "/connections/account/models", new string('0', 64));
+        await execution.Authorize(consumer, ticket.Token, catalog, default);
         var handle = await mediation.RetainLaunchAsync(consumer, request, default);
+        // Losing the receipt after retain must not strand the same direct launch.
+        var retryTicket = await mediation.IssueAsync(caller, provider, policy, "POST", "/sessions/start", [1], [id], default);
+        await execution.Authorize(consumer, retryTicket.Token, catalog, default);
+        var changed = await mediation.IssueAsync(caller, provider, policy, "POST", "/sessions/start", [2], [id], default);
+        await Assert.ThrowsAsync<AppIdentityException>(() => execution.Authorize(consumer, changed.Token, catalog, default));
+        var opening = new CoreAgentAuthorizeRequest(executor, "runs.start", "PUT",
+            $"/sessions/{id}/runs/{id}", new string('0', 64), SessionId: id, RunId: id, Conversation: new(id, $"/chat/{id}", "Chat"));
+        await Assert.ThrowsAsync<AppIdentityException>(() => execution.Authorize(consumer, retryTicket.Token, opening, default));
         Assert.Equal(handle, await mediation.RetainLaunchAsync(consumer, request, default));
         await Assert.ThrowsAsync<AppIdentityException>(() => mediation.RenewLaunchAsync(other, handle, default));
         await Assert.ThrowsAsync<AppIdentityException>(() => mediation.RenewLaunchAsync(consumer, handle with { RunId = wrong }, default));
@@ -97,6 +108,7 @@ public sealed class RetainedLaunchTests
         Assert.True((await mediation.ReleaseLaunchAsync(consumer, handle, default)).Released);
         Assert.True((await mediation.ReleaseLaunchAsync(consumer, handle, default)).Released);
         var replay = await mediation.IssueAsync(caller, provider, policy, "POST", "/sessions/start", [1], [id], default);
+        await Assert.ThrowsAsync<AppIdentityException>(() => execution.Authorize(consumer, replay.Token, catalog, default));
         await Assert.ThrowsAsync<AppIdentityException>(() => mediation.RetainLaunchAsync(consumer, new(replay.Token, id), default));
         await Assert.ThrowsAsync<AppIdentityException>(() => execution.Introspect(native, check, default));
         await Assert.ThrowsAsync<AppIdentityException>(() => mediation.RenewLaunchAsync(consumer, handle, default));
