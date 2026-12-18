@@ -234,7 +234,7 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         if (input.Resources is { } resources) ValidateResources(resources);
         if (input.Ceiling is { } metadata) ValidateCeiling(metadata);
     }
-    private static string OriginalStartId(AppRecord consumer, string userId, string principalId, HostyProviderRef provider, string sessionId, string runId)
+    internal static string OriginalStartId(AppRecord consumer, string userId, string principalId, HostyProviderRef provider, string sessionId, string runId)
         => Hash(CoreJson.Text(new[] { "admission-v2", consumer.Id, consumer.InstalledAt.ToString("O"),
             userId, principalId, CoreJson.Text(provider), sessionId, runId }));
 
@@ -269,18 +269,24 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
             var launch = await mediation.SessionStartClaimsAsync(consumer, credential, ct, allowProfileRead: true);
             externalProfileRead = launch.Operation != "sessions.start";
             if (launch.Operation == "launch.options") externalDiscoveryOperation = launch.Operation;
-            var sessionId = launch.ResourceIds.SingleOrDefault();
-            if (launch.LaunchRef is { } reference) retained = new(reference, sessionId!);
+            // An opening uses one UUID for both resources. A follow-up has its
+            // own run UUID and a separate, immutable native session UUID.
+            var runId = launch.ResourceIds.FirstOrDefault();
+            var continuation = launch.ResourceIds.Length == 2;
+            var sessionId = continuation ? launch.ResourceIds[1] : runId;
+            if (continuation && launch.LaunchRef is null)
+                throw new AppIdentityException("permission_denied", "A continuation requires a retained grant bound to the original executor.");
+            if (launch.LaunchRef is { } reference) retained = new(reference, runId!);
             else if (!externalProfileRead) retained = await mediation.MatchDiscoveryRetryAsync(consumer, launch, input.Operation, ct);
             var permitted = input.Operation switch
             {
                 "capabilities" or "connections.list" or "connections.models" => true,
                 "sessions.read" => input.Path == $"/sessions/{sessionId}",
-                "sessions.create" or "sessions.configure" => input.SessionId == sessionId,
-                "runs.start" => input.SessionId == sessionId && input.RunId == sessionId && input.Conversation?.SessionId == sessionId,
-                "runs.read" or "runs.events" or "runs.closure" => input.RunId == sessionId,
+                "sessions.create" or "sessions.configure" => !continuation && input.SessionId == sessionId,
+                "runs.start" => input.SessionId == sessionId && input.RunId == runId && input.Conversation?.SessionId == sessionId,
+                "runs.read" or "runs.events" or "runs.closure" => input.RunId == runId,
                 "runs.cancel" or "runs.outputs.read" or "runs.outputs.ack" =>
-                    retained is not null && input.RunId == sessionId,
+                    retained is not null && input.RunId == runId,
                 _ => false,
             };
             // Only launch options can enumerate models. Profile discovery remains list-only.
@@ -288,7 +294,7 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
                 permitted = input.Operation is "connections.list" or "capabilities"
                     || launch.Operation == "launch.options" && input.Operation == "connections.models";
             if (!permitted || Workflow(input) is not null)
-                throw new AppIdentityException("permission_denied", "The external launch authority belongs to one initial conversation and run.");
+                throw new AppIdentityException("permission_denied", "The external launch authority belongs to one conversation and one run.");
             externalSessionProvider = launch.Provider;
             origin = launch.Origin;
             externalSessionPrincipal = launch.PrincipalId;

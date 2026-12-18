@@ -12,13 +12,10 @@ public sealed class RetainedLaunchTests
         public DateTimeOffset UtcNow { get; set; } = DateTimeOffset.UtcNow;
     }
 
-    [Fact]
-    public async Task QueuedLaunchOutlivesTheRequestAndRetainsOnlyOneRunUntilReleased()
+    private static async Task<(AppRecord Consumer, AppRecord Native, AppRecord Other)> InstallAsync(CoreHttpHarness host)
     {
-        var clock = new Clock();
-        await using var host = await CoreHttpHarness.StartAsync(configure: s => s.AddSingleton<IClock>(clock));
         var users = host.Services.GetRequiredService<UserDirectoryStore>();
-        var now = clock.UtcNow;
+        var now = host.Services.GetRequiredService<IClock>().UtcNow;
         await users.WriteAsync(new(1, [new("owner", "owner@example.test", "Owner", "host.admin", false, now, now)], [], [], []));
         var consumer = new AppRecord("test.consumer", "Consumer", null, "1.0.0", "runtime", false, "installed", null, null,
             "local", "installed", "running", null, null, [], new Dictionary<string, AppSettingValue>(), [], [], [], now, now)
@@ -26,7 +23,7 @@ public sealed class RetainedLaunchTests
             GrantedCorePermissions = [CoreAppPermissions.AgentProviders],
             ConfirmedRoles = ["agent-sessions"], Endpoints = [new("api", "http", "http://executor.invalid", true)],
             Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>>
-                { ["agent-sessions"] = [new("custom", "api", "/v1", 1, ["session.start"])] }
+                { ["agent-sessions"] = [new("custom", "api", "/v1", 1, ["session.start", "session.continue"])] }
         };
         var native = consumer with
         {
@@ -36,17 +33,95 @@ public sealed class RetainedLaunchTests
         var other = native with { Id = "test.other" };
         var registry = host.Services.GetRequiredService<AppRegistryStore>();
         foreach (var app in new[] { consumer, native, other }) await registry.UpsertAppAsync(app);
-        var provider = new HostyProviderRef(consumer.Id, PanelIdentity.Installation(consumer), "custom");
-        var executor = new HostyProviderRef(native.Id, PanelIdentity.Installation(native), "coding");
-        var mediation = host.Services.GetRequiredService<CoreProviderMediation>();
-        var execution = host.Services.GetRequiredService<CoreAgentExecution>();
+        return (consumer, native, other);
+    }
+
+    private static async Task<CoreCapabilityCaller> NewCallerAsync(CoreHttpHarness host)
+    {
+        var users = host.Services.GetRequiredService<UserDirectoryStore>();
+        var clock = host.Services.GetRequiredService<IClock>();
         var authorization = host.Services.GetRequiredService<CoreCapabilityAuthorization>();
         string[] scopes = [AccessTokenScopes.McpRead, AccessTokenScopes.McpAgentSessionsRead, AccessTokenScopes.McpAgentSessionsStart];
         var credential = await AccessTokenEndpoints.IssueAsync("owner", AccessTokenKinds.Manual, "External start", users,
             clock, host.Services.GetRequiredService<AuthLifetimes>(), default, audience: AccessTokenScopes.CoreAudience, scopes: scopes);
         var http = new DefaultHttpContext();
         http.Request.Headers.Authorization = "Bearer " + credential.Id;
-        var caller = await authorization.RequireAsync(http.Request, scopes, [], default);
+        return await authorization.RequireAsync(http.Request, scopes, [], default);
+    }
+
+    [Fact]
+    public async Task ContinuationRetainsOnlyTheAdmittedCallersSessionAndExecutorForANewRun()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        var (consumer, native, other) = await InstallAsync(host);
+        var caller = await NewCallerAsync(host);
+        var provider = new HostyProviderRef(consumer.Id, PanelIdentity.Installation(consumer), "custom");
+        var executor = new HostyProviderRef(native.Id, PanelIdentity.Installation(native), "coding");
+        var alternate = new HostyProviderRef(other.Id, PanelIdentity.Installation(other), "coding");
+        var mediation = host.Services.GetRequiredService<CoreProviderMediation>();
+        var execution = host.Services.GetRequiredService<CoreAgentExecution>();
+        var policy = CoreProviderPolicy.For("agent-sessions", "sessions.start");
+        var session = Guid.NewGuid().ToString();
+        var run = Guid.NewGuid().ToString();
+        var digest = new string('0', 64);
+        CoreAgentAuthorizeRequest Submit(string sessionId, string runId) => new(executor, "runs.start", "PUT",
+            $"/sessions/{sessionId}/runs/{runId}", digest, SessionId: sessionId, RunId: runId,
+            Conversation: new(session, $"/chat/{session}", "Chat"));
+        async Task<RetainAgentLaunch> Follow(CoreCapabilityCaller actor) => new(
+            (await mediation.IssueAsync(actor, provider, policy, "POST", "/sessions/start", [2], [run, session], default)).Token,
+            run, executor);
+
+        var opening = await mediation.IssueAsync(caller, provider, policy, "POST", "/sessions/start", [1], [session], default);
+        var first = await mediation.RetainLaunchAsync(consumer, new(opening.Token, session), default);
+        var initial = await mediation.RenewLaunchAsync(consumer, first, default);
+        var admission = await execution.Authorize(consumer, initial.Token, Submit(session, session), default);
+        var follow = await Follow(caller);
+        await Assert.ThrowsAsync<AppIdentityException>(() => mediation.RetainLaunchAsync(consumer, follow, default));
+        await execution.Admit(native, admission.AdmissionRef, default);
+        Assert.True((await mediation.ReleaseLaunchAsync(consumer, first, default)).Released);
+
+        var foreign = await Follow(await NewCallerAsync(host));
+        foreach (var denied in new[] { foreign, follow with { Executor = null }, follow with { Executor = alternate } })
+            await Assert.ThrowsAsync<AppIdentityException>(() => mediation.RetainLaunchAsync(consumer, denied, default));
+        var handle = await mediation.RetainLaunchAsync(consumer, follow, default);
+        Assert.Equal(handle, await mediation.RetainLaunchAsync(consumer, await Follow(caller), default));
+        await Assert.ThrowsAsync<AppIdentityException>(() => mediation.RetainLaunchAsync(consumer, follow with { Executor = alternate }, default));
+        var fresh = await mediation.RenewLaunchAsync(consumer, handle, default);
+        var read = new CoreAgentAuthorizeRequest(executor, "sessions.read", "GET", $"/sessions/{session}", digest);
+        await Assert.ThrowsAsync<AppIdentityException>(() => execution.Authorize(consumer, follow.Token, read, default));
+        await execution.Authorize(consumer, fresh.Token, read, default);
+        CoreAgentAuthorizeRequest Observe(string id) => new(executor, "runs.read", "GET", $"/runs/{id}", digest, RunId: id);
+        CoreAgentAuthorizeRequest Stop(string id) => new(executor, "runs.cancel", "PUT", $"/runs/{id}/stop", digest, RunId: id);
+        var submit = Submit(session, run);
+        foreach (var denied in new[] {
+            read with { Provider = alternate }, read with { Path = $"/sessions/{run}" },
+            new CoreAgentAuthorizeRequest(executor, "sessions.create", "PUT", $"/sessions/{session}", digest, SessionId: session),
+            Submit(run, run), Submit(session, session), submit with { Conversation = new(run, $"/chat/{run}", "Chat") },
+            submit with { Provider = alternate }, Observe(session), Stop(session)
+        })
+            await Assert.ThrowsAsync<AppIdentityException>(() => execution.Authorize(consumer, fresh.Token, denied, default));
+        var continued = await execution.Authorize(consumer, fresh.Token, submit, default);
+        await execution.Admit(native, continued.AdmissionRef, default);
+        await execution.Authorize(consumer, fresh.Token, Observe(run), default);
+        await execution.Authorize(consumer, fresh.Token, Stop(run), default);
+        Assert.True((await mediation.ReleaseLaunchAsync(consumer, handle, default)).Released);
+        await Assert.ThrowsAsync<AppIdentityException>(() => mediation.RenewLaunchAsync(consumer, handle, default));
+        await Assert.ThrowsAsync<AppIdentityException>(() => execution.Authorize(consumer, fresh.Token, Observe(run), default));
+    }
+
+    [Fact]
+    public async Task QueuedLaunchOutlivesTheRequestAndRetainsOnlyOneRunUntilReleased()
+    {
+        var clock = new Clock();
+        var now = clock.UtcNow;
+        await using var host = await CoreHttpHarness.StartAsync(configure: s => s.AddSingleton<IClock>(clock));
+        var (consumer, native, other) = await InstallAsync(host);
+        var registry = host.Services.GetRequiredService<AppRegistryStore>();
+        var provider = new HostyProviderRef(consumer.Id, PanelIdentity.Installation(consumer), "custom");
+        var executor = new HostyProviderRef(native.Id, PanelIdentity.Installation(native), "coding");
+        var mediation = host.Services.GetRequiredService<CoreProviderMediation>();
+        var execution = host.Services.GetRequiredService<CoreAgentExecution>();
+        var caller = await NewCallerAsync(host);
         var id = Guid.NewGuid().ToString();
         var wrong = Guid.NewGuid().ToString();
         var policy = CoreProviderPolicy.For("agent-sessions", "sessions.start");
