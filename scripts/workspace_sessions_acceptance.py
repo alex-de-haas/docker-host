@@ -174,6 +174,10 @@ def check(context):
     # pre-upgrade record so an already-running observation cannot overwrite the fixture.
     workflow = action(owner, legacy_session, 'workflow-status')
     paused = action(owner, legacy_session, 'workflow-pause', requestId=str(uuid.uuid4()), expectedRevision=workflow['revision'])
+    # The legacy ref uses the full worktree ID. Its lock path can exceed MAX_PATH
+    # inside the child environment. Limit long path support to this verified fixture.
+    if os.name == 'nt':
+        run(['git', '-C', legacy_path, 'config', '--local', 'core.longpaths', 'true'])
     legacy_branch = 'hosty/session/'+legacy_tree['id']
     run(['git', '-C', legacy_path, 'branch', '-m', legacy_branch])
     run(['git', '-C', legacy_path, 'update-ref', '-d', 'refs/hosty/allocations/'+legacy_tree['id']])
