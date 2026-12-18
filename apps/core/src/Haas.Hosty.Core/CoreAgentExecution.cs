@@ -283,7 +283,11 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
                     retained is not null && input.RunId == sessionId,
                 _ => false,
             };
-            if (!permitted || externalProfileRead && input.Operation is not ("connections.list" or "capabilities") || Workflow(input) is not null)
+            // Only launch options can enumerate models. Profile discovery remains list-only.
+            if (externalProfileRead)
+                permitted = input.Operation is "connections.list" or "capabilities"
+                    || launch.Operation == "launch.options" && input.Operation == "connections.models";
+            if (!permitted || Workflow(input) is not null)
                 throw new AppIdentityException("permission_denied", "The external launch authority belongs to one initial conversation and run.");
             externalSessionProvider = launch.Provider;
             origin = launch.Origin;

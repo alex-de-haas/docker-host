@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-12-17
+updated: 2026-12-18
 summary: Canonical Core tools group platform features and mediate provider-owned tasks, sessions and history with current authority and conservative Harness policy migration.
 components: [apps/core, apps/harness]
 ---
@@ -318,10 +318,14 @@ External clients discover reviewed interfaces with `agent_session_providers`, th
 saved profiles and direct connection bindings with `agent_session_launch_options`. The
 `agent_session_profiles` operation still lists approved saved profiles. Use `start_session` with
 the qualified provider, the opening prompt, a fresh request UUID, and either a saved profile ID
-and revision or the direct connection ID and binding revision. Core mediates a Normal Harness
-conversation for the authenticated user. See [Agent launch access](../agent-launch-access/feature.md).
-Retain the
-same UUID and unchanged input after an uncertain response. The receipt returns the qualified
+and revision or a `direct` selection. The outer `provider` always identifies the session launcher.
+For model-aware bindings copy `direct.provider` (the qualified native agent provider),
+`direct.connectionId` and `direct.bindingRevision` from the same returned connection. Choose
+`direct.model` from its model IDs and optionally set `direct.effort` to an advertised reasoning level.
+The launcher checks the selection and the owner's grant. Launch options can read connection
+models without starting a run. Connection-only launchers still accept the original ID and
+revision pair. Core mediates a Normal Harness conversation for the authenticated user.
+See [Agent launch access](../agent-launch-access/feature.md). Retain the same UUID and unchanged input after an uncertain response. The receipt returns the qualified
 conversation and run. Use `agent_run_get` for current execution and stop confirmation, then
 `history_read` for the assistant message recorded by the provider. The run can take time to appear
 while Harness projects the provider's execution history. History access requires its own grant. Starting requires `mcp:agent-sessions-start` in addition
