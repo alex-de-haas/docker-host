@@ -104,8 +104,10 @@ internal sealed partial class DevelopmentWorkspaceService
         await RequireSessionAccessAsync(tree, actor, ct);
     }
 
-    private async Task<DevelopmentWorkspace?> PrepareAssociatedAsync(WorkspaceOwner actor, WorkspacePrepare input, CancellationToken ct, WorkspaceParticipation? participation, WorkspacePreparationRepository? planned = null)
+    private async Task<WorkspaceParticipation?> SelectedPreparationAsync(WorkspaceOwner actor, WorkspaceChatOrigin? origin, CancellationToken ct)
     {
+        var participation = origin is null ? await SessionParticipationAsync(actor, ct)
+            : await PreparationParticipationAsync(actor, origin.Owner, ct);
         if (participation is null)
         {
             // A detached creator must not silently recover source through legacy allocation lookup.
@@ -113,8 +115,13 @@ internal sealed partial class DevelopmentWorkspaceService
             if (history is { RetiredAt: null }) throw Error("session_detached", "Attach a workspace explicitly before preparing source again.");
             return null;
         }
+        return participation;
+    }
+
+    private async Task<DevelopmentWorkspace?> PrepareAssociatedAsync(WorkspaceOwner actor, WorkspacePrepare input, CancellationToken ct, WorkspaceParticipation? participation, WorkspacePreparationRepository? planned = null)
+    {
+        if (participation is null || participation.AllocationOwner.SameIdentity(actor)) return null;
         await RequireWorkspaceUserAsync(actor.UserId, ct);
-        if (participation.AllocationOwner.SameIdentity(actor)) return null;
         RequestId(input.RequestId);
         if (input.SessionId != actor.SessionId) throw Error("session_invalid", "Preparation must use the authenticated session.");
         var app = await apps.GetAppAsync(input.AppId, ct) ?? throw Error("app_missing", "An installed source app is required.");

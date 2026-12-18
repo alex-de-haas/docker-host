@@ -25,12 +25,34 @@ internal sealed record WorkspaceCoreBinding(string SourceRevision, string Projec
 internal sealed record WorkspaceApp(string AppId, DateTimeOffset Installation, string? Subpath);
 internal sealed record WorkspaceSourceBinding(string AppId, DateTimeOffset Installation, string[] SourceIds,
     string[] ServiceKeys, string? TargetBranch, bool Primary, bool Previous = false);
-internal sealed record WorkspacePrepare(string RequestId, string SessionId, string AppId, string? SessionPath, string? TargetBranch = null,
+internal sealed record WorkspaceSourceTarget(string Kind, string? AppId = null, string? SourceRevision = null);
+internal sealed record WorkspaceCoreTarget(bool Available, string? SourceRevision = null, string? SourceRef = null, string? Reason = null);
+internal sealed record WorkspacePrepare(string RequestId, string SessionId, string AppId = "", string? SessionPath = null, string? TargetBranch = null,
     string? LeaseId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ExternalLabel = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ExpectedLocalHead = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, string>? SourceConnections = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, string>? SourceConnections = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] WorkspaceSourceTarget? Target = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? WorkspaceId = null)
+{
+    internal WorkspacePrepare NormalizeTarget()
+    {
+        if (Target is { Kind: "core", AppId: null } core && string.IsNullOrEmpty(AppId)
+            && SourceConnections is null && (core.SourceRevision is null || !string.IsNullOrWhiteSpace(core.SourceRevision))
+            && (WorkspaceId is null || WorkspaceId.Length == 64 && WorkspaceId.All(char.IsAsciiHexDigitLower)))
+            return this with { AppId = "" };
+        if (WorkspaceId is null)
+        {
+            if (Target is null && !string.IsNullOrWhiteSpace(AppId)) return this;
+            if (Target is { Kind: "app", SourceRevision: null } app && !string.IsNullOrWhiteSpace(app.AppId)
+                && string.IsNullOrEmpty(AppId))
+                return this with { AppId = app.AppId, Target = null };
+        }
+        throw new AppLifecycleException("workspace_target_invalid",
+            "Choose appId, an app target with appId, or a core target. Only Core accepts workspaceId and sourceRevision.");
+    }
+}
 internal sealed record WorkspacePreparationFailure(string Repository, string[] SourceIds, string Code, string Error);
 internal sealed record WorkspacePreparationLease(string WorktreeId, string RequestId, string LeaseId);
 internal sealed record WorkspacePreparedWorktree(DevelopmentWorkspace Tree, string RequestId);

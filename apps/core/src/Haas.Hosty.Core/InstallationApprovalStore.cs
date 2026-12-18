@@ -19,6 +19,7 @@ internal static class CoreAppPermissions
     public const string ManageStoragePolicies = "core.storage.policy.manage";
     public const string UpdateCore = "core.update";
     public const string WorkspaceCore = "core.workspace.activate";
+    public const string PrepareCoreSource = "core.workspace.prepare";
     public const string CoreLifecycle = "core.lifecycle";
     public const string ConfigureCore = "core.configure";
     public const string CoreLogs = "core.logs";
@@ -63,7 +64,7 @@ internal static class CoreAppPermissions
     public const string AgentSessionsRead = "core.agent-sessions.read";
     public const string AgentSessionsStart = "core.agent-sessions.start";
     public const string AgentSessionsControl = "core.agent-sessions.control";
-    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, AgentSessionsStart, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, UseMcp, WorkspaceCore, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ResetApps, ReadCore, ReadStorage, CleanupStorage, ManageStoragePolicies, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TextToSpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
+    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, AgentSessionsStart, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, UseMcp, WorkspaceCore, PrepareCoreSource, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ResetApps, ReadCore, ReadStorage, CleanupStorage, ManageStoragePolicies, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TextToSpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
 
     // The old name grants exactly the same authority. Other retired permissions remain unsupported.
     public static string Normalize(string permission) => permission == LegacySources ? Sources : permission;
@@ -128,6 +129,7 @@ internal static class CoreAppPermissions
         CleanupStorage => "Apply a reviewed Storage cleanup as the initiating administrator",
         ManageStoragePolicies => "Authorize bounded recurring cleanup for reviewed disposable cache groups as the initiating administrator",
         UpdateCore => "Update Core",
+        PrepareCoreSource => "Attach the configured Core source to workspaces for development without changing the running Core",
         WorkspaceCore => "Activate and Return reviewed workspace Core builds on ordinary host data, including Core interruption and recovery",
         CoreLifecycle => "Restart Core",
         ConfigureCore => "Read and change Core settings, shared mounts and ingress",

@@ -19,6 +19,15 @@ managed = '--managed' in sys.argv
 parent = None
 child_id = None
 windows = os.name == 'nt'
+# Windows can resolve the fixture's *.localhost app URL to ::1 alone, while
+# Docker publishes this test service on IPv4. Preserve the advertised Host and cookies.
+if windows and scenario == 'sessions':
+    resolve = socket.getaddrinfo
+    def resolve_fixture(host, *args, **kwargs):
+        if isinstance(host, str) and host.endswith('.localhost'):
+            host = '127.0.0.1'
+        return resolve(host, *args, **kwargs)
+    socket.getaddrinfo = resolve_fixture
 suffix = '.exe' if windows else ''
 root = base / 'instance'
 remote = base / 'fixture-source'

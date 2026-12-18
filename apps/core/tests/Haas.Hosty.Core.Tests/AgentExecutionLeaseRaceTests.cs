@@ -480,14 +480,64 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.All((await fixture.Store.Get(fixture.Reference, default)).Leases!, lease => Assert.True(lease.Released));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CoreWorkspace_ComponentMcpChecksConsumerPermissionAndReleasesAdmittedLease(bool granted)
+    {
+        var (_, remote) = await SourceFixtureAsync();
+        await AddCoreProject(remote);
+        var conversation = new CoreAgentConversation(Guid.NewGuid().ToString(), "/activity", "Review Core");
+        await using var f = await AgentLeaseRaceFixture.Create(conversation, new RemoteGitFixture(remote), granted);
+        var core = f.Host.Services.GetRequiredService<CoreDevelopmentService>();
+        var source = await core.SaveAsync(new(null, (await core.SourceSettingsAsync(default)).Revision,
+            new(RemoteGitFixture.Url, "main", ConnectionId: "connection")), default, f.Owner.UserId);
+        var requestId = Guid.NewGuid().ToString();
+        var leaseId = Guid.NewGuid().ToString();
+        var command = new { requestId, leaseId, taskId = "client-label", name = "Review Core",
+            workspaceId = f.Tree.WorkspaceId, target = new { kind = "core", sourceRevision = source.Revision } };
+        var result = await f.McpTool("prepare_workspace", command);
+        if (!granted)
+        {
+            Assert.True(result.TryGetProperty("error", out _), result.ToString());
+            Assert.Single((await f.Workspaces.ListAsync(null, false, default)).Workspaces);
+            Assert.Empty((await f.Store.Get(f.Reference, default)).Leases ?? []);
+            // Existing application preparation still works without the additional permission.
+            await f.Acquire("mcp-prepare", Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+            await f.ReleaseAll();
+            return;
+        }
+
+        Assert.False(result.TryGetProperty("error", out var error), error.ToString());
+        var id = result.GetProperty("id").GetString()!;
+        Assert.NotEqual(f.Tree.Id, id);
+        Assert.Equal(f.Tree.WorkspaceId, result.GetProperty("workspaceId").GetString());
+        Assert.Equal(source.ProjectPath, result.GetProperty("core").GetProperty("projectPath").GetString());
+        Assert.Empty(result.GetProperty("apps").EnumerateArray());
+        Assert.Equal(id, (await f.McpTool("prepare_workspace", command)).GetProperty("id").GetString());
+        var lease = Assert.Single((await f.Store.Get(f.Reference, default)).Leases!);
+        Assert.Equal((id, requestId, leaseId), (lease.WorktreeId, lease.RequestId, lease.LeaseId));
+        var tree = await f.Workspaces.Read(id, null, default);
+        Assert.Equal(f.Owner, Assert.Single(tree.LeaseClaims!).Session);
+        var chat = new WorkspaceOwner(f.Consumer.Id, f.Consumer.InstalledAt, f.Owner.UserId, conversation.SessionId);
+        Assert.Equal(f.Tree.WorkspaceId, (await f.Workspaces.SessionParticipationAsync(chat, default))!.Id);
+        await f.ReleaseAll();
+        Assert.DoesNotContain(leaseId, (await f.Workspaces.Read(id, null, default)).Leases);
+        Assert.True(Assert.Single((await f.Store.Get(f.Reference, default)).Leases!).Released);
+    }
+
     private sealed record AgentLeaseRaceFixture(CoreHttpHarness Host, CoreAgentExecution Service,
         CoreAgentAuthorizationStore Store, DevelopmentWorkspaceService Workspaces, CoreDataPaths Paths,
         AppRecord Provider, AppRecord Consumer, WorkspaceOwner Owner, DevelopmentWorkspace Tree,
         string Reference, string McpToken) : IAsyncDisposable
     {
-        internal static async Task<AgentLeaseRaceFixture> Create(CoreAgentConversation? conversation = null)
+        internal static async Task<AgentLeaseRaceFixture> Create(CoreAgentConversation? conversation = null,
+            ISourceGitAccess? transport = null, bool prepareCore = false)
         {
-            var host = await CoreHttpHarness.StartAsync();
+            var host = await CoreHttpHarness.StartAsync(configure: services =>
+            {
+                if (transport is not null) services.AddSingleton<ISourceGitAccess>(transport);
+            });
             try
             {
                 var services = host.Services; var now = services.GetRequiredService<IClock>().UtcNow;
@@ -495,7 +545,9 @@ public sealed partial class CoreLifecycleServiceTests
                     [new("admin", "admin@example.test", "Admin", "host.admin", false, now, now)], [], [], []));
                 await ExternalWorkspaceMcpHttpTests.SeedSourceAsync(host);
                 var consumer = AssistantMcpAccessHttpTests.Record("independent.lease.consumer", now) with
-                    { GrantedCorePermissions = [CoreAppPermissions.AgentProviders, CoreAppPermissions.Sources] };
+                    { GrantedCorePermissions = prepareCore
+                        ? [CoreAppPermissions.AgentProviders, CoreAppPermissions.Sources, CoreAppPermissions.PrepareCoreSource]
+                        : [CoreAppPermissions.AgentProviders, CoreAppPermissions.Sources] };
                 var provider = AssistantMcpAccessHttpTests.Record("independent.lease.provider", now) with
                 {
                     ConfirmedRoles = ["agent"], Endpoints = [new("api", "http", "http://127.0.0.1:3999", true)],
@@ -575,7 +627,7 @@ public sealed partial class CoreLifecycleServiceTests
             => McpTool("prepare_workspace", new { requestId, taskId = "caller-provided-label", appId, leaseId, name = "Edit two repositories", targetBranch = "main" });
         internal Task<JsonElement> McpRelease(string requestId, string leaseId)
             => McpTool("release_workspace_lease", new { requestId, workspaceId = Tree.Id, leaseId });
-        private async Task<JsonElement> McpTool(string tool, object arguments)
+        internal async Task<JsonElement> McpTool(string tool, object arguments)
         {
             using var client = Host.CreateClient();
             using var request = new HttpRequestMessage(HttpMethod.Post, "/api/mcp")

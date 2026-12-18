@@ -98,8 +98,7 @@ internal sealed class CoreEnvironmentStore(CoreDataPaths paths, CoreEventHub? ev
     public void DeleteRoot(CoreEnvironmentRecord record)
     {
         VerifyRoot(record);
-        var root = Root(record.Id);
-        // Directory.Delete unlinks directory symlinks; it does not traverse borrowed mounts/sources.
-        if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        // Workspace Git objects can be read-only on Windows. Do not follow borrowed directory links.
+        CoreOwnedDirectoryCleanup.Delete(Root(record.Id));
     }
 }

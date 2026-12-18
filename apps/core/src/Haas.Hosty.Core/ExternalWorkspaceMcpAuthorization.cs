@@ -7,7 +7,7 @@ namespace Haas.Hosty.Core;
 internal sealed class ExternalWorkspaceMcpAuthorization(UserDirectoryStore users, OAuthStore oauth,
     IClock clock, CoreSettingsService settings, CoreCapabilityAuthorization capabilities)
 {
-    public async Task<ExternalWorkspaceMcpCaller> RequireAsync(HttpContext? http, CancellationToken ct)
+    public async Task<ExternalWorkspaceMcpCaller> RequireAsync(HttpContext? http, CancellationToken ct, bool coreSource = false)
     {
         var bearer = http is null ? null : CoreSessionAuthorization.ReadBearerToken(http.Request);
         if (http is not null && (AppManagementAuthorization.Caller(http.Request) is not null ||
@@ -15,6 +15,10 @@ internal sealed class ExternalWorkspaceMcpAuthorization(UserDirectoryStore users
         {
             var current = await capabilities.RequireAsync(http.Request,
                 [AccessTokenScopes.McpRead, AccessTokenScopes.McpWorkspaces], [CoreAppPermissions.Sources], ct);
+            // The provider acts on behalf of the consuming installation. McpPrepare
+            // revalidates that origin's source authority against the admission.
+            if (coreSource && current.Authority?.Mcp?.AgentAdmissionRef is null)
+                current.Require(AccessTokenScopes.McpCoreSource, CoreAppPermissions.PrepareCoreSource);
             return new(current.User.Id, current.PrincipalId, current.App!.DisplayName ?? current.App.Id, current.App, current.Authority);
         }
         var credential = ScopedCredentials.Resolve(await users.ReadAsync(ct), bearer, clock.UtcNow,
@@ -23,6 +27,8 @@ internal sealed class ExternalWorkspaceMcpAuthorization(UserDirectoryStore users
             !AccessTokenScopes.Grants(credential.Record.Scopes, AccessTokenScopes.McpRead) ||
             !AccessTokenScopes.Grants(credential.Record.Scopes, AccessTokenScopes.McpWorkspaces))
             throw Denied();
+        if (coreSource && !AccessTokenScopes.Grants(credential.Record.Scopes, AccessTokenScopes.McpCoreSource))
+            throw new AppIdentityException("scope_required", "Preparing Core source requires mcp:core-source.");
         if (!AppAccessPolicy.IsAdmin(credential.User))
             throw new AppIdentityException("admin_required", "The initiating user needs workspace administration authority.");
 
