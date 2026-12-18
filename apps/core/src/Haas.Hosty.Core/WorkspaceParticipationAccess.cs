@@ -104,9 +104,8 @@ internal sealed partial class DevelopmentWorkspaceService
         await RequireSessionAccessAsync(tree, actor, ct);
     }
 
-    private async Task<DevelopmentWorkspace?> PrepareAssociatedAsync(WorkspaceOwner actor, WorkspacePrepare input, CancellationToken ct, WorkspaceParticipation? selected = null, WorkspacePreparationRepository? planned = null)
+    private async Task<DevelopmentWorkspace?> PrepareAssociatedAsync(WorkspaceOwner actor, WorkspacePrepare input, CancellationToken ct, WorkspaceParticipation? participation, WorkspacePreparationRepository? planned = null)
     {
-        var participation = selected ?? await SessionParticipationAsync(actor, ct);
         if (participation is null)
         {
             // A detached creator must not silently recover source through legacy allocation lookup.
