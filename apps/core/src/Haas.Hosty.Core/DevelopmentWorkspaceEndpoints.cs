@@ -34,6 +34,24 @@ internal static class DevelopmentWorkspaceEndpoints
             return await next(context);
         });
         const string internalRoot = "/api/internal/apps/{appId}/sessions/{sessionId}/workspaces";
+        routes.MapGet("/api/internal/apps/{appId}/workspace-core-target", async (string appId,
+            HttpRequest request, WorkspaceInspectionAuthorization auth, CoreDevelopmentService development, CancellationToken ct) =>
+            await Handle(async () =>
+            {
+                var (caller, userId) = await auth.RequireCallerAsync(request, appId, ct, manage: true);
+                if (!AppManagementAuthorization.HasPermission(caller, CoreAppPermissions.PrepareCoreSource))
+                    return new WorkspaceCoreTarget(false, Reason: "access_denied");
+                try
+                {
+                    var source = await development.SourceSettingsAsync(ct);
+                    if (source.RepositoryUrl is null) return new WorkspaceCoreTarget(false, Reason: "not_configured");
+                    _ = await development.SourceGrantAsync(source, userId, ct, localOnly: true);
+                    return new WorkspaceCoreTarget(true, source.Revision, source.Ref);
+                }
+                catch (AppLifecycleException) { return new WorkspaceCoreTarget(false, Reason: "access_denied"); }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
+                { return new WorkspaceCoreTarget(false, Reason: "unavailable"); }
+            }));
         routes.MapGet(internalRoot, async (string appId, string sessionId, HttpRequest request,
             WorkspaceAuthorization auth, DevelopmentWorkspaceService workspaces, CancellationToken ct) =>
             await Handle(async () => await workspaces.SessionListAsync(await auth.RequireAsync(request, appId, sessionId, ct), ct)));
@@ -55,11 +73,19 @@ internal static class DevelopmentWorkspaceEndpoints
                 return await workspaces.ChangeWorkflowAsync(owner, actor.UserId, kind is "pause-confirm" or "close-confirm" or "defer-confirm" ? kind[..^8] : kind, input, heads, ct, prepareOnly: kind is "pause" or "close");
             }));
         routes.MapPost(internalRoot, async (string appId, string sessionId, HttpRequest request, WorkspacePrepare input,
-            WorkspaceAuthorization auth, DevelopmentWorkspaceService workspaces, AuditStore audit, IClock clock, CancellationToken ct) =>
+            WorkspaceAuthorization auth, DevelopmentWorkspaceService workspaces, AppRegistryStore apps, AuditStore audit, IClock clock, CancellationToken ct) =>
             await Handle(async () =>
             {
                 var owner = await auth.RequireAsync(request, appId, sessionId, ct);
-                var result = await workspaces.PrepareApplicationAsync(owner, input, ct);
+                input = input.NormalizeTarget();
+                if (input.Target?.Kind == "core")
+                {
+                    var caller = await apps.GetAppAsync(appId, ct);
+                    if (caller is null || caller.InstalledAt != owner.Installation ||
+                        !AppManagementAuthorization.HasPermission(caller, CoreAppPermissions.PrepareCoreSource))
+                        throw new AppIdentityException("app_permission_required", "This installation needs core.workspace.prepare.");
+                }
+                var result = await workspaces.PrepareTargetAsync(owner, input, ct);
                 await WorkspacePreparationAudit.RecordAsync(audit, clock, owner.UserId, input, result, includeAssistant: true);
                 return await WorkspacePreparationResponse.ProjectAsync(workspaces, result, owner, ct);
             }));

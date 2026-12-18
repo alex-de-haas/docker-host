@@ -171,6 +171,7 @@ internal static class AccessTokenScopes
     // Own Core-managed external workspaces, including source and diff reads. This explicit
     // grant never implies app lifecycle or publication authority.
     public const string McpWorkspaces = "mcp:workspaces";
+    public const string McpCoreSource = "mcp:core-source";
 
     public const string McpEnvironmentsRead = "mcp:environments-read";
     public const string McpEnvironmentsManage = "mcp:environments-manage";
@@ -196,7 +197,7 @@ internal static class AccessTokenScopes
     /// A set rather than a check per scope: the guards that use it were written for one scope, and a
     /// second copied beside it is how the next scope gets added to only one of them.
     /// </remarks>
-    public static readonly string[] CoreOnly = [McpLifecycle, McpUpdate, McpCoreRestart, McpWorkspaces, McpEnvironmentsRead, McpEnvironmentsManage, McpEnvironmentApi, McpPublicationRead, McpPublicationWrite, McpAppCreate, McpTasksRead, McpTasksWrite, McpTasksExecute, McpHistoryRead, McpHistoryShare, McpHistoryExport, McpAgentSessionsRead, McpAgentSessionsControl, McpAgentSessionsStart, McpDecisions, McpFull];
+    public static readonly string[] CoreOnly = [McpLifecycle, McpUpdate, McpCoreRestart, McpWorkspaces, McpCoreSource, McpEnvironmentsRead, McpEnvironmentsManage, McpEnvironmentApi, McpPublicationRead, McpPublicationWrite, McpAppCreate, McpTasksRead, McpTasksWrite, McpTasksExecute, McpHistoryRead, McpHistoryShare, McpHistoryExport, McpAgentSessionsRead, McpAgentSessionsControl, McpAgentSessionsStart, McpDecisions, McpFull];
 
     public static readonly string[] Known = [McpRead, .. CoreOnly];
 

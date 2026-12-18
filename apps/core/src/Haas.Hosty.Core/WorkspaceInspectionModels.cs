@@ -30,6 +30,7 @@ internal sealed record InspectedWorktree(string Id, string WorkspaceId, string R
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public WorkspaceSourceBinding[]? ServiceSources { get; init; }
     public AppSourceFile[] SessionChanges { get; init; } = [];
+    public bool Core { get; init; }
     public bool HasSandboxConsumers { get; init; }
     public string ObservationRevision { get; init; } = "";
     public string ObservationHealth { get; init; } = "unknown";

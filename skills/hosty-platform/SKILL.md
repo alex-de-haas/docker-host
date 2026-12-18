@@ -64,6 +64,12 @@ Keep required activity leases while native editors/processes use that worktree. 
 is preserved work, not proof of a published change. Commits, publication and cleanup need their
 own authorization.
 
+For Hosty Core changes, use `prepare_workspace` with `target: {"kind":"core"}` when the tool
+advertises it. Omit `appId`. Use the current task and authorized workspace, or start a fresh task
+for an independent workspace. An app in the same repository does not select Core. If Core source
+is unavailable, report the missing configuration or access. Keep runtime switching separate.
+Use `list_workspaces` with `summary: true` and `hasCore: true` when supported to locate Core worktrees.
+
 A Core-managed sandbox/child Core provides a separate preview with its own users and data. Use
 normal setup/login and advertised Core/app preview URLs. It does not authorize using production
 data, switching an installed app into development mode or restarting the parent Core. Finish an

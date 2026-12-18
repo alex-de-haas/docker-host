@@ -9,7 +9,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Haas.Hosty.Core.Tests.Http;
 
-public sealed class ExternalWorkspaceMcpHttpTests
+public sealed partial class ExternalWorkspaceMcpHttpTests
 {
     private const string SourceApp = "com.example.external-source";
     private static readonly string[] WorkspaceScopes = [AccessTokenScopes.McpRead, AccessTokenScopes.McpWorkspaces];

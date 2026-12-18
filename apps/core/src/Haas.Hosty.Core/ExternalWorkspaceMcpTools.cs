@@ -9,32 +9,33 @@ namespace Haas.Hosty.Core;
 internal sealed class ExternalWorkspaceMcpTools
 {
     [McpServerTool(Name = "prepare_workspace", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Prepare the registered worktrees for an installed source app on this host. Requires direct mcp:read and mcp:workspaces, or reviewed application source authority. Use one stable opaque taskId per work context and a UUID requestId; reuse the same request and arguments after an uncertain response. Supply name as a short English description of the task (for example Fix sign-in), translating the purpose if needed. Core uses it to name new branches. Use rename_workspace when the task scope changes materially. Supply a UUID activity lease before editing or starting native processes. Read repository instructions in each returned worktree. For named sources, inspect preparation.complete, worktrees, failures, and leases. Supply reviewed Git connections for additional private sources by name in sourceConnections. Keep verified plan progress current without waiting for commits. No app runtime, publication or conversation is created.")]
-    public static Task<string> PrepareAsync(string requestId, string taskId, string appId, string leaseId, string name,
+    [Description("Prepare source in the current workspace. Pass appId or target {kind:'app',appId} for an installed app. For the configured Hosty Core use target {kind:'core',sourceRevision?} without appId. Optional workspaceId selects an existing owned workspace for Core or checks the hosted chat binding. Requires mcp:read and mcp:workspaces plus mcp:core-source for Core, or corresponding reviewed app permissions. Source preparation never changes the running Core. Use one stable opaque taskId per work context and a UUID requestId; reuse the same request and arguments after an uncertain response. Supply name as a short English description of the task (for example Fix sign-in), translating the purpose if needed. Core uses it to name new branches. Use rename_workspace when the task scope changes materially. Supply a UUID activity lease before editing or starting native processes. Read repository instructions in each returned worktree. For named sources, inspect preparation.complete, worktrees, failures, and leases. Supply reviewed Git connections for additional private sources by name in sourceConnections. Keep verified plan progress current without waiting for commits. No app runtime, publication or conversation is created.")]
+    public static Task<string> PrepareAsync(string requestId, string taskId, string leaseId, string name,
         ExternalWorkspaceMcpAuthorization authorization, DevelopmentWorkspaceService workspaces,
         IHttpContextAccessor accessor, AuditStore audit, IClock clock, CancellationToken cancellationToken,
         string? targetBranch = null, string? label = null, string? navigationPath = null,
-        Dictionary<string, string>? sourceConnections = null)
+        Dictionary<string, string>? sourceConnections = null, string? appId = null, WorkspaceSourceTarget? target = null,
+        string? workspaceId = null)
         => ExecuteAsync(async caller =>
         {
             DevelopmentWorkspaceService.ValidateWorkspaceName(name!);
             var owner = caller.Owner(taskId, label);
             var agent = caller.Authority?.Mcp?.AgentAdmissionRef is not null ? accessor.HttpContext!.RequestServices.GetRequiredService<CoreAgentExecution>() : null;
-            var input = new WorkspacePrepare(requestId, owner.SessionId, appId, navigationPath, targetBranch, leaseId, label,
-                Name: name, SourceConnections: sourceConnections);
-            var result = agent is null ? await workspaces.PrepareApplicationAsync(owner, input, cancellationToken)
+            var input = new WorkspacePrepare(requestId, owner.SessionId, appId ?? "", navigationPath, targetBranch, leaseId, label,
+                Name: name, SourceConnections: sourceConnections, Target: target, WorkspaceId: workspaceId).NormalizeTarget();
+            var result = agent is null ? await workspaces.PrepareTargetAsync(owner, input, cancellationToken)
                 : await agent.McpPrepare(caller.Authority!, caller.UserId, owner, input, cancellationToken);
             await WorkspacePreparationAudit.RecordAsync(audit, clock, caller.UserId, input, result);
             return CoreJson.Text(await WorkspacePreparationResponse.ProjectAsync(workspaces, result, owner, cancellationToken));
-        }, authorization, accessor, cancellationToken);
+        }, authorization, accessor, cancellationToken, coreSource: target?.Kind == "core");
 
     [McpServerTool(Name = "list_workspaces", ReadOnly = true)]
-    [Description("List authorized Core worktrees with each logical workspace's workflowState and available completedAt. Requires mcp:read and mcp:workspaces. Optional taskId filters allocation context; workflowState filters the logical workflow (for example completed or in-progress). Released records are included by default for operation recovery.")]
+    [Description("List authorized Core worktrees with each logical workspace's workflowState and available completedAt. Requires mcp:read and mcp:workspaces. Optional taskId filters allocation context; workflowState filters the logical workflow (for example completed or in-progress). Filter explicitly bound Core worktrees with hasCore=true. Use summary=true for identifiers, names, branches, states, hasCore and appIds without Git inspection. Released records are included by default for operation recovery.")]
     public static Task<string> ListAsync(ExternalWorkspaceMcpAuthorization authorization,
         DevelopmentWorkspaceService workspaces, IHttpContextAccessor accessor, CancellationToken cancellationToken,
-        string? taskId = null, bool includeReleased = true, string? workflowState = null)
-        => ExecuteAsync(async caller => CoreJson.Text(await CoreSourceApi.ListAsync(new(taskId, includeReleased, workflowState),
-            caller, workspaces, cancellationToken)), authorization, accessor, cancellationToken);
+        string? taskId = null, bool includeReleased = true, string? workflowState = null, bool? hasCore = null, bool summary = false)
+        => ExecuteAsync(caller => CoreSourceApi.ListAsync<string>(new(taskId, includeReleased, workflowState, hasCore, summary),
+            caller, workspaces, cancellationToken, CoreJson.Text, CoreJson.Text), authorization, accessor, cancellationToken);
 
     [McpServerTool(Name = "get_workspace", ReadOnly = true)]
     [Description("Observe one registered workspace with current workspace authority, including uncommitted changes, branch/base and durable operations. Requires mcp:read and mcp:workspaces. For an aggregate workspace ID use deletionDetails=true for runtime replacement keys and any unfinished progress warning, or deletionRequestId for confirmed cleanup progress. After an uncertain mutation, inspect its operation using the original UUID; do not retry with a new request ID.")]
@@ -196,9 +197,11 @@ internal sealed class ExternalWorkspaceMcpTools
     }
 
     private static async Task<string> ExecuteAsync(Func<ExternalWorkspaceMcpCaller, Task<string>> action,
-        ExternalWorkspaceMcpAuthorization authorization, IHttpContextAccessor accessor, CancellationToken ct)
+        ExternalWorkspaceMcpAuthorization authorization, IHttpContextAccessor accessor, CancellationToken ct, bool coreSource = false)
     {
-        try { return await action(await authorization.RequireAsync(accessor.HttpContext, ct)); }
+        try { return await action(await authorization.RequireAsync(accessor.HttpContext, ct, coreSource)); }
+        catch (Exception ex) when (coreSource && ex is (ArgumentException or InvalidOperationException))
+        { return CoreJson.Text(new McpError(ex.Message)); }
         catch (Exception ex) when (ex is AppIdentityException or AppLifecycleException or CoreProviderException or IOException or UnauthorizedAccessException)
         { return CoreJson.Text(new McpError(ex.Message)); }
     }

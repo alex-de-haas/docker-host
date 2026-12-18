@@ -12,8 +12,9 @@ internal static class WorkspacePreparationAudit
             var details = new Dictionary<string, string>
             {
                 ["requestId"] = input.RequestId,
-                ["appId"] = input.AppId,
+                ["targetKind"] = input.Target?.Kind ?? "app",
             };
+            if (input.Target?.Kind != "core") details["appId"] = input.AppId;
             if (operation is not null)
             {
                 // Allocation writes the first preparation receipt before materializing the worktree.
