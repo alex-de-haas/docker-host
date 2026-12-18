@@ -1,6 +1,6 @@
 ---
 created: 2026-11-03
-updated: 2026-11-26
+updated: 2026-12-18
 summary: Shared Core and CLI release feeds, paired bootstrap, reviewed source selection and recoverable native updates.
 components: [apps/core, apps/cli, apps/shell]
 ---
@@ -129,4 +129,4 @@ process shutdown.
   shared CLI locks and stopped/dev modes. Verify the listener and a new ready process on native OSes.
 - Verify a matching executable pair avoids staging and restart, while successive updates retain
   one complete previous pair, preserve in-flight recovery and leave unowned sidecars intact.
-- Verify all eight published artifacts and hashes; test interrupted upload and no-build promotion.
+- Verify both artifacts and hashes for each published target. Test interrupted upload and no-build promotion.
