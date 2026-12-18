@@ -86,43 +86,39 @@ internal sealed partial class DevelopmentWorkspaceService
         if (recordLeaseIntent is not null) await recordLeaseIntent(input.RequestId, input.LeaseId!);
         return await Locked("workspace-participation", async () =>
         {
-            // Share the metadata snapshot required for repository alias resolution. Neither
-            // workspace selection nor request collision checks need Git observations.
-            var records = await ListRecordsAsync(null, false, ct);
-            var allocation = await CoreAllocationAsync(actor, input.WorkspaceId, origin, records, ct);
-            await RequireOpenWorkflow(allocation, ct);
-            await PinCorePreparationAsync(actor, allocation, input, source, records, ct);
-
-            // The worktree stays with the allocation. The receipt and lease belong to the
-            // authenticated caller even when another session created the workspace.
-            var tree = await PrepareCoreAsync(allocation, input, ct, source, actor, records: records);
-            if (!actor.IsExternal)
+            var participation = actor.IsExternal ? null : await SelectedPreparationAsync(actor, origin, ct);
+            if (!actor.IsExternal && input.WorkspaceId is not null && participation?.Id != input.WorkspaceId)
+                throw Error("session_bound", "The requested workspace must match the session's current association.");
+            var workspaceId = input.WorkspaceId ?? participation?.Id ?? WorkspaceIdFor(actor);
+            return await WithParticipationAsync(workspaceId, async () =>
             {
-                if (allocation.SameIdentity(actor)) await ActivatePreparedParticipationAsync(tree, input, ct);
-                if (origin is not null) await BindPreparationAsync(tree, actor, origin, input.RequestId, null, null, ct);
-                else if (nativeExecution) await MarkExecutionCoreAsync(tree.WorkspaceId, actor, ct);
-            }
-            // Replaying a released request observes the checkout without re-acquiring a writer.
-            var claim = tree.LeaseClaims?.SingleOrDefault(c => c.Id == input.LeaseId && c.Session.SameIdentity(actor));
-            return new WorkspacePreparationResult(tree, [new(tree, input.RequestId)], [],
-                claim is null ? [] : [new(tree.Id, input.RequestId, claim.Id)], WorkspaceId: tree.WorkspaceId);
-        }, ct);
-    }
+                // Capture metadata under the same per-workspace gate as activity and lease updates.
+                var records = await ListRecordsAsync(null, false, ct);
+                var allocation = participation?.AllocationOwner ?? actor;
+                if (actor.IsExternal && input.WorkspaceId is not null)
+                {
+                    allocation = records.Workspaces.FirstOrDefault(t => t.WorkspaceId == workspaceId &&
+                        t.State == "active" && t.Owner.UserId == actor.UserId)?.Owner ??
+                        throw Error("not_found", "Select an active workspace owned by the initiating user.");
+                }
+                await RequireOpenWorkflow(allocation, ct);
+                await PinCorePreparationAsync(actor, allocation, input, source, records, ct);
 
-    private async Task<WorkspaceOwner> CoreAllocationAsync(WorkspaceOwner actor, string? workspaceId,
-        WorkspaceChatOrigin? origin, WorkspaceList records, CancellationToken ct)
-    {
-        if (actor.IsExternal)
-        {
-            if (workspaceId is null) return actor;
-            var active = records.Workspaces.FirstOrDefault(t =>
-                t.WorkspaceId == workspaceId && t.State == "active" && t.Owner.UserId == actor.UserId);
-            return active?.Owner ?? throw Error("not_found", "Select an active workspace owned by the initiating user.");
-        }
-        var participation = await SelectedPreparationAsync(actor, origin, ct);
-        if (workspaceId is not null && participation?.Id != workspaceId)
-            throw Error("session_bound", "The requested workspace must match the session's current association.");
-        return participation?.AllocationOwner ?? actor;
+                // The worktree stays with the allocation. The receipt and lease belong to the
+                // authenticated caller even when another session created the workspace.
+                var tree = await PrepareCoreAsync(allocation, input, ct, source, actor, records: records);
+                if (!actor.IsExternal)
+                {
+                    if (allocation.SameIdentity(actor)) await ActivatePreparedParticipationAsync(tree, input, ct);
+                    if (origin is not null) await BindPreparationAsync(tree, actor, origin, input.RequestId, null, null, ct);
+                    else if (nativeExecution) await MarkExecutionCoreAsync(tree.WorkspaceId, actor, ct);
+                }
+                // Replaying a released request observes the checkout without re-acquiring a writer.
+                var claim = tree.LeaseClaims?.SingleOrDefault(c => c.Id == input.LeaseId && c.Session.SameIdentity(actor));
+                return new WorkspacePreparationResult(tree, [new(tree, input.RequestId)], [],
+                    claim is null ? [] : [new(tree.Id, input.RequestId, claim.Id)], WorkspaceId: tree.WorkspaceId);
+            }, ct);
+        }, ct);
     }
 
     // Pin the workspace and configured source before materialization. A retry without an

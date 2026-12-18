@@ -168,17 +168,20 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
         return Locked("workspace-participation", async () =>
         {
             var target = await SelectedPreparationAsync(owner, origin, ct);
-            var prepared = await PrepareAssociatedAsync(owner, input, ct, target, planned);
-            if (prepared is null)
+            return await WithParticipationAsync(target?.Id ?? WorkspaceIdFor(owner), async () =>
             {
-                prepared = await PrepareCoreAsync(owner, input, ct, planned: planned);
-                await ActivatePreparedParticipationAsync(prepared, input, ct);
-            }
-            if (origin is not null)
-                await BindPreparationAsync(prepared, owner, origin, input.RequestId, null, null, ct);
-            else if (nativeExecution)
-                await MarkExecutionCoreAsync(prepared.WorkspaceId, owner, ct);
-            return prepared;
+                var prepared = await PrepareAssociatedAsync(owner, input, ct, target, planned);
+                if (prepared is null)
+                {
+                    prepared = await PrepareCoreAsync(owner, input, ct, planned: planned);
+                    await ActivatePreparedParticipationAsync(prepared, input, ct);
+                }
+                if (origin is not null)
+                    await BindPreparationAsync(prepared, owner, origin, input.RequestId, null, null, ct);
+                else if (nativeExecution)
+                    await MarkExecutionCoreAsync(prepared.WorkspaceId, owner, ct);
+                return prepared;
+            }, ct);
         }, ct);
     }
 
@@ -561,16 +564,17 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
     }
 
     public Task<DevelopmentWorkspace> CommandAsync(string id, WorkspaceOwner? owner, string kind, WorkspaceCommand input, CancellationToken ct)
-        => Locked("workspace-participation", () => CommandCoreAsync(id, owner, kind, input, ct), ct);
+        => CommandCoreAsync(id, owner, kind, input, ct);
 
     // A separate retained kind prevents recovery through the broader administrative release path.
     internal Task<DevelopmentWorkspace> ReleaseAgentLeaseCommandAsync(string id, WorkspaceOwner actor, WorkspaceCommand input, CancellationToken ct)
-        => Locked("workspace-participation", () => CommandCoreAsync(id, actor, "release-agent-lease", input, ct), ct);
+        => CommandCoreAsync(id, actor, "release-agent-lease", input, ct);
 
     private async Task<DevelopmentWorkspace> CommandCoreAsync(string id, WorkspaceOwner? owner, string kind, WorkspaceCommand input, CancellationToken ct)
     {
         var workspace = await Read(id, owner, ct);
-        return await Locked(Hash(OwnerIdentity(workspace.Owner)), () => Locked("repository-admission:" + workspace.RepositoryId, async () =>
+        return await WithParticipationAsync(workspace.WorkspaceId, () => Locked(Hash(OwnerIdentity(workspace.Owner)),
+            () => Locked("repository-admission:" + workspace.RepositoryId, async () =>
         {
             RequestId(input.RequestId);
             var w = await Read(id, owner, ct);
@@ -636,7 +640,8 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                                 if (File.Exists(System.IO.Path.Combine(w.Path, path)))
                                     await AppSourceService.RequireRegularFileAsync(System.IO.Path.Combine(w.Path, path), ct);
                         }
-                        var index = System.IO.Path.Combine(Root, "indexes", input.RequestId + ".index");
+                        // Request IDs are scoped to a worktree. Concurrent repositories share this directory.
+                        var index = System.IO.Path.Combine(Root, "indexes", Guid.NewGuid().ToString("N") + ".index");
                         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(index)!);
                         try
                         {
@@ -698,7 +703,7 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                 await Save(w);
                 throw;
             }
-        }, ct), ct);
+        }, ct), ct), ct);
     }
     internal async Task<bool> WithPublicationAdmissionAsync(WorkspaceOwner owner, Func<WorkspaceWorkflow, Task> admit, CancellationToken ct)
     {
@@ -714,7 +719,8 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
     internal async Task<T> WithPublicationAsync<T>(string id, WorkspaceOwner owner, string head, Func<DevelopmentWorkspace, Task<T>> action, CancellationToken ct)
     {
         var tree = await Read(id, owner, ct);
-        return await Locked("workspace-participation", () => Locked(Hash(OwnerIdentity(tree.Owner)), () => Locked("repository-admission:" + tree.RepositoryId, async () =>
+        return await WithParticipationAsync(tree.WorkspaceId, () => Locked(Hash(OwnerIdentity(tree.Owner)),
+            () => Locked("repository-admission:" + tree.RepositoryId, async () =>
         {
             await RequireOpenWorkflow(tree.Owner, ct);
             var w = await Observe(await Read(id, owner, ct), ct);
@@ -729,7 +735,7 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
     internal async Task<bool> AddPublicationReferenceAsync(string id, WorkspaceOwner owner, string url, CancellationToken ct)
     {
         var tree = await Read(id, owner, ct);
-        return await Locked("workspace-participation", () => Locked(Hash(OwnerIdentity(tree.Owner)), async () =>
+        return await WithParticipationAsync(tree.WorkspaceId, () => Locked(Hash(OwnerIdentity(tree.Owner)), async () =>
         {
             var w = await Read(id, owner, ct);
             await Save(w with { PullRequests = w.PullRequests.Append(url).Distinct().ToArray() }); return true;

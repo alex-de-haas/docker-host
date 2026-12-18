@@ -15,6 +15,44 @@ internal sealed record WorkspaceSessionCommand(string RequestId, long ExpectedRe
 
 internal sealed partial class DevelopmentWorkspaceService
 {
+    // A caller can supply a well-formed ID for a missing workspace. Retain gates only
+    // while in use, including queued waiters, to avoid growing a registry of unknown IDs.
+    private sealed class ParticipationGate
+    {
+        internal readonly SemaphoreSlim Semaphore = new(1, 1);
+        internal int References;
+    }
+    private readonly Dictionary<string, ParticipationGate> participationGates = new(StringComparer.Ordinal);
+
+    // Lock order: cross-workspace session binding (when needed), participation
+    // record, allocation owner, repository. Bound heartbeats skip the first gate.
+    private async Task<T> WithParticipationAsync<T>(string workspaceId, Func<Task<T>> action, CancellationToken ct)
+    {
+        Id(workspaceId);
+        ParticipationGate gate;
+        lock (participationGates)
+        {
+            if (!participationGates.TryGetValue(workspaceId, out gate!))
+                participationGates.Add(workspaceId, gate = new());
+            gate.References++;
+        }
+        try
+        {
+            await gate.Semaphore.WaitAsync(ct);
+            try { return await action(); }
+            finally { gate.Semaphore.Release(); }
+        }
+        finally
+        {
+            lock (participationGates)
+                if (--gate.References == 0)
+                {
+                    participationGates.Remove(workspaceId);
+                    gate.Semaphore.Dispose();
+                }
+        }
+    }
+
     private string ParticipationRoot => System.IO.Path.Combine(Root, "participation");
     private string ParticipationPath(string id)
     {
@@ -111,12 +149,12 @@ internal sealed partial class DevelopmentWorkspaceService
     }
 
     internal Task<WorkspaceParticipation> ParticipationAsync(string workspaceId, string actor, CancellationToken ct)
-        => Locked("workspace-participation", async () =>
+        => Locked("workspace-participation", () => WithParticipationAsync(workspaceId, async () =>
         {
             await RequireWorkspaceUserAsync(actor, ct);
             var value = await EnsureParticipationAsync(workspaceId, ct);
             return value;
-        }, ct);
+        }, ct), ct);
 
     private static bool ParticipationReplay(WorkspaceParticipation value, string requestId, string actor, string fingerprint)
     {
@@ -139,7 +177,7 @@ internal sealed partial class DevelopmentWorkspaceService
 
     internal Task<WorkspaceParticipation> ChangeMemberAsync(string workspaceId, string actor, string kind,
         WorkspaceMemberCommand input, CancellationToken ct)
-        => Locked("workspace-participation", async () =>
+        => Locked("workspace-participation", () => WithParticipationAsync(workspaceId, async () =>
         {
             RequestId(input.RequestId);
             if (kind is not ("grant" or "revoke") || string.IsNullOrWhiteSpace(input.UserId) || input.UserId.Length > 200)
@@ -173,11 +211,11 @@ internal sealed partial class DevelopmentWorkspaceService
             // Revocation fences API admission immediately. Session bindings/leases remain evidence
             // until their owning assistant verifies execution shutdown; they are never discarded here.
             return await SaveParticipationCommandAsync(value, input.RequestId, actor, fingerprint, ct);
-        }, ct);
+        }, ct), ct);
 
     internal Task<WorkspaceParticipation> ChangeSessionAsync(string workspaceId, WorkspaceOwner actor, string kind,
         WorkspaceSessionCommand input, CancellationToken ct, bool nativeExecution = false)
-        => Locked("workspace-participation", async () =>
+        => Locked("workspace-participation", () => WithParticipationAsync(workspaceId, async () =>
         {
             RequestId(input.RequestId);
             if (actor.IsExternal || kind is not ("attach" or "detach")) throw Error("session_invalid", "Use an installed assistant session to attach or detach.");
@@ -221,7 +259,7 @@ internal sealed partial class DevelopmentWorkspaceService
             }
             value = value with { Sessions = [.. value.Sessions.Where(s => !s.Session.SameIdentity(actor)), session] };
             return await SaveParticipationCommandAsync(value, input.RequestId, actorKey, fingerprint, ct);
-        }, ct);
+        }, ct), ct);
 
     private Task RequireSessionIdleAsync(DevelopmentWorkspace[] trees, WorkspaceOwner actor, CancellationToken ct)
     {

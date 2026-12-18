@@ -25,6 +25,38 @@ public sealed class JsonStorageTests
     }
 
     [Fact]
+    public async Task OpenDuringOwnerFileReplacementNeverLosesAnExistingRecord()
+    {
+        var root = Directory.CreateTempSubdirectory("hosty-json-read-").FullName;
+        var path = Path.Combine(root, "admission.json");
+        await JsonStorage.WriteOwnerFileAsync(path, CreateSampleRecord(0, "0"));
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task Publish()
+        {
+            await start.Task;
+            for (var i = 1; i <= 32; i++)
+                await JsonStorage.WriteOwnerFileAsync(path, CreateSampleRecord(i, i.ToString(CultureInfo.InvariantCulture)));
+        }
+        async Task Read()
+        {
+            await start.Task;
+            for (var i = 0; i < 96; i++)
+            {
+                var snapshot = await JsonStorage.ReadAsync<AuditRecord>(path);
+                Assert.NotNull(snapshot);
+                Assert.Equal(snapshot.Action, snapshot.Details["payload"]);
+            }
+        }
+        var concurrent = Task.WhenAll(Publish(), Read(), Read());
+        start.SetResult();
+        await concurrent;
+        Assert.Equal("32", (await JsonStorage.ReadAsync<AuditRecord>(path))!.Action);
+        File.Delete(path);
+        Assert.Null(await JsonStorage.ReadAsync<AuditRecord>(path));
+        Directory.Delete(root);
+    }
+
+    [Fact]
     public async Task WriteAsync_RemovesTempFileWhenSerializationFails()
     {
         var root = Path.Combine(Path.GetTempPath(), $"hosty-core-json-tests-{Guid.NewGuid():N}");
