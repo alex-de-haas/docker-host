@@ -1,6 +1,6 @@
 ---
 created: 2026-09-30
-updated: 2026-11-03
+updated: 2026-12-18
 summary: Per-app permission reviews and a host-wide Security overview of Core permissions, provider roles and their installed-app holders.
 components: [apps/shell, apps/core, packages/app-sdk]
 ---
@@ -13,9 +13,10 @@ grants or provider roles; retained access remains reachable after declarations a
 It distinguishes effective access from accepted declarations and the currently
 observed manifest, with descriptions, technical identifiers, additions, removals and transitions.
 The settings panel displays required and optional access read-only in separate compact groups.
-Each row shows a short label and an icon with a text status. Expanding the row reveals Core's full
-description and technical identifier; manifest additions, removals and transitions remain visible
-without expansion. Rows use native keyboard-accessible disclosure controls and theme colors.
+Each row shows the exact permission code on the left and a status icon and text on the right.
+Hovering over or focusing an underlined code shows Core's description in a tooltip. Clicking or
+tapping the code opens the same description. Codes without a distinct description appear as plain
+text. Manifest additions, removals and transitions remain visible below the code.
 Manage uses bordered row groups with readable status shapes and a separate confirmed provider-role
 list. Reads are scoped to the visible section; errors retain their cause and prevent starting a new
 review until refreshed. Its **Review permissions**
@@ -266,6 +267,8 @@ No automatic stopping policy, migration of old sandboxes or new permission alias
   expose stale/error state and recover without restart. Launch still rejects unreadable contracts.
 - Hold a real lifecycle operation open and verify an observation pass skips it, checks other apps,
   and retries the retained invalidation after its lock is released.
+- Verify that known and new codes appear verbatim, descriptions come from Core on hover, focus
+  and tap, and codes without a description have no empty or duplicate tooltip.
 - Cover legacy declarations, additions, removals, required/optional transitions and optional revocation.
 - Reject stale installation, source, runtime, revision and full manifest changes, including unchanged
   file stamps; reject replay, foreign callers and non-administrator browser access.
