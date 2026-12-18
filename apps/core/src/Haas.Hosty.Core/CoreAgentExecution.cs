@@ -271,7 +271,7 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
             if (launch.Operation == "launch.options") externalDiscoveryOperation = launch.Operation;
             var sessionId = launch.ResourceIds.SingleOrDefault();
             if (launch.LaunchRef is { } reference) retained = new(reference, sessionId!);
-            else if (!externalProfileRead) await mediation.RequireUnretainedAsync(consumer, sessionId!, ct);
+            else if (!externalProfileRead) retained = await mediation.MatchDiscoveryRetryAsync(consumer, launch, input.Operation, ct);
             var permitted = input.Operation switch
             {
                 "capabilities" or "connections.list" or "connections.models" => true,
