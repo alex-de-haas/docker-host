@@ -142,6 +142,9 @@ internal sealed partial class DevelopmentWorkspaceService
                 throw Error("released", "The original workspace was removed. Use a new preparation request.");
             return;
         }
+        if (records.Workspaces.Any(tree => tree.WorkspaceId == key && tree.State == "active" &&
+                tree.Core is not null && LogicalRepositoryIdentity(tree.Repository) != LogicalRepositoryIdentity(source.RepositoryUrl!)))
+            throw Error("core_source_changed", "This workspace already has Core from a different repository. Start a new workspace.");
         // Legacy application prepares only recorded their UUID in the worktree. Writing
         // a Core receipt over that UUID would prevent the original app request replay.
         var id = Guid.Parse(input.RequestId);

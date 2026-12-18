@@ -26,7 +26,7 @@ Use `prepare_workspace` or `POST /api/workspaces/v1/prepare` with a stable task 
 - The source repository, Git connection, ref and project come from Core configuration. A supplied `target.sourceRevision` must match that configuration. A tag requires an explicit top-level `targetBranch`.
 - Select exactly one source per request. An app accepts `target: {"kind":"app","appId":"example.app"}` or the original top-level `appId`. Core accepts neither an app ID nor per-app source connections.
 - A direct client can pass the logical `workspaceId` to add Core to an active workspace owned by the initiating user. A hosted session can use it to check its current association. Omit it for normal task allocation. The worktree `id` addresses a single checkout for observation and lease release.
-- The [external development workflow](../external-development-workspaces/feature.md) applies. Retry an uncertain operation with identical arguments. The receipt pins the allocation and configured source revision. A compatible checkout of the same repository retains its branch, local edits, application bindings and other users' leases. Replaying a released request does not reactivate its lease.
+- The [external development workflow](../external-development-workspaces/feature.md) applies. Retry an uncertain operation with identical arguments. The receipt pins the allocation and configured source revision. A compatible checkout of the same repository retains its branch, local edits, application bindings and other users' leases. Replaying a released request does not reactivate its lease. If the configured Core repository changes, start a new workspace to develop against the new repository.
 
 ## Authority and discovery
 

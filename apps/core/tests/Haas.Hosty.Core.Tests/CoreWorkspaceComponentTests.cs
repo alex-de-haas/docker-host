@@ -108,6 +108,10 @@ public sealed partial class CoreLifecycleServiceTests
             service.PrepareTargetAsync(chat, fromUi, default))).Code);
         Assert.Equal("workspace_request_conflict", (await Assert.ThrowsAsync<AppLifecycleException>(() =>
             service.PrepareTargetAsync(native, input, default, origin))).Code);
+        var changed = CoreComponentRequest(chat, workspaceId: tree.WorkspaceId);
+        Assert.Equal("workspace_core_source_changed", (await Assert.ThrowsAsync<AppLifecycleException>(() =>
+            service.PrepareTargetAsync(chat, changed, default))).Code);
+        Assert.Equal(source.Revision, (await service.Read(tree.Id, chat, default)).Core!.SourceRevision);
         Assert.Single((await service.ListAsync(null, false, default)).Workspaces);
     }
 
