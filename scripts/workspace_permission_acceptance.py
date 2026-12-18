@@ -143,6 +143,7 @@ def check(context):
             lease = str(uuid.uuid4())
             tree = tool('prepare_workspace', {'requestId': str(uuid.uuid4()), 'taskId': str(uuid.uuid4()),
                 'appId': app_id, 'leaseId': lease, 'name': name, 'targetBranch': 'main'})
+            assert 'id' in tree, tree.get('error', 'Missing workspace ID in preparation response')
             leases.append((tree['id'], lease))
             path = pathlib.Path(tree['path'])/'manifest.json'
             candidate = json.loads(path.read_text(encoding='utf-8'))
