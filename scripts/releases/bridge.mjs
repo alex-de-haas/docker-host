@@ -22,8 +22,10 @@ export async function freezeBridge({ store, config, distribution, repository, re
   const ref = `https://raw.githubusercontent.com/${repository}/${metadataCommit}/${path}`;
   const descriptorBytes = store.read(metadataCommit, path);
   await verify(ref, descriptorBytes, request);
-  if (descriptor.schemaVersion !== 'hosty-platform-release.0.1' || descriptor.assets.length !== config.platform.rids.length * 2
-    || config.platform.rids.some(rid => ['cli','core'].some(role => descriptor.assets.filter(a => a.rid === rid && a.role === role).length !== 1)))
+  // The frozen bridge keeps its original targets even when new releases pause a platform.
+  const { bridgeRids } = config.platform;
+  if (descriptor.schemaVersion !== 'hosty-platform-release.0.1' || descriptor.assets.length !== bridgeRids.length * 2
+    || bridgeRids.some(rid => ['cli','core'].some(role => descriptor.assets.filter(a => a.rid === rid && a.role === role).length !== 1)))
     throw new Error('The bridge must contain the complete declared native pair matrix.');
   const identity = { schemaVersion: 'hosty-platform-bridge.0.1', releaseId, releaseRef: ref, releaseSha256: sha256(descriptorBytes),
     repository, tag: distribution.legacyReleaseTag, migratedFeedId: distribution.migratedFeedId, indexRef: distribution.indexRef };

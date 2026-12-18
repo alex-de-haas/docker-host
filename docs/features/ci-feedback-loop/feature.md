@@ -1,6 +1,6 @@
 ---
 created: 2026-10-20
-updated: 2026-12-15
+updated: 2026-12-18
 summary: Nx-selected pull request checks, local integration and daily publication from protected main.
 components: [.github, scripts]
 ---
@@ -69,8 +69,10 @@ A miss or backend outage runs the task normally. The action reports transfer cou
 and aggregate time at job teardown. The same project targets use Nx's local cache during
 development. This configuration uses no Nx Cloud account or token.
 
-NativeAOT runs a cold compile and zero-new-warning check on macOS ARM64, Linux ARM64/x64 and
-Windows x64. Publication builds the Core/CLI pair at its protected source revision for each RID.
+NativeAOT runs a cold compile and zero-new-warning check on Linux ARM64/x64 and Windows x64.
+Publication builds the Core/CLI pair at its protected source revision for each of these targets.
+Hosted macOS Core/CLI builds are paused due to runner availability. Swift Shell changes still
+select the separate Xcode check.
 
 ## Local Integration Checks
 
@@ -192,7 +194,7 @@ Manual promotion names a retained release and the expected destination pointer, 
 the bytes and records the promotion. See the [release model](../repository-release-model/feature.md)
 and [platform release feeds](../platform-release-feeds/feature.md).
 
-Core and CLI ship paired binaries for all four release RIDs. Existing immutable candidates and
+Core and CLI ship paired binaries for all active release RIDs. Existing immutable candidates and
 the frozen legacy platform bridge retain their own evidence. The two SDK workflows keep their
 path-filtered protected `main` triggers, registry version guards and trusted-publisher identities.
 
