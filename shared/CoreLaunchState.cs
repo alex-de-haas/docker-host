@@ -68,13 +68,28 @@ internal static class CoreLaunchFiles
         PublishTemporaryFile(temp, path);
     }
 
+    private static object PublicationGate(string path)
+    {
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        return PublicationGates[comparer.GetHashCode(Path.GetFullPath(path)) & (PublicationGates.Length - 1)];
+    }
+
+    // Windows ReplaceFile can temporarily deny a new open or hide the destination.
+    // Coordinate just the open with this process's publishers. A live handle shares
+    // delete access, so deserialization never holds up a subsequent replacement.
+    internal static FileStream OpenSnapshot(string path)
+    {
+        FileStream Open() => new(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous);
+        if (!OperatingSystem.IsWindows()) return Open();
+        lock (PublicationGate(path)) return Open();
+    }
+
     // Takes ownership of the complete temporary file, including cleanup or retention after a
     // partial Windows replacement. Callers finish serialization and set permissions beforehand.
     internal static void PublishTemporaryFile(string temp, string path)
     {
-        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var gate = PublicationGates[comparer.GetHashCode(Path.GetFullPath(path)) & (PublicationGates.Length - 1)];
-        lock (gate) PublishTemporaryFileCore(temp, path);
+        lock (PublicationGate(path)) PublishTemporaryFileCore(temp, path);
     }
 
     private static void PublishTemporaryFileCore(string temp, string path)
