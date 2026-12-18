@@ -5,7 +5,25 @@ using HostySdk.App;
 namespace Haas.Hosty.Core;
 
 internal sealed record CoreAgentProfiles(HostyProviderRef Provider);
-internal sealed record CoreAgentDirectLaunch(string ConnectionId, string BindingRevision);
+// Omit the new fields on connection-only requests to preserve existing replay digests.
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record CoreAgentDirectLaunch(string ConnectionId, string BindingRevision,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] HostyProviderRef? Provider = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Effort = null)
+{
+    internal bool ValidSelection()
+    {
+        if (Provider is null && Model is null && Effort is null) return true;
+        if (Provider is null || !ValidId(Model, 512) || Effort is not null && !ValidId(Effort, 128)) return false;
+        CoreProviderMediation.ValidateReference(Provider);
+        return true;
+    }
+
+    private static bool ValidId(string? value, int maxBytes) =>
+        !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl)
+        && System.Text.Encoding.UTF8.GetByteCount(value) <= maxBytes;
+}
 // Keep the legacy serialized field order for retained operation fingerprints.
 internal sealed record CoreAgentSessionStart(HostyProviderRef Provider,
     [property: JsonPropertyOrder(3)] string Prompt,
@@ -38,9 +56,10 @@ internal sealed partial class CoreAgentSessionAdapter(CoreProviderMediation prov
                 && idValue.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '/' or '-')
                 && direct.BindingRevision is { Length: 64 } binding
                 && binding.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')
+                && direct.ValidSelection()
             : Guid.TryParseExact(input.ProfileId, "D", out _) && input.ProfileRevision is >= 1 and <= 9007199254740991;
         if (!validChoice || string.IsNullOrWhiteSpace(input.Prompt) || input.Prompt.Length > 32768)
-            throw new CoreProviderException("invalid_input", "Select one saved profile revision or reviewed direct connection and supply a non-empty prompt up to 32768 characters.", 400);
+            throw new CoreProviderException("invalid_input", "Select a saved profile revision or a reviewed connection. For model selection use the advertised provider, model and optional effort. Supply a non-empty prompt up to 32768 characters.", 400);
         var requestId = CoreProviderOperationStore.Normalize(input.RequestId);
         var scope = CoreProviderMediation.Hash(System.Text.Encoding.UTF8.GetBytes(CoreJson.Text(new[] { caller.User.Id, caller.PrincipalId, requestId })));
         var id = Guid.ParseExact(scope[..32], "N").ToString("D");

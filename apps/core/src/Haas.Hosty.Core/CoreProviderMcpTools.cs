@@ -121,12 +121,12 @@ internal sealed class CoreProviderMcpTools(IHttpContextAccessor accessor, CoreCa
         => CoreProviderResults.Run(async () => await sessions.ProfilesAsync(await Caller("agent-sessions", "profiles.list", cancellationToken), input, cancellationToken));
 
     [McpServerTool(Name = "agent_session_launch_options", ReadOnly = true, Destructive = false)]
-    [Description("List approved direct connection IDs and binding revisions, and approved saved profile revisions, at the selected agent-session provider.")]
+    [Description("List approved profiles and direct connections at the selected session launcher. Connections may include the native provider reference, models and reasoning efforts. Use only returned choices with start_session.")]
     public Task<CallToolResult> SessionLaunchOptions(CoreAgentProfiles input, CancellationToken cancellationToken)
         => CoreProviderResults.Run(async () => await sessions.LaunchOptionsAsync(await Caller("agent-sessions", "launch.options", cancellationToken), input, cancellationToken));
 
     [McpServerTool(Name = "start_session", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Start a separate Normal chat using a saved profile revision or a reviewed direct binding from agent_session_launch_options, and an opening prompt. Keep the same request UUID and input on retry. Observe the qualified run with agent_run_get and read the actual reply through history_read.")]
+    [Description("Start a separate chat. Set provider to the session launcher. Choose either profileId and profileRevision or direct from agent_session_launch_options. For direct use connectionId and bindingRevision, plus the returned native provider as direct.provider, a model ID as direct.model and optionally a supported direct.effort when models are listed. Keep the same request UUID and input on retry. Observe the qualified run with agent_run_get and read the actual reply through history_read.")]
     public Task<CallToolResult> StartSession(CoreAgentSessionStart input, CancellationToken cancellationToken)
         => CoreProviderResults.Run(async () => await sessions.StartAsync(await Caller("agent-sessions", "sessions.start", cancellationToken), input, cancellationToken));
 
