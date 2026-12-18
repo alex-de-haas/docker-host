@@ -41,9 +41,7 @@ internal static class JsonStorage
     {
         try
         {
-            // Keep a stable snapshot without blocking a concurrent atomic replacement on Windows.
-            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous);
+            await using var stream = CoreLaunchFiles.OpenSnapshot(path);
             return await JsonSerializer.DeserializeAsync(stream, type, cancellationToken);
         }
         catch (FileNotFoundException)
