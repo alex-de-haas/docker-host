@@ -72,7 +72,7 @@ uses scoped live demand and signals publication changes to the same UI stream.
 
 ## Delivery And Recovery
 
-From Core 0.204.0, navigation clients can post a JSON array under `workspaceIds` to
+From Core 0.205.0, navigation clients can post a JSON array under `workspaceIds` to
 `/api/internal/apps/{appId}/workspace-inspection/summaries` with the same installation,
 administrator and workspace read permission as the inspection stream. The response is SSE.
 The first data frame maps up to 1024 requested workspace IDs to summaries or null. Later frames
