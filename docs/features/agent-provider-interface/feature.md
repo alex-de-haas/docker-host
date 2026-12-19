@@ -1,6 +1,6 @@
 ---
 created: 2026-11-12
-updated: 2026-12-16
+updated: 2026-12-19
 summary: Independent Local agent apps expose installation-qualified HTTP/SSE execution with provider-owned native state and Core-scoped authority.
 components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -331,10 +331,17 @@ retains the original authority's absolute expiry. Provider-owned renewal recheck
 installations, consumer grants and task state; it creates no indefinite or background grant.
 Harness availability is not part of that renewal check. Expired/revoked authority fences new effects;
 a terminal-looking status alone does not free an unconfirmed execution.
-Operation credentials outside run admission bind the current consumer and provider permission
-revisions. After an ordinary provider update, the same authorized consumer session can discover
+Operation credentials bind the current consumer and provider permission revisions. Saving the
+same optional grants preserves the revision. For an admitted run started directly by an app,
+Core retains the initial app permissions and intersects them with current grants on subsequent
+execution checks. A reviewed optional change under the same declarations preserves the run while
+`providers.agent` stays granted. Removing that grant ends continuity even if it is later restored.
+New permissions apply to new runs. Workspace activity still requires live source access.
+Unadmitted commands, task dispatches, external launches and older admissions without a recorded
+limit require the original revisions. A consumer update also breaks continuity.
+After an ordinary provider update, the same authorized consumer session can discover
 accounts and obtain new operation credentials. Previously issued credentials and retained run
-admissions still require their original revisions. Repeating the original start request preserves
+admissions still require their original provider revision. Repeating the original start request preserves
 its admission and cannot renew it across a provider revision change.
 
 Provider bridges below `/api/internal/apps/{provider}/agent` cover `introspect`, `admit`, `renew`,
@@ -830,7 +837,8 @@ paths, safe diagnostic propagation, cleanup after actual process exit, and prese
 working account. A synthetic protocol check does not establish real OpenAI account authorization.
 
 - Core HTTP tests cover an empty/independent app boundary, exact operation/hash/install binding,
-  current original authority, task chains, revoked grants, selected tools, pinned skill availability,
+  current original authority, task chains, optional grant changes across live runs, no-op reviews,
+  revoked grants, selected tools, pinned skill availability,
   precise lease cleanup and retained Decision metadata without renewed native authority.
 - Lease interleaving tests hold real workspace mutation locks to verify direct/MCP acquisition,
   cleanup and individual release. They cover durable closure, replay, cancelled waiters, unrelated

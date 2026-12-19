@@ -405,6 +405,8 @@ internal sealed record RetainedAppConfig(
     StorageGroupLayout? StorageLayout = null,
     bool RuntimeRemoved = false);
 
+internal sealed record AgentPermissionContinuity(string Revision, string Epoch);
+
 internal sealed record AppRecord(
     string Id,
     string DisplayName,
@@ -524,6 +526,13 @@ internal sealed record AppRecord(
     StorageGroupLayout? StorageGroups = null,
     SettingsBackupPolicy? Backup = null)
 {
+    // Only an optional-grant edit can carry an epoch forward. Any other revision
+    // change (including a rollback or an older Core writing the file) breaks it.
+    public AgentPermissionContinuity? AgentContinuity { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? AgentExecutionEpoch => AgentContinuity is { } link && link.Revision == PermissionRevision
+        ? link.Epoch : PermissionRevision;
+
     [System.Text.Json.Serialization.JsonIgnore]
     public string BrowserOriginScope { get; init; } = "";
 

@@ -1,7 +1,7 @@
 ---
 status: In Progress
 created: 2026-10-10
-updated: 2026-12-16
+updated: 2026-12-19
 summary: Extract independent local agent-provider apps consumed by Docker-hosted Harness, with explicit discovery, authority, recovery and host-tool readiness.
 components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -1032,6 +1032,7 @@ unknown-stop capacity accounting remain authoritative until that extension is ap
 
 - [x] D33. Reduce repeated MCP authorization and catalog requests. Bind reusable Core credentials to a stable catalog, preserve live validation at dispatch and verify request counts, expiry, revocation and delayed approvals.
 - [x] D34. Introduce opt-in `apps.mcp.use` with Core-owned, installation-bound per-tool grants. Verify default denial, explicit disabled acknowledgements, a trusted review of the diff, revocation, provider enforcement and single-use approval of a specific invocation.
+- [x] D35. Keep admitted app runs active through optional permission edits. Preserve the initial permission ceiling, enforce live removals and verify no-op saves, stale operations and revoked execution access.
 
 ### Implementation Order
 
