@@ -1,6 +1,6 @@
 ---
 created: 2026-12-18
-updated: 2026-12-18
+updated: 2026-12-19
 summary: Clients attach configured Hosty Core source directly to an existing or new workspace and select it independently for preview and activation.
 components: [apps/core]
 ---
@@ -34,7 +34,7 @@ The Core target requires `mcp:core-source` in addition to `mcp:read` and `mcp:wo
 
 Session clients read `GET /api/internal/apps/{appId}/workspace-core-target` for availability, source revision and ref. They post the selected target with the authenticated session ID and request UUID to `/api/internal/apps/{appId}/sessions/{sessionId}/workspaces`. Missing configuration or permission leaves app selection available.
 
-`list_workspaces` and `POST /api/workspaces/v1/query` support an optional `hasCore` filter per worktree. Use `summary: true` for authorized metadata without Git observation. Rows carry `id`, `workspaceId`, name, branch, state, workflow information, `hasCore` and `appIds`. The detailed response retains the binding object in `core`. The workspace inspector reports a boolean `core` per worktree.
+`list_workspaces` and `POST /api/workspaces/v1/query` support an optional `hasCore` filter per worktree. The MCP tool defaults to [paged summaries](../external-development-workspaces/feature.md). The HTTP query uses `summary: true` to request metadata without Git observation. Rows carry `id`, `workspaceId`, name, branch, state, workflow information, `hasCore` and `appIds`. The detailed response retains the binding object in `core`. The workspace inspector reports a boolean `core` per worktree.
 
 ## Testing and activation
 
