@@ -1,6 +1,6 @@
 ---
 created: 2026-09-29
-updated: 2026-12-09
+updated: 2026-12-19
 summary: GitHub pull request publication, review, merge and completion for assistant session workspaces.
 components: [apps/core, apps/harness]
 ---
@@ -209,10 +209,16 @@ foreign resources. A dependent publish/merge waits for dependencies to merge and
 artifact conditions. Operations remain per repository, preserve partial outcomes and revalidate each
 merge; they are not an atomic cross-repository transaction.
 
-A corrective operation preserves the merged PR reference and starts a fresh remote publication branch
-for the same registered checkout. The corrective branch is a sibling ref so the original remote
-branch can remain present. Subsequent publish creates a new PR; the prior merged PR is not
-updated. The assistant performs required source corrections/target integration in the worktree and
+After a merge, `pr_corrective` prepares the next PR in the same active workspace, including after
+`pr_complete` with outcome `merged`. No workflow transition is required. Paused or completed
+workspaces require Resume. The `submitted` and `abandoned` outcomes remain final.
+
+Supply the current local `expectedHead` and a fresh `requestId`. Core verifies the previous merge,
+retains its PR reference and selects a new remote branch for the next push. This operation leaves
+the local branch, index, files and activity leases intact. Uncommitted changes are allowed if the
+worktree has no conflicts. Commit them before pushing or publishing. The next `pr_publish` creates
+a separate PR and the original remote branch can remain present.
+The assistant performs required source corrections/target integration in the worktree and
 can explicitly configure the new cycle's release selectors before publication. The historical reference
 retains the merged PR's last observed summary, including title, state, merge time when supplied by
 GitHub, CI/review totals, head and observation time. Review comment bodies are not copied into this
@@ -294,6 +300,8 @@ original request clears stale diagnostics after success and still reconciles exi
 - Verify verified/user-configured attribution, commit retry identity and retained contributors.
   Exercise shared-workspace commit review refusal and recovery of matching legacy pending receipts.
   Verify that missing or mismatched workspace evidence continues to block later publication commands.
+- Exercise consecutive PRs before and after merged completion, including an active lease, local
+  changes, unchanged workflow revision, replay, stale heads and paused or completed workspaces.
 - Exercise dependency cycles, incomplete multi-workspace dispositions, corrective branch history and
   exact merge-bound checks/artifacts, including unavailable release evidence after a confirmed merge.
 - Verify submitted and merged cleanup preserves dirty files, active leases and runtime consumers, and
