@@ -22,15 +22,44 @@ public sealed class InstallationApprovalStoreTests
         Assert.Throws<AppLifecycleException>(() => store.ChangeRemovalOptions(entry, nonce, "session", plan.DecisionDigest,
             changed with { Identity = "replacement" }));
         Assert.Same(plan, entry.RemovalPlan);
-        store.ChangeRemovalOptions(entry, nonce, "session", plan.DecisionDigest, changed);
+        var reservation = store.BeginRemovalReview(entry, nonce, "session");
+        Assert.Throws<AppLifecycleException>(() => store.BeginRemovalReview(entry, nonce, "session"));
+        Assert.Throws<AppLifecycleException>(() => store.Decide(entry, nonce, "session", true));
+        var fresh = store.ChangeRemovalOptions(entry, reservation, "session", plan.DecisionDigest, changed);
+        Assert.True(entry.RemovalReviewed);
         Assert.Equal("pending", entry.Status);
         Assert.Same(changed, entry.RemovalPlan);
         Assert.Throws<AppLifecycleException>(() => store.Decide(entry, nonce, "session", true));
-        var fresh = store.IssueNonce(entry, "session");
         Assert.Throws<AppLifecycleException>(() => store.Decide(entry, fresh, "session", true, removalDigest: plan.DecisionDigest));
         Assert.Equal("pending", entry.Status);
         store.Decide(entry, fresh, "session", true, removalDigest: changed.DecisionDigest);
         Assert.Equal("executing", entry.Status);
+    }
+
+    [Fact]
+    public void UnverifiedSource_RequiresCorrectedChoicesBeforeConfirmation()
+    {
+        var clock = new TestClock();
+        var store = new InstallationApprovalStore(clock);
+        var plan = new AppRemovalPlan("target", "Target", "1.0.0", new(DeleteSource: true),
+            new("target", "Target", false, [], [], [])) { SourceReview = new(["Unreadable"], "unknown", true) };
+        var entry = store.Add(new InstallationApproval {
+            UserId = "admin", CallerName = "Operator", ExpiresAt = clock.UtcNow.AddMinutes(15), RemovalPlan = plan,
+        });
+        store.Submit(entry, new());
+        var nonce = store.IssueNonce(entry, "session");
+        var blocked = store.ChangeRemovalOptions(entry, nonce, "session", plan.DecisionDigest, plan);
+        Assert.False(entry.RemovalReviewed);
+        var html = InstallationApprovalEndpoints.Render(entry, blocked);
+        Assert.Contains("Source contents cannot be verified", html);
+        Assert.DoesNotContain("value=approve", html);
+        var keep = plan with { Options = new(IgnoreRuntimeErrors: true) };
+        var reviewed = store.ChangeRemovalOptions(entry, blocked, "session", plan.DecisionDigest, keep);
+        Assert.True(entry.RemovalReviewed);
+        var summary = InstallationApprovalEndpoints.Render(entry, reviewed);
+        Assert.Contains("type=hidden name=ignoreRuntimeErrors value=true", summary);
+        Assert.Contains("Ignore runtime errors is on", summary);
+        Assert.Contains("Confirm removal", summary);
     }
 
     [Fact]

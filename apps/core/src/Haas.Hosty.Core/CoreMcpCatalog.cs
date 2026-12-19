@@ -148,6 +148,12 @@ internal static class CoreMcpCatalog
         new("app_local_status", Creation, Workspace, CoreAppPermissions.Sources),
         new("app_create", Creation, [.. Workspace, AccessTokenScopes.McpAppCreate], CoreAppPermissions.Install),
         new("pr_connections", Git, [.. Workspace, AccessTokenScopes.McpPublicationRead], CoreAppPermissions.Sources),
+        new("repository_get", Git, [.. Workspace, AccessTokenScopes.McpRepositoryRead], CoreAppPermissions.RepositoryRead,
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.RepositoryRead]),
+        new("repository_list", Git, [.. Workspace, AccessTokenScopes.McpRepositoryRead], CoreAppPermissions.RepositoryRead,
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.RepositoryRead]),
+        new("repository_create", Git, [.. Workspace, AccessTokenScopes.McpRepositoryCreate], CoreAppPermissions.RepositoryCreate,
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.RepositoryCreate]),
         new("pr_list", Git, [.. Workspace, AccessTokenScopes.McpPublicationRead], CoreAppPermissions.Sources),
         new("pr_status", Git, [.. Workspace, AccessTokenScopes.McpPublicationRead], CoreAppPermissions.Sources),
         new("pr_resolve_review", Git, [.. Workspace, AccessTokenScopes.McpPublicationRead, AccessTokenScopes.McpPublicationWrite], CoreAppPermissions.PublicationWrite),
@@ -245,7 +251,7 @@ internal static class CoreMcpCatalog
             // Validate only public schema facts before SDK argument binding. Binding exceptions are
             // otherwise intentionally sanitized, as are unexpected exceptions from the tool body.
             if (request.MatchedPrimitive is McpServerTool tool &&
-                ArgumentError(tool.ProtocolTool.InputSchema, request.Params.Arguments) is { } error)
+                ArgumentError(name, tool.ProtocolTool.InputSchema, request.Params.Arguments) is { } error)
                 return new CallToolResult
                 {
                     IsError = true,
@@ -258,8 +264,11 @@ internal static class CoreMcpCatalog
         });
     }
 
-    private static ErrorResponse? ArgumentError(JsonElement schema, IDictionary<string, JsonElement>? arguments)
+    private static ErrorResponse? ArgumentError(string toolName, JsonElement schema, IDictionary<string, JsonElement>? arguments)
     {
+        // Never let an incorrectly nested private choice fall through to the public default.
+        if (toolName == "repository_create" && arguments?.Keys.Any(key => key != "input") == true)
+            return new("mcp_argument_invalid", "Place all repository creation fields, including visibility, inside input.");
         if (schema.TryGetProperty("required", out var required))
             foreach (var entry in required.EnumerateArray())
             {
@@ -335,6 +344,15 @@ internal static class CoreMcpCatalog
 
         var copy = JsonSerializer.Deserialize(JsonSerializer.SerializeToElement(tool, CoreJson.TypeInfo<Tool>()),
             CoreJson.TypeInfo<Tool>())!;
+        if (tool.Name == "repository_create")
+        {
+            var schema = JsonObject.Create(copy.InputSchema)!;
+            var visibility = schema["properties"]!["input"]!["properties"]!["visibility"]!;
+            visibility["enum"] = new JsonArray("public", "private");
+            visibility["default"] = "public";
+            schema["additionalProperties"] = false;
+            copy.InputSchema = JsonElement.Parse(schema.ToJsonString());
+        }
         if (tool.Name is "workflow_complete" or "workflow_resume")
         {
             // Existing clients can send the previous default (confirm: false). Keep SDK binding

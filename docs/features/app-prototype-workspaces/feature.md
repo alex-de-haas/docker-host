@@ -1,6 +1,6 @@
 ---
 created: 2026-10-17
-updated: 2026-11-20
+updated: 2026-12-19
 summary: Local Git app creation, child Core Docker preview, local acceptance, remote publication and versioned development guidance through Harness, MCP and CLI.
 components: [apps/core, apps/cli, apps/harness]
 ---
@@ -50,8 +50,11 @@ responses are reported as upstream errors rather than usable workspace data.
 | Connect remote and publish a PR | Select an existing repository/account and review the separate fetch, integration, push and PR operations |
 | Finish and Complete | Finish removes child resources; Complete verifies every repository before workspace/chat deletion becomes eligible |
 
-Creating a hosted repository, publishing a release/feed and submitting to Marketplace are separate
-from the existing-remote code publication described here. Ordinary app data, canonical source,
+For a new remote, the [repository tools](../repository-management/feature.md) create an empty
+GitHub repository. The app skill asks for any missing visibility and license choices first.
+The agent adds a requested license separately to the local worktree. Connecting the remote,
+pushing the accepted base, publishing a release/feed and submitting to Marketplace each
+require separate authorization. Ordinary app data, canonical source,
 worktrees, sandbox data and conversation retention have distinct owners and cleanup rules.
 
 ## Durable Source And Recovery

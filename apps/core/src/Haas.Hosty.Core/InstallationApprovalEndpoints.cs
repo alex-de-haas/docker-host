@@ -348,7 +348,7 @@ internal sealed class InstallationApprovalService(
     }
 }
 
-internal static class InstallationApprovalEndpoints
+internal static partial class InstallationApprovalEndpoints
 {
     public static void Map(WebApplication app)
     {
@@ -471,6 +471,7 @@ internal static class InstallationApprovalEndpoints
                 var entry = store.Get(id);
                 if (entry.UserId != actor.Id) return Results.StatusCode(403);
                 var nonce = store.IssueNonce(entry, CoreSessionAuthorization.ReadSessionId(context.Request)!);
+                if (entry.RemovalPlan is not null) return RemovalPage(context.Response, entry, nonce);
                 return Results.Content(Render(entry, nonce), "text/html");
             })).WithMetadata(new DisableCorsAttribute());
         app.MapPost("/install/confirm/{id}", async (string id, HttpContext context,
@@ -507,8 +508,13 @@ internal static class InstallationApprovalEndpoints
                 else if (form["decision"] == "runtime")
                     throw new AppLifecycleException("approval_invalid", "This request has no runtime choice.");
                 string? removalDigest = null;
-                if (entry.RemovalPlan is { } removal && (approve || form["decision"] == "removal-options") && form["removalOptions"] == "true")
+                // Only legacy decisions omit both review fields. A malformed form must not
+                // fall through to approval of the previously frozen options.
+                if (entry.RemovalPlan is { } removal && (approve || form["decision"] == "removal-options") &&
+                    (form.ContainsKey("removalOptions") || form.ContainsKey("removalDigest")))
                 {
+                    if (form["removalOptions"].Count != 1 || form["removalOptions"] != "true")
+                        throw new AppLifecycleException("removal_request_invalid", "Open the removal page again to review these choices.");
                     store.RequireDecisionNonce(entry, nonce, sessionId);
                     removalDigest = form["removalDigest"].ToString();
                     if (removalDigest != removal.DecisionDigest)
@@ -522,12 +528,12 @@ internal static class InstallationApprovalEndpoints
                     }
                     var options = new AppRemoveRequest(removal.Options.DeleteRuntimeState,
                         Choice("deleteData"), Choice("deleteBackups"), Choice("deleteSource"), Choice("ignoreRuntimeErrors"));
-                    if (options != removal.Options || form["decision"] == "removal-options")
+                    if (!entry.RemovalReviewed || options != removal.Options || form["decision"] == "removal-options")
                     {
+                        var reservation = store.BeginRemovalReview(entry, nonce, sessionId);
                         var changed = await service.SelectRemovalOptionsAsync(entry, options, context.RequestAborted);
-                        store.ChangeRemovalOptions(entry, nonce, sessionId, removalDigest, changed);
-                        return Results.Content(Render(entry, store.IssueNonce(entry, sessionId),
-                            notice: "Cleanup choices updated. Review the consequences below, then confirm removal."), "text/html");
+                        var nextNonce = store.ChangeRemovalOptions(entry, reservation, sessionId, removalDigest, changed);
+                        return RemovalPage(context.Response, entry, nextNonce);
                     }
                 }
                 else if (form["decision"] == "removal-options")
@@ -549,6 +555,7 @@ internal static class InstallationApprovalEndpoints
                 // The accepted decision outlives this window. The app polls Core for completion;
                 // closing the popup must not cancel installation or wait for runtime startup.
                 if (approve) _ = service.ExecuteAsync(entry, lifetime.ApplicationStopping);
+                if (entry.RemovalPlan is not null) return RemovalPage(context.Response, entry, "");
                 ProtectPage(context.Response, closeWindow: true);
                 return Results.Content(Render(entry, "", closeWindow: true), "text/html");
             })).WithMetadata(new DisableCorsAttribute());
@@ -626,6 +633,9 @@ internal static class InstallationApprovalEndpoints
     internal static string Render(InstallationApproval entry, string nonce, bool closeWindow = false, string? notice = null)
     {
         static string E(string? text) => WebUtility.HtmlEncode(text ?? "");
+        if (entry.RemovalPlan is { } removal && entry.Status == "pending")
+            return RenderRemovalForm(entry, removal, nonce);
+
         var installing = entry.InstallPlan is not null;
         var title = entry.McpRequestId is not null ? "Confirm MCP access" : entry.WorkspaceManifest is not null ? "Approve workspace access" : entry.EnvironmentPlan is not null ? "Approve trusted Core launch" : entry.AssistantAccessPlan is not null ? "Review assistant MCP access" : entry.HostPathPlan is not null ? "Confirm host path access" : entry.RemovalPlan is not null ? "Confirm app removal" : entry.PermissionPlan is not null ? "Review app permissions" : installing ? "Confirm app installation" : "Confirm app update";
         var name = entry.McpTools?.AppId ?? entry.AssistantAccessBatch?.DisplayName ?? entry.WorkspaceManifest?.DisplayName ?? entry.EnvironmentPlan?.DisplayName ?? entry.AssistantAccessPlan?.DisplayName ?? entry.HostPathPlan?.DisplayName ?? entry.RemovalPlan?.DisplayName ?? entry.PermissionPlan?.DisplayName ?? entry.InstallPlan?.DisplayName ?? entry.UpdatePlan?.DisplayName ?? entry.UpdatePlan?.AppId;
@@ -688,7 +698,7 @@ internal static class InstallationApprovalEndpoints
         var review = entry.McpTools is { } toolReview ? RenderMcpTools(toolReview)
             : entry.AssistantAccessBatch is { } accessBatch ? RenderMcpBatch(accessBatch) : entry.WorkspaceManifest is { } workspaceReview
             ? sourceReview + "<ul>" + string.Join("", workspaceReview.Changes.Select(change => $"<li>{E(change)}</li>")) + "</ul><p>Allow this exact workspace manifest to use the listed additional access. The installed package stays unchanged.</p>"
-            : entry.EnvironmentPlan is { } environment ? RenderEnvironmentConsent(environment) : entry.AssistantAccessPlan is not null ? "" : entry.HostPathPlan is { } pathPlan ? "<ul>" + string.Join("", pathPlan.Details.Select(d => $"<li>{E(d)}</li>")) + "</ul>" : entry.RemovalPlan is { } removal ? RenderRemoval(removal, entry.CallerAppId)
+            : entry.EnvironmentPlan is { } environment ? RenderEnvironmentConsent(environment) : entry.AssistantAccessPlan is not null ? "" : entry.HostPathPlan is { } pathPlan ? "<ul>" + string.Join("", pathPlan.Details.Select(d => $"<li>{E(d)}</li>")) + "</ul>"
             : $"{sourceAndRoles}{(permissions.Count == 0 && !removed.Any() ? "" : $"<h2>Core permissions</h2><ul class=permission-list>{rights}{string.Join("", removed)}</ul>")}{warning}{accessReview}";
         if (entry.UpdatePlan is { } updatePlan)
             review = RenderUpdateMetadata(updatePlan) + review;
@@ -697,16 +707,12 @@ internal static class InstallationApprovalEndpoints
         if (entry.EnvironmentPlan is not null) optionalReview = "<p><label><input type=checkbox name=saveEnvironmentConsent value=true>Remember for matching launches by this installation until revoked</label></p><p class=muted>Leave unchecked to allow only this creation request and its lifecycle.</p>";
         var installChoices = entry.InstallPlan is { } installation ? RenderInstallChoices(installation, entry.Autostart) : "";
         var storageConflict = (entry.InstallPlan?.StorageMigration ?? entry.UpdatePlan?.StorageMigration)?.Any(item => item.State == "blocked") == true;
-        var removalChoices = entry.RemovalPlan is { } removalChoicesPlan ? RenderRemovalChoices(removalChoicesPlan) : "";
-        var unavailableRemoval = entry.RemovalPlan is { } removalPlan &&
-            (removalPlan.Options.DeleteSource && (removalPlan.Options.IgnoreRuntimeErrors || removalPlan.SourceReview?.Unknown == true));
         var unavailableRuntime = entry.InstallPlan is { RuntimeChoices.Count: > 0 } runtimePlan &&
             !runtimePlan.RuntimeChoices.Any(choice => choice.Key == runtimePlan.TargetRuntime && choice.Available);
         if (entry.AssistantAccessPlan is { } agentPlan) optionalReview = RenderAssistantAccess(agentPlan);
-        var action = entry.McpRequestId is not null ? "Save MCP access" : entry.WorkspaceManifest is not null ? "Allow workspace access" : entry.EnvironmentPlan is not null ? "Allow launch" : entry.AssistantAccessPlan is not null ? "Save MCP access" : entry.HostPathPlan is not null ? "Approve change" : entry.RemovalPlan is not null ? "Remove app" : entry.PermissionPlan is not null ? "Save permissions" : installing ? "Install app" : "Apply update";
-        var buttonClass = entry.RemovalPlan is null ? "primary" : "danger";
+        var action = entry.McpRequestId is not null ? "Save MCP access" : entry.WorkspaceManifest is not null ? "Allow workspace access" : entry.EnvironmentPlan is not null ? "Allow launch" : entry.AssistantAccessPlan is not null ? "Save MCP access" : entry.HostPathPlan is not null ? "Approve change" : entry.PermissionPlan is not null ? "Save permissions" : installing ? "Install app" : "Apply update";
         var body = entry.Status == "pending"
-            ? $"{(notice is null ? "" : $"<p role=status>{E(notice)}</p>")}{review}<form method=post>{installChoices}{removalChoices}{optionalReview}<div class=actions><input type=hidden name=nonce value=\"{E(nonce)}\"><button name=decision value=deny>Cancel</button><button class={buttonClass} name=decision value=approve{(unavailableRuntime || unavailableRemoval || storageConflict || entry.UpdatePlan?.Error is not null ? " disabled" : "")}>{action}</button></div></form>"
+            ? $"{(notice is null ? "" : $"<p role=status>{E(notice)}</p>")}{review}<form method=post>{installChoices}{optionalReview}<div class=actions><input type=hidden name=nonce value=\"{E(nonce)}\"><button name=decision value=deny>Cancel</button><button class=primary name=decision value=approve{(unavailableRuntime || storageConflict || entry.UpdatePlan?.Error is not null ? " disabled" : "")}>{action}</button></div></form>"
             : RenderOutcome(entry);
         if (closeWindow) body += $"<script>{CloseWindowScript}</script>";
         return CoreBrowserPages.Approval(title, name, version, entry.CallerName, body,
@@ -926,38 +932,25 @@ internal static class InstallationApprovalEndpoints
             + (skills.Length == 0 ? "<p>No application instructions.</p>" : "<h2>Application instructions</h2><p>Instruction approval is shared across Hosty consumers. Enabling access alone does not approve instructions.</p>" + skills);
     }
 
-    private static string RenderRemovalChoices(AppRemovalPlan plan)
-    {
-        static string Choice(string name, string label, bool selected) =>
-            $"<p><label><input type=checkbox name={name} value=true{(selected ? " checked" : "")}>{label}</label></p>";
-        var options = plan.Options;
-        return $"<input type=hidden name=removalOptions value=true><input type=hidden name=removalDigest value=\"{plan.DecisionDigest}\">"
-            + "<fieldset><legend>Removal options</legend><p>Updated choices must be reviewed before removal.</p>"
-            + Choice("deleteData", "Delete app data, cache, stored secrets and retained configuration", options.DeleteData)
-            + Choice("deleteBackups", "Delete backups", options.DeleteBackups)
-            + Choice("deleteSource", "Delete source checkout", options.DeleteSource)
-            + Choice("ignoreRuntimeErrors", "Ignore runtime errors", options.IgnoreRuntimeErrors)
-            + "<p class=muted>Source deletion requires verified runtime removal and cannot be combined with Ignore runtime errors.</p>"
-            + "<button name=decision value=removal-options>Review cleanup choices</button></fieldset>";
-    }
-
-    private static string RenderRemoval(AppRemovalPlan plan, string? callerAppId)
+    private static string RenderRemovalImpact(AppRemovalPlan plan, string? callerAppId, bool reviewed)
     {
         static string E(string? text) => WebUtility.HtmlEncode(text ?? "");
         var options = plan.Options;
-        var runtimeState = options.DeleteRuntimeState ? "Runtime state is deleted." : "Runtime state is kept for this request.";
         var impact = plan.Impact;
         var dependents = string.Join("", impact.Dependents.Select(d => $"<li>{E(d.DisplayName)} ({E(d.AppId)}) {(d.Required ? "requires" : "uses")} this app{(d.Aliases.Count > 0 ? $" ({E(string.Join(", ", d.Aliases))})" : "")}; {(d.RuntimeState == "running" ? "running now, and loses the connection at its next start" : "loses the connection when it next starts")}.</li>"));
         var consumers = string.Join("", impact.Capabilities.SelectMany(c => c.Consumers.Select(d => $"<li>{E(d.DisplayName)} ({E(d.AppId)}) uses {E(c.Slot)} provided by this app; it keeps running, and what it sends goes nowhere.</li>")));
         var publications = string.Join("", impact.PublicOrigins.Select(p => $"<li>{E(p.Hostname)}: tunnel route removed; {(p.OwnershipState == "adopted" ? "existing DNS record kept" : "Hosty-created DNS record removed")}.</li>"));
-        return $"<p>App ID: <code>{E(plan.AppId)}</code></p><p>This stops and removes the app's runtime services. {runtimeState}</p>"
-            + (plan.SourceReview is { } source ? "<h2>Source and workspace state</h2><ul>" + string.Join("", source.Details.Select(d => $"<li>{E(d)}</li>")) + "</ul>" : "")
-            + (options.DeleteData || options.DeleteBackups || options.DeleteSource ? "<p class=warning>Selected data is permanently deleted. This cannot be undone through Hosty.</p>" : "")
-            + (options.DeleteSource && options.IgnoreRuntimeErrors ? "<p class=warning>Choose either Delete source checkout or Ignore runtime errors before confirming removal.</p>" : "")
-            + (options.DeleteSource && plan.SourceReview?.Unknown == true ? "<p class=warning>Source contents cannot be verified. Keep source, or resolve its reported state before reviewing deletion again.</p>" : "")
+        var sourceDetails = plan.SourceReview is { Details.Length: > 0 } source
+            ? "<ul>" + string.Join("", source.Details.Select(d => $"<li>{E(d)}</li>")) + "</ul>" : "";
+        return (reviewed && (options.DeleteData || options.DeleteBackups || options.DeleteSource)
+                ? "<p class=warning>Selected items will be permanently deleted. This cannot be undone through Hosty.</p>" : "")
+            + (options.DeleteSource && plan.SourceReview?.Unknown == true ? "<p class=warning id=source-warning>Source contents cannot be verified. Keep source, or resolve its reported state before reviewing deletion again.</p>" : "")
             + (impact.System ? "<p class=warning>This is a system app. Its provided functions become unavailable after removal.</p>" : "")
             + (plan.AppId == ShellBootstrap.AppId ? $"<p class=warning>This is the Shell serving the Hosty web interface. Removing it takes this UI offline; Core and other apps keep running and remain reachable from the terminal. Reinstall with <code>hosty setup --with {E(plan.AppId)}</code>.</p>" : "")
             + (callerAppId == plan.AppId ? "<p class=warning>This removes the app requesting confirmation. Its interface becomes unavailable; Core continues the operation.</p>" : "")
+            + (sourceDetails.Length == 0 ? "" : reviewed
+                ? $"<h2>Source and workspace state</h2>{sourceDetails}"
+                : $"<details id=source-check><summary>Source and workspace state at last check</summary>{sourceDetails}</details>")
             + (dependents.Length + consumers.Length > 0 ? $"<h2>Affected apps</h2><ul>{dependents}{consumers}</ul>" : "")
             + (publications.Length > 0 ? $"<h2>Published addresses going offline</h2><ul>{publications}</ul>" : "");
     }
