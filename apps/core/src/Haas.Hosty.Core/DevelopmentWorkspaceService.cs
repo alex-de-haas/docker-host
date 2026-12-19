@@ -167,23 +167,27 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
         if (owner.IsExternal) return PrepareCoreAsync(owner, input, ct, planned: planned);
         return Locked("workspace-participation", async () =>
         {
-            var target = origin is null ? null : await PreparationParticipationAsync(owner, origin.Owner, ct);
-            var prepared = await PrepareAssociatedAsync(owner, input, ct, target, planned);
-            if (prepared is null)
+            var target = await SelectedPreparationAsync(owner, origin, ct);
+            return await WithParticipationAsync(target?.Id ?? WorkspaceIdFor(owner), async () =>
             {
-                prepared = await PrepareCoreAsync(owner, input, ct, planned: planned);
-                await ActivatePreparedParticipationAsync(prepared, input, ct);
-            }
-            if (origin is not null)
-                await BindPreparationAsync(prepared, owner, origin, input.RequestId, null, null, ct);
-            else if (nativeExecution)
-                await MarkExecutionCoreAsync(prepared.WorkspaceId, owner, ct);
-            return prepared;
+                var prepared = await PrepareAssociatedAsync(owner, input, ct, target, planned);
+                if (prepared is null)
+                {
+                    prepared = await PrepareCoreAsync(owner, input, ct, planned: planned);
+                    await ActivatePreparedParticipationAsync(prepared, input, ct);
+                }
+                if (origin is not null)
+                    await BindPreparationAsync(prepared, owner, origin, input.RequestId, null, null, ct);
+                else if (nativeExecution)
+                    await MarkExecutionCoreAsync(prepared.WorkspaceId, owner, ct);
+                return prepared;
+            }, ct);
         }, ct);
     }
 
     private Task<DevelopmentWorkspace> PrepareCoreAsync(WorkspaceOwner owner, WorkspacePrepare input, CancellationToken ct,
-        Haas.Hosty.Launch.CoreSourceSettings? core = null, WorkspaceOwner? actor = null, WorkspacePreparationRepository? planned = null)
+        Haas.Hosty.Launch.CoreSourceSettings? core = null, WorkspaceOwner? actor = null, WorkspacePreparationRepository? planned = null,
+        WorkspaceList? records = null)
         => Locked(Hash(OwnerIdentity(owner)), async () =>
         {
             actor ??= owner;
@@ -223,11 +227,13 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                 : await (coreDevelopment ?? throw Error("core_unavailable", "Core source management is unavailable.")).SourceGrantAsync(core, actor.UserId, ct);
             if (grant is not null && grant.OwnerId != actor.UserId)
                 throw Error("source_forbidden", "This private source belongs to another user.");
+            if (core is not null && grant is not null && grant.OwnerId != owner.UserId)
+                throw Error("source_forbidden", "A private Core connection cannot be assigned to another user's workspace.");
             if (grant is not null) await (privateSources ?? throw PrivateSourceService.Denied()).ValidateAsync(new(Git: grant), ct);
             var declaredRepository = planned?.Repository ?? core?.RepositoryUrl ?? source?.Repository;
             if (grant is not null && (declaredRepository is null || (privateSources ?? throw PrivateSourceService.Denied()).NormalizeRepository(declaredRepository) != grant.Repository))
                 throw PrivateSourceService.Denied("The Git source changed. Select and review its connection again.");
-            var repository = planned?.Repository ?? await CanonicalRepository(declaredRepository, core is null ? source?.LocalOverridePath : null, ct);
+            var repository = planned?.Repository ?? await CanonicalRepository(declaredRepository, core is null ? source?.LocalOverridePath : null, ct, records);
             // A collaborator can use their exact connection for this fetch without replacing the
             // worktree owner's retained credential reference for future operations.
             var retainedGrant = planned is { Binding.Primary: false } && grant?.OwnerId != owner.UserId ? null : grant;
@@ -255,8 +261,11 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                         planned is not null && (existing.ServiceSources ?? []).Any(a => a.AppId == app.Id && a.Installation != app.InstalledAt)))
                         throw Error("app_reinstalled", "This source app was reinstalled; start a new development session.");
                     var prior = existing.Operations.FirstOrDefault(o => o.Id == input.RequestId);
-                    if (prior is not null && (prior.Kind != "prepare" || prior.Fingerprint != fingerprint))
+                    if (prior is not null && (prior.Kind != "prepare" || prior.Fingerprint != fingerprint ||
+                        core is not null && !(prior.Actor ?? existing.Owner).SameIdentity(actor)))
                         throw Error("request_conflict", "This request ID was used with different preparation arguments.");
+                    if (core is not null && prior is null && input.LeaseId is not null)
+                        await RequireDevConsumerIdleAsync(existing, ct, writer: true);
                     await EnsureWorkspaceNameAsync(owner, input.Name, ct);
                     existing = existing with { SourceGrant = planned is { Binding.Primary: false }
                         ? retainedGrant ?? existing.SourceGrant : existing.SourceGrant ?? retainedGrant };
@@ -271,7 +280,8 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                     if (core is not null && !File.Exists(CoreDevelopmentService.Project(existing.Path, core.ProjectPath)))
                         throw Error("core_project_missing", "The configured Core project is absent from this worktree.");
                     existing = Bind(existing);
-                    existing = existing with { Operations = [.. existing.Operations, new(input.RequestId, "prepare", fingerprint, "succeeded", ResultHead: existing.OriginalBase)] };
+                    existing = existing with { Operations = [.. existing.Operations, new(input.RequestId, "prepare", fingerprint,
+                        "succeeded", ResultHead: existing.OriginalBase, Actor: actor)] };
                     await Save(existing);
                     return await Observe(existing, ct);
                 }
@@ -554,16 +564,17 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
     }
 
     public Task<DevelopmentWorkspace> CommandAsync(string id, WorkspaceOwner? owner, string kind, WorkspaceCommand input, CancellationToken ct)
-        => Locked("workspace-participation", () => CommandCoreAsync(id, owner, kind, input, ct), ct);
+        => CommandCoreAsync(id, owner, kind, input, ct);
 
     // A separate retained kind prevents recovery through the broader administrative release path.
     internal Task<DevelopmentWorkspace> ReleaseAgentLeaseCommandAsync(string id, WorkspaceOwner actor, WorkspaceCommand input, CancellationToken ct)
-        => Locked("workspace-participation", () => CommandCoreAsync(id, actor, "release-agent-lease", input, ct), ct);
+        => CommandCoreAsync(id, actor, "release-agent-lease", input, ct);
 
     private async Task<DevelopmentWorkspace> CommandCoreAsync(string id, WorkspaceOwner? owner, string kind, WorkspaceCommand input, CancellationToken ct)
     {
         var workspace = await Read(id, owner, ct);
-        return await Locked(Hash(OwnerIdentity(workspace.Owner)), () => Locked("repository-admission:" + workspace.RepositoryId, async () =>
+        return await WithParticipationAsync(workspace.WorkspaceId, () => Locked(Hash(OwnerIdentity(workspace.Owner)),
+            () => Locked("repository-admission:" + workspace.RepositoryId, async () =>
         {
             RequestId(input.RequestId);
             var w = await Read(id, owner, ct);
@@ -629,7 +640,8 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                                 if (File.Exists(System.IO.Path.Combine(w.Path, path)))
                                     await AppSourceService.RequireRegularFileAsync(System.IO.Path.Combine(w.Path, path), ct);
                         }
-                        var index = System.IO.Path.Combine(Root, "indexes", input.RequestId + ".index");
+                        // Request IDs are scoped to a worktree. Concurrent repositories share this directory.
+                        var index = System.IO.Path.Combine(Root, "indexes", Guid.NewGuid().ToString("N") + ".index");
                         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(index)!);
                         try
                         {
@@ -691,7 +703,7 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                 await Save(w);
                 throw;
             }
-        }, ct), ct);
+        }, ct), ct), ct);
     }
     internal async Task<bool> WithPublicationAdmissionAsync(WorkspaceOwner owner, Func<WorkspaceWorkflow, Task> admit, CancellationToken ct)
     {
@@ -707,7 +719,8 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
     internal async Task<T> WithPublicationAsync<T>(string id, WorkspaceOwner owner, string head, Func<DevelopmentWorkspace, Task<T>> action, CancellationToken ct)
     {
         var tree = await Read(id, owner, ct);
-        return await Locked("workspace-participation", () => Locked(Hash(OwnerIdentity(tree.Owner)), () => Locked("repository-admission:" + tree.RepositoryId, async () =>
+        return await WithParticipationAsync(tree.WorkspaceId, () => Locked(Hash(OwnerIdentity(tree.Owner)),
+            () => Locked("repository-admission:" + tree.RepositoryId, async () =>
         {
             await RequireOpenWorkflow(tree.Owner, ct);
             var w = await Observe(await Read(id, owner, ct), ct);
@@ -722,7 +735,7 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
     internal async Task<bool> AddPublicationReferenceAsync(string id, WorkspaceOwner owner, string url, CancellationToken ct)
     {
         var tree = await Read(id, owner, ct);
-        return await Locked("workspace-participation", () => Locked(Hash(OwnerIdentity(tree.Owner)), async () =>
+        return await WithParticipationAsync(tree.WorkspaceId, () => Locked(Hash(OwnerIdentity(tree.Owner)), async () =>
         {
             var w = await Read(id, owner, ct);
             await Save(w with { PullRequests = w.PullRequests.Append(url).Distinct().ToArray() }); return true;
@@ -960,10 +973,10 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
         return uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
     }
 
-    private async Task<string> CompatibleRemoteRepositoryAsync(string repository, CancellationToken ct)
+    private string CompatibleRemoteRepository(string repository, WorkspaceList records)
     {
         var logical = LogicalRepositoryIdentity(repository);
-        var existing = (await ListRecordsAsync(null, false, ct)).Workspaces
+        var existing = records.Workspaces
             .Select(workspace => workspace.Repository)
             .Where(value => LogicalRepositoryIdentity(value) == logical)
             .Distinct(StringComparer.Ordinal).ToArray();
@@ -974,7 +987,8 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
         return existing.SingleOrDefault() ?? logical;
     }
 
-    private async Task<string> CanonicalRepository(string? repository, string? localSourceRoot, CancellationToken ct)
+    private async Task<string> CanonicalRepository(string? repository, string? localSourceRoot, CancellationToken ct,
+        WorkspaceList? records = null)
     {
         if (string.IsNullOrWhiteSpace(repository)) throw Error("source_missing", "No source repository is declared.");
         repository = repository.Trim();
@@ -984,7 +998,8 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
             if (Uri.TryCreate(repository, UriKind.Absolute, out var uri))
             {
                 if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment)) throw Error("repository_invalid", "Repository URLs cannot contain query strings or fragments.");
-                if (!uri.IsFile) return await CompatibleRemoteRepositoryAsync(uri.GetLeftPart(UriPartial.Path).TrimEnd('/'), ct);
+                if (!uri.IsFile) return CompatibleRemoteRepository(uri.GetLeftPart(UriPartial.Path).TrimEnd('/'),
+                    records ?? await ListRecordsAsync(null, false, ct));
                 repository = uri.LocalPath;
             }
             else

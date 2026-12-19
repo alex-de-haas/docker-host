@@ -30,7 +30,7 @@ function fixture() {
     uploads.push(args);
     const path = args[3]; published.set(`https://github.com/${repository}/releases/download/compat/${basename(path)}`, readFileSync(path));
   };
-  return { options: { store, config: { platform: { rids: ['linux-x64'] } }, distribution, repository, releaseId, request, run, verify: async () => {}, prove: async () => {} }, files, data, uploads };
+  return { options: { store, config: { platform: { bridgeRids: ['linux-x64'], rids: ['linux-x64'] } }, distribution, repository, releaseId, request, run, verify: async () => {}, prove: async () => {} }, files, data, uploads };
 }
 
 test('the one-time bridge freezes verified bytes and refuses a later release', async () => {
@@ -38,7 +38,8 @@ test('the one-time bridge freezes verified bytes and refuses a later release', a
   const frozen = await freezeBridge(options);
   assert.equal(frozen.status, 'frozen'); assert.equal(uploads.length, 4);
   assert.equal(files.get('platform/bridge-intent.json').releaseId, frozen.releaseId);
-  await freezeBridge(options); assert.equal(uploads.length, 4, 'retry after cutoff never overwrites assets');
+  options.config.platform.rids = ['win-x64'];
+  await freezeBridge(options); assert.equal(uploads.length, 4, 'changing active targets must not change the frozen bridge');
   const other = 'd'.repeat(64);
   files.set(`platform/releases/${other}/release.json`, { ...files.get(`platform/releases/${options.releaseId}/release.json`), releaseId: other });
   await assert.rejects(freezeBridge({ ...options, releaseId: other }), /cutoff cannot move/);

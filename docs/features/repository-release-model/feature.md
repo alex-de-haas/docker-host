@@ -1,6 +1,6 @@
 ---
 created: 2026-05-12
-updated: 2026-12-14
+updated: 2026-12-18
 summary: The repository layout, release artifacts and versioning rules for every component.
 ---
 
@@ -64,7 +64,8 @@ independently of the platform, browser Shell, and Apple client.
 `rollForward: latestFeature`. Core, CLI and their test/acceptance projects target `net11.0`;
 Core and CLI retain Native AOT publication. The platform's x64 releases require
 [x86-64-v2 hardware](https://learn.microsoft.com/en-us/dotnet/core/compatibility/jit/11/minimum-hardware-requirements).
-The release targets remain macOS arm64, Linux arm64/x64, and Windows x64.
+The active release targets are Linux arm64/x64 and Windows x64. Hosted macOS arm64 builds
+are temporarily paused. A Mac needs an earlier release that contains its Core/CLI pair.
 
 The independently versioned application SDK retains `net8.0;net10.0`, and Telemetry
 retains its .NET 10 runtime. Their test jobs install the compatibility SDK 10.0.402
@@ -72,7 +73,7 @@ alongside the root SDK. Telemetry's Docker builder and release publisher select 
 its final image remains ASP.NET 10. The compiler change does not remove older SDK
 consumer targets or require a .NET 11 runtime for Telemetry.
 
-Validate macOS Core publication with `npm run core:aot` and CLI with
+For local macOS builds, validate Core with `npm run core:aot` and CLI with
 `dotnet publish apps/cli/src/Haas.Hosty.Cli/Haas.Hosty.Cli.csproj -c Release -r osx-arm64 --self-contained true`.
 The Core gate cold-builds the native artifact and rejects new trimming/AOT warnings. Native
 publication and execution on one architecture do not establish other release targets' readiness.
@@ -339,13 +340,13 @@ Application releases contain an immutable `app.0.2` manifest, release descriptor
 navigation/catalog assets and skill packages. Docker services name exact OCI digests; production
 local-source services name a full Git commit. Core continues reading authored/legacy `app.0.1`.
 
-Core and CLI share one platform descriptor and eight binaries for `osx-arm64`, `linux-arm64`,
-`linux-x64` and `win-x64`; `osx-x64` is not supported. Their immutable GitHub tag is
-`platform-v<version>-<release-id>`. Asset names remain `hosty[-core]-darwin-arm64`,
-`hosty[-core]-linux-arm64`, `hosty[-core]-linux-x64` and `hosty[-core]-windows-x64.exe`.
+Core and CLI share one platform descriptor and six binaries for `linux-arm64`, `linux-x64`
+and `win-x64`. Their immutable GitHub tag is `platform-v<version>-<release-id>`. Asset names
+remain `hosty[-core]-linux-arm64`, `hosty[-core]-linux-x64` and `hosty[-core]-windows-x64.exe`.
+Earlier releases and the frozen compatibility bridge retain their `osx-arm64` pair.
 Each descriptor records role, RID, size, SHA256, original source, input fingerprint and provenance.
 Native receipts include resolved NuGet dependencies and the host compiler, linker and SDK evidence.
-`VERSION` and `SHA256SUMS` remain compatibility exports. All eight assets must verify before the
+`VERSION` and `SHA256SUMS` remain compatibility exports. All six assets must verify before the
 platform candidate or feed advances; an interrupted upload cannot advertise a partial pair.
 
 See [Platform release feeds](../platform-release-feeds/feature.md) for saved selection, installers,
@@ -431,7 +432,7 @@ Bump the relevant component's version in the same change that ships the work.
 - A .NET SDK floor change preserves supported build environments and passes Core/CLI Native AOT publication on the affected native target, plus affected .NET suites.
 - `scripts/check-versions.mjs` fails when any two copies of one component's version disagree.
 - `ci-required` checks the Nx plan against every mandatory and selected runner group. A skipped selected group fails the aggregate.
-- Core NativeAOT CI and Core/CLI release matrices contain the same four supported targets, and release asset preparation requires only their binaries.
+- Core NativeAOT CI and Core/CLI release matrices contain the same three active targets, and release asset preparation requires only their binaries.
 - Workflows pass `actionlint`, which type-checks expressions, `needs`/`outputs` references, and every `run:` block.
 - Composite action scripts under `.github/actions/**/*.sh` pass `shellcheck`.
 - App/platform publishers preserve independent pointers, refuse incomplete candidates and retain

@@ -121,12 +121,12 @@ internal sealed class CoreProviderMcpTools(IHttpContextAccessor accessor, CoreCa
         => CoreProviderResults.Run(async () => await sessions.ProfilesAsync(await Caller("agent-sessions", "profiles.list", cancellationToken), input, cancellationToken));
 
     [McpServerTool(Name = "agent_session_launch_options", ReadOnly = true, Destructive = false)]
-    [Description("List approved direct connection IDs and binding revisions, and approved saved profile revisions, at the selected agent-session provider.")]
+    [Description("List approved profiles and direct connections at the selected session launcher. Connections may include the native provider reference, models and reasoning efforts. Use only returned choices with start_session.")]
     public Task<CallToolResult> SessionLaunchOptions(CoreAgentProfiles input, CancellationToken cancellationToken)
         => CoreProviderResults.Run(async () => await sessions.LaunchOptionsAsync(await Caller("agent-sessions", "launch.options", cancellationToken), input, cancellationToken));
 
     [McpServerTool(Name = "start_session", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Start a separate Normal chat using a saved profile revision or a reviewed direct binding from agent_session_launch_options, and an opening prompt. Keep the same request UUID and input on retry. Observe the qualified run with agent_run_get and read the actual reply through history_read.")]
+    [Description("Start a new chat with profileId and profileRevision or direct from agent_session_launch_options. For a follow-up on an idle MCP chat at a session.continue launcher, use continuation alone: pass sessionId and expectedRevision from agent_session_get (ref.id and revision). Keep the same launcher provider. Use a fresh request UUID per prompt and identical input for retries. Each turn returns a new run for agent_run_get. Use history_read on the conversation for the actual reply.")]
     public Task<CallToolResult> StartSession(CoreAgentSessionStart input, CancellationToken cancellationToken)
         => CoreProviderResults.Run(async () => await sessions.StartAsync(await Caller("agent-sessions", "sessions.start", cancellationToken), input, cancellationToken));
 

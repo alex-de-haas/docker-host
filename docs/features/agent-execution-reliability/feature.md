@@ -1,6 +1,6 @@
 ---
 created: 2026-11-25
-updated: 2026-12-12
+updated: 2026-12-18
 summary: Provider-owned attempts, durable chat delivery and server-owned removal in the agent v2 execution protocol.
 components: [apps/core, apps/harness, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -16,6 +16,14 @@ An attempt uses an immutable run UUID. Repeating Start with the same identity an
 Stop addresses the run and carries a stable request UUID. A newer snapshot revision cannot invalidate the user's decision. A Stop that wins the admission race suppresses a later Start for the same owner and run. The run records the native agent's exit, verified writer closure and the outcomes of its tools separately. An open approval becomes obsolete when the provider accepts Stop. If the database cannot commit a validated command, the HTTP service returns a retryable storage error. It attempts to stop the original single-attempt supervisor when it still owns that exact process handle and generation. A database outage before authorization and generation can be checked yields a retryable error. Harness retains the original command for replay after recovery. Tests cover SQLITE_FULL, an unreadable ownership database and two independent live inference streams during a failed Stop commit. A previously completed turn retains its result.
 
 Harness persists the original Core authorization reference and the exact prepared mutation. Recovery checks the original attempt under the exact provider installation and replays permitted bytes under the original authority. Core checks current grants for further private reads and ordinary execution. Closing an existing run and observing its limited closure metadata use the originating installation's service credential. If Core recorded the authorization but Harness lost its reply, the original consumer can recover it by the actor, provider, session, run and exact command bytes. A fresh sign-in can renew a revoked original grant for the same unadmitted Start. The previous bearer stays invalid and an already admitted attempt keeps its original authority.
+
+## Observation grants and workspace leases
+
+Core persists one `runs.events` authorization for a run under the same caller, originating authority, provider installation and permission revisions. Advancing the cursor reuses that record. Each short-lived credential still binds the exact validated path, including the query, as well as the method, operation and body. Core verifies older credentials against the exact path in their original records. Clients continue to treat credentials as opaque.
+
+Core reconstructs lease ownership from disk at startup under the authorization store lock. Admission checks subsequently use the in-memory index scoped by user, provider app and installation, session and lease UUID. Releasing a lease does not free its UUID for another execution. After an uncertain write the next claim rebuilds the index from disk.
+
+At startup and daily, Core scans independent protocol v2 read grants in small batches. It checks each eligible record again under the store lock and removes it only after its authority has expired for at least five minutes. Commands, admitted executions, leases, task and external grants, unknown operations and unreadable files stay on disk. Aggregate logs report scan time and counts without credentials or request contents.
 
 ## Execution and platform profiles
 
@@ -114,3 +122,5 @@ afterward.
 - Verify cutover with retired and archived v1 runs, including a pending cancellation for an
   already closed run. Assert that unrelated or incomplete evidence blocks cutover and keeps
   the original journal intact.
+- Check duplicate and released workspace leases across races and restarts. Poll one run with multiple cursors, reject substitution, and verify exact legacy credentials.
+- Preview and run expiry maintenance on independent reads, malformed records and retained execution state. Verify cancellation and repeat sweeps across batch boundaries.

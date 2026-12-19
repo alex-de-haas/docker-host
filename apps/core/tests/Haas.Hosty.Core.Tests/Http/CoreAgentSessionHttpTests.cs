@@ -96,13 +96,9 @@ public sealed class CoreAgentSessionHttpTests
         Assert.Equal("released", (await released.Content.ReadFromJsonAsync<CoreEnvironmentConsumerResult>())!.Consumer.State);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ExternalStartRequiresItsOwnScopeAndBindsReplayToTheOriginalInput(bool named)
+    private static async Task<(HostyProviderRef Provider, string Token, AppRecord Native)> ConfigureStartsAsync(
+        CoreHttpHarness host, Executor source, bool named)
     {
-        using var source = new Executor();
-        await using var host = await CoreHttpHarness.StartAsync(configure: services => services.AddSingleton<IHttpClientFactory>(source));
         source.Services = host.Services;
         var now = host.Services.GetRequiredService<IClock>().UtcNow;
         var users = host.Services.GetRequiredService<UserDirectoryStore>();
@@ -133,6 +129,19 @@ public sealed class CoreAgentSessionHttpTests
         var token = (await AccessTokenEndpoints.IssueAsync("owner", AccessTokenKinds.Manual, "External start test", users,
             host.Services.GetRequiredService<IClock>(), host.Services.GetRequiredService<AuthLifetimes>(), default,
             audience: AccessTokenScopes.CoreAudience, scopes: [AccessTokenScopes.McpRead, AccessTokenScopes.McpAgentSessionsRead])).Id;
+        return (provider, token, native);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExternalStartRequiresItsOwnScopeAndBindsReplayToTheOriginalInput(bool named)
+    {
+        using var source = new Executor();
+        await using var host = await CoreHttpHarness.StartAsync(configure: services => services.AddSingleton<IHttpClientFactory>(source));
+        var (provider, token, native) = await ConfigureStartsAsync(host, source, named);
+        var users = host.Services.GetRequiredService<UserDirectoryStore>();
+        var registry = host.Services.GetRequiredService<AppRegistryStore>();
         using var client = host.CreateClient();
         client.DefaultRequestHeaders.Authorization = new("Bearer", token);
         var input = new CoreAgentSessionStart(provider, "Opening prompt", Guid.NewGuid().ToString(), Guid.NewGuid().ToString(), 1);
@@ -173,6 +182,10 @@ public sealed class CoreAgentSessionHttpTests
         Assert.Equal(CoreProviderMediation.RequestBody(legacy, input.RequestId), CoreProviderMediation.RequestBody(input, input.RequestId));
 
         var directInput = new { provider, direct, prompt = "Standalone prompt", requestId = Guid.NewGuid().ToString() };
+        var connectionOnly = JsonSerializer.SerializeToElement(new { provider, directInput.prompt, directInput.requestId, direct = new { direct.ConnectionId, direct.BindingRevision } },
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Equal(CoreProviderMediation.RequestBody(connectionOnly, directInput.requestId),
+            CoreProviderMediation.RequestBody(new CoreAgentSessionStart(provider, directInput.prompt, directInput.requestId, Direct: direct), directInput.requestId));
         var standalone = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = directInput });
         Assert.Equal(3, source.StartScopes.Count);
         Assert.Equal(source.StartScopes[^1], standalone.GetProperty("structuredContent").GetProperty("run").GetProperty("id").GetString());
@@ -191,6 +204,32 @@ public sealed class CoreAgentSessionHttpTests
             Assert.True(oldProfile.TryGetProperty("structuredContent", out _), oldProfile.ToString());
             await registry.UpsertAppAsync(original);
         }
+
+        var selection = direct with { Provider = source.Native, Model = "model-v2", Effort = "high" };
+        var chosen = new CoreAgentSessionStart(provider, "Review", Guid.NewGuid().ToString(), Direct: selection);
+        foreach (var bad in new[] {
+            direct with { Effort = "high" }, direct with { Model = "model-v2" },
+            selection with { Model = null }, selection with { Model = "  " },
+            selection with { Effort = "a\nb" }, selection with { Effort = new string('x', 129) },
+            selection with { Model = new string('é', 257) }
+        })
+        {
+            var rejected = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = chosen with { Direct = bad } });
+            Assert.Contains("invalid_input", rejected.ToString());
+        }
+        var startedDirect = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = chosen });
+        Assert.True(startedDirect.TryGetProperty("structuredContent", out _), startedDirect.ToString());
+        Assert.Equal(selection, source.Direct);
+        foreach (var changed in new[] { selection with { Model = "another" }, selection with { Effort = "low" },
+            selection with { Provider = source.Native! with { Key = "another" } } })
+        {
+            var changedInput = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = chosen with { Direct = changed } });
+            Assert.Contains("request_conflict", changedInput.ToString());
+        }
+        var implicitEffort = chosen with { RequestId = Guid.NewGuid().ToString(), Direct = selection with { Effort = null } };
+        var withoutEffort = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = implicitEffort });
+        Assert.True(withoutEffort.TryGetProperty("structuredContent", out _), withoutEffort.ToString());
+        Assert.Equal(implicitEffort.Direct, source.Direct);
 
         source.HistoryKey = "undeclared";
         var invalidHistory = await DirectEnvironmentHttpTests.Tool(client, "start_session", new { input = input with { RequestId = Guid.NewGuid().ToString() } });
@@ -211,6 +250,52 @@ public sealed class CoreAgentSessionHttpTests
         }
     }
 
+    [Fact]
+    public async Task ExternalContinuationRequiresStartScopeAndCapabilityAndBindsRetryToOneSessionRevision()
+    {
+        using var source = new Executor();
+        await using var host = await CoreHttpHarness.StartAsync(configure: services => services.AddSingleton<IHttpClientFactory>(source));
+        var (provider, token, _) = await ConfigureStartsAsync(host, source, named: false);
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", token);
+        var target = new CoreAgentSessionContinuation("a013ecc9-bad3-4362-bcf0-5d11bdff072d", "17");
+        var follow = new CoreAgentSessionStart(provider, "Follow up", Guid.NewGuid().ToString(), Continuation: target);
+        Task<JsonElement> Start(CoreAgentSessionStart input) => DirectEnvironmentHttpTests.Tool(client, "start_session", new { input });
+        Assert.Contains("scope_required", (await Start(follow)).ToString());
+        await host.Services.GetRequiredService<UserDirectoryStore>().UpdateAsync(state => state with {
+            Sessions = state.Sessions.Select(s => s.Id == token ? s with {
+                Scopes = [AccessTokenScopes.McpRead, AccessTokenScopes.McpAgentSessionsRead, AccessTokenScopes.McpAgentSessionsStart]
+            } : s).ToArray()
+        });
+        Assert.Contains("provider_capability_required", (await Start(follow with { RequestId = Guid.NewGuid().ToString() })).ToString());
+        var interfaces = source.App.Interfaces.ToDictionary();
+        interfaces["agent-sessions"] = [new("custom", "api", "/v1", 1, ["session.start", "session.continue"])];
+        source.App = source.App with { Interfaces = interfaces };
+        await host.Services.GetRequiredService<AppRegistryStore>().UpsertAppAsync(source.App);
+        foreach (var invalid in new[] {
+            follow with { ProfileId = Guid.NewGuid().ToString(), ProfileRevision = 1 },
+            follow with { Direct = new("agent-account", new string('a', 64)) },
+            follow with { Continuation = target with { SessionId = target.SessionId.ToUpperInvariant() } },
+            follow with { Continuation = target with { SessionId = "not-a-session" } }
+        })
+            Assert.Contains("invalid_input", (await Start(invalid)).ToString());
+        foreach (var revision in new[] { "", "latest", new string('9', 41) })
+            Assert.Contains("invalid_revision", (await Start(follow with { Continuation = target with { ExpectedRevision = revision } })).ToString());
+        Assert.Empty(source.StartScopes);
+
+        var started = await Start(follow);
+        Assert.True(started.TryGetProperty("structuredContent", out var receipt), started.ToString());
+        Assert.Equal(target, source.Continuation);
+        Assert.Equal(target.SessionId, receipt.GetProperty("conversation").GetProperty("id").GetString());
+        var run = receipt.GetProperty("run").GetProperty("id").GetString()!;
+        Assert.Equal(Assert.Single(source.StartScopes), run);
+        Assert.NotEqual(target.SessionId, run);
+        Assert.Equal(receipt.GetRawText(), (await Start(follow)).GetProperty("structuredContent").GetRawText());
+        foreach (var changed in new[] { target with { ExpectedRevision = "18" }, target with { SessionId = Guid.NewGuid().ToString() }, target with { SessionId = run } })
+            Assert.Contains("request_conflict", (await Start(follow with { Continuation = changed })).ToString());
+        Assert.Equal(2, source.StartScopes.Count);
+    }
+
     private sealed class Executor : HttpMessageHandler, IHttpClientFactory
     {
         internal IServiceProvider Services = null!; internal AppRecord App = null!; internal HostyAgentRun Run = null!;
@@ -218,6 +303,8 @@ public sealed class CoreAgentSessionHttpTests
         internal string HistoryKey { get; set; } = "transcript";
         internal string? LaunchCredential { get; private set; }
         internal CoreAgentAuthorization? NativeAdmission { get; private set; }
+        internal CoreAgentDirectLaunch? Direct { get; private set; }
+        internal CoreAgentSessionContinuation? Continuation { get; private set; }
         internal List<string> StartScopes { get; } = [];
         public HttpClient CreateClient(string name) => new(this, false);
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -233,17 +320,32 @@ public sealed class CoreAgentSessionHttpTests
                 var credential = request.Headers.Authorization!.Parameter!;
                 var execution = Services.GetRequiredService<CoreAgentExecution>();
                 await execution.Authorize(App, credential, new(Native!, "connections.list", "GET", "/connections", new string('0', 64)), ct);
+                var models = new CoreAgentAuthorizeRequest(Native!, "connections.models", "GET", "/connections/account/models", new string('0', 64));
+                if (path == "/launch/options")
+                    await execution.Authorize(App, credential, models, ct);
+                else
+                    await Assert.ThrowsAsync<AppIdentityException>(() => execution.Authorize(App, credential, models, ct));
                 await Assert.ThrowsAsync<AppIdentityException>(() => execution.Authorize(App, credential,
                     new(Native!, "connections.usage", "GET", "/connections/account/usage", new string('0', 64)), ct));
             }
             HostyProviderRef? launcher = null;
             if (path == "/sessions/start")
             {
+                Direct = input.RootElement.TryGetProperty("direct", out var direct)
+                    ? direct.Deserialize(CoreJson.TypeInfo<CoreAgentDirectLaunch>()) : null;
                 var claims = await Services.GetRequiredService<CoreProviderMediation>().SessionStartClaimsAsync(App, request.Headers.Authorization.Parameter!, ct);
                 launcher = claims.Provider;
-                StartScopes.Add(Assert.Single(claims.ResourceIds));
                 Assert.Equal(actor.UserId, claims.UserId);
                 var id = claims.ResourceIds[0];
+                StartScopes.Add(id);
+                if (input.RootElement.TryGetProperty("continuation", out var continuation))
+                {
+                    Continuation = new(continuation.GetProperty("sessionId").GetString()!, continuation.GetProperty("expectedRevision").GetString()!);
+                    Assert.Equal(new[] { id, Continuation.SessionId }, claims.ResourceIds);
+                    return Response(new CoreAgentSessionStartReceipt(
+                        new(new(App.Id, PanelIdentity.Installation(App), HistoryKey), Continuation.SessionId), new(launcher, id)));
+                }
+                Assert.Single(claims.ResourceIds);
                 var credential = request.Headers.Authorization.Parameter!;
                 var execution = Services.GetRequiredService<CoreAgentExecution>();
                 CoreAgentAuthorizeRequest Submit(string runId) => new(Native!, "runs.start", "PUT",
@@ -270,7 +372,12 @@ public sealed class CoreAgentSessionHttpTests
                 "/runs/notifications" => new HostyAgentRunNotification(Run, "opaque-run-" + Run.Revision, false),
                 _ => throw new InvalidOperationException(path),
             };
-            return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(result, result.GetType(), JsonSerializerOptions.Web), System.Text.Encoding.UTF8, "application/json") };
+            return Response(result);
         }
+
+        private static HttpResponseMessage Response(object result) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(result, result.GetType(), JsonSerializerOptions.Web), System.Text.Encoding.UTF8, "application/json")
+        };
     }
 }

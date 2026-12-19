@@ -4,7 +4,7 @@ using HostySdk.App;
 
 namespace Haas.Hosty.Core;
 
-internal sealed record RetainAgentLaunch(string Token, string RunId);
+internal sealed record RetainAgentLaunch(string Token, string RunId, HostyProviderRef? Executor = null);
 internal sealed record AgentLaunchRef(string LaunchRef, string RunId);
 internal sealed record AgentLaunchToken(string Token, DateTimeOffset ExpiresAt);
 internal sealed record AgentLaunchRelease(bool Released);
@@ -43,11 +43,51 @@ internal sealed partial class CoreProviderMediation
         return stored;
     }
 
-    internal Task RequireUnretainedAsync(AppRecord consumer, string runId, CancellationToken ct)
+    private async Task<(CoreProviderClaims Claims, string Identity)> RetentionAsync(
+        CoreProviderClaims claims, string reference, CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
-        if (File.Exists(LaunchFile(LaunchId(consumer, runId)))) throw LaunchDenied();
-        return Task.CompletedTask;
+        var origin = await authorization.RetainLaunchOriginAsync(claims, ct);
+        var retained = claims with { Origin = origin, Expires = 0, LaunchRef = reference };
+        return (retained, Hash(JsonSerializer.SerializeToUtf8Bytes(retained, CoreJson.TypeInfo<CoreProviderClaims>())));
+    }
+
+    // A launcher can lose its local transaction after Core retained the opening. Permit
+    // the identical retry to repeat discovery only. Execution still requires a renewed token.
+    internal async Task<AgentLaunchRef?> MatchDiscoveryRetryAsync(AppRecord consumer,
+        CoreProviderClaims claims, string operation, CancellationToken ct)
+    {
+        var runId = claims.ResourceIds.Single();
+        var reference = LaunchId(consumer, runId);
+        if (!File.Exists(LaunchFile(reference))) return null;
+        if (operation is not ("connections.list" or "connections.models" or "capabilities")) throw LaunchDenied();
+        var handle = new AgentLaunchRef(reference, runId);
+        var stored = await ReadLaunchAsync(consumer, handle, ct);
+        if (stored.Claims is null || stored.Identity != (await RetentionAsync(claims, reference, ct)).Identity)
+            throw LaunchDenied();
+        return handle;
+    }
+
+    // The opening grant may already have been released. Its admitted command
+    // provides the original principal and executor, never fresh authority.
+    private async Task<CoreAgentAuthorization?> OpeningAsync(AppRecord consumer, CoreProviderClaims claims,
+        HostyProviderRef? executor, CancellationToken ct)
+    {
+        if (claims.ResourceIds.Length == 1) return executor is null ? null : throw LaunchDenied();
+        if (executor is null) throw LaunchDenied();
+        ValidateReference(executor);
+        var session = claims.ResourceIds[1];
+        var principal = CoreCapabilityAuthorization.AppPrincipal(consumer);
+        var id = CoreAgentExecution.OriginalStartId(consumer, claims.UserId, principal, executor, session, session);
+        CoreAgentAuthorization opening;
+        try { opening = await services.GetRequiredService<CoreAgentAuthorizationStore>().Get(id, ct); }
+        catch (CoreProviderException e) when (e.Status == 404) { throw LaunchDenied(); }
+        if (!opening.Admitted || opening.Request.Operation != "runs.start"
+            || opening.UserId != claims.UserId || opening.ExternalSessionPrincipal != claims.PrincipalId
+            || opening.ExternalSessionProvider != claims.Provider || opening.ExternalSessionIncarnation != claims.ImplementationIncarnation
+            || opening.Request.SessionId != session || opening.Request.RunId != session
+            || opening.Request.Conversation?.SessionId != session || opening.Request.Provider != executor)
+            throw LaunchDenied();
+        return opening;
     }
 
     internal async Task<AgentLaunchRef> RetainLaunchAsync(AppRecord consumer, RetainAgentLaunch input, CancellationToken ct)
@@ -56,18 +96,19 @@ internal sealed partial class CoreProviderMediation
         if (claims.LaunchRef is not null || claims.ResourceIds[0] != input.RunId ||
             !AppManagementAuthorization.HasPermission(consumer, CoreAppPermissions.AgentProviders))
             throw LaunchDenied();
+        var opening = await OpeningAsync(consumer, claims, input.Executor, ct);
         var reference = LaunchId(consumer, input.RunId);
-        var origin = await authorization.RetainLaunchOriginAsync(claims, ct);
-        var retained = claims with { Origin = origin, Expires = 0, LaunchRef = reference };
-        var identity = Hash(JsonSerializer.SerializeToUtf8Bytes(retained, CoreJson.TypeInfo<CoreProviderClaims>()));
+        var (retained, identity) = await RetentionAsync(claims, reference, ct);
         var file = LaunchFile(reference);
         await launchGate.WaitAsync(ct);
         try
         {
             var previous = await JsonStorage.ReadAsync<RetainedAgentLaunch>(file, ct);
             if (previous is null)
-                await JsonStorage.WriteOwnerFileAsync(file, new RetainedAgentLaunch(reference, input.RunId, identity, retained), ct);
-            else if (previous.Claims is null || previous.Identity != identity)
+                await JsonStorage.WriteOwnerFileAsync(file, new RetainedAgentLaunch(reference, input.RunId, identity, retained,
+                    input.Executor, opening?.ImplementationIncarnation, opening?.ProviderRevision), ct);
+            else if (previous.Claims is null || previous.Identity != identity
+                || opening is not null && previous.Executor != input.Executor)
                 throw LaunchDenied();
             return new(reference, input.RunId);
         }
@@ -115,7 +156,12 @@ internal sealed partial class CoreProviderMediation
             var stored = await ReadLaunchAsync(consumer, input, ct);
             if (stored.Claims is not { } claims || claims.ProviderRevision != consumer.PermissionRevision)
                 throw LaunchDenied();
-            if (discovery) return;
+            if (claims.ResourceIds.Length == 2)
+            {
+                var current = ProviderAccessService.Find(consumer, "agent-sessions", claims.Provider.Key, claims.Provider.ImplementationId);
+                if (current is null || !current.Capabilities.Contains("session.continue")) throw LaunchDenied();
+            }
+            else if (discovery) return;
             if (stored.Executor is null && bind && request.Operation is "sessions.create" or "runs.start")
             {
                 await JsonStorage.WriteOwnerFileAsync(LaunchFile(stored.Ref), stored with {

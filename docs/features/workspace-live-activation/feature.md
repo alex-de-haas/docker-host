@@ -1,6 +1,6 @@
 ---
 created: 2026-10-19
-updated: 2026-11-20
+updated: 2026-12-18
 summary: Select named app workspaces or installed package runtimes with scoped access review, retained package choices and recoverable Core-owned transitions.
 components: [apps/core, apps/cli, apps/shell, apps/harness, shared]
 ---
@@ -221,6 +221,9 @@ worktree without an origin can supply `HostyBuildRepository`; the CLI supplies i
 Build provenance is diagnostic information, not a signature or permission to execute code.
 
 ## Core-Only Workspaces
+
+MCP and session clients can [select Core directly](../workspace-core-component/feature.md) in a new
+or existing workspace. The operator endpoint also supports standalone Core development.
 
 `POST /api/core/source/workspaces` accepts `requestId`, `taskId`, `leaseId`, `sourceRevision`, optional
 `targetBranch` and optional `label`. The administrator owns an external workspace under a stable

@@ -58,7 +58,7 @@ test('Windows native qualification preserves the storage lifecycle and uses the 
   assert.ok(steps.indexOf(focused) < steps.indexOf(build) && steps.indexOf(build) < steps.indexOf(run));
   assert.ok(run.split('\n').includes(windowsStorageCommand));
   assert.match(job, /nx run core-native-qualification:pr --rid=/);
-  assert.match(job, /rid: osx-arm64[\s\S]*rid: linux-arm64[\s\S]*rid: linux-x64[\s\S]*rid: win-x64/);
+  assert.deepEqual([...job.matchAll(/\brid: ([\w-]+)/g)].map(match => match[1]), ['linux-arm64', 'linux-x64', 'win-x64']);
 });
 
 test('hosted workflows do not schedule the optional local integration suites', () => {

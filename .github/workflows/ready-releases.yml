@@ -126,7 +126,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, rid: osx-arm64, suffix: darwin-arm64 }
+          # Keep this matrix in sync with platform.rids in distribution/release-publisher.json.
           - { os: ubuntu-24.04-arm, rid: linux-arm64, suffix: linux-arm64 }
           - { os: ubuntu-latest, rid: linux-x64, suffix: linux-x64 }
           - { os: windows-latest, rid: win-x64, suffix: windows-x64.exe }

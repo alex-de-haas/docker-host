@@ -174,6 +174,10 @@ def check(context):
     # pre-upgrade record so an already-running observation cannot overwrite the fixture.
     workflow = action(owner, legacy_session, 'workflow-status')
     paused = action(owner, legacy_session, 'workflow-pause', requestId=str(uuid.uuid4()), expectedRevision=workflow['revision'])
+    # The legacy ref uses the full worktree ID. Its lock path can exceed MAX_PATH
+    # inside the child environment. Limit long path support to this verified fixture.
+    if os.name == 'nt':
+        run(['git', '-C', legacy_path, 'config', '--local', 'core.longpaths', 'true'])
     legacy_branch = 'hosty/session/'+legacy_tree['id']
     run(['git', '-C', legacy_path, 'branch', '-m', legacy_branch])
     run(['git', '-C', legacy_path, 'update-ref', '-d', 'refs/hosty/allocations/'+legacy_tree['id']])
@@ -413,10 +417,15 @@ def check(context):
     del owner
     wait_for(lambda: not pathlib.Path(joint['path']).exists() and all(not (local_sessions/item['id']).exists() for item in (selected, sibling)), 90)
     returned = Browser('activation-fixture@example.test', 'Owner')
+    # The workspace and session directories disappear before the asynchronous
+    # removal job commits its receipt. Only the original request may finish it.
+    def removal_complete(item):
+        status = returned.harness('/sessions/' + item['id'] + '/deletion')
+        assert status['requestId'] == request_id and status['state'] in ('pending', 'removed'), status
+        return status['state'] == 'removed'
     for item in (selected, sibling):
         returned.harness('/sessions/' + item['id'], expected=404)
-        status = returned.harness('/sessions/' + item['id'] + '/deletion')
-        assert status['state'] == 'removed' and status['requestId'] == request_id
+        wait_for(lambda: removal_complete(item), 90)
     assert member.harness('/sessions/'+foreign['id'])['id'] == foreign['id']
     assert returned.harness('/sessions/'+unselected['id'])['id'] == unselected['id']
     assert returned.harness(joint_route + '/delete', {'requestId': request_id, 'removeAttachedSessions': True})['state'] == 'removed'

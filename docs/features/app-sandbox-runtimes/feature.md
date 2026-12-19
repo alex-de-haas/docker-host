@@ -1,6 +1,6 @@
 ---
 created: 2026-10-14
-updated: 2026-12-11
+updated: 2026-12-18
 summary: Parent-managed child Core environments with ordinary applications and accounts, private copied or workspace builds, lifecycle recovery and unified Dashboard controls.
 components: [apps/core, apps/harness, apps/shell, apps/demo-app, packages/app-sdk]
 ---
@@ -123,7 +123,9 @@ and a root-deletion checkpoint outside the deleted tree, so interruption after r
 file remains recoverable; a changed identity still blocks deletion. Finish uses a
 bounded graceful stop, verified-process fallback and an exclusive Core root lock before cleanup.
 It also traverses recorded descendants, removes containers/networks/volumes bearing the full owned
-instance label, deletes the temporary root, and releases worktree consumers. Fresh Docker inventories must confirm resource removal. Dependency networks carry full instance/app
+instance label, deletes the temporary root, and releases worktree consumers. On Windows, cleanup
+clears read-only attributes on owned Git objects and removes directory links without following
+them into borrowed source. Fresh Docker inventories must confirm resource removal. Dependency networks carry full instance/app
 ownership labels. App start preserves upgrade compatibility by reusing an unlabelled legacy network
 at its exact derived name, including on non-default roots, without deleting its endpoints. A conflicting
 owner label is refused. Failed app startup removes only a network created by that invocation;

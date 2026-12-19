@@ -3,7 +3,8 @@ namespace Haas.Hosty.Core;
 internal sealed record CoreEnvironmentCreate(string RequestId, string Label, string Mode = "current",
     string? ProjectPath = null, SandboxContext? Context = null, string[]? WorktreeIds = null, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] CoreEnvironmentLimits? Limits = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] Haas.Hosty.Initialization.InitializationRequest? Initialization = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? CorePort = null);
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? CorePort = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? CoreWorktreeId = null);
 internal sealed record CoreEnvironmentCommand(string RequestId, long ExpectedRevision);
 internal sealed record CoreEnvironmentProcess(int Pid, DateTimeOffset StartedAt, string? Version = null);
 internal sealed record CoreEnvironmentOperation(string Id, string Kind, string Fingerprint, string State, string? Error = null);

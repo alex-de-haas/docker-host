@@ -181,12 +181,10 @@ def check(context, app, app_origin, call, timed, link, client):
         state = snapshot()
         return state if state.get('pending') and not state.get('stopConfirmed') else None
     workspace_edit = bool({'workspace.edit', 'scope.workspace-writers'}.intersection(connection['capabilities']))
-    gate_prompt = 'write' if workspace_edit else 'question-blocking'
-    gate_kind = 'approval' if workspace_edit else 'question'
-    gate_route = '/approvals/' if workspace_edit else '/questions/'
-    gate_event = 'approval_request' if workspace_edit else 'question_request'
-    gate_key = 'approvalId' if workspace_edit else 'questionId'
-    answer = {'decision': 'allow'} if workspace_edit else {'answers': {'first': 'fixture choice', 'second': 'fixture answer'}}
+    # Native file changes complete without a decision, even on a writer-capable host.
+    # A blocking question stays pending until the consumer answers or cancels it.
+    gate_prompt = 'question-blocking'
+    answer = {'answers': {'first': 'fixture choice', 'second': 'fixture answer'}}
     request = {'text': gate_prompt, 'clientRequestId': str(uuid.uuid4())}
     admitted = call(app_origin, route+'/messages', request)
     assert admitted['state'] == 'accepted'
@@ -204,8 +202,8 @@ def check(context, app, app_origin, call, timed, link, client):
     assert resumed['sessionId'] == provider_session and resumed['generation'] == before['generation']
     assert call(app_origin, route+'/messages', request) == admitted, 'Consumer retry must retain the original receipt'
     assert snapshot()['ref']['id'] == run_id
-    approval = next(item for item in resumed['pending'] if item['kind'] == gate_kind)
-    card_id = 'agent-decision-' + json.dumps([run_id, approval['id']], separators=(',', ':'), ensure_ascii=False).encode().hex()
+    question = next(item for item in resumed['pending'] if item['kind'] == 'question')
+    card_id = 'agent-decision-' + json.dumps([run_id, question['id']], separators=(',', ':'), ensure_ascii=False).encode().hex()
     # Harness cards are run-qualified; the provider's raw decision ID is not its API route ID.
     # Read the replayed public event so this check exercises the same card as the browser.
     with client.open(app_origin + route + '/events?after=0', timeout=30) as response:
@@ -214,11 +212,11 @@ def check(context, app, app_origin, call, timed, link, client):
                 continue
             envelope = json.loads(raw[6:])
             event = envelope.get('event', envelope)
-            if event.get('type') == gate_event and event.get(gate_key) == card_id:
+            if event.get('type') == 'question_request' and event.get('questionId') == card_id:
                 break
         else:
-            raise AssertionError('The exact run-qualified approval must survive consumer restart and SSE replay')
-    call(app_origin, route+gate_route+card_id, answer)
+            raise AssertionError('The exact run-qualified question must survive consumer restart and SSE replay')
+    call(app_origin, route+'/questions/'+card_id, answer)
     wait(lambda: execution_stopped(current()), 90)
     completed = snapshot()
     assert completed['ref']['id'] == run_id and completed['state'] == 'succeeded'
@@ -274,9 +272,9 @@ def check(context, app, app_origin, call, timed, link, client):
     assert_same_attempt(before_crash, closed)
     obsolete_id = 'agent-decision-' + json.dumps([crash['ref']['id'], crash['pending'][0]['id']], separators=(',', ':')).encode().hex()
     try:
-        call(app_origin, route + gate_route + obsolete_id, answer)
+        call(app_origin, route + '/questions/' + obsolete_id, answer)
     except urllib.error.HTTPError as error:
-        assert error.code == 409 and json.load(error)['code'] in ('approval_not_pending', 'question_not_pending', 'run_fenced', 'stale_decision')
+        assert error.code == 409 and json.load(error)['code'] in ('question_not_pending', 'run_fenced', 'stale_decision')
     else:
         raise AssertionError('A physically closed attempt accepted its obsolete decision.')
     call(app_origin, route+'/messages', {'text': 'hello', 'clientRequestId': str(uuid.uuid4())})

@@ -53,7 +53,10 @@ test('daily writers require the protected push and successful relevant build pre
   assert.match(jobs.get('images'), /nx run release-artifacts:build-image/);
   assert.match(jobs.get('images'), /tar -xf release-plan\/contexts.tar/);
   assert.match(jobs.get('native'), /nx run release-artifacts:publish-native/);
-  assert.deepEqual([...jobs.get('native').matchAll(/\brid: ([\w-]+)/g)].map(match => match[1]), ['osx-arm64', 'linux-arm64', 'linux-x64', 'win-x64']);
+  const { platform } = JSON.parse(readFileSync(new URL('../../../distribution/release-publisher.json', import.meta.url), 'utf8'));
+  assert.deepEqual(platform.rids, ['linux-arm64', 'linux-x64', 'win-x64']);
+  assert.deepEqual([...jobs.get('native').matchAll(/\brid: ([\w-]+)/g)].map(match => match[1]), platform.rids);
+  assert.deepEqual(platform.bridgeRids, ['osx-arm64', 'linux-arm64', 'linux-x64', 'win-x64']);
   for (const [publisher, builder] of [['publish-apps', 'images'], ['publish-platform', 'native']]) {
     const job = jobs.get(publisher);
     assert.ok(job.includes(`needs: [prepare, ${builder}]`));

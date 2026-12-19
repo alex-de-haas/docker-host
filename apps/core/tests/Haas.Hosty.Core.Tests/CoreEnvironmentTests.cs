@@ -31,6 +31,20 @@ public sealed class CoreEnvironmentTests
         await Assert.ThrowsAsync<SandboxException>(() => f.Service.CreateAsync(f.Actor, input with { Label = "changed" }, default));
     }
     [Fact]
+    public async Task Finish_RemovesReadOnlyWorkspaceObjects()
+    {
+        using var f = new Fixture();
+        var item = await f.Create();
+        var objects = Directory.CreateDirectory(Path.Combine(item.DataRoot!, "core", "development", "objects", "ab"));
+        var path = Path.Combine(objects.FullName, "object");
+        File.WriteAllText(path, "fixture");
+        File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+        var finished = await f.Command(item, "finish");
+        Assert.Equal("finished", finished.State);
+        Assert.False(Directory.Exists(item.DataRoot));
+    }
+
+    [Fact]
     public async Task Lifecycle_StopPreservesData_FinishRemovesOwnedRootAndPreservesBorrowedDirectory()
     {
         using var f = new Fixture(); var item = await f.Create();

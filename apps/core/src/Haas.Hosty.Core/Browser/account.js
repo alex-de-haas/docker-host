@@ -99,7 +99,8 @@ async function tokensPage() {
   const access = select(create, 'Access', choices);
   const scopes = permissionGroup(create, 'Core MCP permissions');
   element('p', 'Core MCP always includes read access. Select additional operations explicitly.', scopes);
-  const scopeInputs = [['mcp:lifecycle', 'Start, stop and restart apps'], ['mcp:update', 'Update apps and Core'], ['mcp:core-restart', 'Restart Core'], ['mcp:workspaces', 'Create, read, edit and delete all Core development workspaces']]
+  const scopeInputs = [['mcp:lifecycle', 'Start, stop and restart apps'], ['mcp:update', 'Update apps and Core'], ['mcp:core-restart', 'Restart Core'], ['mcp:workspaces', 'Create, read, edit and delete all Core development workspaces'],
+    ['mcp:core-source', 'Attach Core source to development workspaces (requires workspace access)']]
     .map(([scope, label]) => input(scopes, label, scope, 'checkbox'));
   access.onchange = () => { scopes.hidden = access.value !== 'hosty:core'; }; access.onchange();
   submit(create, 'Create token');
@@ -167,7 +168,8 @@ async function consentPage() {
     full.setAttribute('aria-describedby', description.id);
   }
   const optionalScopes = view.scopes.filter(scope => scope !== 'mcp:read' && scope !== 'mcp:full').map(scope => {
-    const labels = { 'mcp:lifecycle': 'Start, stop and restart applications', 'mcp:update': 'Update applications and Core', 'mcp:core-restart': 'Restart Core', 'mcp:workspaces': 'Create, read, edit and delete all Core development workspaces (source files and Git operations)' };
+    const labels = { 'mcp:lifecycle': 'Start, stop and restart applications', 'mcp:update': 'Update applications and Core', 'mcp:core-restart': 'Restart Core', 'mcp:workspaces': 'Create, read, edit and delete all Core development workspaces (source files and Git operations)',
+      'mcp:core-source': 'Attach Core source to development workspaces (requires workspace access)' };
     return input(permissions, labels[scope] || scope, scope, 'checkbox');
   });
   if (full) {

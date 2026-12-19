@@ -119,6 +119,22 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
     {
         var requestId = RequestId(input.RequestId);
         input = input with { RequestId = requestId, Label = input.Label?.Trim() ?? "" };
+        // Resolve the platform-owned project on the host for both consent and creation.
+        // A containerized client cannot translate a host path or choose another project.
+        if (input.CoreWorktreeId is { } coreId)
+        {
+            if (input.Mode != "source" || input.ProjectPath is not null || inspection is null ||
+                input.Context?.WorkspaceId is not { } workspaceId || input.WorktreeIds is not { Length: > 0 and <= 16 } selectedIds ||
+                !selectedIds.Contains(coreId, StringComparer.Ordinal))
+                throw new SandboxException("environment_project_invalid", "Choose one bound Core worktree in this workspace.", 400);
+            var tree = await inspection.RequireAsync(workspaceId, coreId, actor.UserId, ct);
+            if (tree.State != "active" || tree.Core is null)
+                throw new SandboxException("environment_project_invalid", "The selected worktree has no active Core binding.", 409);
+            var project = CoreDevelopmentService.Project(tree.Path, tree.Core.ProjectPath);
+            if (CoreDataPaths.ContainsSymbolicLink(tree.Path, project))
+                throw new SandboxException("environment_project_invalid", "The Core project must remain inside its worktree.", 400);
+            input = input with { ProjectPath = project, CoreWorktreeId = null };
+        }
         if (input.Label.Length is < 1 or > 120 || input.Mode is not ("current" or "source" or "release")
             || input.Mode == "source" && (input.ProjectPath is null || !Path.IsPathFullyQualified(input.ProjectPath)
                 || !File.Exists(input.ProjectPath) || Path.GetExtension(input.ProjectPath) != ".csproj")

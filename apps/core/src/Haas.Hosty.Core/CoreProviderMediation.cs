@@ -237,11 +237,12 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
             || claims.Provider.AppId != consumer.Id || claims.Provider.InstallationId != PanelIdentity.Installation(consumer)
             || claims.ProviderRevision != consumer.PermissionRevision
             || (claims.Operation == "sessions.start"
-                ? claims.ResourceIds.Length != 1 || !Guid.TryParseExact(claims.ResourceIds[0], "D", out _)
+                ? claims.ResourceIds.Length is not (1 or 2) || claims.ResourceIds.Any(id => !Guid.TryParseExact(id, "D", out _))
+                    || claims.ResourceIds is [var run, var session] && run == session
                 : claims.ResourceIds.Length != 0))
             throw new AppIdentityException("token_invalid", "The credential does not authorize an external session start for this installation.");
         if (claims.LaunchRef is { } reference &&
-            (await ReadLaunchAsync(consumer, new(reference, claims.ResourceIds.Single()), ct)).Claims is null)
+            (await ReadLaunchAsync(consumer, new(reference, claims.ResourceIds[0]), ct)).Claims is null)
             throw LaunchDenied();
         await InspectClaims(consumer, claims, new(token, claims.Kind, claims.Provider.Key, claims.Operation,
             claims.Method, claims.Path, claims.BodyHash), ct);
@@ -263,7 +264,8 @@ internal sealed partial class CoreProviderMediation(AppRegistryStore apps, AppId
         if (claims.LaunchRef is not null && !descriptor.Available && descriptor.Incarnation == claims.ImplementationIncarnation
             && descriptor.Version == 1 && (policy.Capability is null || descriptor.Capabilities.Contains(policy.Capability)))
             throw new CoreProviderException("provider_unavailable", "The launching installation is temporarily unavailable.", 503, true);
-        if (!descriptor.Available || descriptor.Incarnation != claims.ImplementationIncarnation || descriptor.Version != 1 || policy.Capability is { } capability && !descriptor.Capabilities.Contains(capability))
+        if (!descriptor.Available || descriptor.Incarnation != claims.ImplementationIncarnation || descriptor.Version != 1 || policy.Capability is { } capability && !descriptor.Capabilities.Contains(capability)
+            || claims is { Kind: "agent-sessions", Operation: "sessions.start", ResourceIds.Length: 2 } && !descriptor.Capabilities.Contains("session.continue"))
             throw new AppIdentityException("provider_unavailable", "The reviewed provider interface changed or is unavailable.");
         if (policy.Kind == PlatformCapabilities.StorageMaintenance)
             RequireStorageScope(await apps.GetAppAsync(provider.Id, ct), claims.Provider, claims.ResourceIds,

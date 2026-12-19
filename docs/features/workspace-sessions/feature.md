@@ -1,6 +1,6 @@
 ---
 created: 2026-10-25
-updated: 2026-12-14
+updated: 2026-12-18
 summary: Core workspaces support concurrent private sessions, permission-based source access, attributable activity and independent conversation lifetimes.
 components: [apps/core, apps/harness, apps/codex-provider]
 ---
@@ -95,6 +95,13 @@ including review, commit, merge and activity leases. They use the same actor as 
 even when the workspace was allocated by a lost external client or an earlier hosted conversation.
 The allocation owner remains unchanged. Clients without signed session context retain their existing
 opaque task attribution. Another execution's active lease still blocks branch-replacing operations.
+
+Core serializes a bound session's activity and lease release with changes to its own workspace.
+Git commits and publications no longer take a host-wide lock for these checks. Operations within
+one workspace still serialize, and Git operations on a shared repository can queue behind each
+other. Attach and detach coordinate across workspaces to keep each session bound to at most one
+workspace. On Windows, Core coordinates the opening of a JSON record with replacement of the
+same file so a reader can keep a consistent snapshot while the next update proceeds.
 
 Managed mutations serialize on stable workspace/worktree identity. Branch-replacing operations
 refuse other or unknown writers. Shared-workspace commits require an explicit selected-file review
@@ -232,6 +239,7 @@ fresh consumer checks.
   request. Preserve allocation/path/branch/base and unrelated changes; refuse another session's merge.
 - Core tests cover immutable allocation identity, fresh credentials, cross-user source access,
   current user/app denial, attach/replay, private transcript boundaries and actor-bound remote credentials.
+  An in-flight publication must allow activity and lease release in a different workspace.
 - Harness tests cover session ownership, provider isolation, exact execution stop acknowledgements,
   selected-file commits, concurrent activity and independent chat/source lifetimes.
 - `npm run test:integration -- sessions` uses a parent-managed child Core, normal password login,

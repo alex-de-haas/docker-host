@@ -5,25 +5,37 @@ internal sealed record WorkspaceActivityReceipt(string? WorkspaceId, long? Revis
 
 internal sealed partial class DevelopmentWorkspaceService
 {
-    internal Task<WorkspaceActivityReceipt> SessionActivityAsync(WorkspaceOwner actor, WorkspaceActivityRequest input, CancellationToken ct)
-        => Locked("workspace-participation", async () =>
+    // Only legacy allocation lookup can create a binding. Recheck under the global
+    // gate before migrating so a concurrent attach cannot produce two associations.
+    private Task<WorkspaceParticipation?> ResolveLegacyActivityAsync(WorkspaceOwner actor, CancellationToken ct)
+        => Locked<WorkspaceParticipation?>("workspace-participation", async () =>
         {
-            if (input.Status is not ("idle" or "failed" or "running" or "awaiting_approval" or "awaiting_question" or "stopping" or "unknown") ||
-                input.Sequence is < 0 || input.LeaseId is not null && !Guid.TryParse(input.LeaseId, out _) ||
-                input.Title is { } title && (title.Length > 200 || title.Any(char.IsControl)))
-                throw Error("activity_invalid", "Supply a bounded execution state and lease identity.");
-            var value = await SessionParticipationAsync(actor, ct);
-            if (value is null)
+            var current = await SessionParticipationAsync(actor, ct);
+            if (current is not null) return current;
+            var legacy = (await ListAsync(null, true, ct)).Workspaces.FirstOrDefault(t => t.Owner.SameIdentity(actor));
+            if (legacy is null || await ReadParticipationAsync(legacy.WorkspaceId, ct) is not null) return null;
+            return await WithParticipationAsync(legacy.WorkspaceId,
+                () => EnsureParticipationAsync(legacy.WorkspaceId, ct, actor.UserId), ct);
+        }, ct);
+
+    internal async Task<WorkspaceActivityReceipt> SessionActivityAsync(WorkspaceOwner actor, WorkspaceActivityRequest input,
+        CancellationToken ct, WorkspaceParticipation? selected = null)
+    {
+        if (input.Status is not ("idle" or "failed" or "running" or "awaiting_approval" or "awaiting_question" or "stopping" or "unknown") ||
+            input.Sequence is < 0 || input.LeaseId is not null && !Guid.TryParse(input.LeaseId, out _) ||
+            input.Title is { } title && (title.Length > 200 || title.Any(char.IsControl)))
+            throw Error("activity_invalid", "Supply a bounded execution state and lease identity.");
+        selected ??= await SessionParticipationAsync(actor, ct) ?? await ResolveLegacyActivityAsync(actor, ct);
+        if (selected is null) return new WorkspaceActivityReceipt(null, null, false, "unbound");
+        return await WithParticipationAsync(selected.Id,
+            () => Locked(Hash(OwnerIdentity(selected.AllocationOwner)), async () =>
             {
-                var legacy = (await ListAsync(null, true, ct)).Workspaces.FirstOrDefault(t => t.Owner.SameIdentity(actor));
-                if (legacy is not null && await ReadParticipationAsync(legacy.WorkspaceId, ct) is null)
-                    value = await EnsureParticipationAsync(legacy.WorkspaceId, ct, actor.UserId);
-            }
-            if (value is null) return new WorkspaceActivityReceipt(null, null, false, "unbound");
-            return await Locked(Hash(OwnerIdentity(value.AllocationOwner)), async () =>
-            {
+                // Selection is only a hint. Never overwrite another heartbeat or restore
+                // a detached session from a snapshot read before acquiring the gates.
+                var value = await ReadParticipationAsync(selected.Id, ct);
+                var binding = value?.Sessions.SingleOrDefault(s => s.DetachedAt is null && s.Session.SameIdentity(actor));
+                if (value is null || binding is null) return new WorkspaceActivityReceipt(null, null, false, "unbound");
                 var trees = (await ListAsync(null, true, ct)).Workspaces.Where(t => t.WorkspaceId == value.Id).ToArray();
-                var binding = value.Sessions.Single(s => s.Session.SameIdentity(actor));
                 var stop = false;
                 try
                 {
@@ -61,8 +73,8 @@ internal sealed partial class DevelopmentWorkspaceService
                     ActivitySequence = input.Sequence ?? binding.ActivitySequence, Title = name };
                 await SaveParticipationAsync(value with { Sessions = value.Sessions.Select(s => s.Session.SameIdentity(actor) ? binding : s).ToArray() }, ct);
                 return new WorkspaceActivityReceipt(value.Id, value.Revision, stop, binding.Status);
-            }, ct);
-        }, ct);
+            }, ct), ct);
+    }
 
     internal async Task<bool> CanRecoverSessionCleanupAsync(WorkspaceOwner owner, WorkspaceWorkflowCommand command, CancellationToken ct)
     {
