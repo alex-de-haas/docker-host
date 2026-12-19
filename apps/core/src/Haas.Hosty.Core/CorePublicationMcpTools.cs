@@ -61,7 +61,7 @@ internal sealed class CorePublicationMcpTools(IHttpContextAccessor accessor, Cor
     [Description("Record an explicit publication outcome after verifying current evidence. Cleanup is opt-in and retains its dirty, unmerged and consumer guards. Preserve the original requestId and exact input after uncertainty.")]
     public Task<CallToolResult> Command8(CorePublicationMutation input, CancellationToken cancellationToken) => CorePublicationResults.Run(() => service.Command(Request, "complete", input, cancellationToken));
     [McpServerTool(Name = "pr_corrective", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Prepare a corrective publication after explicitly resuming retained workspace source. Requires publication-write and preserved prior publication history. Preserve the original requestId and exact input after uncertainty.")]
+    [Description("Prepare the next PR after a merge, including after pr_complete with outcome merged. Supply the current local expectedHead. An active workspace needs no Complete or Resume. Preserves history and uncommitted changes. Commit changes before publishing. Requires publication-write. Reuse the same requestId and input after uncertainty.")]
     public Task<CallToolResult> Command9(CorePublicationMutation input, CancellationToken cancellationToken) => CorePublicationResults.Run(() => service.Command(Request, "corrective", input, cancellationToken));
     [McpServerTool(Name = "remote_status", ReadOnly = true, Destructive = false)]
     [Description("Read the optional remote for an app created with local-git source. For an app installed from a Git repository, use pr_connections and pr_list for pull requests. Requires workspace and publication-read authority.")]

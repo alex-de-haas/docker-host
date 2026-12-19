@@ -30,6 +30,12 @@ packaged Node/React starter is a default, not a required stack. Prepare or resum
 workspace before edits; preserve the original/shared source checkout. Retain activity leases while
 native consumers run. Select the intended Core/data root explicitly for lifecycle operations.
 
+When the user requests a new remote repository, ask once about any missing choices before
+creating it. Should it be public or private? Should the project include a license, and if so,
+which one? Respect choices already given, including no license. Wait for the missing answers.
+Pass the chosen visibility explicitly to `repository_create`. It creates an empty repository.
+Add a requested license separately in the app worktree. A local app alone needs no remote.
+
 Read [SDK and app creation](references/sdk-and-app-creation.md) when choosing a stack or integrating
 authentication. Read only the additional references needed for the task:
 

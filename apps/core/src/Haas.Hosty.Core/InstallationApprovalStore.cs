@@ -49,6 +49,8 @@ internal static class CoreAppPermissions
     public const string AssistantProviders = "providers.assistant";
     public const string CoreEnvironmentsApi = "core.environments.api";
     public const string PublicationWrite = "core.publications.write";
+    public const string RepositoryRead = "core.repositories.read";
+    public const string RepositoryCreate = "core.repositories.create";
     public const string DecisionsRequest = "decisions.request";
     public const string DecisionsRead = "decisions.read";
     public const string DecisionsRespond = "decisions.respond";
@@ -64,7 +66,7 @@ internal static class CoreAppPermissions
     public const string AgentSessionsRead = "core.agent-sessions.read";
     public const string AgentSessionsStart = "core.agent-sessions.start";
     public const string AgentSessionsControl = "core.agent-sessions.control";
-    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, AgentSessionsStart, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, UseMcp, WorkspaceCore, PrepareCoreSource, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ResetApps, ReadCore, ReadStorage, CleanupStorage, ManageStoragePolicies, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TextToSpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
+    public static readonly string[] Known = [DecisionsRequest, DecisionsRead, DecisionsRespond, CoreEnvironmentsApi, PublicationWrite, RepositoryRead, RepositoryCreate, TasksRead, TasksWrite, TasksExecute, HistoryProviders, HistoryRead, HistoryShare, HistoryExport, AgentProviders, AgentSessionProviders, AgentSessionsRead, AgentSessionsControl, AgentSessionsStart, FeedbackManage, ReadCredentials, RevokeCredentials, RequestMcpAccess, UseMcp, WorkspaceCore, PrepareCoreSource, Install, ReadApps, ReadPanels, AppLogs, Notifications, AppLifecycle, ConfigureApps, ResetApps, ReadCore, ReadStorage, CleanupStorage, ManageStoragePolicies, UpdateCore, CoreLifecycle, ConfigureCore, CoreLogs, ReadUsers, ManageUsers, Sources, SourcesRead, WorkspacesRead, WorkspacesCleanup, CoreEnvironmentsRead, CoreEnvironmentsManage, CoreEnvironmentsInspect, CoreEnvironmentsOperate, SourceConnections, ReadSkills, ManageSkills, SpeechProviders, TextToSpeechProviders, TranslationProviders, AssistantProviders, TaskProviders, TaskExecutors];
 
     // The old name grants exactly the same authority. Other retired permissions remain unsupported.
     public static string Normalize(string permission) => permission == LegacySources ? Sources : permission;
@@ -91,6 +93,8 @@ internal static class CoreAppPermissions
     public static string Describe(string permission) => permission switch
     {
         CoreEnvironmentsApi => "Set up test identity and access the full JSON API of an authorized child Core",
+        RepositoryRead => "List accessible repositories, including private repositories, with the acting user's selected connection",
+        RepositoryCreate => "Create empty public or private repositories under the acting user's selected account",
         PublicationWrite => "Push source and create or change pull requests with the acting user’s reviewed repository access",
         DecisionsRequest => "Create and manage your own addressed questions and receive their responses",
         DecisionsRead => "Read decisions currently addressed to you",

@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-12-18
+updated: 2026-12-19
 summary: Canonical Core tools group platform features and mediate provider-owned tasks, sessions and history with current authority and conservative Harness policy migration.
 components: [apps/core, apps/harness]
 ---
@@ -80,6 +80,8 @@ so a follow-up call needs no disambiguation.
 | `get_core_development` | Factual launch identity, Source selection and pending revisions |
 | `get_core_operation` | Durable status for a Core lifecycle operation |
 | `restart_core` | A durable restart operation preserving the factual launch target |
+| `repository_get`, `repository_list` | [Repository metadata](../repository-management/feature.md) for a selected GitHub account |
+| `repository_create` | An empty personal GitHub repository with public (default) or private visibility |
 
 - **Bounded by construction.** `tail_app_logs` clamps its line count to 1–500 and echoes the budget
   it actually used, so an agent that asked for more knows it was capped rather than concluding the app
