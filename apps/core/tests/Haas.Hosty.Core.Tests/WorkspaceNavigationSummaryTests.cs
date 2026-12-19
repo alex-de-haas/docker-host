@@ -6,6 +6,117 @@ namespace Haas.Hosty.Core.Tests;
 
 public sealed partial class CoreLifecycleServiceTests
 {
+    [Fact]
+    public void WorkspaceNavigationSummary_EarliestOutstandingCodeWinsAcrossWorktrees()
+    {
+        var merged = NavigationPr("https://example.test/1", "merged");
+        var open = NavigationPr("https://example.test/2", "open", ["IN_PROGRESS"]);
+        var now = merged.Observation!.At;
+        var source = new WorkspaceObservation(now, "ok", "head", "base", 1,
+            Local: new("tree", "clean", null, "branch", "head", [], false, now));
+        var other = source with { Head = "next", Local = source.Local! with { Head = "next" } };
+        WorkspaceSummary Summary(WorkspaceObservation? extra, params InspectionPullRequest[] refs)
+            => WorkspaceSummary.From(null, [(source, [merged]), (extra, refs)], now);
+
+        Assert.Equal("merged", Summary(source, merged).CodeStatus);
+        Assert.Equal(1, Summary(source, merged).Merged);
+        Assert.Equal("changes", Summary(other with { Local = other.Local! with { State = "changes" } }, open).CodeStatus);
+        Assert.Equal("branch", Summary(other, open).CodeStatus);
+        Assert.Equal("branch", Summary(other).CodeStatus);
+        Assert.Equal("unknown", Summary(null).CodeStatus);
+        Assert.Equal("unknown", Summary(source, open with { Unavailable = "revoked" }).CodeStatus);
+        Assert.Equal("draft", Summary(source, NavigationPr("2", "open", draft: true)).CodeStatus);
+        Assert.Equal("closed", Summary(source, NavigationPr("2", "closed")).CodeStatus);
+        Assert.Equal("failed", Summary(source, NavigationPr("2", "open", ["FAILURE"])).CodeStatus);
+        Assert.Equal("failed", Summary(source, open with { Observation = open.Observation! with { ReviewDecision = "CHANGES_REQUESTED" } }).CodeStatus);
+        Assert.Equal("open", Summary(source, open).CodeStatus);
+        Assert.Equal("open", Summary(source, open, NavigationPr("3", "open", ["SUCCESS"])).CodeStatus);
+        Assert.Equal("ready", Summary(source, NavigationPr("2", "open", ["SUCCESS"])).CodeStatus);
+        Assert.Equal("unknown", WorkspaceSummary.From(null, [(source, [open])], now.AddHours(1)).CodeStatus);
+        Assert.Null(WorkspaceSummary.From(null, [(source with { Ahead = 0 }, [])], now).CodeStatus);
+    }
+
+    [Fact]
+    public void WorkspaceNavigationSummary_CountsConflictingDraftsOnceAndExcludesInvalidObservations()
+    {
+        var pull = NavigationPr("https://example.test/1", "open", draft: true);
+        var now = pull.Observation!.At;
+        var conflict = pull with { Observation = pull.Observation with { MergeState = "DIRTY" } };
+        var result = WorkspaceSummary.From(null, [(null, [conflict, conflict])], now);
+        Assert.Equal("failed", result.CodeStatus);
+        Assert.Equal(1, result.Open);
+        Assert.Equal(1, result.Drafts);
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [conflict])], now.AddHours(1)).Drafts);
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [conflict with { Unavailable = "revoked" }])], now).Drafts);
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [conflict with { PublishedHead = "different" }])], now).Drafts);
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [conflict, conflict with { Unavailable = "revoked" }])], now).Drafts);
+        var ready = conflict with { Observation = pull.Observation with { At = now.AddSeconds(1), Draft = false } };
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [ready, conflict])], now.AddSeconds(1)).Drafts);
+    }
+
+    [Fact]
+    public async Task WorkspaceNavigationSummary_DoesNotRescanOrIncludePrivateFields()
+    {
+        var (f, _) = await SourceFixtureAsync();
+        var state = new WorkspaceObservationState(new CoreEventHub());
+        var service = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock, observationState: state);
+        var owner = WorkspaceTestOwner(f);
+        var tree = await service.PrepareAsync(owner, WorkspaceRequest(), default);
+        state.SetHealth(tree.Id, "watching");
+        var inspection = new WorkspaceInspectionService(service, f.Apps, f.Clock, observationState: state);
+        var stream = new WorkspaceSummaryStream(service, inspection, owner.UserId, [tree.WorkspaceId], new(f.Paths));
+        var scans = state.ScanCount(tree.Id);
+        var first = await stream.RefreshAsync(["*"], f.Clock.UtcNow, default);
+        Assert.Null(first[tree.WorkspaceId]!.Progress);
+        var allocation = (await service.GetProgressAsync(owner, default)).Allocation;
+        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressCreate(Guid.NewGuid().ToString(),
+            allocation, "Private goal", [new("D1", "Private title")]), default);
+        var update = await stream.RefreshAsync([tree.Id], f.Clock.UtcNow, default);
+        Assert.Equal(new WorkspaceStepCounts(0, 0, 1), update[tree.WorkspaceId]!.Progress);
+        Assert.DoesNotContain("Private", CoreJson.Text(update));
+        Assert.DoesNotContain(tree.Id, CoreJson.Text(update));
+        Assert.Empty(await stream.RefreshAsync([tree.Id], f.Clock.UtcNow, default));
+        for (var i = 0; i < 100; i++) Assert.Empty(await stream.RefreshAsync([], f.Clock.UtcNow, default));
+        Assert.Equal(scans, state.ScanCount(tree.Id));
+    }
+
+    [Fact]
+    public async Task WorkspaceNavigationSummary_HundredFoldersUseRetainedRecordsAndOnlyEmitChanges()
+    {
+        var (f, _) = await SourceFixtureAsync();
+        var state = new WorkspaceObservationState(new CoreEventHub());
+        var service = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock, observationState: state);
+        var owner = WorkspaceTestOwner(f);
+        var template = await service.PrepareAsync(owner, WorkspaceRequest(), default);
+        var root = Path.Combine(f.Paths.CoreRoot, "development");
+        var scope = new HashSet<string>();
+        var ids = new List<string>();
+        // Only retained metadata exists for these folders. No checkout or provider is needed.
+        for (var i = 0; i < 100; i++)
+        {
+            var user = owner with { SessionId = $"sidebar-{i}" };
+            var id = DevelopmentWorkspaceService.Hash(DevelopmentWorkspaceService.OwnerIdentity(user) + "\n" + template.RepositoryId);
+            var tree = template with { Owner = user, Id = id, Path = Path.Combine(root, "trees", id),
+                Branch = "hosty/session/" + id, BranchNaming = null, AllocationGeneration = null };
+            await JsonStorage.WriteAsync(Path.Combine(root, "workspaces", id + ".json"), tree);
+            state.SetHealth(id, "watching");
+            state.Observed(id, state.Generation(id));
+            scope.Add(tree.WorkspaceId);
+            ids.Add(id);
+        }
+        var inspection = new WorkspaceInspectionService(service, f.Apps, f.Clock, observationState: state);
+        var scans = ids.ToDictionary(id => id, state.ScanCount);
+        var stream = new WorkspaceSummaryStream(service, inspection, owner.UserId, scope, new(f.Paths));
+        var first = await stream.RefreshAsync(["*"], f.Clock.UtcNow, default);
+        Assert.Equal(100, first.Count);
+        Assert.All(first.Values, value => Assert.NotNull(value));
+        Assert.Empty(await stream.RefreshAsync([], f.Clock.UtcNow, default));
+        Assert.Empty(await stream.RefreshAsync([ids[42]], f.Clock.UtcNow, default));
+        File.Delete(Path.Combine(root, "workspaces", ids[42] + ".json"));
+        Assert.Null(Assert.Single(await stream.RefreshAsync([ids[42]], f.Clock.UtcNow, default)).Value);
+        Assert.All(ids, id => Assert.Equal(scans[id], state.ScanCount(id)));
+    }
+
     private static InspectionPullRequest NavigationPr(string url, string state, string[]? checks = null, bool draft = false)
         => new(url, "head", new(DateTimeOffset.Parse("2026-11-04T10:00:00Z"), state, "head", Draft: draft,
             Checks: checks?.Select(c => new PublicationCheck("CI", c)).ToArray()), null);
@@ -87,6 +198,37 @@ public sealed partial class CoreLifecycleServiceTests
         var result = WorkspacePullRequestSummary.From([draft])!;
         Assert.Equal("draft", result.State); Assert.Equal("unknown", result.Checks);
         Assert.Equal("open", WorkspacePullRequestSummary.From([draft, NavigationPr("https://example.test/2", "open", ["SUCCESS"])])!.State);
+    }
+
+    [Theory]
+    [InlineData("merged")]
+    [InlineData("closed")]
+    public async Task WorkspaceNavigationSummary_IdleStreamRechecksConnectionExpiryAndDisconnect(string state)
+    {
+        var f = await ExternalPublicationFixture();
+        f.Provider.State = state;
+        await f.Service.RefreshExternalReferencesAsync(default);
+        var observed = f.Provider.Observed;
+        var connection = Assert.Single((await f.Users.ReadAsync(default)).ProviderConnections!);
+        await f.Users.UpdateAsync(s => s with {
+            ProviderConnections = [connection with { ExpiresAt = f.F.Clock.UtcNow.AddSeconds(20) }] });
+        var inspection = new WorkspaceInspectionService(f.Workspaces, f.F.Apps, f.F.Clock, f.Service, f.Users, f.Connections);
+        var stream = new WorkspaceSummaryStream(f.Workspaces, inspection, "admin", [f.W.WorkspaceId], f.Users);
+        async Task<WorkspaceSummary> Refresh(params string[] hints)
+            => Assert.Single(await stream.RefreshAsync([.. hints], f.F.Clock.UtcNow, default)).Value!;
+        var initial = await Refresh("*");
+        Assert.Equal(1, initial.Merged + initial.Closed);
+        Assert.Empty(await stream.RefreshAsync([], f.F.Clock.UtcNow, default));
+        f.F.Clock.UtcNow += TimeSpan.FromSeconds(20);
+        var expired = await Refresh();
+        Assert.Equal(0, expired.Merged + expired.Closed);
+        Assert.Equal("unknown", expired.CodeStatus);
+        await f.Users.UpdateAsync(s => s with { ProviderConnections = [connection] });
+        Assert.Equal(initial, await Refresh());
+        await f.Users.UpdateAsync(s => s with { ProviderConnections = [] });
+        Assert.Equal(expired, await Refresh());
+        Assert.Empty(await stream.RefreshAsync([], f.F.Clock.UtcNow, default));
+        Assert.Equal(observed, f.Provider.Observed);
     }
 
     [Fact]

@@ -354,6 +354,8 @@ internal static class CoreJson
 [JsonSerializable(typeof(DevelopmentWorkspace))]
 [JsonSerializable(typeof(WorkspaceList))]
 [JsonSerializable(typeof(WorkspaceInventory))]
+[JsonSerializable(typeof(WorkspaceSummaryRequest))]
+[JsonSerializable(typeof(Dictionary<string, WorkspaceSummary>))]
 [JsonSerializable(typeof(InspectedWorktree))]
 [JsonSerializable(typeof(WorkspaceDestination))]
 [JsonSerializable(typeof(SourceRepositoryList))]
