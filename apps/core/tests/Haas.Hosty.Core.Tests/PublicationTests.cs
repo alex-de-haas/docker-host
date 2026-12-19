@@ -87,7 +87,11 @@ public sealed partial class CoreLifecycleServiceTests
         public Task<PublicationReference?> FindAsync(UserProviderConnection c, PublicationRecord r, CancellationToken ct) => Task.FromResult(r.History.Any(h => h.Number == Reference?.Number) ? null : Reference);
         public Task<PublicationReference> PublishAsync(UserProviderConnection c, PublicationRecord r, PublicationCommand input, CancellationToken ct)
         {
-            if (r.Number is null) { Created++; Reference = new(42, "https://github.com/owner/repo/pull/42", Head, null); }
+            if (r.Number is null)
+            {
+                var number = 42 + Created++;
+                Reference = new(number, PullRequestUrl(r.Repository, number), Head, null);
+            }
             if (LoseCreate) { LoseCreate = false; throw new HttpRequestException("Lost provider response"); }
             return Task.FromResult(Reference!);
         }
@@ -265,14 +269,71 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.Single(repeated.Operations);
     }
     [Fact]
+    public async Task Publication_CorrectiveAfterCompletionPreservesActiveWorkAndPublishesNextPr()
+    {
+        var f = await PublicationFixture();
+        var head = f.W.Observation!.Head!;
+        var first = await f.Service.CommandAsync(f.W.Id, f.W.Owner, "publish", new(Guid.NewGuid().ToString(), head, Title: "Feature"), default);
+        f.Provider.State = "merged"; f.Provider.Complete = true;
+        await f.Service.CommandAsync(f.W.Id, f.W.Owner, "complete", new(Guid.NewGuid().ToString(), head, Outcome: "merged"), default);
+
+        var participant = await AttachPublicationParticipantAsync(f.Workspaces, f.W);
+        var lease = Guid.NewGuid().ToString();
+        await f.Workspaces.CommandAsync(f.W.Id, participant, "lease", new(Guid.NewGuid().ToString(), LeaseId: lease), default);
+        Task<PublicationRecord> Command(string kind, PublicationCommand input) =>
+            f.Service.CommandAsync(f.W.Id, participant, kind, input, default, canonical: true);
+
+        string[] paths = ["README.md", .. Enumerable.Range(1, 25).Select(i => $"new-{i}.txt")];
+        foreach (var path in paths) await File.WriteAllTextAsync(Path.Combine(f.W.Path, path), path);
+        await RunGitAsync(f.W.Path, ["add", "README.md"]);
+        await File.AppendAllTextAsync(Path.Combine(f.W.Path, "README.md"), " unstaged");
+        var status = await RunGitAsync(f.W.Path, ["status", "--porcelain"]);
+        var command = new PublicationCommand(Guid.NewGuid().ToString(), head);
+        var next = await Command("corrective", command);
+        var replay = await Command("corrective", command);
+        Assert.NotEqual(first.Branch, next.Branch);
+        Assert.Equal(next.Branch, replay.Branch);
+        Assert.Equal(first.Url, Assert.Single(replay.History).Url);
+        Assert.Null(replay.Number); Assert.Null(replay.PublishedHead);
+        Assert.Null(replay.Outcome); Assert.Null(replay.CompletedAt); Assert.False(replay.CleanupRequested);
+        Assert.Equal(1, f.Provider.Pushed);
+        Assert.Equal(status, await RunGitAsync(f.W.Path, ["status", "--porcelain"]));
+        Assert.Equal("README.md", (await RunGitAsync(f.W.Path, ["show", ":README.md"])).Trim());
+        Assert.Equal("README.md unstaged", await File.ReadAllTextAsync(Path.Combine(f.W.Path, "README.md")));
+        var tree = await f.Workspaces.ObserveAsync(f.W.Id, f.W.Owner, default);
+        Assert.Equal(lease, Assert.Single(tree.Leases));
+        Assert.Equal(head, tree.Observation!.Head);
+        Assert.Equal(26, tree.Observation.Local!.Files.Count);
+        var dirty = await Assert.ThrowsAsync<PublicationException>(() =>
+            Command("publish", new(Guid.NewGuid().ToString(), head, Title: "Follow-up")));
+        Assert.Equal("publication_workspace_changed", dirty.Code);
+
+        var review = await f.Workspaces.PrepareCommitReviewAsync(f.W.Id, participant, new(Guid.NewGuid().ToString(), head, paths), default);
+        await Command("commit", new(Guid.NewGuid().ToString(), head, Message: "Follow-up", Paths: paths, ReviewId: review.Id));
+        var newHead = (await f.Workspaces.ObserveAsync(f.W.Id, f.W.Owner, default)).Observation!.Head!;
+        Assert.NotEqual(head, newHead);
+        f.Provider.State = "open"; f.Provider.Complete = false;
+        var second = await Command("publish", new(Guid.NewGuid().ToString(), newHead, Title: "Follow-up"));
+        Assert.Equal(43, second.Number);
+        Assert.Equal(next.Branch, second.Branch);
+        Assert.Equal(newHead, second.PublishedHead);
+        Assert.Equal(head, Assert.Single(second.History).Head);
+        Assert.Equal(2, f.Provider.Pushed);
+        var workflow = await f.Workspaces.WorkflowAsync(f.W.Owner, default);
+        Assert.Equal("in-progress", workflow.State);
+        Assert.Equal(0, workflow.Revision);
+        Assert.Null(workflow.Operations);
+    }
+
+    [Fact]
     public async Task Publication_ExplicitResumeAllowsCorrectiveWorkAfterMergedOutcomeWithoutLosingHistory()
     {
         var f = await PublicationFixture(); var head = f.W.Observation!.Head!;
         await f.Service.CommandAsync(f.W.Id, f.W.Owner, "publish", new(Guid.NewGuid().ToString(), head, Title: "Feature"), default);
         f.Provider.State = "merged"; f.Provider.Complete = true;
         await f.Service.CommandAsync(f.W.Id, f.W.Owner, "complete", new(Guid.NewGuid().ToString(), head, Outcome: "merged"), default);
-        await Assert.ThrowsAsync<PublicationException>(() => f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", new(Guid.NewGuid().ToString(), head), default));
         await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "complete", new(Guid.NewGuid().ToString(), 0), new Dictionary<string, string> { [f.W.Id] = head }, default);
+        await Assert.ThrowsAsync<PublicationException>(() => f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", new(Guid.NewGuid().ToString(), head), default));
         await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "resume", new(Guid.NewGuid().ToString(), 1), new Dictionary<string, string>(), default);
         var result = await f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", new(Guid.NewGuid().ToString(), head), default);
         Assert.Null(result.Outcome); Assert.Null(result.CompletedAt); Assert.False(result.CleanupRequested);
@@ -308,21 +369,73 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.Null(result.Outcome);
         Assert.Equal(2, result.History.Length);
     }
+    [Fact]
+    public async Task Publication_CorrectiveRechecksPauseBeforeReplacingCompletedPublication()
+    {
+        var f = await PublicationFixture(); var head = f.W.Observation!.Head!;
+        await f.Service.CommandAsync(f.W.Id, f.W.Owner, "publish", new(Guid.NewGuid().ToString(), head, Title: "Feature"), default);
+        f.Provider.State = "merged"; f.Provider.Complete = true;
+        var first = await f.Service.CommandAsync(f.W.Id, f.W.Owner, "complete", new(Guid.NewGuid().ToString(), head, Outcome: "merged", Cleanup: true), default);
+        f.Provider.BeforeObserve = async (_, _) =>
+        {
+            f.Provider.BeforeObserve = null;
+            await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "defer", new(Guid.NewGuid().ToString(), 0), new Dictionary<string, string>(), default);
+        };
+        var command = new PublicationCommand(Guid.NewGuid().ToString(), head);
+        var error = await Assert.ThrowsAsync<PublicationException>(() => f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", command, default));
+        Assert.Equal("publication_workspace_closed", error.Code);
+        var retained = Assert.Single((await f.Service.ListAsync(null, default)).Publications);
+        Assert.Equal(first.Number, retained.Number);
+        Assert.Equal(first.Branch, retained.Branch);
+        Assert.Equal(first.CompletedAt, retained.CompletedAt);
+        Assert.True(retained.CleanupRequested);
+        Assert.Empty(retained.History);
+        await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "resume", new(Guid.NewGuid().ToString(), 1), new Dictionary<string, string>(), default);
+        var result = await f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", command, default);
+        Assert.Equal(42, Assert.Single(result.History).Number);
+        Assert.Null(result.Outcome);
+        Assert.False(result.CleanupRequested);
+    }
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Publication_ResumeWithoutCompletedWorkspaceCannotAuthorizeCorrection(bool deferFirst)
+    [InlineData("submitted")]
+    [InlineData("abandoned")]
+    public async Task Publication_CorrectiveCannotReplaceOtherFinalOutcomesEvenAfterExternalMerge(string outcome)
+    {
+        var f = await PublicationFixture(); var head = f.W.Observation!.Head!;
+        await f.Service.CommandAsync(f.W.Id, f.W.Owner, "publish", new(Guid.NewGuid().ToString(), head, Title: "Contribution"), default);
+        await f.Service.CommandAsync(f.W.Id, f.W.Owner, "complete", new(Guid.NewGuid().ToString(), head, Outcome: outcome), default);
+        f.Provider.State = "merged";
+        var error = await Assert.ThrowsAsync<PublicationException>(() => f.Service.CommandAsync(f.W.Id, f.W.Owner,
+            "corrective", new(Guid.NewGuid().ToString(), head), default));
+        Assert.Equal("publication_completed", error.Code);
+        var retained = Assert.Single((await f.Service.ListAsync(null, default)).Publications);
+        Assert.Equal(outcome, retained.Outcome);
+        Assert.Empty(retained.History);
+    }
+
+    [Fact]
+    public async Task Publication_CorrectiveRequiresFreshMergeAndExactLocalHead()
     {
         var f = await PublicationFixture(); var head = f.W.Observation!.Head!;
         await f.Service.CommandAsync(f.W.Id, f.W.Owner, "publish", new(Guid.NewGuid().ToString(), head, Title: "Feature"), default);
         f.Provider.State = "merged"; f.Provider.Complete = true;
         await f.Service.CommandAsync(f.W.Id, f.W.Owner, "complete", new(Guid.NewGuid().ToString(), head, Outcome: "merged"), default);
-        if (deferFirst)
-            await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "defer", new(Guid.NewGuid().ToString(), 0), new Dictionary<string, string>(), default);
-        var resumed = await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "resume", new(Guid.NewGuid().ToString(), deferFirst ? 1 : 0), new Dictionary<string, string>(), default);
-        Assert.Equal("in-progress", resumed.State);
-        var error = await Assert.ThrowsAsync<PublicationException>(() => f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", new(Guid.NewGuid().ToString(), head), default));
-        Assert.Equal("publication_completed", error.Code);
+        var command = new PublicationCommand(Guid.NewGuid().ToString(), head);
+        f.Provider.State = "closed";
+        var closed = await Assert.ThrowsAsync<PublicationException>(() => f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", command, default));
+        Assert.Equal("publication_corrective_invalid", closed.Code);
+        f.Provider.State = "merged";
+        f.Provider.BeforeObserve = async (_, _) =>
+        {
+            f.Provider.BeforeObserve = null;
+            await RunGitAsync(f.W.Path, ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "New work"]);
+        };
+        var stale = await Assert.ThrowsAsync<PublicationException>(() => f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", command, default));
+        Assert.Equal("publication_workspace_changed", stale.Code);
+        var retained = Assert.Single((await f.Service.ListAsync(null, default)).Publications);
+        Assert.Equal("merged", retained.Outcome);
+        Assert.Empty(retained.History);
     }
     [Fact]
     public async Task Publication_CorrectiveCycleKeepsPriorPrAndChangesRemoteBranch()
