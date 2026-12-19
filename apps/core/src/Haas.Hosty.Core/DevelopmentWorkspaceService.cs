@@ -124,29 +124,37 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
     public Task<WorkspaceList> ListAsync(WorkspaceOwner? owner, bool includeReleased, CancellationToken ct)
         => ListRecordsAsync(owner, includeReleased, ct);
     private async Task<WorkspaceList> ListRecordsAsync(WorkspaceOwner? owner, bool includeReleased, CancellationToken ct)
+        => new(await EnumerateRecordsAsync(owner, includeReleased, ct).ToArrayAsync(ct));
+
+    internal async IAsyncEnumerable<DevelopmentWorkspace> EnumerateRecordsAsync(WorkspaceOwner? owner, bool includeReleased,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct, WorkspaceListPage? page = null)
+    {
+        using var scope = ReadScope();
+        var records = Records;
+        if (!Directory.Exists(records)) yield break;
+        var ids = Directory.EnumerateFiles(records, "*.json").Select(file => System.IO.Path.GetFileNameWithoutExtension(file));
+        // Seek by immutable ID before opening records. The cursor is never used as a path.
+        if (page is not null)
+            ids = ids.Where(id => string.CompareOrdinal(id, page.Cursor) > 0).Order(StringComparer.Ordinal);
+        foreach (var id in ids)
         {
-            using var scope = ReadScope();
-            var records = Records;
-            if (!Directory.Exists(records)) return new WorkspaceList([]);
-            var found = new List<DevelopmentWorkspace>();
-            foreach (var file in Directory.EnumerateFiles(records, "*.json"))
+            ct.ThrowIfCancellationRequested();
+            DevelopmentWorkspace tree;
+            try
             {
-                try
-                {
-                    var w = await Read(System.IO.Path.GetFileNameWithoutExtension(file), null, ct);
-                    if ((owner is null || await IsSessionWorkspaceAsync(w, owner, ct)) && (includeReleased || w.State != "released"))
-                    {
-                        found.Add(w);
-                    }
-                }
-                catch (Exception ex) when (ex is JsonException or AppLifecycleException or IOException)
-                {
-                    // One damaged record must not stop observation of every other repository.
-                    logger?.LogError(ex, "Cannot read workspace record {Record}", file);
-                }
+                tree = await Read(id, null, ct);
+                if (!includeReleased && tree.State == "released") continue;
+                if (owner is not null && !await IsSessionWorkspaceAsync(tree, owner, ct)) continue;
             }
-            return new WorkspaceList(found.ToArray());
+            catch (Exception ex) when (ex is JsonException or AppLifecycleException or IOException)
+            {
+                // One damaged record must not stop observation of every other repository.
+                logger?.LogError(ex, "Cannot read workspace record {Id}", id);
+                continue;
+            }
+            yield return tree;
         }
+    }
 
     public Task<DevelopmentWorkspace> PrepareAsync(WorkspaceOwner owner, WorkspacePrepare input, CancellationToken ct,
         WorkspaceChatOrigin? origin = null, bool nativeExecution = false)

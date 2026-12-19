@@ -57,7 +57,8 @@ internal sealed partial class CoreCapabilityAuthorization
     }
 
     internal async Task<CoreCapabilityCaller> RevalidateAsync(CoreCallerAuthority origin, string expectedUser,
-        string expectedPrincipal, string kind, HostyProviderRef provider, string toolName, CancellationToken ct, bool retainedTask = false)
+        string expectedPrincipal, string kind, HostyProviderRef provider, string toolName, CancellationToken ct,
+        bool retainedTask = false, AgentPermissionLimit? admittedAgent = null)
     {
         var state = await users.ReadAsync(ct);
         var user = state.Users.SingleOrDefault(u => u.Id == expectedUser && !u.Disabled)
@@ -129,8 +130,21 @@ internal sealed partial class CoreCapabilityAuthorization
         else if (origin.Kind is "app" or "assistant")
         {
             var app = origin.AppId is null ? null : await registry.GetAppAsync(origin.AppId, ct);
-            if (app is null || app.InstalledAt != origin.Installation || app.PermissionRevision != origin.PermissionRevision)
+            if (app is null || app.InstalledAt != origin.Installation)
                 throw new AppIdentityException("permission_denied", "The originating installation or its reviewed grants changed.");
+            // Read the epoch and effective grants together. A permission review can
+            // commit between the initial execution check and this fresh registry read.
+            if (admittedAgent is not null && origin.Kind == "app" && kind == "agent" && retainedTask)
+            {
+                if (app.AgentExecutionEpoch != admittedAgent.Epoch)
+                    throw new AppIdentityException("permission_denied", "The execution grant changed.");
+                app = app with
+                {
+                    GrantedCorePermissions = admittedAgent.Grants.Intersect(app.GrantedCorePermissions ?? [], StringComparer.Ordinal).ToArray(),
+                };
+            }
+            else if (app.PermissionRevision != origin.PermissionRevision)
+                throw new AppIdentityException("permission_denied", "The originating installation's reviewed grants changed.");
             AssistantMcpActor? currentAssistant = null;
             if (origin.Kind == "assistant")
             {

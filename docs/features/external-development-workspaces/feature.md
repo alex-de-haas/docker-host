@@ -1,6 +1,6 @@
 ---
 created: 2026-10-07
-updated: 2026-12-18
+updated: 2026-12-19
 summary: Authorized external clients use registered Core worktrees, independent test environments, canonical publication and native Git/provider reconciliation.
 components: [apps/core, apps/harness, apps/documents]
 ---
@@ -324,7 +324,7 @@ review, typed name, prior inspection, completion or pause.
 | Core tool | Purpose |
 | --- | --- |
 | `prepare_workspace(requestId, taskId, leaseId, name, appId?, target?, workspaceId?, targetBranch?, label?)` | Prepare or reuse an installed app or the configured Core source |
-| `list_workspaces(taskId?, includeReleased?, workflowState?, hasCore?, summary?)` | List authorized worktree rows, optionally without Git observation, with the logical workflow state and available completion time, including released records by default |
+| `list_workspaces(taskId?, includeReleased?, workflowState?, hasCore?, summary?, appId?, workspaceId?, limit?, cursor?)` | Page through registered worktrees, including released records by default |
 | `get_workspace(workspaceId)` | Observe the binding and inspect durable `operations` and leases |
 | `get_workspace_diff(workspaceId, path, view?)` | Preview a repository-relative path; `session` is the default view |
 | `refresh_workspace(workspaceId, requestId)` | Fetch the target without changing the workspace branch |
@@ -335,6 +335,23 @@ review, typed name, prior inspection, completion or pause.
 | `release_workspace_lease(workspaceId, requestId, leaseId)` | Release known stopped activity |
 | `record_workspace_pull_requests(workspaceId, requestId, pullRequests)` | Associate existing HTTPS PR URLs for read-only provider observation; never publish or prove merge |
 | `delete_workspace(requestId, workspaceId?, workspaceIds?, all?)` | Delete one logical workspace or a fixed collection without a Core confirmation |
+
+`list_workspaces` returns summaries from the registry by default, without inspecting Git.
+Each row in `workspaces` identifies a worktree by `id` and its logical workspace by `workspaceId`.
+Use `appId` to find worktrees bound to an application or `workspaceId` to find the repositories
+in one logical workspace. These filters combine with `taskId`, `includeReleased`, `hasCore`
+and `workflowState`. Summaries show up to five distinct `appIds`, including a requested app.
+`additionalAppCount` reports any omitted IDs.
+
+Both views return up to 10 matches by default (`limit` accepts 1–25) in worktree ID order.
+When present, pass `nextCursor` as `cursor` with the same filters to continue. Each page
+reads the current registry and rechecks access. Restart from the first page to include new
+records that sort before the cursor.
+
+For the absolute path, live Git status, changed files, leases and operation receipts, call
+`get_workspace` with the row's `id` as its `workspaceId` argument. Explicit `summary: false`
+requests Git inspection and detailed records for the page and can return large results.
+The HTTP `POST /api/workspaces/v1/query` endpoint keeps its unpaged, detailed default.
 
 Generate a new request UUID for each intentional managed mutation. Retain its original arguments.
 After a lost response, retry the same operation with that same UUID and arguments; do not guess that
