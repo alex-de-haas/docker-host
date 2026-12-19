@@ -1,6 +1,6 @@
 ---
 created: 2026-09-18
-updated: 2026-10-29
+updated: 2026-12-19
 summary: A shared install dialog for Marketplace and Shell, with final authorization on a separate Core-origin confirmation page.
 components: [packages/app-sdk, apps/marketplace, apps/shell, apps/core]
 ---
@@ -131,16 +131,21 @@ reflects and preserves that flag rather than offering another checkbox.
 The isolated Core page shows the requester, target ID/name/version, a short runtime-state
 explanation, stop/removal warning, permanent deletion warning and advisory dependency/publication
 impact. It also shows the active-Shell availability warning and recovery hint when applicable.
-One Removal options section contains four checkboxes for data, backups, source and runtime-error
-choices, without a duplicate static options list. Changed choices, or the
-explicit Review cleanup choices action, rebuild impact and source facts for the same installation,
-rotate the decision nonce and require a final confirmation. The rendered plan digest binds the form
-to that review; a stale nonce/digest cannot approve or change options. Existing unmarked decision
-forms retain their frozen prepared choices, and app submit payloads cannot change cleanup flags.
+The first step offers data, backups and the source checkout. Advanced options contains
+Ignore runtime errors and opens automatically when that option is selected. Continue always
+rechecks impact and source facts for the same installation, including when all defaults are kept.
+The second step lists what Hosty deletes and keeps. Edit choices returns to the prefilled first
+step and invalidates the previous confirmation. Only Confirm removal submits the reviewed choice.
+
+Both steps show a spinner and a status message while submitting. The page blocks repeat actions
+and preserves the submitted button and options. Core consumes the page nonce before starting
+the review and issues a new nonce for the result. A stale nonce or digest cannot approve or change
+options. Legacy decisions without either review field retain their frozen prepared choices.
+App submit payloads cannot change cleanup flags.
 
 Source deletion retains its bounded source review, repository admission and execution-time checks.
-Combining source deletion with ignored runtime errors, or unknown destructive source facts, shows a
-warning and disables Remove; server-side checks still refuse unsafe execution. Approval revalidates
+Combining source deletion with ignored runtime errors or unverifiable source contents keeps
+the choices editable and shows a warning. Core withholds the confirmation action and revalidates
 the requesting app/user grants and checks the installation identity under the target lifecycle lock
 immediately before removal. Missing, reinstalled or changed targets require a new review. Audit
 events include the reviewed cleanup choices. See [source protection](../app-prototype-workspaces/feature.md#source-protection-during-removal-and-selection).
@@ -169,11 +174,16 @@ reports a persisted `apps.install` grant. Workspace, settings and panel surfaces
 use the same policy; ordinary apps retain sandboxed popups. Missing grants remain restricted,
 and a changed sandbox policy remounts the frame.
 
-After Core accepts either decision, the response attempts to close the confirmation window.
-Approved work continues on Core's application lifetime token, and the requesting app polls for
-completion or failure. The final page retains a readable result for manually opened tabs that the
-browser refuses to close. Its CSP permits only the fixed closing script by content hash; the review
-page does not enable scripts, and closing does not reconnect the app to Core through `window.opener`.
+Approved work continues on Core's application lifetime token. The requesting app polls for
+completion or failure. For removal, the confirmation window shows progress throughout execution
+and refreshes its authenticated GET every two seconds. Success and cancellation attempt to close
+the window. A failure stays visible. Other workflows attempt to close on acceptance of either
+decision. A manually opened tab retains a readable result if the browser refuses to close it.
+
+The content security policy permits a fixed, hash-pinned form script only on the pending removal
+page and a fixed closing script only on responses that attempt to close the window. Native form
+submissions work without JavaScript. Other review pages remain script-free. Closing the window
+does not reconnect the app to Core through `window.opener`.
 
 The decision requires the requesting user's current administrator browser session, a nonce issued
 only to this Core page and bound to that session, and a same-origin form submission. App tokens,
@@ -290,6 +300,8 @@ Verification at the same baseline passes:
   fresh impact/source facts, nonce/digest rotation, legacy frozen decisions and explicit runtime-state
   compatibility. Cover unsafe source choices, denial/replay, missing or reinstalled targets, revoked
   grants and trusted operator cleanup.
+- Test both removal steps with default and changed choices, editing, double submission, the form
+  script hash, progress until completion, error visibility and narrow layouts.
 - Test administrator-only Apps Uninstall and direct Core review from every Shell removal entry.
   Preserve Open/Standalone, popup fallback, completion/denial/errors and lost-submit/status recovery
   without repeating the mutation or reporting success for an unknown outcome.
