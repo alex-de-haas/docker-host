@@ -1,6 +1,6 @@
 ---
 created: 2026-10-16
-updated: 2026-12-17
+updated: 2026-12-19
 summary: Core coordinates pause, verified completion and explicit workspace deletion while protecting source used by Core or ordinary applications.
 components: [apps/core, apps/harness]
 ---
@@ -32,8 +32,10 @@ in-progress workflow with no pause fence. Pause preserves unfinished work and an
 completion evidence. Legacy `deferred` records remain paused until Resume. Resume fetches the current
 target and reobserves every retained worktree before clearing completion, heads/time and the pause
 fence; dirty/conflicted work can resume for repair, but unavailable/replaced source cannot. Released
-source requires a new workspace. Observation never silently reopens completed work. After explicit resume a merged publication can prepare a corrective PR while retaining
-its previous PR history.
+source requires a new workspace. Observation never silently reopens completed work.
+While the workspace is in progress, [pr_corrective](../assistant-pr-lifecycle/feature.md#observation-and-completion)
+can start another PR after a merge, even when the previous publication has completed. It preserves
+PR history and local edits without changing the workflow revision.
 
 ## Authorization And API
 

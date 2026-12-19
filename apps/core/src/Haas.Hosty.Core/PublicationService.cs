@@ -259,11 +259,16 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
         var workflow = await workspaces.WorkflowAsync(w.Owner, ct);
         if ((workflow.Closure is not null || workflow.State == "deferred") && previous is null)
             throw new PublicationException("workspace_closed", "Resume retained workspace source before starting a new publication operation.");
-        var lastTransition = workflow.Operations?.LastOrDefault(o => o.State == "succeeded" && o.Kind is "complete" or "resume");
-        var resumedCorrection = kind == "corrective" && record.Outcome == "merged" && workflow.State == "in-progress"
-            && lastTransition is { Kind: "resume" }
-            && workflow.Operations?.Any(o => o.Kind == "complete" && o.State == "succeeded" && o.ExpectedRevision < lastTransition.ExpectedRevision) == true;
-        if (record.Outcome is not null && previous is null && !resumedCorrection) throw new PublicationException("completed", "This publication already has a final outcome. Explicitly resume retained workspace source before a corrective PR.");
+        if (kind == "corrective")
+        {
+            RequireActiveWorkflow(workflow);
+            if (record.Outcome is not (null or "merged"))
+                throw new PublicationException("completed", "A submitted or abandoned publication cannot start another PR.");
+        }
+        else if (record.Outcome is not null && previous is null)
+            throw new PublicationException("completed", record.Outcome == "merged"
+                ? "This publication has completed. Use pr_corrective in an active workspace to prepare the next PR."
+                : "This publication already has a final outcome.");
         if (kind == "configure")
         {
             ValidatePolicy(input.Policy ?? new([], [], []));
@@ -356,7 +361,7 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
             else if (kind == "publish")
             {
                 RequireHead(w, input);
-                if (record.Outcome is not null) throw new PublicationException("completed", "This publication has completed; start a new session for new work.");
+                if (record.Outcome is not null) throw new PublicationException("completed", "This publication already has a final outcome.");
                 if (string.IsNullOrWhiteSpace(input.Title) || input.Title.Length > 250 || (input.Body?.Length ?? 0) > 60000) throw new PublicationException("description_invalid", "Provide a title and a bounded PR description.");
                 if (record.Number is not null)
                 {
@@ -421,9 +426,18 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
                 }
                 else if (kind == "corrective")
                 {
-                    RequireHead(w, input);
-                    if (record.Observation.State != "merged" || record.Outcome is not null && !resumedCorrection) throw new PublicationException("corrective_invalid", "A corrective PR requires a merged PR in an unfinished session.");
-                    record = record with { History = [.. record.History, new(record.Number.Value, record.Url!, record.Observation.Head, record.Observation.MergeCommit, record.Observation with { Reviews = null })], Number = null, Url = null, PublishedHead = null, Observation = null, Branch = w.Branch + "-corrective-" + input.RequestId, Outcome = null, CompletedAt = null, CleanupRequested = false };
+                    if (record.Observation.State != "merged")
+                        throw new PublicationException("corrective_invalid", "The previous PR must be merged before preparing the next PR.");
+                    // Only the remote branch selection changes. The local branch and index stay intact.
+                    RequireHead(await workspaces.ObserveAsync(id, owner, ct), input, allowLocalChanges: true);
+                    var merged = new PublicationReference(record.Number.Value, record.Url!, record.Observation.Head,
+                        record.Observation.MergeCommit, record.Observation with { Reviews = null });
+                    record = record with
+                    {
+                        History = [.. record.History, merged], Branch = w.Branch + "-corrective-" + input.RequestId,
+                        Number = null, Url = null, PublishedHead = null, Observation = null,
+                        Outcome = null, CompletedAt = null, CleanupRequested = false
+                    };
                 }
                 else if (kind == "complete")
                 {
@@ -436,12 +450,13 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
                 }
             }
             record = record with { Operations = record.Operations.Select(o => o.Id == input.RequestId ? o with { State = "succeeded", Error = null, ErrorCode = null } : o).ToArray() };
-            if (input.PolicyAmendment is not null)
+            if (input.PolicyAmendment is not null || kind == "corrective")
                 await workspaces.WithPublicationAdmissionAsync(canonical ? w.Owner : owner, async current =>
                 {
+                    if (kind == "corrective") RequireActiveWorkflow(current);
                     if (current.Closure is not null || current.State is "deferred" or "deleting" or "deleted" ||
                         !await workspaces.CanObservePublicationAsync(id, ct))
-                        throw new PublicationException("workspace_closed", "Resume retained workspace source before amending publication policy.");
+                        throw new PublicationException("workspace_closed", "Resume retained workspace source before changing the publication.");
                     if (validateCaller is not null) await validateCaller(ct);
                     await RequireOwner(owner, ct, permissionSource);
                     await Save(record);
@@ -452,8 +467,8 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
         {
             // Rejected admission must not create a receipt through error recovery.
             if (!journaled) throw;
-            // An amendment has no remote side effect. A refused/local-failed write retains the old policy.
-            if (input.PolicyAmendment is not null) record = record with { Policy = r.Policy, Observation = r.Observation };
+            // These operations have no remote side effects. Keep the prior publication if the final write fails.
+            if (input.PolicyAmendment is not null || kind == "corrective") record = r with { Operations = record.Operations };
             // Preserve pending intent: an HTTP error may follow a successful push, fork or PR mutation.
             var definiteFailure = ex is PublicationException pe && pe.Code is not ("publication_provider_unavailable" or "publication_push_uncertain" or "publication_merge_uncertain" or "publication_fork_unavailable" or "publication_commit_uncertain");
             var diagnostic = ex as PublicationException;
@@ -512,10 +527,22 @@ internal sealed partial class PublicationService(CoreDataPaths paths, Developmen
     private static PublicationException CommitFailed() => new("commit_failed",
         "The workspace commit failed. Inspect its receipt and use a new request ID after addressing the failure.", safeDiagnostic: true);
 
-    private static void RequireHead(DevelopmentWorkspace w, PublicationCommand input)
+    private static void RequireActiveWorkflow(WorkspaceWorkflow workflow)
     {
-        if (w.State != "active" || w.Observation is not { State: "ok", Conflict: false, Local: { Files.Count: 0, Truncated: false } } || string.IsNullOrEmpty(input.ExpectedHead) || w.Observation.Head != input.ExpectedHead)
-            throw new PublicationException("workspace_changed", "A clean active worktree and its current expectedHead are required.");
+        if (workflow.State == "completed")
+            throw new PublicationException("completed", "Resume the completed workspace before preparing the next PR.");
+        if (workflow.State != "in-progress" || workflow.Closure is not null)
+            throw new PublicationException("workspace_closed", "An active workspace is required to prepare the next PR.");
+    }
+
+    private static void RequireHead(DevelopmentWorkspace w, PublicationCommand input, bool allowLocalChanges = false)
+    {
+        if (w.State != "active" || w.Observation is not { State: "ok", Conflict: false, Local: { Truncated: false } local }
+            || string.IsNullOrEmpty(input.ExpectedHead) || w.Observation.Head != input.ExpectedHead
+            || (allowLocalChanges ? local.Files.Any(f => f.Status.Contains('U') || f.Status is "AA" or "DD") : local.Files.Count != 0))
+            throw new PublicationException("workspace_changed", allowLocalChanges
+                ? "An active worktree without conflicts and its current expectedHead are required."
+                : "A clean active worktree and its current expectedHead are required.");
     }
     public async Task CleanupAsync(string id, CancellationToken ct, bool background = false)
     {
