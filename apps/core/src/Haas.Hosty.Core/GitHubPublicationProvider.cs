@@ -31,7 +31,8 @@ internal sealed partial class GitHubPublicationProvider(HttpClient http, IClock 
         try { return await RequestBudgeted(c, method, path, body, ct); }
         catch (PullRequestException e) { throw new PublicationException(e.Code, e.Message); }
     }
-    private async Task<JsonNode> RequestBudgeted(UserProviderConnection c, HttpMethod method, string path, JsonNode? body, CancellationToken ct)
+    private async Task<JsonNode> RequestBudgeted(UserProviderConnection c, HttpMethod method, string path, JsonNode? body, CancellationToken ct,
+        Func<Task>? beforeSend = null, Action<HttpResponseMessage>? inspect = null)
     {
         if (c.Provider != "github") throw new PublicationException("provider_unsupported", "Select a GitHub connection.");
         using var budgetLease = budget is null ? null : await budget.AcquireAsync(c, path == "/graphql", false, ct, waitForPacing: true);
@@ -41,12 +42,12 @@ internal sealed partial class GitHubPublicationProvider(HttpClient http, IClock 
         request.Headers.Accept.ParseAdd("application/vnd.github+json");
         request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
         if (body is not null) request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+        if (beforeSend is not null) await beforeSend();
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!response.IsSuccessStatusCode) budgetLease?.Complete(response);
+        inspect?.Invoke(response);
         if (!response.IsSuccessStatusCode)
-        {
-            budgetLease?.Complete(response);
             throw new PublicationException("provider_unavailable", $"GitHub returned {(int)response.StatusCode}. Check connection permissions, repository rules and rate limits; recover uncertain operations with the same request ID.");
-        }
         if (response.Content.Headers.ContentLength > 4 * 1024 * 1024) throw new PublicationException("response_limit", "GitHub response is too large to verify.");
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         using var buffer = new MemoryStream();

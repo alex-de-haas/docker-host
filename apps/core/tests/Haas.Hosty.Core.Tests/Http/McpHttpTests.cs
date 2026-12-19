@@ -14,7 +14,7 @@ namespace Haas.Hosty.Core.Tests.Http;
 // The handshake alone would not prove much. Attribute-declared tools are discovered by reflection, so
 // the failure mode worth catching is a server that initializes cleanly and then advertises nothing, or
 // advertises a tool that throws when called — which is why every tool is invoked here, not just listed.
-public sealed class McpHttpTests
+public sealed partial class McpHttpTests
 {
     [Fact]
     public async Task ListsAndCallsTheReadOnlyTools()
@@ -53,7 +53,8 @@ public sealed class McpHttpTests
                 "pr_connections", "pr_corrective", "pr_link", "pr_list", "pr_merge",
                 "pr_publish", "pr_push", "pr_ready", "pr_resolve_review", "pr_status",
                 "prepare_workspace", "record_workspace_pull_requests", "refresh_workspace", "release_workspace_lease", "remote_connect",
-                "remote_fetch", "remote_push_base", "remote_status", "rename_workspace", "restart_app",
+                "remote_fetch", "remote_push_base", "remote_status", "rename_workspace", "repository_create",
+                "repository_get", "repository_list", "restart_app",
                 "restart_core", "search_audit", "select_app_execution_target", "select_workspace_execution", "start_app", "start_session",
                 "stop_app", "tail_app_logs", "task_action", "task_adopt", "task_bind_workspace", "task_create", "task_delegate", "task_edit",
                 "task_execution_get", "task_executor_options", "task_fail", "task_get", "task_list", "task_options", "task_plan",
@@ -119,6 +120,13 @@ public sealed class McpHttpTests
         Assert.Contains("policyAmendment", publicationSchema);
         Assert.Contains("previousPolicy", publicationSchema);
         Assert.Contains("reason", publicationSchema);
+        var create = tools.Single(tool => tool.GetProperty("name").GetString() == "repository_create");
+        Assert.False(create.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
+        Assert.True(create.GetProperty("annotations").GetProperty("idempotentHint").GetBoolean());
+        var repositoryFields = create.GetProperty("inputSchema").GetProperty("properties").GetProperty("input").GetProperty("properties");
+        Assert.Equal("public", repositoryFields.GetProperty("visibility").GetProperty("default").GetString());
+        Assert.Equal(["public", "private"], repositoryFields.GetProperty("visibility").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
+        Assert.False(repositoryFields.TryGetProperty("license", out _));
         foreach (var name in new[] { "workflow_complete", "workflow_resume", "workflow_pause" })
         {
             var schema = tools.Single(tool => tool.GetProperty("name").GetString() == name).GetProperty("inputSchema").GetRawText();
@@ -411,7 +419,7 @@ public sealed class McpHttpTests
         // plan_app_update is here too: it changes nothing, but it reaches the app's source and reports
         // what is available, which is not the "safe to call unattended" promise readOnlyHint makes.
         string[] mutations = ["decision_acknowledge", "decision_continuation", "decision_create", "decision_invalidate", "decision_resolve", "decision_withdraw", "workflow_complete", "workflow_pause", "workflow_resume", "app_create", "pr_resolve_review", "pr_commit", "pr_configure", "pr_push", "pr_publish", "pr_link", "pr_ready", "pr_merge", "pr_complete", "pr_corrective", "remote_connect", "remote_fetch", "remote_push_base", "get_workspace_commit_review", "merge_workspace_upstream", "history_export_create", "history_export_acknowledge", "history_export_revoke", "history_share_create", "history_share_revoke", "task_create", "task_edit", "task_action", "agent_run_cancel", "start_session", "environment_consumer_reconcile", "environment_consumer_register", "environment_consumer_release", "environment_api", "environment_create", "environment_finish", "environment_restart", "environment_setup", "environment_start", "environment_stop", "workspace_activation", "apply_app_dev_mode", "start_app", "stop_app", "restart_app", "restart_core", "plan_app_update", "apply_app_update", "plan_app_update_source", "apply_app_update_source", "apply_app_update_sources",
-            "prepare_workspace", "refresh_workspace", "commit_workspace", "merge_workspace_target", "abort_workspace_merge",
+            "repository_create", "prepare_workspace", "refresh_workspace", "commit_workspace", "merge_workspace_target", "abort_workspace_merge",
             "acquire_workspace_lease", "release_workspace_lease", "record_workspace_pull_requests", "rename_workspace", "delete_workspace",
             "workspace_progress_create", "workspace_progress_update", "workspace_progress_step", "workspace_progress_complete",
             "select_app_execution_target", "select_workspace_execution", "configure_workspace_runtime",
