@@ -178,6 +178,8 @@ internal static class AccessTokenScopes
     public const string McpEnvironmentApi = "mcp:environment-api";
     public const string McpPublicationRead = "mcp:publication-read";
     public const string McpPublicationWrite = "mcp:publication-write";
+    public const string McpRepositoryRead = "mcp:repository-read";
+    public const string McpRepositoryCreate = "mcp:repository-create";
     public const string McpAppCreate = "mcp:app-create";
     public const string McpDecisions = "mcp:decisions";
     public const string McpTasksRead = "mcp:tasks-read";
@@ -197,7 +199,7 @@ internal static class AccessTokenScopes
     /// A set rather than a check per scope: the guards that use it were written for one scope, and a
     /// second copied beside it is how the next scope gets added to only one of them.
     /// </remarks>
-    public static readonly string[] CoreOnly = [McpLifecycle, McpUpdate, McpCoreRestart, McpWorkspaces, McpCoreSource, McpEnvironmentsRead, McpEnvironmentsManage, McpEnvironmentApi, McpPublicationRead, McpPublicationWrite, McpAppCreate, McpTasksRead, McpTasksWrite, McpTasksExecute, McpHistoryRead, McpHistoryShare, McpHistoryExport, McpAgentSessionsRead, McpAgentSessionsControl, McpAgentSessionsStart, McpDecisions, McpFull];
+    public static readonly string[] CoreOnly = [McpLifecycle, McpUpdate, McpCoreRestart, McpWorkspaces, McpCoreSource, McpEnvironmentsRead, McpEnvironmentsManage, McpEnvironmentApi, McpPublicationRead, McpPublicationWrite, McpRepositoryRead, McpRepositoryCreate, McpAppCreate, McpTasksRead, McpTasksWrite, McpTasksExecute, McpHistoryRead, McpHistoryShare, McpHistoryExport, McpAgentSessionsRead, McpAgentSessionsControl, McpAgentSessionsStart, McpDecisions, McpFull];
 
     public static readonly string[] Known = [McpRead, .. CoreOnly];
 

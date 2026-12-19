@@ -54,7 +54,8 @@ public sealed partial class CoreLifecycleServiceTests
     }
     private static async Task<(LifecycleFixture F, DevelopmentWorkspaceService Service, DevelopmentWorkspace W, RemoteGitFixture Git, string Remote, string Source)> LocalRemoteFixture()
     {
-        var f = await LifecycleFixture.CreateAsync();
+        // Git for Windows also limits the linked worktree's GIT_DIR during a push.
+        var f = await LifecycleFixture.CreateAsync(shortPaths: OperatingSystem.IsWindows());
         var owner = WorkspaceTestOwner(f);
         var created = await f.Service.CreateLocalAppAsync(owner, NewApp(), null, default);
         var remote = Path.Combine(f.Root, "remote.git"); Directory.CreateDirectory(remote);

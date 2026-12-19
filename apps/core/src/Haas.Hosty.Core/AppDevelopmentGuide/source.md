@@ -26,9 +26,18 @@ paths. Supply reviewed Git connection IDs by source name in `sourceConnections` 
 For an incomplete preparation inspect its failures and retry with the original request UUID and
 arguments after restoring access or availability.
 
-To connect an existing remote, get explicit authorization, choose a connection and target branch,
+When asked to create a remote, ask together for any unspecified choices. Should the repository
+be public or private? Should the project have a license, and if so, which one? Wait for the
+answers and respect any choices already made. A local app alone needs no remote.
+Choose the user's connectionId with pr_connections. Use repository_get with fullName (owner/name)
+or repository_list to check access. A missing result can also indicate insufficient access.
+Use repository_create with a fresh requestId UUID, connectionId, name and explicit visibility
+(public or private). The tool defaults to public and creates an empty personal repository.
+Add a requested license separately in the app worktree. Reuse the same input after a lost reply.
+
+To connect an existing or newly created remote, get authorization, choose a connection and target branch,
 then use remote_connect. remote_fetch observes upstream without changing local branches. Inspect
-its relationship before integrating: merge_upstream operates in a clean worktree and needs explicit
+its relationship before integrating. merge_workspace_upstream operates in a clean worktree and needs explicit
 consent for unrelated histories. Resolve conflicts there or abort-merge; never overwrite the remote.
 A missing target branch can be initialized from accepted main using authorized remote_push_base.
 Configure publication before pr_commit/pr_push/pr_publish; inspect CI and review through pr_status.
