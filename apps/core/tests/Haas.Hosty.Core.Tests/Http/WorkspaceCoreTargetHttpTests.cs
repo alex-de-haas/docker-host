@@ -44,11 +44,13 @@ public sealed partial class ExternalWorkspaceMcpHttpTests
         Assert.Contains(args.leaseId.ToString(), tree.Leases);
         Assert.Equal(tree.Id, (await ToolAsync(client, token, "prepare_workspace", args)).GetProperty("id").GetString());
         Assert.Empty((await ToolAsync(client, token, "list_workspaces", new { hasCore = false })).GetProperty("workspaces").EnumerateArray());
-        var match = Assert.Single((await ToolAsync(client, token, "list_workspaces", new { hasCore = true })).GetProperty("workspaces").EnumerateArray());
+        var match = Assert.Single((await ToolAsync(client, token, "list_workspaces", new { hasCore = true, summary = false })).GetProperty("workspaces").EnumerateArray());
         Assert.Equal(tree.Id, match.GetProperty("id").GetString());
         Assert.Equal(revision, match.GetProperty("core").GetProperty("sourceRevision").GetString());
         var query = new { hasCore = true, summary = true, taskId = args.taskId };
         var row = Assert.Single((await ToolAsync(client, token, "list_workspaces", query)).GetProperty("workspaces").EnumerateArray());
+        var defaults = await ToolAsync(client, token, "list_workspaces", new { hasCore = true });
+        Assert.Equal(row.GetRawText(), Assert.Single(defaults.GetProperty("workspaces").EnumerateArray()).GetRawText());
         Assert.True(row.GetProperty("hasCore").GetBoolean());
         Assert.Equal(tree.WorkspaceId, row.GetProperty("workspaceId").GetString());
         Assert.Empty(row.GetProperty("appIds").EnumerateArray());

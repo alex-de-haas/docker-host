@@ -30,12 +30,14 @@ internal sealed class ExternalWorkspaceMcpTools
         }, authorization, accessor, cancellationToken, coreSource: target?.Kind == "core");
 
     [McpServerTool(Name = "list_workspaces", ReadOnly = true)]
-    [Description("List authorized Core worktrees with each logical workspace's workflowState and available completedAt. Requires mcp:read and mcp:workspaces. Optional taskId filters allocation context; workflowState filters the logical workflow (for example completed or in-progress). Filter explicitly bound Core worktrees with hasCore=true. Use summary=true for identifiers, names, branches, states, hasCore and appIds without Git inspection. Released records are included by default for operation recovery.")]
+    [Description("List authorized worktree summaries without Git inspection. Requires mcp:read and mcp:workspaces. Filter by appId, logical workspaceId, allocation taskId, workflowState or hasCore. Includes released rows by default. Returns up to 10 matches (limit 1-25). Pass nextCursor as cursor with the same filters to continue. For paths, live changes, leases or operations call get_workspace with a row's id. Explicit summary=false inspects Git for the page and can return large results.")]
     public static Task<string> ListAsync(ExternalWorkspaceMcpAuthorization authorization,
         DevelopmentWorkspaceService workspaces, IHttpContextAccessor accessor, CancellationToken cancellationToken,
-        string? taskId = null, bool includeReleased = true, string? workflowState = null, bool? hasCore = null, bool summary = false)
+        string? taskId = null, bool includeReleased = true, string? workflowState = null, bool? hasCore = null, bool summary = true,
+        string? appId = null, string? workspaceId = null, int limit = 10, string? cursor = null)
         => ExecuteAsync(caller => CoreSourceApi.ListAsync<string>(new(taskId, includeReleased, workflowState, hasCore, summary),
-            caller, workspaces, cancellationToken, CoreJson.Text, CoreJson.Text), authorization, accessor, cancellationToken);
+            caller, workspaces, cancellationToken, CoreJson.Text, CoreJson.Text, new(limit, cursor, appId, workspaceId)),
+            authorization, accessor, cancellationToken);
 
     [McpServerTool(Name = "get_workspace", ReadOnly = true)]
     [Description("Observe one registered workspace with current workspace authority, including uncommitted changes, branch/base and durable operations. Requires mcp:read and mcp:workspaces. For an aggregate workspace ID use deletionDetails=true for runtime replacement keys and any unfinished progress warning, or deletionRequestId for confirmed cleanup progress. After an uncertain mutation, inspect its operation using the original UUID; do not retry with a new request ID.")]
