@@ -210,7 +210,8 @@ internal sealed partial class WorkspaceInspectionService(DevelopmentWorkspaceSer
             }).ToArray(), tree.Observation,
             tree.Operations.Select(o => new InspectionOperation(o.Id, o.Kind, o.State, o.Error)).ToArray(), tree.Leases,
             tree.PullRequests.Where(SafeUrl).Select(url => new InspectionPullRequest(url, null, null, "No verified provider observation.")).ToArray(), [], [])
-        { Core = tree.Core is not null, ServiceSources = tree.ServiceSources, HasSandboxConsumers = tree.SandboxConsumers.Length > 0, ObservationRevision = tree.SourceStamp + ":" + (observationState?.Generation(tree.Id) ?? 0) + ":" + (observationState?.PublicationGeneration(tree.Id) ?? 0), ObservationHealth = observationState?.Health(tree.Id) ?? "unknown" };
+        { Core = tree.Core is not null, StandaloneRepository = tree.StandaloneRepository, RepositoryOnly = tree.RepositoryOnly,
+            ServiceSources = tree.ServiceSources, HasSandboxConsumers = tree.SandboxConsumers.Length > 0, ObservationRevision = tree.SourceStamp + ":" + (observationState?.Generation(tree.Id) ?? 0) + ":" + (observationState?.PublicationGeneration(tree.Id) ?? 0), ObservationHealth = observationState?.Health(tree.Id) ?? "unknown" };
 
     internal async Task<InspectionConsumer[]> ConsumersAsync(DevelopmentWorkspace tree, IReadOnlyList<AppRecord> installed, CancellationToken ct)
     {

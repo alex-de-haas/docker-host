@@ -242,6 +242,8 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
         {
             if (workspaces is null) throw new SandboxException("environment_worktrees_unavailable", "Worktrees are unavailable.", 409);
             var tree = await workspaces.Read(treeId, null, ct);
+            if (tree.RepositoryOnly)
+                throw new SandboxException("environment_worktree_unavailable", "Standalone repositories have no runtime to preview.", 409);
             if (actor.AppId is not null)
             {
                 if (!await workspaces.SessionCanReadAsync(tree, new(actor.AppId, actor.Installation ?? default, actor.UserId, input.Context?.SessionId ?? ""), ct))

@@ -9,7 +9,7 @@ namespace Haas.Hosty.Core;
 internal sealed class ExternalWorkspaceMcpTools
 {
     [McpServerTool(Name = "prepare_workspace", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Prepare source in the current workspace. Pass appId or target {kind:'app',appId} for an installed app. For the configured Hosty Core use target {kind:'core',sourceRevision?} without appId. Optional workspaceId selects an existing owned workspace for Core or checks the hosted chat binding. Requires mcp:read and mcp:workspaces plus mcp:core-source for Core, or corresponding reviewed app permissions. Source preparation never changes the running Core. Use one stable opaque taskId per work context and a UUID requestId; reuse the same request and arguments after an uncertain response. Supply name as a short English description of the task (for example Fix sign-in), translating the purpose if needed. Core uses it to name new branches. Use rename_workspace when the task scope changes materially. Supply a UUID activity lease before editing or starting native processes. Read repository instructions in each returned worktree. For named sources, inspect preparation.complete, worktrees, failures, and leases. Supply reviewed Git connections for additional private sources by name in sourceConnections. Keep verified plan progress current without waiting for commits. No app runtime, publication or conversation is created.")]
+    [Description("Prepare source in the current workspace. Pass appId or target {kind:'app',appId} for an installed app. For the configured Hosty Core use target {kind:'core',sourceRevision?} without appId. For standalone GitHub source use target {kind:'repository',repository:'owner/name',connectionId} with the user’s selected GitHub connection and mcp:repository-source. Optional workspaceId selects an existing owned workspace for Core or a repository or checks the hosted chat binding. Requires mcp:read and mcp:workspaces plus mcp:core-source for Core, or corresponding reviewed app permissions. Source preparation never changes the running Core. Use one stable opaque taskId per work context and a UUID requestId; reuse the same request and arguments after an uncertain response. Supply name as a short English description of the task (for example Fix sign-in), translating the purpose if needed. Core uses it to name new branches. Use rename_workspace when the task scope changes materially. Supply a UUID activity lease before editing or starting native processes. Read repository instructions in each returned worktree. For named sources, inspect preparation.complete, worktrees, failures, and leases. Supply reviewed Git connections for additional private sources by name in sourceConnections. Keep verified plan progress current without waiting for commits. No app runtime, publication or conversation is created.")]
     public static Task<string> PrepareAsync(string requestId, string taskId, string leaseId, string name,
         ExternalWorkspaceMcpAuthorization authorization, DevelopmentWorkspaceService workspaces,
         IHttpContextAccessor accessor, AuditStore audit, IClock clock, CancellationToken cancellationToken,
@@ -27,7 +27,7 @@ internal sealed class ExternalWorkspaceMcpTools
                 : await agent.McpPrepare(caller.Authority!, caller.UserId, owner, input, cancellationToken);
             await WorkspacePreparationAudit.RecordAsync(audit, clock, caller.UserId, input, result);
             return CoreJson.Text(await WorkspacePreparationResponse.ProjectAsync(workspaces, result, owner, cancellationToken));
-        }, authorization, accessor, cancellationToken, coreSource: target?.Kind == "core");
+        }, authorization, accessor, cancellationToken, target: target);
 
     [McpServerTool(Name = "list_workspaces", ReadOnly = true)]
     [Description("List authorized worktree summaries without Git inspection. Requires mcp:read and mcp:workspaces. Filter by appId, logical workspaceId, allocation taskId, workflowState or hasCore. Includes released rows by default. Returns up to 10 matches (limit 1-25). Pass nextCursor as cursor with the same filters to continue. For paths, live changes, leases or operations call get_workspace with a row's id. Explicit summary=false inspects Git for the page and can return large results.")]
@@ -199,10 +199,10 @@ internal sealed class ExternalWorkspaceMcpTools
     }
 
     private static async Task<string> ExecuteAsync(Func<ExternalWorkspaceMcpCaller, Task<string>> action,
-        ExternalWorkspaceMcpAuthorization authorization, IHttpContextAccessor accessor, CancellationToken ct, bool coreSource = false)
+        ExternalWorkspaceMcpAuthorization authorization, IHttpContextAccessor accessor, CancellationToken ct, WorkspaceSourceTarget? target = null)
     {
-        try { return await action(await authorization.RequireAsync(accessor.HttpContext, ct, coreSource)); }
-        catch (Exception ex) when (coreSource && ex is (ArgumentException or InvalidOperationException))
+        try { return await action(await authorization.RequireAsync(accessor.HttpContext, ct, target)); }
+        catch (Exception ex) when (target?.Authority is not null && ex is (ArgumentException or InvalidOperationException))
         { return CoreJson.Text(new McpError(ex.Message)); }
         catch (Exception ex) when (ex is AppIdentityException or AppLifecycleException or CoreProviderException or IOException or UnauthorizedAccessException)
         { return CoreJson.Text(new McpError(ex.Message)); }

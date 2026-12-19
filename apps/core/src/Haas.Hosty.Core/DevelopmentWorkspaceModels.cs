@@ -25,7 +25,17 @@ internal sealed record WorkspaceCoreBinding(string SourceRevision, string Projec
 internal sealed record WorkspaceApp(string AppId, DateTimeOffset Installation, string? Subpath);
 internal sealed record WorkspaceSourceBinding(string AppId, DateTimeOffset Installation, string[] SourceIds,
     string[] ServiceKeys, string? TargetBranch, bool Primary, bool Previous = false);
-internal sealed record WorkspaceSourceTarget(string Kind, string? AppId = null, string? SourceRevision = null);
+internal sealed record WorkspaceSourceTarget(string Kind, string? AppId = null, string? SourceRevision = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Repository = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ConnectionId = null)
+{
+    internal (string Scope, string Permission)? Authority => Kind switch
+    {
+        "core" => (AccessTokenScopes.McpCoreSource, CoreAppPermissions.PrepareCoreSource),
+        "repository" => (AccessTokenScopes.McpRepositorySource, CoreAppPermissions.PrepareRepositorySource),
+        _ => null
+    };
+}
 internal sealed record WorkspaceCoreTarget(bool Available, string? SourceRevision = null, string? SourceRef = null, string? Reason = null);
 internal sealed record WorkspacePrepare(string RequestId, string SessionId, string AppId = "", string? SessionPath = null, string? TargetBranch = null,
     string? LeaseId = null,
@@ -38,19 +48,30 @@ internal sealed record WorkspacePrepare(string RequestId, string SessionId, stri
 {
     internal WorkspacePrepare NormalizeTarget()
     {
-        if (Target is { Kind: "core", AppId: null } core && string.IsNullOrEmpty(AppId)
+        if (Target is { Kind: "repository", AppId: null, SourceRevision: null, Repository: { Length: > 0 and <= 256 } slug,
+                ConnectionId: { Length: > 0 and <= 256 } connection } && string.IsNullOrEmpty(AppId)
+            && ExpectedLocalHead is null && SourceConnections is null && !string.IsNullOrWhiteSpace(connection)
+            && connection == connection.Trim() && !connection.Any(char.IsControl)
+            && !slug.Any(char.IsControl) && !slug.EndsWith(".git", StringComparison.OrdinalIgnoreCase)
+            && (WorkspaceId is null || WorkspaceId.Length == 64 && WorkspaceId.All(char.IsAsciiHexDigitLower)))
+        {
+            try { GitHubPublicationProvider.Slug(slug); }
+            catch (PublicationException) { throw new AppLifecycleException("workspace_target_invalid", "Use a GitHub owner/name."); }
+            return this with { AppId = "" };
+        }
+        if (Target is { Kind: "core", AppId: null, Repository: null, ConnectionId: null } core && string.IsNullOrEmpty(AppId)
             && SourceConnections is null && (core.SourceRevision is null || !string.IsNullOrWhiteSpace(core.SourceRevision))
             && (WorkspaceId is null || WorkspaceId.Length == 64 && WorkspaceId.All(char.IsAsciiHexDigitLower)))
             return this with { AppId = "" };
         if (WorkspaceId is null)
         {
             if (Target is null && !string.IsNullOrWhiteSpace(AppId)) return this;
-            if (Target is { Kind: "app", SourceRevision: null } app && !string.IsNullOrWhiteSpace(app.AppId)
+            if (Target is { Kind: "app", SourceRevision: null, Repository: null, ConnectionId: null } app && !string.IsNullOrWhiteSpace(app.AppId)
                 && string.IsNullOrEmpty(AppId))
                 return this with { AppId = app.AppId, Target = null };
         }
         throw new AppLifecycleException("workspace_target_invalid",
-            "Choose appId, an app target with appId, or a core target. Only Core accepts workspaceId and sourceRevision.");
+            "Choose appId, an app target, Core, or a GitHub repository with owner/name and a connectionId.");
     }
 }
 internal sealed record WorkspacePreparationFailure(string Repository, string[] SourceIds, string Code, string Error);
@@ -112,6 +133,10 @@ internal sealed record DevelopmentWorkspace
     public DateTimeOffset? CompletedAt { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WorkspaceCoreBinding? Core { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StandaloneRepository { get; init; }
+    [JsonIgnore]
+    public bool RepositoryOnly => StandaloneRepository is not null && Core is null && Apps.Length == 0 && ServiceSources is not { Length: > 0 };
     public WorkspaceApp[] Apps { get; init; } = [];
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WorkspaceSourceBinding[]? ServiceSources { get; init; }

@@ -63,12 +63,12 @@ internal sealed partial class DevelopmentWorkspaceService
         Func<string, string, Task>? recordLeaseIntent = null)
     {
         input = input.NormalizeTarget();
-        return input.Target?.Kind == "core"
-            ? PrepareCoreComponentAsync(owner, input, ct, origin, nativeExecution, recordLeaseIntent)
+        return input.Target?.Kind is "core" or "repository"
+            ? PrepareComponentAsync(owner, input, ct, origin, nativeExecution, recordLeaseIntent)
             : PrepareApplicationAsync(owner, input, ct, origin, nativeExecution, recordLeaseIntent);
     }
 
-    private async Task<WorkspacePreparationResult> PrepareCoreComponentAsync(WorkspaceOwner actor, WorkspacePrepare input,
+    private async Task<WorkspacePreparationResult> PrepareComponentAsync(WorkspaceOwner actor, WorkspacePrepare input,
         CancellationToken ct, WorkspaceChatOrigin? origin, bool nativeExecution, Func<string, string, Task>? recordLeaseIntent)
     {
         await RequireWorkspaceUserAsync(actor.UserId, ct);
@@ -81,8 +81,9 @@ internal sealed partial class DevelopmentWorkspaceService
             throw Error("lease_invalid", "Use a stable activity lease UUID.");
         if (input.Name is not null) ValidateWorkspaceName(input.Name);
         if (input.WorkspaceId is not null) Id(input.WorkspaceId);
-        using var sourceLock = AcquireCoreSourceLock();
-        var source = await ConfiguredCoreSourceAsync(input.Target!.SourceRevision, ct);
+        var target = input.Target!;
+        using var sourceLock = target.Kind == "core" ? AcquireCoreSourceLock() : null;
+        var source = target.Kind == "core" ? await ConfiguredCoreSourceAsync(target.SourceRevision, ct) : null;
         if (recordLeaseIntent is not null) await recordLeaseIntent(input.RequestId, input.LeaseId!);
         return await Locked("workspace-participation", async () =>
         {
@@ -102,11 +103,16 @@ internal sealed partial class DevelopmentWorkspaceService
                         throw Error("not_found", "Select an active workspace owned by the initiating user.");
                 }
                 await RequireOpenWorkflow(allocation, ct);
-                await PinCorePreparationAsync(actor, allocation, input, source, records, ct);
+                if (target.Kind == "repository" && allocation.UserId != actor.UserId)
+                    throw Error("source_forbidden", "Choose a workspace owned by the initiating user.");
+                await PinComponentPreparationAsync(actor, allocation, input, source, records, ct);
 
                 // The worktree stays with the allocation. The receipt and lease belong to the
                 // authenticated caller even when another session created the workspace.
-                var tree = await PrepareCoreAsync(allocation, input, ct, source, actor, records: records);
+                var repositoryGrant = target.Kind == "repository"
+                    ? await RemoteGit.BindAsync(actor.UserId, target.ConnectionId!, $"https://github.com/{target.Repository}.git", false, ct)
+                    : null;
+                var tree = await PrepareCoreAsync(allocation, input, ct, source, actor, records: records, repositoryGrant: repositoryGrant);
                 if (!actor.IsExternal)
                 {
                     if (allocation.SameIdentity(actor)) await ActivatePreparedParticipationAsync(tree, input, ct);
@@ -123,32 +129,33 @@ internal sealed partial class DevelopmentWorkspaceService
 
     // Pin the workspace and configured source before materialization. A retry without an
     // explicit revision must never follow a changed Core URL into a second repository.
-    private async Task PinCorePreparationAsync(WorkspaceOwner actor, WorkspaceOwner allocation, WorkspacePrepare input,
-        CoreSourceSettings source, WorkspaceList records, CancellationToken ct)
+    private async Task PinComponentPreparationAsync(WorkspaceOwner actor, WorkspaceOwner allocation, WorkspacePrepare input,
+        CoreSourceSettings? source, WorkspaceList records, CancellationToken ct)
     {
         var path = PreparationReceiptPath(actor, input.RequestId);
         var generation = await JsonStorage.ReadAsync<string>(AllocationGenerationPath(allocation), ct);
         var key = WorkspaceIdFor(allocation);
-        var fingerprint = PreparationFingerprint(input, null, source.Revision);
+        var revision = source?.Revision ?? "repository";
+        var fingerprint = PreparationFingerprint(input, null, source?.Revision);
         if (await JsonStorage.ReadAsync<WorkspacePreparationReceipt>(path, ct) is { } receipt)
         {
-            if (receipt.WorkspaceId != key || receipt.Fingerprint != fingerprint || receipt.ManifestRevision != source.Revision)
+            if (receipt.WorkspaceId != key || receipt.Fingerprint != fingerprint || receipt.ManifestRevision != revision)
                 throw Error("request_conflict", "Reuse the original workspace, source revision and preparation arguments.");
             if (receipt.AllocationGeneration != generation)
                 throw Error("released", "The original workspace was removed. Use a new preparation request.");
             return;
         }
-        if (records.Workspaces.Any(tree => tree.WorkspaceId == key && tree.State == "active" &&
+        if (source is not null && records.Workspaces.Any(tree => tree.WorkspaceId == key && tree.State == "active" &&
                 tree.Core is not null && LogicalRepositoryIdentity(tree.Repository) != LogicalRepositoryIdentity(source.RepositoryUrl!)))
             throw Error("core_source_changed", "This workspace already has Core from a different repository. Start a new workspace.");
         // Legacy application prepares only recorded their UUID in the worktree. Writing
-        // a Core receipt over that UUID would prevent the original app request replay.
+        // a component receipt over that UUID would prevent the original app request replay.
         var id = Guid.Parse(input.RequestId);
         if (records.Workspaces.Any(tree => tree.Owner.SameIdentity(allocation) && tree.Operations.Any(op =>
                 op.Kind == "prepare" && Guid.TryParse(op.Id, out var previous) && previous == id &&
                 (op.Actor ?? tree.Owner).SameIdentity(actor))))
             throw Error("request_conflict", "This request ID already prepared another source.");
-        var pin = new WorkspacePreparationReceipt(fingerprint, source.Revision, DateTimeOffset.UnixEpoch, key, [],
+        var pin = new WorkspacePreparationReceipt(fingerprint, revision, DateTimeOffset.UnixEpoch, key, [],
             AllocationGeneration: generation);
         await JsonStorage.WriteAsync(path, pin, restrictToOwner: true, ct);
     }

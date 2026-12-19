@@ -526,13 +526,43 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.True(Assert.Single((await f.Store.Get(f.Reference, default)).Leases!).Released);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RepositoryComponent_AttachesToAdmittedWorkspaceWithConsumerGrant(bool granted)
+    {
+        var (_, remote) = await SourceFixtureAsync();
+        var conversation = new CoreAgentConversation(Guid.NewGuid().ToString(), "/activity", "Review catalog");
+        await using var f = await AgentLeaseRaceFixture.Create(conversation, new RemoteGitFixture(remote), prepareRepository: granted);
+        var command = new { requestId = Guid.NewGuid(), leaseId = Guid.NewGuid(), taskId = "client-label",
+            name = "Review catalog", workspaceId = f.Tree.WorkspaceId,
+            target = new { kind = "repository", repository = "owner/repo", connectionId = "connection" } };
+        var result = await f.McpTool("prepare_workspace", command);
+        if (!granted)
+        {
+            Assert.True(result.TryGetProperty("error", out _), result.ToString());
+            Assert.Single((await f.Workspaces.ListAsync(null, false, default)).Workspaces);
+            Assert.Empty((await f.Store.Get(f.Reference, default)).Leases ?? []);
+            return;
+        }
+        Assert.False(result.TryGetProperty("error", out var error), error.ToString());
+        var id = result.GetProperty("id").GetString()!;
+        Assert.NotEqual(f.Tree.Id, id);
+        Assert.Equal(f.Tree.WorkspaceId, result.GetProperty("workspaceId").GetString());
+        Assert.Equal("owner/repo", result.GetProperty("standaloneRepository").GetString());
+        Assert.Equal(id, (await f.McpTool("prepare_workspace", command)).GetProperty("id").GetString());
+        Assert.Equal(2, (await f.Workspaces.ListAsync(null, false, default)).Workspaces.Length);
+        await f.ReleaseAll();
+        Assert.Empty((await f.Workspaces.Read(id, null, default)).Leases);
+    }
+
     private sealed record AgentLeaseRaceFixture(CoreHttpHarness Host, CoreAgentExecution Service,
         CoreAgentAuthorizationStore Store, DevelopmentWorkspaceService Workspaces, CoreDataPaths Paths,
         AppRecord Provider, AppRecord Consumer, WorkspaceOwner Owner, DevelopmentWorkspace Tree,
         string Reference, string McpToken) : IAsyncDisposable
     {
         internal static async Task<AgentLeaseRaceFixture> Create(CoreAgentConversation? conversation = null,
-            ISourceGitAccess? transport = null, bool prepareCore = false)
+            ISourceGitAccess? transport = null, bool prepareCore = false, bool prepareRepository = false)
         {
             var host = await CoreHttpHarness.StartAsync(configure: services =>
             {
@@ -545,7 +575,9 @@ public sealed partial class CoreLifecycleServiceTests
                     [new("admin", "admin@example.test", "Admin", "host.admin", false, now, now)], [], [], []));
                 await ExternalWorkspaceMcpHttpTests.SeedSourceAsync(host);
                 var consumer = AssistantMcpAccessHttpTests.Record("independent.lease.consumer", now) with
-                    { GrantedCorePermissions = prepareCore
+                    { GrantedCorePermissions = prepareRepository
+                        ? [CoreAppPermissions.AgentProviders, CoreAppPermissions.Sources, CoreAppPermissions.PrepareRepositorySource]
+                        : prepareCore
                         ? [CoreAppPermissions.AgentProviders, CoreAppPermissions.Sources, CoreAppPermissions.PrepareCoreSource]
                         : [CoreAppPermissions.AgentProviders, CoreAppPermissions.Sources] };
                 var provider = AssistantMcpAccessHttpTests.Record("independent.lease.provider", now) with

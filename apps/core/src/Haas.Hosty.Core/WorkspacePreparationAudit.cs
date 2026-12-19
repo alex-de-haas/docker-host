@@ -14,7 +14,8 @@ internal static class WorkspacePreparationAudit
                 ["requestId"] = input.RequestId,
                 ["targetKind"] = input.Target?.Kind ?? "app",
             };
-            if (input.Target?.Kind != "core") details["appId"] = input.AppId;
+            if (input.Target is null) details["appId"] = input.AppId;
+            if (input.Target?.Kind == "repository") details["repository"] = tree.StandaloneRepository!;
             if (operation is not null)
             {
                 // Allocation writes the first preparation receipt before materializing the worktree.
