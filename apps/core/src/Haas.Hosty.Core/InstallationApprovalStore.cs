@@ -238,6 +238,7 @@ internal sealed class InstallationApprovalStore(IClock clock)
             if (entry.Status != "pending") return "";
             entry.DecisionNonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             entry.DecisionSession = sessionId;
+            entry.RemovalReviewed = false;
             return entry.DecisionNonce;
         }
     }
@@ -270,7 +271,18 @@ internal sealed class InstallationApprovalStore(IClock clock)
         }
     }
 
-    public void ChangeRemovalOptions(InstallationApproval entry, string nonce, string sessionId,
+    // Consume this page's nonce before starting the potentially slow filesystem review.
+    // Reopening the page while it runs invalidates the reservation just like any other decision.
+    public string BeginRemovalReview(InstallationApproval entry, string nonce, string sessionId)
+    {
+        lock (gate)
+        {
+            RequireDecisionNonce(entry, nonce, sessionId);
+            return IssueNonce(entry, sessionId);
+        }
+    }
+
+    public string ChangeRemovalOptions(InstallationApproval entry, string nonce, string sessionId,
         string digest, AppRemovalPlan plan)
     {
         lock (gate)
@@ -280,8 +292,10 @@ internal sealed class InstallationApprovalStore(IClock clock)
                 prior.AppId != plan.AppId || prior.Identity != plan.Identity)
                 throw new AppLifecycleException("approval_invalid", "The removal review changed. Open its Core page again.");
             entry.RemovalPlan = plan;
-            entry.DecisionNonce = null;
-            entry.DecisionSession = null;
+            var nextNonce = IssueNonce(entry, sessionId);
+            entry.RemovalReviewed = !plan.Options.DeleteSource ||
+                (!plan.Options.IgnoreRuntimeErrors && plan.SourceReview?.Unknown != true);
+            return nextNonce;
         }
     }
 
@@ -369,6 +383,7 @@ internal sealed class InstallationApproval
     public IReadOnlyDictionary<string, string?>? Settings { get; set; }
     public bool Autostart { get; set; } = true;
     public string? Error { get; set; }
+    internal bool RemovalReviewed { get; set; }
     internal string? DecisionNonce { get; set; }
     internal string? DecisionSession { get; set; }
     public bool RequiresSources { get; init; }
