@@ -9,7 +9,7 @@ internal sealed partial class CoreAgentExecution
             ?? throw new AppIdentityException("permission_denied", "An admitted execution is required.");
         return await store.WithWorkspaceLease(reference, async _ =>
         {
-            var record = await McpLeaseRecord(origin, userId, actor, input.RequestId, input.LeaseId!, ct, coreSource: input.Target?.Kind == "core");
+            var record = await McpLeaseRecord(origin, userId, actor, input.RequestId, input.LeaseId!, ct, target: input.Target);
             var conversation = record.Request.Conversation;
             var chat = conversation is null ? null : new WorkspaceChatOrigin(
                 new(record.CallerAppId, record.CallerInstallation, record.UserId, conversation.SessionId), conversation,
@@ -59,7 +59,7 @@ internal sealed partial class CoreAgentExecution
         }, ct);
     }
     private async Task<CoreAgentAuthorization> McpLeaseRecord(CoreCallerAuthority? origin, string userId, WorkspaceOwner actor,
-        string requestId, string leaseId, CancellationToken ct, bool coreSource = false)
+        string requestId, string leaseId, CancellationToken ct, WorkspaceSourceTarget? target = null)
     {
         if (origin?.Mcp?.AgentAdmissionRef is not { } reference)
             throw new AppIdentityException("permission_denied", "An admitted execution is required.");
@@ -68,12 +68,12 @@ internal sealed partial class CoreAgentExecution
         var provider = await apps.GetAppAsync(actor.AppId, ct) ?? throw new AppIdentityException("permission_denied", "The provider installation changed.");
         var (_, caller) = await ValidateRecord(provider, record, ct);
         caller.Require(AccessTokenScopes.McpWorkspaces, CoreAppPermissions.Sources);
-        if (coreSource)
+        if (target?.Authority is { } required)
         {
-            caller.Require(AccessTokenScopes.McpCoreSource, CoreAppPermissions.PrepareCoreSource);
+            caller.Require(required.Scope, required.Permission);
             var consumer = await apps.GetAppAsync(record.CallerAppId, ct);
-            if (consumer is null || !AppManagementAuthorization.HasPermission(consumer, CoreAppPermissions.PrepareCoreSource))
-                throw new AppIdentityException("app_permission_required", "The consuming app needs core.workspace.prepare.");
+            if (consumer is null || consumer.InstalledAt != record.CallerInstallation || !AppManagementAuthorization.HasPermission(consumer, required.Permission))
+                throw new AppIdentityException("app_permission_required", $"The consuming app needs {required.Permission}.");
         }
         if (userId != record.UserId || actor.UserId != record.UserId || actor.Installation != provider.InstalledAt
             || actor.SessionId != record.Request.SessionId) throw new AppIdentityException("permission_denied", "The workspace lease is outside this admitted execution.");

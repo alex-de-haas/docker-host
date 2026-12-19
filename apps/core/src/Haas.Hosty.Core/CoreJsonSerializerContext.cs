@@ -298,6 +298,7 @@ internal static class CoreJson
 [JsonSerializable(typeof(WorkspacePrepare))]
 [JsonSerializable(typeof(WorkspaceSourceTarget))]
 [JsonSerializable(typeof(WorkspaceCoreTarget))]
+[JsonSerializable(typeof(WorkspaceRepositoryConnections))]
 [JsonSerializable(typeof(WorkspacePreparationReceipt))]
 [JsonSerializable(typeof(WorkspacePreparationResult))]
 [JsonSerializable(typeof(WorkspaceCommitReview))]

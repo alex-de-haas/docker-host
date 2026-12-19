@@ -195,7 +195,7 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
 
     private Task<DevelopmentWorkspace> PrepareCoreAsync(WorkspaceOwner owner, WorkspacePrepare input, CancellationToken ct,
         Haas.Hosty.Launch.CoreSourceSettings? core = null, WorkspaceOwner? actor = null, WorkspacePreparationRepository? planned = null,
-        WorkspaceList? records = null)
+        WorkspaceList? records = null, SourceReadGrant? repositoryGrant = null)
         => Locked(Hash(OwnerIdentity(owner)), async () =>
         {
             actor ??= owner;
@@ -225,20 +225,22 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                 !input.SessionPath.StartsWith('/') || input.SessionPath.StartsWith("//") || input.SessionPath.Contains('\\') ||
                 input.SessionPath.Any(char.IsControl)) || input.ExternalLabel is not null)
                 throw Error("session_path_invalid", "Session path must be relative to the assistant origin.");
-            var app = core is not null ? null : await apps.GetAppAsync(input.AppId ?? "", ct)
+            var component = core is not null || repositoryGrant is not null;
+            var app = component ? null : await apps.GetAppAsync(input.AppId ?? "", ct)
                 ?? throw Error("app_missing", "An installed source app is required.");
             var source = planned is { Binding.Primary: false } ? null : app?.SourceState;
-            if (core is null && planned is null && source is null) throw Error("source_missing", "This app has no source repository.");
-            var grant = planned is { Binding.Primary: false } additional
+            if (!component && planned is null && source is null) throw Error("source_missing", "This app has no source repository.");
+            var grant = repositoryGrant is not null ? repositoryGrant
+                : planned is { Binding.Primary: false } additional
                 ? await BindPreparationGrantAsync(additional, actor.UserId, ct)
                 : core is null ? app?.PrivateSources?.Git
                 : await (coreDevelopment ?? throw Error("core_unavailable", "Core source management is unavailable.")).SourceGrantAsync(core, actor.UserId, ct);
             if (grant is not null && grant.OwnerId != actor.UserId)
                 throw Error("source_forbidden", "This private source belongs to another user.");
-            if (core is not null && grant is not null && grant.OwnerId != owner.UserId)
-                throw Error("source_forbidden", "A private Core connection cannot be assigned to another user's workspace.");
+            if (component && grant is not null && grant.OwnerId != owner.UserId)
+                throw Error("source_forbidden", "A source connection cannot be assigned to another user's workspace.");
             if (grant is not null) await (privateSources ?? throw PrivateSourceService.Denied()).ValidateAsync(new(Git: grant), ct);
-            var declaredRepository = planned?.Repository ?? core?.RepositoryUrl ?? source?.Repository;
+            var declaredRepository = repositoryGrant?.Repository ?? planned?.Repository ?? core?.RepositoryUrl ?? source?.Repository;
             if (grant is not null && (declaredRepository is null || (privateSources ?? throw PrivateSourceService.Denied()).NormalizeRepository(declaredRepository) != grant.Repository))
                 throw PrivateSourceService.Denied("The Git source changed. Select and review its connection again.");
             var repository = planned?.Repository ?? await CanonicalRepository(declaredRepository, core is null ? source?.LocalOverridePath : null, ct, records);
@@ -248,7 +250,9 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
             var fingerprint = PreparationFingerprint(input, planned, core?.Revision);
             DevelopmentWorkspace Bind(DevelopmentWorkspace tree)
             {
-                var bound = app is not null ? BindApplicationSource(tree, app, planned) : tree with { Core = new(core!.Revision, core.ProjectPath) };
+                var bound = app is not null ? BindApplicationSource(tree, app, planned)
+                    : core is not null ? tree with { Core = new(core.Revision, core.ProjectPath) }
+                    : tree with { StandaloneRepository = input.Target!.Repository!.ToLowerInvariant() };
                 return input.LeaseId is null ? bound : ClaimLease(bound, actor, input.LeaseId);
             }
             var repositoryId = Hash(repository);
@@ -270,12 +274,20 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
                         throw Error("app_reinstalled", "This source app was reinstalled; start a new development session.");
                     var prior = existing.Operations.FirstOrDefault(o => o.Id == input.RequestId);
                     if (prior is not null && (prior.Kind != "prepare" || prior.Fingerprint != fingerprint ||
-                        core is not null && !(prior.Actor ?? existing.Owner).SameIdentity(actor)))
+                        component && !(prior.Actor ?? existing.Owner).SameIdentity(actor)))
                         throw Error("request_conflict", "This request ID was used with different preparation arguments.");
-                    if (core is not null && prior is null && input.LeaseId is not null)
+                    if (repositoryGrant is not null)
+                    {
+                        if (existing.SourceGrant is { } held && held.ConnectionId != repositoryGrant.ConnectionId)
+                            throw Error("connection_conflict", "This worktree already uses a different Git connection.");
+                        // Reuse and replay skip fetch. Check that the selected account still has remote access.
+                        await RemoteGit.GitAsync(repositoryGrant, repository, RepoPath(repositoryId),
+                            ["ls-remote", "--", repository, "HEAD"], ct);
+                    }
+                    if (component && prior is null && input.LeaseId is not null)
                         await RequireDevConsumerIdleAsync(existing, ct, writer: true);
                     await EnsureWorkspaceNameAsync(owner, input.Name, ct);
-                    existing = existing with { SourceGrant = planned is { Binding.Primary: false }
+                    existing = existing with { SourceGrant = existing.StandaloneRepository is null && planned is { Binding.Primary: false }
                         ? retainedGrant ?? existing.SourceGrant : existing.SourceGrant ?? retainedGrant };
                     existing = await Materialize(existing, ct);
                     if (prior is not null)
@@ -732,7 +744,10 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
         {
             await RequireOpenWorkflow(tree.Owner, ct);
             var w = await Observe(await Read(id, owner, ct), ct);
-            await RequireSourceInstallationAsync(w, ct);
+            if (w.StandaloneRepository is null) await RequireSourceInstallationAsync(w, ct);
+            else if (w.SourceGrant is null || w.SourceGrant.OwnerId != w.Owner.UserId ||
+                w.SourceGrant.Repository != LogicalRepositoryIdentity(w.Repository))
+                throw PrivateSourceService.Denied();
             await ValidateTree(w, ct);
             if (w.State != "active" || w.Operations.Any(o => o.State is "pending" or "unknown") ||
                 w.Observation is not { State: "ok", Conflict: false, Local: { Files.Count: 0, Truncated: false } } || w.Observation.Head != head)
@@ -1065,7 +1080,7 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
     internal async Task<SourceReadGrant?> WorkspaceGrantAsync(DevelopmentWorkspace workspace, CancellationToken ct, UserProviderConnection? heldConnection = null, bool localOnly = false)
     {
         if (workspace.SourceGrant is null) return null;
-        if (await HasCurrentAdditionalSourceAsync(workspace, ct))
+        if (workspace.StandaloneRepository is not null || await HasCurrentAdditionalSourceAsync(workspace, ct))
         {
             var selected = workspace.SourceGrant;
             if (selected.OwnerId != workspace.Owner.UserId || selected.Repository != LogicalRepositoryIdentity(workspace.Repository))

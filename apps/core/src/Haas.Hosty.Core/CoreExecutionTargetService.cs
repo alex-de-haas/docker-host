@@ -38,7 +38,7 @@ internal sealed class CoreExecutionTargetService(WorkspaceInspectionService insp
         }
         foreach (var workspace in inventory.Workspaces.Where(workspace => workspace.State != "released"))
         {
-            var matches = workspace.Worktrees.Where(tree => Matches(tree.Repository, configured)).ToArray();
+            var matches = workspace.Worktrees.Where(tree => !tree.RepositoryOnly && Matches(tree.Repository, configured)).ToArray();
             foreach (var tree in matches)
             {
                 var label = string.IsNullOrWhiteSpace(workspace.Name) ? workspace.Owner.Label : workspace.Name;

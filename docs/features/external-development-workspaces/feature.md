@@ -191,10 +191,10 @@ conversation ID or original credential is not an authorization boundary. Core re
 changing its allocation identity or importing the external transcript. Their private chats and
 activity are tracked separately from the external client and its leases.
 
-1. Read the user's approved scope and select an installed app with declared source or the
-   [configured Core source](../workspace-core-component/feature.md). Do not register
-   an arbitrary repository, change app source selection or install/start an app merely to obtain
-   a workspace.
+1. Read the user's approved scope and select an installed app with declared source, the
+   [configured Core source](../workspace-core-component/feature.md) or an authorized
+   [standalone repository](../workspace-repositories/feature.md). Keep app source selection
+   and installation independent of workspace preparation.
 2. Generate a fresh UUID `requestId` for `prepare_workspace`, a stable task ID, and a separate fresh
    UUID `leaseId` for the active native work. Supply `appId` or `target`, a short English `name`, these IDs and an optional
    explicit `targetBranch`. Preparation requires a lease so Core retains activity while the client
@@ -323,7 +323,7 @@ review, typed name, prior inspection, completion or pause.
 
 | Core tool | Purpose |
 | --- | --- |
-| `prepare_workspace(requestId, taskId, leaseId, name, appId?, target?, workspaceId?, targetBranch?, label?)` | Prepare or reuse an installed app or the configured Core source |
+| `prepare_workspace(requestId, taskId, leaseId, name, appId?, target?, workspaceId?, targetBranch?, label?)` | Prepare an installed app, configured Core or standalone GitHub repository |
 | `list_workspaces(taskId?, includeReleased?, workflowState?, hasCore?, summary?, appId?, workspaceId?, limit?, cursor?)` | Page through registered worktrees, including released records by default |
 | `get_workspace(workspaceId)` | Observe the binding and inspect durable `operations` and leases |
 | `get_workspace_diff(workspaceId, path, view?)` | Preview a repository-relative path; `session` is the default view |

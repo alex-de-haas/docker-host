@@ -34,6 +34,7 @@ internal static class DevelopmentWorkspaceEndpoints
             return await next(context);
         });
         const string internalRoot = "/api/internal/apps/{appId}/sessions/{sessionId}/workspaces";
+        WorkspaceRepositoryEndpoints.Map(routes);
         routes.MapGet("/api/internal/apps/{appId}/workspace-core-target", async (string appId,
             HttpRequest request, WorkspaceInspectionAuthorization auth, CoreDevelopmentService development, CancellationToken ct) =>
             await Handle(async () =>
@@ -78,12 +79,12 @@ internal static class DevelopmentWorkspaceEndpoints
             {
                 var owner = await auth.RequireAsync(request, appId, sessionId, ct);
                 input = input.NormalizeTarget();
-                if (input.Target?.Kind == "core")
+                if (input.Target?.Authority is { } required)
                 {
                     var caller = await apps.GetAppAsync(appId, ct);
                     if (caller is null || caller.InstalledAt != owner.Installation ||
-                        !AppManagementAuthorization.HasPermission(caller, CoreAppPermissions.PrepareCoreSource))
-                        throw new AppIdentityException("app_permission_required", "This installation needs core.workspace.prepare.");
+                        !AppManagementAuthorization.HasPermission(caller, required.Permission))
+                        throw new AppIdentityException("app_permission_required", $"This installation needs {required.Permission}.");
                 }
                 var result = await workspaces.PrepareTargetAsync(owner, input, ct);
                 await WorkspacePreparationAudit.RecordAsync(audit, clock, owner.UserId, input, result, includeAssistant: true);

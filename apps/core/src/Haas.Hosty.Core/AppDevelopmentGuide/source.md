@@ -17,6 +17,13 @@ When preparing a workspace, express the task briefly in English in the `name` ar
 (for example `Fix sign-in`). Core derives the new Git branch from this name and returns the
 exact ref to use. Continue the conversation in the operator's language.
 
+For an independent GitHub repository such as a catalog, use a separate `prepare_workspace`
+request with `target: {"kind":"repository","repository":"owner/name","connectionId":"..."}`.
+Choose the user's connection and a repository within the task scope. Omit appId. Direct clients
+can pass the owned logical workspaceId. A hosted session follows its current workspace.
+This requires mcp:repository-source or the reviewed repositories.workspace.prepare permission.
+Only Git operations apply to a standalone repository. Publishing still needs separate authority.
+
 For one Git repository use `source`. For several, declare a `sources` object keyed by name and
 refer to an entry from a service with `sourceRef`. Use `primarySource` to identify the named entry
 that owns the app-level manifest or runtime source when required. Choose one of `source` and

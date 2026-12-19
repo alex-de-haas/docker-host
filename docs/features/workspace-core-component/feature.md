@@ -7,7 +7,7 @@ components: [apps/core]
 
 # Core as a workspace component
 
-Core is a source binding on a registered worktree. A workspace can contain Core alone, applications alone, or both. Core has no application installation ID. Preparing an app from the platform repository leaves the Core binding absent unless someone explicitly selected Core.
+Core is a source binding on a registered worktree. A workspace can combine Core, applications and [standalone repositories](../workspace-repositories/feature.md). Core has no application installation ID. Preparing an app from the platform repository leaves the Core binding absent unless someone explicitly selected Core.
 
 ## Preparing source
 

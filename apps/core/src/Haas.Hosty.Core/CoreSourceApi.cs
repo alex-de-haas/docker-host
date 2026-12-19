@@ -10,7 +10,8 @@ internal sealed record CoreWorkspaceQuery(string? TaskId = null, bool IncludeRel
 internal sealed record WorkspaceListPage(int Limit, string? Cursor, string? AppId, string? WorkspaceId);
 internal sealed record WorkspaceSummaryRow(string Id, string WorkspaceId, string? Name, string Branch, string State,
     bool HasCore, string[] AppIds, string? WorkflowState, DateTimeOffset? CompletedAt,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int AdditionalAppCount = 0);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int AdditionalAppCount = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StandaloneRepository = null);
 internal sealed record WorkspaceSummaryList(WorkspaceSummaryRow[] Workspaces, WorkspacePermissions Permissions,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? NextCursor = null);
 
@@ -19,11 +20,11 @@ internal sealed record WorkspaceSummaryList(WorkspaceSummaryRow[] Workspaces, Wo
 internal static class CoreSourceApi
 {
     private const string Root = "/api/workspaces/v1";
-    internal static async Task<ExternalWorkspaceMcpCaller> Caller(HttpRequest request, CoreCapabilityAuthorization authorization, CancellationToken ct, bool coreSource = false)
+    internal static async Task<ExternalWorkspaceMcpCaller> Caller(HttpRequest request, CoreCapabilityAuthorization authorization, CancellationToken ct, WorkspaceSourceTarget? target = null)
     {
         var caller = await authorization.RequireAsync(request, [AccessTokenScopes.McpRead, AccessTokenScopes.McpWorkspaces],
             [CoreAppPermissions.Sources], ct);
-        if (coreSource) caller.Require(AccessTokenScopes.McpCoreSource, CoreAppPermissions.PrepareCoreSource);
+        if (target?.Authority is { } required) caller.Require(required.Scope, required.Permission);
         return new(caller.User.Id, caller.PrincipalId, caller.App?.DisplayName ?? "Core workspace client", caller.App, caller.Authority);
     }
     internal static async Task<WorkspaceOwner> Actor(ExternalWorkspaceMcpCaller caller, string worktreeId,
@@ -81,7 +82,7 @@ internal static class CoreSourceApi
                     var visible = page is null || apps.Length <= 5 ? apps
                         : apps.OrderByDescending(id => id == page.AppId).Take(5).ToArray();
                     rows.Add(new(tree.Id, tree.WorkspaceId, tree.Name, tree.Branch, tree.State, tree.Core is not null,
-                        visible, workflow?.State, workflow?.CompletedAt, apps.Length - visible.Length));
+                        visible, workflow?.State, workflow?.CompletedAt, apps.Length - visible.Length, tree.StandaloneRepository));
                     continue;
                 }
                 var observed = await service.ObserveAsync(tree.Id, actor, ct);
@@ -103,7 +104,7 @@ internal static class CoreSourceApi
             CoreCapabilityAuthorization auth, DevelopmentWorkspaceService service, AuditStore audit, IClock clock, CancellationToken ct) =>
             await CoreWorkspaceEndpoints.Handle(async () =>
             {
-                var caller = await Caller(request, auth, ct, input.Target?.Kind == "core");
+                var caller = await Caller(request, auth, ct, input.Target);
                 DevelopmentWorkspaceService.ValidateWorkspaceName(input.Name);
                 if (!Guid.TryParse(input.LeaseId, out _)) throw DevelopmentWorkspaceService.Error("lease_invalid", "An activity lease UUID is required.");
                 var owner = caller.Owner(input.TaskId);

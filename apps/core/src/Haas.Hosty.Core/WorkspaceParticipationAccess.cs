@@ -161,7 +161,7 @@ internal sealed partial class DevelopmentWorkspaceService
             }
             if (planned is not null || !tree.Apps.Any(a => a.AppId == app.Id && a.Installation == app.InstalledAt))
                 tree = BindApplicationSource(tree, app, planned);
-            if (grant?.OwnerId == tree.Owner.UserId) tree = tree with { SourceGrant = grant };
+            if (tree.StandaloneRepository is null && grant?.OwnerId == tree.Owner.UserId) tree = tree with { SourceGrant = grant };
             if (input.LeaseId is not null)
             {
                 if (!Guid.TryParse(input.LeaseId, out _)) throw Error("lease_invalid", "Lease ID must be a UUID.");

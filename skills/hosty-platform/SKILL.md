@@ -64,6 +64,12 @@ Keep required activity leases while native editors/processes use that worktree. 
 is preserved work, not proof of a published change. Commits, publication and cleanup need their
 own authorization.
 
+For a standalone GitHub repository within the user's task, use `prepare_workspace` with
+`target: {"kind":"repository","repository":"owner/name","connectionId":"..."}` when advertised.
+Select the user's GitHub connection. Omit appId. A direct client can pass the logical workspaceId
+of an active workspace owned by that user. A hosted session follows the current association.
+Use the returned worktree ID for Git. Attachment grants no permission to publish or run source.
+
 For Hosty Core changes, use `prepare_workspace` with `target: {"kind":"core"}` when the tool
 advertises it. Omit `appId`. Use the current task and authorized workspace, or start a fresh task
 for an independent workspace. An app in the same repository does not select Core. If Core source

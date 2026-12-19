@@ -157,6 +157,39 @@ public sealed partial class CoreLifecycleServiceTests
         return (f, workspaces, service, provider, w, users, connections);
     }
     [Fact]
+    public async Task RepositoryComponent_ConfiguresCommitsAndPublishesItsOwnPullRequest()
+    {
+        var f = await PublicationFixture();
+        var workspaces = new DevelopmentWorkspaceService(f.F.Paths, f.F.Apps, f.F.Clock,
+            privateSources: new RemoteGitFixture(f.W.Path) { Connections = f.Connections });
+        var publications = new PublicationService(f.F.Paths, workspaces, f.Connections, f.F.Apps, f.Users, f.F.Clock, new(f.F.Paths));
+        var actor = f.W.Owner;
+        var tree = (await workspaces.PrepareTargetAsync(actor, new(Guid.NewGuid().ToString(), actor.SessionId,
+            Name: "Add catalog entry", TargetBranch: f.W.Branch, WorkspaceId: f.W.WorkspaceId,
+            Target: new("repository", Repository: "owner/repo", ConnectionId: "connection")), default)).Primary!;
+        Assert.Equal(f.W.WorkspaceId, tree.WorkspaceId);
+        Assert.NotEqual(f.W.Id, tree.Id);
+        Assert.True(tree.RepositoryOnly);
+        var configured = await publications.CommandAsync(tree.Id, actor, "configure",
+            new(Guid.NewGuid().ToString(), ConnectionId: "connection"), default);
+        Assert.Equal("owner/repo", configured.Repository);
+        Assert.Equal(f.W.Branch, configured.TargetBranch);
+        Assert.Equal(tree.Branch, configured.Branch);
+        await File.WriteAllTextAsync(Path.Combine(tree.Path, "entry.json"), "{}\n");
+        await publications.CommandAsync(tree.Id, actor, "commit", new(Guid.NewGuid().ToString(),
+            tree.OriginalBase, Message: "Add catalog entry", Paths: ["entry.json"]), default);
+        var head = (await RunGitAsync(tree.Path, ["rev-parse", "HEAD"])).Trim();
+        Assert.NotEqual(tree.OriginalBase, head);
+        await publications.CommandAsync(tree.Id, actor, "push", new(Guid.NewGuid().ToString(), head), default);
+        Assert.Equal(head, f.Provider.Head);
+        var published = await publications.CommandAsync(tree.Id, actor, "publish",
+            new(Guid.NewGuid().ToString(), head, Title: "Add catalog entry"), default);
+        Assert.Equal("https://github.com/owner/repo/pull/42", published.Url);
+        Assert.Contains(published.Url, (await workspaces.ObserveAsync(tree.Id, actor, default)).PullRequests);
+        Assert.Empty((await workspaces.ObserveAsync(f.W.Id, f.W.Owner, default)).PullRequests);
+    }
+
+    [Fact]
     public async Task Publication_CommitDoesNotHoldConnectionWhileWaitingForConcurrentWorkspaceAdmission()
     {
         var f = await PublicationFixture();

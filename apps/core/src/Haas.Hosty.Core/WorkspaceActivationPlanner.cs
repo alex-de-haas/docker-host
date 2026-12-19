@@ -101,7 +101,7 @@ internal sealed class WorkspaceActivationPlanner(DevelopmentWorkspaceService wor
         DevelopmentWorkspace[] matches = [];
         string? coreError = state.Source.RepositoryUrl is null ? "Core development repository is not configured." : null;
         if (state.Source.RepositoryUrl is { } repository)
-            matches = trees.Where(t => MatchesCore(t.Repository, repository)).ToArray();
+            matches = trees.Where(t => !t.RepositoryOnly && MatchesCore(t.Repository, repository)).ToArray();
         var coreTree = input.CoreWorktreeId is { } coreId ? matches.SingleOrDefault(t => t.Id == coreId)
             : matches.Length == 1 ? matches[0] : null;
         if (input.CoreWorktreeId is not null && coreTree is null)
