@@ -12,7 +12,7 @@ internal sealed record WorkspaceSummary(WorkspaceStepCounts? Progress, string? C
         IEnumerable<(WorkspaceObservation? Source, InspectionPullRequest[] Pulls)> trees, DateTimeOffset now)
     {
         var stage = Stage.Empty;
-        var links = new Dictionary<string, Stage>(StringComparer.OrdinalIgnoreCase);
+        var links = new Dictionary<string, PublicationObservation?>(StringComparer.OrdinalIgnoreCase);
         void Include(Stage candidate) { if (candidate < stage) stage = candidate; }
         foreach (var (source, pulls) in trees)
         {
@@ -20,7 +20,12 @@ internal sealed record WorkspaceSummary(WorkspaceStepCounts? Progress, string? C
             {
                 var state = Classify(pull, now);
                 Include(state);
-                if (!links.TryGetValue(pull.Url, out var previous) || state < previous) links[pull.Url] = state;
+                // A conflicting draft is still a draft. Count each URL by its latest valid
+                // observation, keeping unavailable duplicates conservative as in the inventory.
+                var observation = state == Stage.Unknown ? null : pull.Observation;
+                if (!links.TryGetValue(pull.Url, out var previous) || observation is null ||
+                    previous is not null && observation.At > previous.At)
+                    links[pull.Url] = observation;
             }
             if (source is not { State: "ok", Head: { Length: > 0 } head, Local: { } local } ||
                 local.Head != head || local.Truncated || local.Error is not null)
@@ -40,9 +45,10 @@ internal sealed record WorkspaceSummary(WorkspaceStepCounts? Progress, string? C
             }
         }
         return new(progress, stage == Stage.Empty ? null : stage.ToString().ToLowerInvariant(),
-            links.Values.Count(s => s == Stage.Merged),
-            links.Values.Count(s => s is Stage.Open or Stage.Draft or Stage.Failed or Stage.Ready),
-            links.Values.Count(s => s == Stage.Draft), links.Values.Count(s => s == Stage.Closed));
+            links.Values.Count(pr => pr?.State == "merged"),
+            links.Values.Count(pr => pr?.State == "open"),
+            links.Values.Count(pr => pr is { State: "open", Draft: true }),
+            links.Values.Count(pr => pr?.State == "closed"));
     }
 
     private static Stage Classify(InspectionPullRequest pull, DateTimeOffset now)

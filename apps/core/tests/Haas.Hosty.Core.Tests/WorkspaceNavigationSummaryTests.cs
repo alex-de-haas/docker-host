@@ -37,6 +37,24 @@ public sealed partial class CoreLifecycleServiceTests
     }
 
     [Fact]
+    public void WorkspaceNavigationSummary_CountsConflictingDraftsOnceAndExcludesInvalidObservations()
+    {
+        var pull = NavigationPr("https://example.test/1", "open", draft: true);
+        var now = pull.Observation!.At;
+        var conflict = pull with { Observation = pull.Observation with { MergeState = "DIRTY" } };
+        var result = WorkspaceSummary.From(null, [(null, [conflict, conflict])], now);
+        Assert.Equal("failed", result.CodeStatus);
+        Assert.Equal(1, result.Open);
+        Assert.Equal(1, result.Drafts);
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [conflict])], now.AddHours(1)).Drafts);
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [conflict with { Unavailable = "revoked" }])], now).Drafts);
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [conflict with { PublishedHead = "different" }])], now).Drafts);
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [conflict, conflict with { Unavailable = "revoked" }])], now).Drafts);
+        var ready = conflict with { Observation = pull.Observation with { At = now.AddSeconds(1), Draft = false } };
+        Assert.Equal(0, WorkspaceSummary.From(null, [(null, [ready, conflict])], now.AddSeconds(1)).Drafts);
+    }
+
+    [Fact]
     public async Task WorkspaceNavigationSummary_DoesNotRescanOrIncludePrivateFields()
     {
         var (f, _) = await SourceFixtureAsync();
