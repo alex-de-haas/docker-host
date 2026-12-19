@@ -14,6 +14,35 @@ public sealed class WorkspaceProgressAppHttpTests
     private static WorkspaceProgressCreate Create(string allocation) => new(Id(), allocation, "Verify delivery", [new("D1", "Run checks", "Verification")]);
 
     [Fact]
+    public async Task SummaryStreamScopesProgressAndEndsOnRevocation()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        var (app, tree) = await Prepare(host);
+        using var client = host.CreateClient();
+        const string route = Api + "/workspace-inspection/summaries";
+        var scope = new WorkspaceSummaryRequest([tree.WorkspaceId]);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync(route, scope)).StatusCode);
+        await Authorize(host, client, app);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(route, new WorkspaceSummaryRequest(["bad"]))).StatusCode);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var request = new HttpRequestMessage(HttpMethod.Post, route) { Content = JsonContent.Create(scope) };
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop.Token);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("text/event-stream", response.Content.Headers.ContentType!.MediaType);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(stop.Token));
+        Assert.Contains(tree.WorkspaceId, await reader.ReadLineAsync(stop.Token));
+        var allocation = (await Read(client, First)).Allocation;
+        await Send(client, First + "/create", Create(allocation));
+        string? line;
+        do { line = await reader.ReadLineAsync(stop.Token); } while (line is not null && !line.Contains("\"total\":1"));
+        Assert.NotNull(line);
+        Assert.DoesNotContain("Run checks", line);
+        await host.Services.GetRequiredService<AppRegistryStore>().UpsertAppAsync(app with { GrantedCorePermissions = [] });
+        host.Services.GetRequiredService<CoreEventHub>().PublishWorkspaceChange("*");
+        while ((line = await reader.ReadLineAsync(stop.Token)) is not null) Assert.DoesNotContain("data:", line);
+    }
+
+    [Fact]
     public async Task SessionsShareOneChecklistButClaimStepsAsTheAuthenticatedSession()
     {
         await using var host = await CoreHttpHarness.StartAsync();

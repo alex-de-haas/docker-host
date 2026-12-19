@@ -57,6 +57,7 @@ internal static class WorkspaceInspectionEndpoints
             HttpRequest request, WorkspaceInspectionAuthorization auth, WorkspaceCleanupService cleanup, CancellationToken ct) =>
             await Handle(async () => await cleanup.AcceptChatRemovalsAsync(appId,
                 await auth.RequireRemovalDeliveryAsync(request, appId, ct), workspaceId, requestId, ct)));
+        routes.MapPost("/summaries", WorkspaceSummaryStream.RunAsync);
         routes.MapGet("/events", (string appId, HttpRequest request, HttpResponse response,
             WorkspaceInspectionAuthorization auth, WorkspaceInspectionService service, CoreEventHub events,
             IHostApplicationLifetime lifetime, CancellationToken ct) =>
