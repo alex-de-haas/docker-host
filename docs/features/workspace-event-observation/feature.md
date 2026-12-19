@@ -1,6 +1,6 @@
 ---
 created: 2026-10-19
-updated: 2026-12-10
+updated: 2026-12-19
 summary: Core observes workspace changes through filesystem and mutation events, while Harness consumes authorized SSE updates.
 components: [apps/core, apps/harness]
 ---
@@ -72,6 +72,20 @@ uses scoped live demand and signals publication changes to the same UI stream.
 
 ## Delivery And Recovery
 
+From Core 0.204.0, navigation clients can post a JSON array under `workspaceIds` to
+`/api/internal/apps/{appId}/workspace-inspection/summaries` with the same installation,
+administrator and workspace read permission as the inspection stream. The response is SSE.
+The first data frame maps up to 1024 requested workspace IDs to summaries or null. Later frames
+carry only changed entries. A null value clears the entry. Reconnect starts a new snapshot.
+
+Summaries expose optional completed, skipped and total step counts, PR counts and one code state.
+Local changes and commits outside published heads take precedence over PR state. Drafts remain
+distinct. Missing observations, stale open PRs and mismatched heads prevent a merged indication.
+This projection provides no authority to discard work. Core checks retained provider access
+and uses saved observations without invoking Git or polling the provider. Coalesced changes
+refresh affected groups. A dropped event or global change rebuilds the scope. Idle heartbeats
+recheck authorization and process expired observations without listing the workspaces again.
+
 `GET /api/internal/apps/{appId}/workspace-inspection/events` requires the calling installation's
 service token, current administrator app identity and `apps.workspaces.read` grant. It subscribes
 before the initial authorized snapshot. Events are `stream.ready`, `workspace.changed`,
@@ -131,6 +145,8 @@ cancellation failure does not suppress stream recovery or older-Core compatibili
 
 ## Testing Expectations
 
+- Summary streams project local changes, unpublished heads, drafts and mixed PR states, omit
+  private text, clear deleted entries and handle idle heartbeats without scheduling scans.
 - Quiet observation and repeated detail reads perform no scan or record rewrite.
 - Tracked, staged, untracked and binary changes retain accurate cached line totals in workspace
   inventory; event-driven edits refresh those totals, while oversized files keep unknown totals
