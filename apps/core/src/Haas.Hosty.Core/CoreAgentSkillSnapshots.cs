@@ -11,7 +11,8 @@ internal sealed partial class CoreAgentExecution
 {
     internal async Task<CoreAgentSkillSnapshot> Skills(AppRecord provider, CoreAgentSkillRequest input, CancellationToken ct)
     {
-        var (record, origin) = await ValidateRecord(provider, await store.Get(input.AdmissionRef, ct), ct, admitted: false);
+        var grant = await store.Get(input.AdmissionRef, ct);
+        var (record, origin) = await ValidateRecord(provider, grant, ct, admitted: grant.Admitted);
         if (record.Request.Operation is not ("sessions.create" or "sessions.configure" or "runs.start")
             || !Guid.TryParse(input.RequestId, out _) || input.Skills is null || input.Skills.Length > 202
             || input.Skills.Any(s => string.IsNullOrWhiteSpace(s.SkillId))

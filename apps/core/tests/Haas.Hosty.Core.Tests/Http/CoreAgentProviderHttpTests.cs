@@ -532,6 +532,112 @@ public sealed class CoreAgentProviderHttpTests
     }
 
     [Fact]
+    public async Task OptionalPermissionReviewsPreserveOnlyAdmittedRunsAndNeverExpandTheirAuthority()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await using var host = await CoreHttpHarness.StartAsync(new TestClock(now));
+        var apps = host.Services.GetRequiredService<AppRegistryStore>();
+        var lifecycle = host.Services.GetRequiredService<CoreLifecycleService>();
+        var agents = host.Services.GetRequiredService<CoreAgentExecution>();
+        var store = host.Services.GetRequiredService<CoreAgentAuthorizationStore>();
+        await host.Services.GetRequiredService<UserDirectoryStore>().WriteAsync(new(1,
+            [new("owner", "owner@example.test", "Owner", "host.admin", false, now, now)], [], [], []));
+        const string agent = CoreAppPermissions.AgentProviders;
+        const string prepare = CoreAppPermissions.PrepareCoreSource;
+        const string activate = CoreAppPermissions.WorkspaceCore;
+        var consumer = Record("review.consumer", now) with
+        {
+            RequiredCorePermissions = [CoreAppPermissions.Sources, CoreAppPermissions.UseMcp, CoreAppPermissions.ReadSkills],
+            OptionalCorePermissions = [agent, activate, prepare],
+            GrantedCorePermissions = [CoreAppPermissions.UseMcp, CoreAppPermissions.Sources, CoreAppPermissions.ReadSkills, activate, agent],
+            PermissionRevision = Guid.NewGuid().ToString("N"),
+        };
+        var provider = Record("review.provider", now) with
+        {
+            RuntimeState = "running", ConfirmedRoles = ["agent"],
+            Endpoints = [new("api", "http", "http://127.0.0.1:3999", true)],
+            Interfaces = new Dictionary<string, IReadOnlyList<AppInterfaceContract>> { ["agent"] = [new("native", "api", "/agent", 2, [])] },
+        };
+        await apps.UpsertAppAsync(consumer);
+        await apps.UpsertAppAsync(provider);
+        var credential = await BrowserAuthorityFixture.Grant(host, consumer.Id, "owner");
+        var target = new HostyProviderRef(provider.Id, PanelIdentity.Installation(provider), "native");
+        var ceiling = JsonSerializer.SerializeToElement(new { mcp = new { targets = new[] { new { target = new { kind = "core" } } } } });
+        var session = Guid.NewGuid().ToString();
+        async Task Review(params string[] selected)
+        {
+            var plan = await lifecycle.CreatePermissionPlanAsync(consumer.Id, default);
+            await lifecycle.ApplyOptionalPermissionsAsync(plan, selected, default);
+            consumer = (await apps.GetAppAsync(consumer.Id))!;
+        }
+        async Task<CoreAgentBinding> Start(bool admit = true)
+        {
+            var run = Guid.NewGuid().ToString();
+            var binding = await agents.Authorize(consumer, credential.AccessToken, new(target,
+                "runs.start", "PUT", $"/sessions/{session}/runs/{run}", new string('a', 64), SessionId: session, RunId: run, Ceiling: ceiling), default);
+            if (admit) await agents.Admit(provider, binding.AdmissionRef, default);
+            return binding;
+        }
+        async Task<CoreCapabilityCaller> Origin(CoreAgentBinding binding)
+        {
+            var record = await store.Get(binding.AdmissionRef, default);
+            return (await agents.ValidateRecord(provider, record, default)).Origin;
+        }
+
+        var original = await Start();
+        var mcp = await agents.McpToken(provider, new(original.AdmissionRef, new("core"), ToolPolicyVersion: 1), default);
+        var pending = await Start(admit: false);
+        var read = new CoreAgentAuthorizeRequest(target, "capabilities", "GET", "/capabilities", CoreProviderMediation.Hash([]));
+        var ticket = await agents.Authorize(consumer, credential.AccessToken, read, default);
+        var check = new CoreAgentIntrospection(ticket.Token, read.Operation, read.Method, read.Path, read.BodyHash);
+        var revision = consumer.PermissionRevision;
+        await Review(agent, activate);
+        Assert.Equal(revision, consumer.PermissionRevision);
+        await agents.Introspect(provider, check, default);
+
+        await Review(agent, activate, prepare);
+        Assert.NotEqual(revision, consumer.PermissionRevision);
+        var renewed = await agents.Renew(provider, original.AdmissionRef, default);
+        Assert.Equal(original.AuthorityExpiresAt, renewed.ExpiresAt);
+        await agents.Skills(provider, new(original.AdmissionRef, Guid.NewGuid().ToString(), []), default);
+        var origin = await Origin(original);
+        origin.Require("", activate);
+        Assert.Throws<AppIdentityException>(() => origin.Require("", prepare));
+        await Assert.ThrowsAsync<AppIdentityException>(() => agents.Admit(provider, pending.AdmissionRef, default));
+        await Assert.ThrowsAsync<AppIdentityException>(() => agents.Introspect(provider, check, default));
+
+        // A new run can use the addition. Withdrawing another tool affects both live runs.
+        var later = await Start();
+        (await Origin(later)).Require("", prepare);
+        await Review(agent, prepare);
+        foreach (var binding in new[] { original, later })
+        {
+            await agents.Renew(provider, binding.AdmissionRef, default);
+            var current = await Origin(binding);
+            current.Require("", CoreAppPermissions.Sources);
+            Assert.Throws<AppIdentityException>(() => current.Require("", activate));
+        }
+        origin = await Origin(original);
+        Assert.Throws<AppIdentityException>(() => origin.Require("", prepare));
+        var caller = await host.Services.GetRequiredService<AssistantMcpAccess>().ValidateAsync(mcp.Token, AgentMcpDirectory.CoreId, default);
+        Assert.NotNull(caller);
+        Assert.Contains(CoreAppPermissions.Sources, caller.EffectivePermissions!);
+        Assert.DoesNotContain(prepare, caller.EffectivePermissions!);
+        Assert.DoesNotContain(activate, caller.EffectivePermissions!);
+
+        // An update ends continuity even when the granted names stay identical.
+        await apps.UpdateAppAsync(consumer.Id, app => app with { PermissionRevision = Guid.NewGuid().ToString("N") });
+        await Assert.ThrowsAsync<AppIdentityException>(() => agents.Renew(provider, original.AdmissionRef, default));
+        await Review(agent);
+        await Assert.ThrowsAsync<AppIdentityException>(() => agents.Renew(provider, later.AdmissionRef, default));
+        var afterUpdate = await Start();
+        await Review();
+        await Assert.ThrowsAsync<AppIdentityException>(() => agents.Renew(provider, afterUpdate.AdmissionRef, default));
+        await Review(agent);
+        await Assert.ThrowsAsync<AppIdentityException>(() => agents.Renew(provider, afterUpdate.AdmissionRef, default));
+    }
+
+    [Fact]
     public async Task ProviderRevisionChangeAllowsFreshOperationsAndKeepsOldRunAdmissionFenced()
     {
         var now = DateTimeOffset.UtcNow;

@@ -2070,12 +2070,30 @@ internal sealed partial class CoreLifecycleService(
                     || !(current.RequiredCorePermissions ?? current.GrantedCorePermissions ?? []).SequenceEqual(plan.AcceptedRequired ?? plan.Required)
                     || (plan.Identity is not null && PermissionIdentity(current) != plan.Identity))
                     throw new AppLifecycleException("permission_review_stale", "The app or its permissions changed. Review them again.");
+                var granted = CoreAppPermissions.ResolveGrants(plan.Required, plan.Optional, selected);
+                var sameContract = plan.Required.ToHashSet(StringComparer.Ordinal)
+                        .SetEquals(current.RequiredCorePermissions ?? current.GrantedCorePermissions ?? [])
+                    && plan.Optional.ToHashSet(StringComparer.Ordinal).SetEquals(current.OptionalCorePermissions ?? []);
+                if (sameContract && granted.ToHashSet(StringComparer.Ordinal).SetEquals(current.GrantedCorePermissions ?? []))
+                {
+                    // A legacy review also records previously implicit declarations.
+                    return current with
+                    {
+                        RequiredCorePermissions = current.RequiredCorePermissions ?? plan.Required.ToArray(),
+                        OptionalCorePermissions = current.OptionalCorePermissions ?? plan.Optional.ToArray(),
+                    };
+                }
+
+                var revision = Guid.NewGuid().ToString("N");
+                var keepRuns = sameContract && AppManagementAuthorization.HasPermission(current, CoreAppPermissions.AgentProviders)
+                    && granted.Contains(CoreAppPermissions.AgentProviders);
                 return current with
                 {
                     RequiredCorePermissions = plan.Required.ToArray(),
                     OptionalCorePermissions = plan.Optional.ToArray(),
-                    GrantedCorePermissions = CoreAppPermissions.ResolveGrants(plan.Required, plan.Optional, selected),
-                    PermissionRevision = Guid.NewGuid().ToString("N"),
+                    GrantedCorePermissions = granted,
+                    PermissionRevision = revision,
+                    AgentContinuity = keepRuns && current.AgentExecutionEpoch is { } epoch ? new(revision, epoch) : null,
                 };
             }, ct);
             return true;
