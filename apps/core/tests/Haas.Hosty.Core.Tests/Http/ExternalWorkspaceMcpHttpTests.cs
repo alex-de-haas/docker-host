@@ -301,7 +301,7 @@ public sealed partial class ExternalWorkspaceMcpHttpTests
         Assert.Equal("new target content\n", await File.ReadAllTextAsync(Path.Combine(tree.Path, "upstream.txt")));
         var replay = await ToolAsync(client, token.Token, "merge_workspace_target", merge);
         Assert.Equal(merged.GetProperty("observation").GetProperty("head").GetString(), replay.GetProperty("observation").GetProperty("head").GetString());
-        var listed = await ToolAsync(client, token.Token, "list_workspaces", new { });
+        var listed = await ToolAsync(client, token.Token, "list_workspaces", new { summary = false });
         Assert.Equal(currentSession, Assert.Single(listed.GetProperty("workspaces").EnumerateArray())
             .GetProperty("operations").EnumerateArray().Last().GetProperty("actor").GetProperty("sessionId").GetString());
     }
@@ -478,7 +478,7 @@ public sealed partial class ExternalWorkspaceMcpHttpTests
         Assert.All(listed.GetProperty("workspaces").EnumerateArray(), row =>
         {
             Assert.Equal("in-progress", row.GetProperty("workflowState").GetString());
-            Assert.False(row.TryGetProperty("completedAt", out _));
+            Assert.Equal(JsonValueKind.Null, row.GetProperty("completedAt").ValueKind);
         });
         var filtered = await ToolAsync(client, token, "list_workspaces", new { taskId = "first-task" });
         Assert.Equal(id, Assert.Single(filtered.GetProperty("workspaces").EnumerateArray()).GetProperty("id").GetString());
@@ -539,8 +539,8 @@ public sealed partial class ExternalWorkspaceMcpHttpTests
         Assert.Equal(2, rows.Count());
         var malformedRow = Assert.Single(rows, row => row.GetProperty("id").GetString() == malformedId);
         Assert.Equal("active", malformedRow.GetProperty("state").GetString());
-        Assert.False(malformedRow.TryGetProperty("workflowState", out _));
-        Assert.False(malformedRow.TryGetProperty("completedAt", out _));
+        Assert.Equal(JsonValueKind.Null, malformedRow.GetProperty("workflowState").ValueKind);
+        Assert.Equal(JsonValueKind.Null, malformedRow.GetProperty("completedAt").ValueKind);
         Assert.Equal("in-progress", Assert.Single(rows, row => row.GetProperty("id").GetString() == healthyId)
             .GetProperty("workflowState").GetString());
 
