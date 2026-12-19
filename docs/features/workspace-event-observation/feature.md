@@ -85,6 +85,9 @@ This projection provides no authority to discard work. Core checks retained prov
 and uses saved observations without invoking Git or polling the provider. Coalesced changes
 refresh affected groups. A dropped event or global change rebuilds the scope. Idle heartbeats
 recheck authorization and process expired observations without listing the workspaces again.
+Changes to the user's connected provider accounts, revisions or expiry state invalidate the
+subscribed groups, including merged and closed PRs. Unchanged heartbeats compare only local
+connection metadata and keep no credentials in the stream.
 
 `GET /api/internal/apps/{appId}/workspace-inspection/events` requires the calling installation's
 service token, current administrator app identity and `apps.workspaces.read` grant. It subscribes

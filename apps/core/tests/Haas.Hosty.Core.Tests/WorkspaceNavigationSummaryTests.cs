@@ -46,7 +46,7 @@ public sealed partial class CoreLifecycleServiceTests
         var tree = await service.PrepareAsync(owner, WorkspaceRequest(), default);
         state.SetHealth(tree.Id, "watching");
         var inspection = new WorkspaceInspectionService(service, f.Apps, f.Clock, observationState: state);
-        var stream = new WorkspaceSummaryStream(service, inspection, owner.UserId, [tree.WorkspaceId]);
+        var stream = new WorkspaceSummaryStream(service, inspection, owner.UserId, [tree.WorkspaceId], new(f.Paths));
         var scans = state.ScanCount(tree.Id);
         var first = await stream.RefreshAsync(["*"], f.Clock.UtcNow, default);
         Assert.Null(first[tree.WorkspaceId]!.Progress);
@@ -88,7 +88,7 @@ public sealed partial class CoreLifecycleServiceTests
         }
         var inspection = new WorkspaceInspectionService(service, f.Apps, f.Clock, observationState: state);
         var scans = ids.ToDictionary(id => id, state.ScanCount);
-        var stream = new WorkspaceSummaryStream(service, inspection, owner.UserId, scope);
+        var stream = new WorkspaceSummaryStream(service, inspection, owner.UserId, scope, new(f.Paths));
         var first = await stream.RefreshAsync(["*"], f.Clock.UtcNow, default);
         Assert.Equal(100, first.Count);
         Assert.All(first.Values, value => Assert.NotNull(value));
@@ -180,6 +180,37 @@ public sealed partial class CoreLifecycleServiceTests
         var result = WorkspacePullRequestSummary.From([draft])!;
         Assert.Equal("draft", result.State); Assert.Equal("unknown", result.Checks);
         Assert.Equal("open", WorkspacePullRequestSummary.From([draft, NavigationPr("https://example.test/2", "open", ["SUCCESS"])])!.State);
+    }
+
+    [Theory]
+    [InlineData("merged")]
+    [InlineData("closed")]
+    public async Task WorkspaceNavigationSummary_IdleStreamRechecksConnectionExpiryAndDisconnect(string state)
+    {
+        var f = await ExternalPublicationFixture();
+        f.Provider.State = state;
+        await f.Service.RefreshExternalReferencesAsync(default);
+        var observed = f.Provider.Observed;
+        var connection = Assert.Single((await f.Users.ReadAsync(default)).ProviderConnections!);
+        await f.Users.UpdateAsync(s => s with {
+            ProviderConnections = [connection with { ExpiresAt = f.F.Clock.UtcNow.AddSeconds(20) }] });
+        var inspection = new WorkspaceInspectionService(f.Workspaces, f.F.Apps, f.F.Clock, f.Service, f.Users, f.Connections);
+        var stream = new WorkspaceSummaryStream(f.Workspaces, inspection, "admin", [f.W.WorkspaceId], f.Users);
+        async Task<WorkspaceSummary> Refresh(params string[] hints)
+            => Assert.Single(await stream.RefreshAsync([.. hints], f.F.Clock.UtcNow, default)).Value!;
+        var initial = await Refresh("*");
+        Assert.Equal(1, initial.Merged + initial.Closed);
+        Assert.Empty(await stream.RefreshAsync([], f.F.Clock.UtcNow, default));
+        f.F.Clock.UtcNow += TimeSpan.FromSeconds(20);
+        var expired = await Refresh();
+        Assert.Equal(0, expired.Merged + expired.Closed);
+        Assert.Equal("unknown", expired.CodeStatus);
+        await f.Users.UpdateAsync(s => s with { ProviderConnections = [connection] });
+        Assert.Equal(initial, await Refresh());
+        await f.Users.UpdateAsync(s => s with { ProviderConnections = [] });
+        Assert.Equal(expired, await Refresh());
+        Assert.Empty(await stream.RefreshAsync([], f.F.Clock.UtcNow, default));
+        Assert.Equal(observed, f.Provider.Observed);
     }
 
     [Fact]

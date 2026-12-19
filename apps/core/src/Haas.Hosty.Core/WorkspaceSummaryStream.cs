@@ -3,17 +3,28 @@ namespace Haas.Hosty.Core;
 // Keep only the mapping and display projection between batches. Source records, permissions
 // and provider observations are read afresh for each affected group.
 internal sealed class WorkspaceSummaryStream(DevelopmentWorkspaceService workspaces, WorkspaceInspectionService inspection,
-    string user, HashSet<string> requested)
+    string user, HashSet<string> requested, UserDirectoryStore users)
 {
     private readonly Dictionary<string, string> membership = new(StringComparer.Ordinal);
     private readonly Dictionary<string, WorkspaceSummary?> previous = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> deadlines = new(StringComparer.Ordinal);
+    private (string Id, string Revision, bool Expired)[] connections = [];
 
     internal async Task<Dictionary<string, WorkspaceSummary?>> RefreshAsync(HashSet<string> hints, DateTimeOffset now, CancellationToken ct)
     {
         using var scope = workspaces.ReadScope();
         await workspaces.RequireWorkspaceUserAsync(user, ct);
         var affected = deadlines.Where(pair => pair.Value <= now).Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
+        // A disconnect or expiry can invalidate even a merged PR without a workspace event.
+        // Compare only local access metadata. Never retain credentials or trust this as a grant.
+        var current = ((await users.ReadAsync(ct)).ProviderConnections ?? [])
+            .Where(c => c.UserId == user && c.Status == "connected")
+            .Select(c => (c.Id, c.Revision, Expired: c.ExpiresAt <= now)).ToArray();
+        if (!connections.SequenceEqual(current))
+        {
+            affected.UnionWith(membership.Values);
+            connections = current;
+        }
         var records = new Dictionary<string, DevelopmentWorkspace>(StringComparer.Ordinal);
         if (hints.Contains("*"))
         {
@@ -67,7 +78,8 @@ internal sealed class WorkspaceSummaryStream(DevelopmentWorkspaceService workspa
 
     internal static async Task<IResult> RunAsync(string appId, WorkspaceSummaryRequest input, HttpRequest request,
         HttpResponse response, WorkspaceInspectionAuthorization auth, WorkspaceInspectionService inspection,
-        DevelopmentWorkspaceService workspaces, CoreEventHub events, IClock clock, IHostApplicationLifetime lifetime, CancellationToken ct)
+        DevelopmentWorkspaceService workspaces, UserDirectoryStore users, CoreEventHub events, IClock clock,
+        IHostApplicationLifetime lifetime, CancellationToken ct)
     {
         using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.ApplicationStopping);
         ct = stopping.Token;
@@ -78,7 +90,7 @@ internal sealed class WorkspaceSummaryStream(DevelopmentWorkspaceService workspa
                 ids.Any(id => id is not { Length: 64 } || !id.All(char.IsAsciiHexDigitLower)))
                 return CoreJson.Json(new ErrorResponse("workspace_scope_invalid", "Supply up to 1024 workspace IDs."), 400);
             using var subscription = events.Subscribe(user, false, workspaces: true);
-            var summaries = new WorkspaceSummaryStream(workspaces, inspection, user, ids.ToHashSet(StringComparer.Ordinal));
+            var summaries = new WorkspaceSummaryStream(workspaces, inspection, user, ids.ToHashSet(StringComparer.Ordinal), users);
             response.ContentType = "text/event-stream";
             response.Headers["X-Accel-Buffering"] = "no";
             long dropped = 0;
