@@ -26,7 +26,8 @@ internal sealed record CoreAgentAuthorization(string Id, CoreCallerAuthority Ori
     string CallerAppId, DateTimeOffset CallerInstallation, string? CallerRevision,
     CoreAgentAuthorizeRequest Request, string? ProviderRevision, DateTimeOffset ExpiresAt, bool Admitted = false,
     CoreAgentLease[]? Leases = null, CoreAgentTaskAuthority? Authority = null, bool WorkspaceLeasesClosed = false, string? Generation = null, string? ImplementationIncarnation = null, int ProtocolVersion = 1, string? GrantEpoch = null, bool WriterScopeClosed = false, HostyProviderRef? ExternalSessionProvider = null, string? ExternalSessionPrincipal = null, string? ExternalSessionIncarnation = null, bool ExternalProfileRead = false, string? ExternalDiscoveryOperation = null,
-    AgentLaunchRef? ExternalLaunch = null);
+    AgentLaunchRef? ExternalLaunch = null, AgentPermissionLimit? PermissionLimit = null);
+internal sealed record AgentPermissionLimit(string Epoch, string[] Grants);
 internal sealed record CoreAgentLease(string WorkspaceId, string WorktreeId, string SessionId, string LeaseId, string? RequestId = null, bool Released = false, long? Revision = null);
 
 // Only authorization metadata is retained. Prompts, native histories and bearer secrets never enter this store.
@@ -347,7 +348,9 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         if (input.Operation != "runs.start" && descriptor.Incarnation is { } generation) id = Hash($"{id}:{generation}");
         var proposed = new CoreAgentAuthorization(id, origin, caller.User.Id, caller.PrincipalId,
             consumer.Id, consumer.InstalledAt, consumer.PermissionRevision, storedRequest, provider.PermissionRevision, expires, Authority: input.Authority, ImplementationIncarnation: descriptor.Incarnation, ProtocolVersion: 2, ExternalSessionProvider: externalSessionProvider, ExternalSessionPrincipal: externalSessionPrincipal,
-            ExternalSessionIncarnation: externalSessionIncarnation, ExternalProfileRead: externalProfileRead, ExternalDiscoveryOperation: externalDiscoveryOperation, ExternalLaunch: retained);
+            ExternalSessionIncarnation: externalSessionIncarnation, ExternalProfileRead: externalProfileRead, ExternalDiscoveryOperation: externalDiscoveryOperation, ExternalLaunch: retained,
+            PermissionLimit: input.Operation == "runs.start" && input.Authority is null && externalSessionProvider is null
+                && consumer.AgentExecutionEpoch is { } epoch ? new(epoch, consumer.GrantedCorePermissions!.ToArray()) : null);
         var record = await store.Put(proposed, ct, checkedAt: clock.UtcNow);
         try { await ValidateRecord(provider, record, ct, admitted: false); }
         catch (AppIdentityException) when (input.Operation == "runs.start" && !record.Admitted && record.Authority is null && record.Origin != origin)
@@ -380,9 +383,17 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         if (Descriptor(provider, record.Request.Provider).Incarnation != record.ImplementationIncarnation)
             throw new AppIdentityException("permission_denied", "The admitted provider implementation changed.");
         var consumer = await apps.GetAppAsync(record.CallerAppId, ct);
-        if (consumer is null || consumer.InstalledAt != record.CallerInstallation || consumer.PermissionRevision != record.CallerRevision
+        if (consumer is null || consumer.InstalledAt != record.CallerInstallation
             || !AppManagementAuthorization.HasPermission(consumer, CoreAppPermissions.AgentProviders))
             throw new AppIdentityException("permission_denied", "The consuming installation or its reviewed grants changed.");
+        // Only continuing work may cross a reviewed optional permission edit.
+        // Keep admission, signed operation tokens, tasks and external launches exact.
+        var limit = admitted && record.Admitted && record.Request.Operation == "runs.start"
+            && record.Authority is null && record.ExternalSessionProvider is null
+            && record.Origin.Kind == "app" && record.Origin.AppId == consumer.Id
+            && record.Origin.PermissionRevision == record.CallerRevision ? record.PermissionLimit : null;
+        if (consumer.PermissionRevision != record.CallerRevision && (limit is null || limit.Epoch != consumer.AgentExecutionEpoch))
+            throw new AppIdentityException("permission_denied", "The consuming installation's reviewed grants changed.");
         ValidateWorkflowOwner(consumer, record.Request);
         CoreCapabilityCaller origin;
         if (record.Authority is { } task)
@@ -411,7 +422,7 @@ internal sealed partial class CoreAgentExecution(AppIdentityService identity,
         else
         {
             origin = await authorization.RevalidateAsync(record.Origin, record.UserId, record.PrincipalId,
-                "agent", record.Request.Provider, "agent_invoke", ct, retainedTask: record.Admitted);
+                "agent", record.Request.Provider, "agent_invoke", ct, retainedTask: record.Admitted, admittedAgent: limit);
             origin.Require("", CoreAppPermissions.AgentProviders);
         }
         if (!AppAccessPolicy.IsAdmin(origin.User)) throw new AppIdentityException("admin_required", "Native execution requires a current administrator.");
