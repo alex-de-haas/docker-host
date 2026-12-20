@@ -8,6 +8,7 @@ internal sealed record StorageUsageState(StorageUsageSnapshot? Snapshot, bool Is
     public int CleanupVersion => 1;
     public bool SupportsOptionalCleanup => true;
     public bool SupportsBackupCleanup => true;
+    public bool SupportsUninstalledCleanup => true;
 }
 internal sealed record StorageDiskCapacity(long TotalBytes, long AvailableBytes);
 internal sealed record StorageUsageIssue(string RelativePath, string Code);

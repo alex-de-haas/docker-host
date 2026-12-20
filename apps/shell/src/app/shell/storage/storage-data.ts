@@ -39,7 +39,8 @@ export type StorageSnapshot = StorageSize & {
   excludedSymlinkCount: number;
   excludedMountCount: number;
 };
-export type StorageState = { cleanupVersion?: number; supportsStoragePolicies?: boolean; supportsAppReset?: boolean; supportsOptionalCleanup?: boolean; supportsBackupCleanup?: boolean; snapshot: StorageSnapshot | null; isScanning: boolean; lastError: string | null; isStale?: boolean };
+export type StorageState = { cleanupVersion?: number; supportsStoragePolicies?: boolean; supportsAppReset?: boolean; supportsOptionalCleanup?: boolean; supportsBackupCleanup?: boolean;
+  supportsUninstalledCleanup?: boolean; snapshot: StorageSnapshot | null; isScanning: boolean; lastError: string | null; isStale?: boolean };
 
 export const STORAGE_CATEGORIES: Record<string, { label: string; color: string; description: string }> = {
   apps: { label: "Applications", color: "#6366f1", description: "Installed files, application data, caches and logs." },

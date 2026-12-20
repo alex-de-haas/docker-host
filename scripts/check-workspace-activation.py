@@ -21,7 +21,7 @@ child_id = None
 windows = os.name == 'nt'
 # Windows can resolve the fixture's *.localhost app URL to ::1 alone, while
 # Docker publishes this test service on IPv4. Preserve the advertised Host and cookies.
-if windows and scenario in ('sessions', 'pull-requests'):
+if windows and scenario in ('sessions', 'pull-requests', 'shell'):
     resolve = socket.getaddrinfo
     def resolve_fixture(host, *args, **kwargs):
         if isinstance(host, str) and host.endswith('.localhost'):

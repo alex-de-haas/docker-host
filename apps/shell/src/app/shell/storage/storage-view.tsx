@@ -193,7 +193,8 @@ export function StoragePage({ dataRoot, withinSettings = false }: { dataRoot?: s
     {withinSettings ? <div className="flex flex-wrap items-start justify-between gap-3"><div className="space-y-1"><h2 className="text-xl font-semibold leading-7">Storage</h2><p className="text-sm text-muted-foreground">Disk space used by Hosty and the resources Core manages.</p></div><ScanControls storage={storage} /></div>
       : <PageHeader title="Storage" description="Disk space used by Hosty and the resources Core manages." actions={<ScanControls storage={storage} />} />}
     <ScanFeedback storage={storage} />
-    {storage.cleanupVersion === 1 && <CleanupControls key={coreOrigin} onReview={setReview} supportsOptionalCleanup={storage.supportsOptionalCleanup} supportsBackupCleanup={storage.supportsBackupCleanup} afterApply={storage.checkStatus} />}
+    {storage.cleanupVersion === 1 && <CleanupControls key={coreOrigin} onReview={setReview} supportsOptionalCleanup={storage.supportsOptionalCleanup} supportsBackupCleanup={storage.supportsBackupCleanup}
+      supportsUninstalledCleanup={storage.supportsUninstalledCleanup} afterApply={storage.checkStatus} />}
     {storage.supportsStoragePolicies && <StoragePolicies key={coreOrigin} />}
     {storage.loading && <EmptyState loading title="Loading storage usage" />}
     {!storage.loading && !snapshot && <EmptyState loading={storage.isScanning} title={storage.isScanning ? "Measuring storage" : "No storage measurement yet"} description={storage.error ? "Storage usage is unavailable. Check the status to try loading it again." : storage.isStale !== undefined ? "Core schedules the first measurement automatically and recounts hourly." : "Choose Recount now to measure the files inside the Hosty data root."} />}

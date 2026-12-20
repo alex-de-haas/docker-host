@@ -1,6 +1,6 @@
 ---
 created: 2026-11-06
-updated: 2026-12-02
+updated: 2026-12-20
 summary: Core measures storage hourly and supports reviewed cleanup, optional cache policies and installation-scoped reset on Linux and macOS.
 components: [apps/core, apps/shell]
 ---
@@ -315,6 +315,36 @@ incomplete or unrecognized pair stays on disk. The results identify skipped or p
 The application's Backups tab still supports restoring, deleting one archive and pruning by
 retention policy. [Backup cleanup](../app-data-backup-retention/feature.md#cleanup-preview-and-apply)
 
+### Folders from uninstalled apps
+
+In **Settings → Host → Storage → Clean up…**, **Storage groups** retains the ordinary
+selection. On Core versions advertising `supportsUninstalledCleanup`, the administrator
+can open **Uninstalled apps** to scan retained folders. Each row shows the exact app ID,
+logical size including local source, and expandable categories. The largest folders come
+first. No folder starts selected. Switching tabs keeps the two selections separate.
+**Review folders** lists the chosen paths, total and permanent effects. **Back** preserves
+the selection. **Delete folders** removes the reviewed `apps/<id>` trees, including saved
+settings, secrets, logs and local changes. External directories, separate source roots
+and backup archives stay in place. The normal Storage groups review handles retained
+archives independently. Automatic policies and individual app views never offer this action.
+
+Folder preview and apply use host-only mode `uninstalled` with no installation or backup
+scope. Each signed selection has source and group ID `app-folder`. An administrator session
+or an administrator using an application with `apps.install` and `apps.configure` is required
+in addition to the Storage permissions above. A scoped credential alone cannot authorize it.
+
+A missing registry summary alone is insufficient. Core excludes folders with a state file
+(even if unreadable), an installed manifest, runtime or migration activity, shared paths,
+unverified filesystem entries, links or mount crossings. It recognizes retained configuration
+and known remnants of earlier uninstalls, including incomplete Git object stores. If Docker
+inventory is unavailable, Core requires a verified shutdown recorded for a local-only
+installation. Older retention records without this evidence stay protected until Docker
+inventory is available.
+A bounded or incomplete scan reports a partial review. Core rechecks ownership, entry identities,
+versions and permissions under the corresponding lifecycle and storage locks before removal.
+A reinstall or changed inventory invalidates the pick. Busy operations can resume through the
+batch receipt. If a file becomes unavailable during deletion, review the remaining folder again.
+
 ### Core-owned artifacts
 
 The two host review groups cover disposable updater files and build generations. Core retains
@@ -372,6 +402,9 @@ UUID. An older Core or missing permission is displayed as an error, without auto
 
 ## Testing Expectations
 
+- Folder tests cover explicit selection, changed or reinstalled apps, shared source, read-only
+  Git packs, revoked permissions, concurrent operations and replay. The storage layout fixture
+  removes a retained app tree after uninstall and checks that its checkpoint survives.
 - Isolated fixtures cover empty registries, unrelated application IDs, classification, source and
   workspace relationships, backups, unknown files and additive category/resource totals.
 - Filesystem checks cover allocation, hard links, symbolic links, mount boundaries, unreadable or
@@ -399,6 +432,8 @@ UUID. An older Core or missing permission is displayed as an error, without auto
   The fixture also checks replay against the later checkout and strict resume of two original threads.
 - `npm run test:integration -- shell` exercises storage through the installed Shell. Setting
   `HOSTY_SHELL_STORAGE_BROWSER=1` and `HOSTY_PLAYWRIGHT_MODULE` to an installed Playwright module
-  adds real Chrome navigation, recount, resource disclosure, mobile layout, both cleanup scopes,
-  cancellation, removal of retained archives after uninstall and preservation of a later archive.
+  adds browser navigation (Edge on Windows and Chrome elsewhere), recount, resource disclosure,
+  mobile layout, both cleanup scopes,
+  cancellation, folder confirmation and removal after uninstall, independent archive cleanup
+  and preservation of a later archive.
   Browser credentials travel over stdin and browser state is discarded after the run.

@@ -98,9 +98,13 @@ def check(context):
     manifest['source']['repository'] = context['repository']
     # A test-only image name never replaces the operator's installed Shell image tag.
     manifest['services'][0]['runtimes']['docker']['image'] = 'hosty-shell-acceptance:local'
-    target = base/'shell-manifest.json'
+    # The development profile reserves the manifest's parent as a source directory.
+    # Keep it separate from the child data root so no app folder overlaps live code.
+    shell_source = base/'shell-source'
+    shell_source.mkdir()
+    target = shell_source/'shell-manifest.json'
     target.write_text(json.dumps(manifest))
-    shutil.copytree(workspace/'apps/shell/assets', base/'assets', dirs_exist_ok=True)
+    shutil.copytree(workspace/'apps/shell/assets', shell_source/'assets', dirs_exist_ok=True)
     run([cli, '--data-root', root, 'apps', 'install', target, '--runtime', 'docker', '--no-autostart'])
     began = time.monotonic()
     run([cli, '--data-root', root, 'apps', 'start', 'hosty.shell'])
@@ -236,7 +240,13 @@ def check(context):
     outside = base/'storage-acceptance-outside'
     outside.mkdir()
     (outside/'excluded.bin').write_bytes(b'x' * 65536)
-    (root/'storage-acceptance-link').symlink_to(outside, target_is_directory=True)
+    link_path = root/'storage-acceptance-link'
+    if os.name == 'nt':
+        # NTFS directory junctions exercise the mount-point guard without a symlink privilege.
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(link_path))
+    else:
+        link_path.symlink_to(outside, target_is_directory=True)
     storage_csrf = call(app_origin, '/api/core/api/auth/csrf')['token']
     context['diagnostic_secrets'].add(storage_csrf)
     storage_request = {'requestId':str(uuid.uuid4())}
@@ -244,7 +254,7 @@ def check(context):
     state = wait_for(storage_complete, 90)
     snapshot = state['snapshot']
     assert snapshot['id'] != startup_snapshot, 'Manual storage recount reused the startup snapshot'
-    assert snapshot['excludedSymlinkCount'] >= 1
+    assert snapshot['excludedMountCount' if os.name == 'nt' else 'excludedSymlinkCount'] >= 1
     assert any(resource['category'] == 'apps' and resource['appId'] == 'hosty.shell'
         and resource['logicalBytes'] >= 8192 for resource in snapshot['resources'])
     assert any(resource['category'] == 'other' and
@@ -259,14 +269,19 @@ def check(context):
         assert snapshot['allocatedBytes'] == sum(resource['allocatedBytes'] for resource in snapshot['resources'])
     replay = call(app_origin, '/api/core/api/storage/refresh', storage_request, storage_csrf)
     assert not replay['isScanning'] and replay['snapshot']['id'] == snapshot['id']
-    say('PASS: Shell storage permission, explicit refresh, cached replay, category totals, app cache, unknown files and excluded symlink')
+    say('PASS: Shell storage permission, explicit refresh, cached replay, category totals, app cache, unknown files and excluded link')
     if os.environ.get('HOSTY_SHELL_STORAGE_BROWSER') == '1':
         # The optional real-browser check uses this same child and normal password login.
         # Its credentials travel only over stdin, never through argv, files or exported state.
         playwright_module = os.environ.get('HOSTY_PLAYWRIGHT_MODULE')
         assert playwright_module, 'HOSTY_PLAYWRIGHT_MODULE is required for storage browser acceptance'
         archive_owners = seed_storage_backups(context)
-        reset_app_id, reset_health_url, reset_readiness, before_reset_pid = seed_app_reset(context)
+        # Windows supports folder review but does not advertise installation reset.
+        if os.name == 'nt':
+            assert not state['supportsAppReset']
+            reset_app_id = reset_health_url = None
+        else:
+            reset_app_id, reset_health_url, reset_readiness, before_reset_pid = seed_app_reset(context)
         browser_configuration = json.dumps({'archiveOwners':archive_owners, 'resetAppId':reset_app_id, 'resetHealthUrl':reset_health_url, 'coreOrigin':request('/control/v1/core/status', control=True)['corePublicOrigin'], 'appOrigin':app_origin, 'appUrl':link,
                 'email':'activation-fixture@example.test', 'password':password,
                 'playwrightModule':playwright_module})
@@ -274,23 +289,25 @@ def check(context):
             input=browser_configuration, env=context['env'], capture_output=True, text=True, timeout=240)
         assert browser_check.returncode == 0, 'Storage browser acceptance failed: '+browser_check.stderr.strip()
         say(browser_check.stdout.strip())
+        assert not (root/'apps'/archive_owners[-1]).exists(), 'The reviewed folder should be gone'
         for app_id in archive_owners:
             directory = root/'backups'/app_id
             assert not list(directory.glob('*.zip')) and not list(directory.glob('*.settings-zip')), app_id
         for app_id in archive_owners[:2]:
             assert (root/'apps'/app_id/'data/settings.json').read_text() == '{"fixture":true}'
-        reset_root = root/'apps'/reset_app_id
-        assert (reset_root/'data').is_dir() and (reset_root/'cache').is_dir()
-        assert not (reset_root/'data'/'reset-history.txt').exists()
-        assert not (reset_root/'cache'/'reset-derived.bin').exists()
-        assert not list(reset_root.glob('.hosty-reset-*')), 'The completed reset must retire its private staging seal'
-        reset_receipts = root/'core'/'app-resets'/reset_app_id
-        assert not (reset_receipts/'active.json').exists()
-        assert len(list(reset_receipts.glob('completed-*.json'))) == 1
         assert (outside/'excluded.bin').read_bytes() == b'x' * 65536
-        assert request('/api/apps/'+reset_app_id+'/health')['status'] == 'healthy'
-        assert reset_readiness()['pid'] != before_reset_pid
-        say('PASS: Shell reset recreated both private roots, retired staging, kept one receipt and restored healthy running state with external files preserved')
+        if reset_app_id:
+            reset_root = root/'apps'/reset_app_id
+            assert (reset_root/'data').is_dir() and (reset_root/'cache').is_dir()
+            assert not (reset_root/'data'/'reset-history.txt').exists()
+            assert not (reset_root/'cache'/'reset-derived.bin').exists()
+            assert not list(reset_root.glob('.hosty-reset-*')), 'The completed reset must retire its private staging seal'
+            reset_receipts = root/'core'/'app-resets'/reset_app_id
+            assert not (reset_receipts/'active.json').exists()
+            assert len(list(reset_receipts.glob('completed-*.json'))) == 1
+            assert request('/api/apps/'+reset_app_id+'/health')['status'] == 'healthy'
+            assert reset_readiness()['pid'] != before_reset_pid
+            say('PASS: Shell reset recreated both private roots, retired staging, kept one receipt and restored healthy running state with external files preserved')
 
     # This local fixture intentionally has no feed. The proxy must preserve the structured
     # absence code consumed by App Details, and migration reads must not alter the installation.
