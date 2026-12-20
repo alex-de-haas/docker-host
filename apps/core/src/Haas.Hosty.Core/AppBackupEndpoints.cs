@@ -29,13 +29,6 @@ internal static class AppBackupEndpoints
                     statusCode: StatusCodes.Status401Unauthorized);
             }
 
-            if (await apps.GetAppAsync(appId, cancellationToken) is null)
-            {
-                return CoreJson.Json(
-                    new ErrorResponse("app_not_found", "Runtime app was not found."),
-                    statusCode: StatusCodes.Status404NotFound);
-            }
-
             var note = input?.Note?.Trim();
             if (note is { Length: > MaxNoteLength })
             {
@@ -50,8 +43,13 @@ internal static class AppBackupEndpoints
             }
 
             AppBackupRecord? record;
+            var gate = backups.AppInitiatedGate(appId);
+            await gate.WaitAsync(cancellationToken);
             try
             {
+                if (await apps.GetAppAsync(appId, cancellationToken) is null)
+                    return CoreJson.Json(new ErrorResponse("app_not_found", "Runtime app was not found."),
+                        statusCode: StatusCodes.Status404NotFound);
                 record = await backups.CreateBackupAsync(appId, AppBackupService.AppInitiatedReason, note: note, cancellationToken: cancellationToken);
             }
             catch (AppLifecycleException ex)
@@ -76,6 +74,7 @@ internal static class AppBackupEndpoints
                     new ErrorResponse("app_backup_failed", "The backup could not be created due to a storage error."),
                     statusCode: StatusCodes.Status500InternalServerError);
             }
+            finally { gate.Release(); }
 
             // No data directory yet (nothing to snapshot): report a no-op so the app can
             // safely proceed rather than treating a missing backup as a failure.

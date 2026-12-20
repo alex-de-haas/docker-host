@@ -42,6 +42,10 @@ public sealed partial class CoreLifecycleServiceTests
         var manifestPath = Path.Combine(repository, "apps", "remote-app", "manifest.json");
         var manifest = JsonNode.Parse(CreateRemoteLocalCommandManifestJson(relative ? "." : repository))!;
         manifest["runtimeProfiles"]![0]!["development"] = true;
+        // Expand the data path after cmd has parsed redirection so a path with spaces stays intact.
+        if (OperatingSystem.IsWindows())
+            manifest["services"]![0]!["runtimes"]!["dev"]!["command"] =
+                """cmd /v:on /c cd ^>!HOSTY_APP_DATA_DIR!\cwd.txt & ping -n 6 127.0.0.1 >nul""";
         await File.WriteAllTextAsync(manifestPath, manifest.ToJsonString());
         await RunGitAsync(repository, ["add", "apps/remote-app/manifest.json"]);
         await RunGitAsync(repository, ["-c", "user.name=Hosty Test", "-c", "user.email=hosty@example.test", "commit", "-m", "Add manifest"]);
@@ -251,6 +255,30 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.Single((await lease!).Leases);
         Assert.Single((await service.Read(tree.Id, owner, default)).Leases);
         Assert.True(Directory.Exists(tree.Path));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SourceSafety_ReviewedRemovalDeletesReadOnlyGitPacks(bool legacy)
+    {
+        const string appId = "com.example.notes";
+        var f = await LifecycleFixture.CreateAsync();
+        await f.Service.InstallAsync(new(await f.WriteManifestAsync("1.0.0")));
+        var upstream = await CreateLocalCommandGitRepositoryAsync(f.Root);
+        var source = legacy ? Path.Combine(f.Paths.SourcesRoot, appId) : f.Paths.ResolveManagedCheckoutPath(appId);
+        await RunGitAsync(f.Root, ["clone", "--no-local", upstream, source]);
+        await RunGitAsync(source, ["repack", "-ad"]);
+        var pack = Assert.Single(Directory.GetFiles(Path.Combine(source, ".git", "objects", "pack"), "*.pack"));
+        File.SetAttributes(pack, File.GetAttributes(pack) | FileAttributes.ReadOnly);
+
+        var plan = await f.Service.CreateRemovalPlanAsync(appId, new(DeleteSource: true), default);
+        Assert.False(plan.SourceReview!.Unknown);
+        await f.Service.ApplyRemovalAsync(plan, default);
+
+        Assert.False(Directory.Exists(source));
+        Assert.Null(await f.Apps.GetAppAsync(appId));
+        Assert.Equal("remote local command app", await RunGitAsync(upstream, ["show", "HEAD:apps/remote-app/README.md"]));
     }
 
     [Fact]

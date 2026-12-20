@@ -247,7 +247,7 @@ jobs:
         run: dotnet test apps/cli/tests/Haas.Hosty.Cli.Tests/Haas.Hosty.Cli.Tests.csproj --filter FullyQualifiedName~WindowsDetachedLaunchTests
       - name: Test Windows child Core launch and workspace Git
         if: runner.os == 'Windows'
-        run: dotnet test apps/core/tests/Haas.Hosty.Core.Tests/Haas.Hosty.Core.Tests.csproj --filter "FullyQualifiedName~CoreEnvironmentLaunchTests|FullyQualifiedName~WindowsProcessControlTests|FullyQualifiedName~WorkspaceGit_InterruptedPreparationRecoversUnicodeBranch"
+        run: dotnet test apps/core/tests/Haas.Hosty.Core.Tests/Haas.Hosty.Core.Tests.csproj --filter "FullyQualifiedName~CoreEnvironmentLaunchTests|FullyQualifiedName~WindowsProcessControlTests|FullyQualifiedName~SourceSafety_ReviewedRemovalDeletesReadOnlyGitPacks|FullyQualifiedName~FullRemoval_|FullyQualifiedName~WorkspaceGit_InterruptedPreparationRecoversUnicodeBranch"
       - name: Test Windows storage migration and grouped restore
         if: runner.os == 'Windows' && hashFiles('scripts/storage_layout_acceptance.py') != ''
         run: dotnet test apps/core/tests/Haas.Hosty.Core.Tests/Haas.Hosty.Core.Tests.csproj --configuration Debug --filter "FullyQualifiedName~StorageMigrationTransactionTests|FullyQualifiedName~StorageLayout|FullyQualifiedName~GroupedCheckpoint_|FullyQualifiedName~GroupedLayout_|FullyQualifiedName~GroupedRestore_"

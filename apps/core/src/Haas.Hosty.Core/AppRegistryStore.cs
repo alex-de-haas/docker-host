@@ -181,9 +181,12 @@ internal sealed partial class AppRegistryStore(CoreDataPaths paths, CoreEventHub
         try
         {
             var appRoot = CoreDataPaths.ResolveContainedPath(paths.AppsRoot, appId);
+            BumpDataRemovalGeneration(appId);
             if (Directory.Exists(appRoot))
             {
-                Directory.Delete(appRoot, recursive: true);
+                if (CoreDataPaths.ContainsSymbolicLink(paths.DataRoot, appRoot))
+                    throw new IOException("Cannot remove a linked app directory.");
+                CoreOwnedDirectoryCleanup.DeleteAppRoot(appRoot);
             }
 
             recordCache.TryRemove(appId, out _);

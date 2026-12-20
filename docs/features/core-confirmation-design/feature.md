@@ -1,6 +1,6 @@
 ---
 created: 2026-10-20
-updated: 2026-10-29
+updated: 2026-12-20
 summary: Shared local typography, light and dark cards, accessible forms and outcomes for Core authentication and trusted operation confirmations.
 components: [apps/core]
 ---
@@ -29,18 +29,19 @@ symbol/color without offering an action that the underlying operation cannot per
 The existing popup-completion script and native POST decisions remain unchanged.
 
 Removal shows impact, a short runtime-state explanation and stop/removal and active-Shell warnings
-on the Core page. One Removal options checkbox section covers app data, backups, source and ignored
-runtime errors, without a duplicate static options list. The runtime-state explanation preserves the
-prepared cleanup flag, including an explicit legacy keep choice. Changing choices rebuilds the same installation's
-review facts and renews the nonce/digest before final confirmation. Unsafe source deletion leaves
-Remove disabled with an explanation. The [installation contract](../app-installation-sdk/feature.md#trusted-confirmation)
+on the Core page. A single optional checkbox requests permanent deletion of the app folder,
+backups and managed source. Advanced options holds Ignore runtime errors. Continue prepares a
+fresh review with a new nonce and digest. An incompatible or unverifiable choice returns to the
+editable step with an explanation. Confirm removal appears only on the second step.
+The [installation contract](../app-installation-sdk/feature.md#trusted-confirmation)
 owns defaults, compatibility and execution checks; Shell opens this page without a preliminary dialog.
 
 Dark colors follow `prefers-color-scheme`. At narrow widths, cards and text wrap
 within the viewport, input text uses 16 px and actions stay reachable by ordinary
 document scrolling. Keyboard focus uses one 2 px lime (`#A3E635`) outline with zero offset,
 no ink edge and no shadow/halo. Forced-colors mode uses a 2 px system Highlight outline.
-These pages introduce no animation or frontend framework.
+While either removal step is submitting, the form blocks duplicate actions and announces progress.
+The spinner respects reduced motion. The executing page refreshes without repeating the decision.
 
 Compact credential actions and protected settings reviews use the same design. App sign-in
 relay/storage pages retain their domain presentation.

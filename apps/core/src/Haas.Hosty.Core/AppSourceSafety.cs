@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace Haas.Hosty.Core;
 
-internal sealed record AppSourceReview(string[] Details, string Fingerprint, bool Unknown);
+internal sealed record AppSourceReview(string[] Details, string Fingerprint, bool Unknown, bool HasManagedSource = false);
 
 // Facts come from current source and durable workspace records, never an advisory cached list.
 // Callers hold repository source gates through validation and mutation; native writers hold leases.
@@ -79,6 +79,7 @@ internal sealed class AppSourceSafety(CoreDataPaths paths, AppRegistryStore apps
         var details = new List<string>();
         var seed = new List<string> { appId, deleting.ToString() };
         var unknown = false;
+        var hasManagedSource = false;
         var app = await apps.GetAppAsync(appId, ct);
         seed.Add(CoreJson.Text(app?.SourceState));
         var owned = DeletionPaths(appId);
@@ -90,6 +91,7 @@ internal sealed class AppSourceSafety(CoreDataPaths paths, AppRegistryStore apps
             var deletes = deleting && owned.Contains(root, StringComparer.Ordinal);
             seed.Add(root);
             if (!Directory.Exists(root) && !File.Exists(root)) { seed.Add("absent"); continue; }
+            hasManagedSource |= owned.Contains(root, StringComparer.Ordinal);
             details.Add($"{root}: {(deletes ? "permanently delete" : "keep on disk")}.");
             try
             {
@@ -129,9 +131,9 @@ internal sealed class AppSourceSafety(CoreDataPaths paths, AppRegistryStore apps
         { unknown = true; seed.Add("activity-unknown"); details.Add("Workspace activity is unknown; source changes and removal are blocked."); }
         if (!deleting && app?.SourceState?.Type == "local-git")
             details.Add("The local source binding and accepted commit are retained for explicit reinstallation, even when app data and settings are deleted.");
-        details.Add("Local commits and an existing remote do not prove a remote backup. No remote backup was checked.");
-        if (deleting) details.Add("Deleting source does not delete retained worktrees, but their original source binding may become unavailable. Export or accept outstanding work before deletion if you need to continue it.");
-        return new(details.ToArray(), DevelopmentWorkspaceService.Hash(string.Join("\0", seed)), unknown);
+        if (hasManagedSource) details.Add("Local commits and an existing remote do not prove a remote backup. No remote backup was checked.");
+        if (deleting && hasManagedSource) details.Add("Deleting source does not delete retained worktrees, but their original source binding may become unavailable. Export or accept outstanding work before deletion if you need to continue it.");
+        return new(details.ToArray(), DevelopmentWorkspaceService.Hash(string.Join("\0", seed)), unknown, hasManagedSource);
     }
 
     private static async Task<(string Facts, string Description, string? Head)> GitFacts(string root, CancellationToken ct)

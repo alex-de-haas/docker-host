@@ -313,6 +313,9 @@ internal sealed class InstallationApprovalStore(IClock clock)
             RequireDecisionNonce(entry, nonce, sessionId);
             if (approve)
             {
+                // Old clients may approve their frozen granular choices, never a full-folder review.
+                if (entry.RemovalPlan?.Options.DeleteAppDirectory == true && (!entry.RemovalReviewed || removalDigest is null))
+                    throw new AppLifecycleException("approval_invalid", "Review full removal before confirming.");
                 if (removalDigest is not null && entry.RemovalPlan?.DecisionDigest != removalDigest)
                     throw new AppLifecycleException("approval_invalid", "The removal review changed. Open its Core page again.");
                 entry.SaveEnvironmentConsent = entry.EnvironmentPlan is not null && saveEnvironmentConsent;

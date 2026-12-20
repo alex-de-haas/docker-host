@@ -1477,6 +1477,19 @@ public sealed partial class DockerRuntimeAdapterTests
         Assert.Equal("docker_stop_incomplete", ex.Code);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveAsync_FullRemovalRequiresVerifiedContainerRemoval(bool inspectFailed)
+    {
+        var runner = new FakeDockerCommandRunner(args =>
+            args[0] == "inspect" && !inspectFailed
+                ? new DockerCommandResult(0, "com.example.app\t", "")
+                : new DockerCommandResult(1, "", "Cannot connect to Docker daemon: no such file or directory"));
+        var context = CreateDockerContext(CreateDockerAppRecord(null, null)) with { ConfirmServiceAbsence = true };
+        await Assert.ThrowsAsync<AppLifecycleException>(() => CreateAdapter(runner).RemoveAsync(context));
+    }
+
     [Fact]
     public async Task StopAsync_DaemonUnavailable_DoesNotReportStopped()
     {
