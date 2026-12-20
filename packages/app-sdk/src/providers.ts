@@ -1,5 +1,8 @@
 /** Provider categories supported by Core. Task execution does not expose model/profile configuration. */
-export type ProviderKind = "agent" | "speech-to-text" | "text-to-speech" | "assistant" | "translation" | "tasks" | "task-executor" | "conversation-history" | "agent-sessions" | "storage-maintenance";
+export type ProviderKind = "agent" | "speech-to-text" | "text-to-speech" | "live" | "assistant" | "translation" | "tasks" | "task-executor" | "conversation-history" | "agent-sessions" | "storage-maintenance";
+export type LiveOffer = { sdp: string; instructions: string; searchInstructions?: string };
+export type LiveQuestion = { instructions: string; input: string; sourceLabels: string[] };
+export type LiveAnswer = { answer: string; sources: string[] };
 export type ProviderDescriptor = {
   appId: string; displayName: string; kind: ProviderKind; key: string;
   version: number | null; capabilities: string[]; url: string | null; available: boolean;

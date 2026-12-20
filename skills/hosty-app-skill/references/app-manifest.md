@@ -417,7 +417,7 @@ as a separate tab and owns its choice for Ask assistant. The role does not repla
 A translation supplier declares `provides: ["translation"]` and `interfaces.translation` entries with version 1. Each key identifies an independently selectable implementation. Consumers request `providers.translation` and call the server SDK with the selected app ID/key. See `docs/features/translation-provider/feature.md` for the text/Markdown request contract and limits.
 
 Core supports `optionalCorePermissions` and category-wide `providers.speech-to-text` / `providers.text-to-speech` /
-`providers.translation` / `providers.assistant` consumer permissions. A grant covers listing and use of every confirmed provider
+`providers.live` / `providers.translation` / `providers.assistant` consumer permissions. A grant covers listing and use of every confirmed provider
 in that category. Required/optional lists must be disjoint; optional offers start unchecked and can
 be changed in Shell app settings through Core confirmation. Apps read effective choices through
 `ProviderClient.permissions()` or `HostyProviderClient.PermissionsAsync()` and degrade on denial.
@@ -446,6 +446,11 @@ installation ID, interface key and optional implementation ID for each selection
 only for display. Pass the whole selection when requesting capabilities, transcription or
 synthesis. The provider resolves the exact implementation from server-side credential introspection.
 The legacy `list` and `ListAsync` methods return static entries.
+
+Live v1 providers declare the reviewed role `live` with capabilities `webrtc` for
+`POST /sessions` and/or `grounded-text` for `POST /answers`. Use `implementations.named`
+for independent billing connections. Consumers need `providers.live`. Exchange a Core
+invocation credential on the server and keep the vendor key at the provider.
 
 Text-to-speech v1 requires the reviewed provider role `text-to-speech` and the consumer grant
 `providers.text-to-speech`. The provider serves `GET /capabilities` with `version: 1`, `ready`,

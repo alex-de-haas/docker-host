@@ -180,6 +180,7 @@ Plans: 18 In Progress · 3 Blocked · 52 Draft · 8 On Hold.
 - [Hosty MCP Connector](features/hosty-mcp-connector/feature.md) — hosty mcp, a stdio MCP server in the CLI that presents every app on one host as a single server.
 - [Hosty Overlay](features/hosty-overlay/feature.md) — SDK-owned React overlay combines session and required-permission readiness, hides blocked content and preserves same-user state through recovery.
 - [Internal Endpoint Exposure — Keep Machine-Only Routes Off The Published Origin](features/internal-endpoint-exposure/plan.md) — Keep machine-only internal routes off the published ingress origin. · Draft, 0/4, updated 2026-09-06
+- [Live provider](features/live-provider/feature.md) — Apps use a reviewed Live provider for WebRTC sessions and questions about supplied context while the provider holds the vendor credentials.
 - [Local Browser Origins](features/local-browser-origins/feature.md) — Core derives local browser addresses under hosty.localhost without stored public origins or DNS. · [plan](features/local-browser-origins/plan.md): In Progress, 31/40, updated 2026-10-10
 - [Local Development And Testing](features/local-development/feature.md) — The Core-managed local development and test loops for Core, Shell and runtime apps.
 - [Local Password Login](features/local-password-login/feature.md) — Core-owned email and password setup, recovery, invitations and login.

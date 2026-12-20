@@ -20,6 +20,7 @@ internal sealed record PlatformCapability(
 internal static class PlatformCapabilities
 {
     public const string Assistant = "assistant";
+    public const string Live = "live";
     public const string TextToSpeech = "text-to-speech";
     public const string SpeechToText = "speech-to-text";
     public const string Translation = "translation";
@@ -29,7 +30,7 @@ internal static class PlatformCapabilities
     public const string AgentSessions = "agent-sessions";
     public const string Agent = "agent";
     public const string StorageMaintenance = "storage-maintenance";
-    public static readonly IReadOnlyList<string> ConsentRoles = [Assistant, SpeechToText, TextToSpeech, Translation, Tasks, TaskExecutor, ConversationHistory, AgentSessions, Agent, StorageMaintenance];
+    public static readonly IReadOnlyList<string> ConsentRoles = [Assistant, SpeechToText, TextToSpeech, Live, Translation, Tasks, TaskExecutor, ConversationHistory, AgentSessions, Agent, StorageMaintenance];
 
     // Only recognized consent-bearing roles participate; legacy provisioning slots stay unchanged.
     public static IReadOnlyList<string> RequestedRoles(IReadOnlyList<string> provides)
@@ -37,6 +38,7 @@ internal static class PlatformCapabilities
 
     public static string DescribeRole(string role) => role switch
     {
+        Live => "Provide live audio and video sessions and answers from supplied context to authorized apps",
         TextToSpeech => "Generate spoken audio from text for authorized apps",
         SpeechToText => "Provide speech recognition for authorized apps",
         Translation => "Provide text translation for authorized apps using configured translation accounts",

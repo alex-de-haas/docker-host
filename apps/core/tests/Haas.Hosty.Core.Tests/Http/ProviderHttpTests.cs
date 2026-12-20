@@ -180,6 +180,7 @@ public sealed class ProviderHttpTests
     }
 
     [Theory]
+    [InlineData("live", CoreAppPermissions.LiveProviders)]
     [InlineData("text-to-speech", CoreAppPermissions.TextToSpeechProviders)]
     [InlineData("tasks", CoreAppPermissions.TaskProviders)]
     [InlineData("task-executor", CoreAppPermissions.TaskExecutors)]

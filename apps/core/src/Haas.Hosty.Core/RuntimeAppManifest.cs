@@ -1696,7 +1696,7 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
                     errors.Add(new("app_manifest_interface_contract_invalid", "Interface declarations must be objects.", path));
                     continue;
                 }
-                if (name is "assistant" or "speech-to-text" or "text-to-speech" or "translation" or "tasks" or "task-executor" or "conversation-history" or "agent-sessions" or "agent" && (declaration.Version is null or < 1 || declaration.Capabilities is null))
+                if (name is "assistant" or "speech-to-text" or "text-to-speech" or "live" or "translation" or "tasks" or "task-executor" or "conversation-history" or "agent-sessions" or "agent" && (declaration.Version is null or < 1 || declaration.Capabilities is null))
                 {
                     var code = $"app_manifest_{name.Replace('-', '_')}_contract_required";
                     errors.Add(new(code, $"The {name} interface requires a positive integer version and a capabilities array.", path));

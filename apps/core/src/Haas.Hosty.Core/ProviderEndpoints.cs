@@ -35,6 +35,7 @@ internal sealed class ProviderAccessService(AppRegistryStore apps, AppServiceTok
     internal static string Permission(string kind) => kind switch
     {
         "speech-to-text" => CoreAppPermissions.SpeechProviders,
+        "live" => CoreAppPermissions.LiveProviders,
         "text-to-speech" => CoreAppPermissions.TextToSpeechProviders,
         "translation" => CoreAppPermissions.TranslationProviders,
         "assistant" => CoreAppPermissions.AssistantProviders,
