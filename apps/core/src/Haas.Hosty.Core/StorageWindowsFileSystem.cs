@@ -219,6 +219,20 @@ internal sealed partial class StorageWindowsFileSystem : IStorageFileSystem
     private static bool SamePath(string? actual, string expected)
         => actual is not null && string.Equals(actual, Path.TrimEndingDirectorySeparator(expected), StringComparison.OrdinalIgnoreCase);
     private static bool SameIdentity(Metadata a, Metadata b) => a.Volume == b.Volume && a.IdLow == b.IdLow && a.IdHigh == b.IdHigh;
+    // Request DELETE access without marking anything for deletion. This fails on existing
+    // locks and prevents a new opener from denying delete sharing until the handle closes.
+    internal static SafeFileHandle? ReserveDeletion(string path, bool optional = false)
+    {
+        const uint deleteAccess = 0x00010000, shareDelete = 4;
+        var handle = Open(path, deleteAccess, ShareReadWrite | shareDelete);
+        if (!handle.IsInvalid) return handle;
+        var error = Marshal.GetLastPInvokeError();
+        handle.Dispose();
+        if (optional && error == 2) return null; // ERROR_FILE_NOT_FOUND
+        throw new IOException("Cannot reserve the app directory or its installation files for deletion.",
+            new System.ComponentModel.Win32Exception(error));
+    }
+
     private static SafeFileHandle Open(string path, uint access, uint share = ShareReadWrite)
         => CreateFile(path, access, share, IntPtr.Zero, OpenExisting, OpenReparseAndBackup, IntPtr.Zero);
     private static StorageFileEntry Entry(string path, Metadata value, byte[]? bytes = null, string? error = null)

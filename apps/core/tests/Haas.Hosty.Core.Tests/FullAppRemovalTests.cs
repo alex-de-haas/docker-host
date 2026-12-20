@@ -124,23 +124,36 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.True(File.Exists(keep));
     }
 
-    [Fact]
-    public async Task FullRemoval_LockedFileOnWindowsReportsFailureAndAllowsRetry()
+    [Theory]
+    [InlineData("logs")]
+    [InlineData("manifest.json")]
+    [InlineData("state.json")]
+    [InlineData("root")]
+    public async Task FullRemoval_LockedFileOnWindowsReportsFailureAndAllowsRetry(string locked)
     {
         if (!OperatingSystem.IsWindows()) return;
         const string id = "com.example.notes";
         var f = await LifecycleFixture.CreateAsync();
         await f.Service.InstallAsync(new(await f.WriteManifestAsync("1.0.0")));
         var root = Path.Combine(f.Paths.AppsRoot, id);
-        var file = await WriteRemovalMarker(Path.Combine(root, "logs"));
+        var manifest = Path.Combine(root, "manifest.json");
+        var original = await File.ReadAllTextAsync(manifest);
+        await f.Apps.UpdateAppAsync(id, app => app with { ManifestPath = manifest });
+        var log = await WriteRemovalMarker(Path.Combine(root, "logs"));
         var plan = await f.Service.CreateRemovalPlanAsync(id, AppRemoveRequest.FullRemoval(), default);
-        using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+        // The scanner holds the open directory without delete sharing until enumeration ends.
+        using (var scan = new StorageWindowsFileSystem().Walk(root, default).GetEnumerator())
+        using (var file = locked == "root" ? null : File.Open(locked == "logs" ? log : Path.Combine(root, locked),
+                   FileMode.Open, FileAccess.Read, FileShare.Read))
         {
+            if (locked == "root") Assert.True(scan.MoveNext());
             var error = await Assert.ThrowsAsync<AppLifecycleException>(() => f.Service.ApplyRemovalAsync(plan, default));
             Assert.Equal("app_cleanup_failed", error.Code);
             Assert.NotNull(await f.Apps.GetAppAsync(id));
+            Assert.Equal(original, await File.ReadAllTextAsync(manifest));
         }
-        await f.Service.ApplyRemovalAsync(await f.Service.CreateRemovalPlanAsync(id, AppRemoveRequest.FullRemoval(), default), default);
+        var restarted = f.RecreateService();
+        await restarted.ApplyRemovalAsync(await restarted.CreateRemovalPlanAsync(id, AppRemoveRequest.FullRemoval(), default), default);
         Assert.False(Path.Exists(root));
     }
 
