@@ -1,6 +1,6 @@
 ---
 created: 2026-07-12
-updated: 2026-10-23
+updated: 2026-12-20
 summary: First-party apps are ordinary runtime apps selected from a distribution catalog during initialization and removable like any other.
 components: [apps/core, apps/cli, apps/shell]
 ---
@@ -112,8 +112,9 @@ first-party role is described exactly like the app it replaced.
 administrator can manage, system apps included. There is no separate Apps overview or its
 Uninstall/Open/Standalone card controls. Every surviving removal entry opens Core's isolated,
 nonce- and digest-protected review directly, without a preliminary Shell dialog.
-Core shows computed impact, one Removal options checkbox section, a short runtime-state explanation
-and the stop/removal warning. It does not repeat the choices in a static list. Removing the
+Core shows computed impact, a short runtime-state explanation and the stop/removal warning.
+One unchecked option requests complete app folder and backup deletion. The second step
+summarizes the consequences before confirmation. Removing the
 active Shell carries its availability warning and the `hosty setup --with hosty.shell` recovery hint.
 Shell retains blocked-popup fallback, original-request recovery and visible cancellation/failure;
 only confirmed Core execution reports removal. Cleanup defaults, reviewed option changes and

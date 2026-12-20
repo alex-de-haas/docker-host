@@ -46,7 +46,7 @@ internal static partial class InstallationApprovalEndpoints
               <input type=hidden name=removalDigest value="{{plan.DecisionDigest}}">
               <p class=muted>App ID: <code>{{WebUtility.HtmlEncode(plan.AppId)}}</code></p>
               <p>Hosty will stop and remove the app’s services. {{runtime}}</p>
-              {{(reviewed ? RenderRemovalSummary(entry.Id, options) : RenderRemovalChoices(options))}}
+              {{(reviewed ? RenderRemovalSummary(entry.Id, plan) : RenderRemovalChoices(plan))}}
               {{RenderRemovalImpact(plan, entry.CallerAppId, reviewed)}}
               <div class=actions>
                 <button name=decision value=deny data-busy="Cancelling…">Cancel</button>
@@ -60,31 +60,39 @@ internal static partial class InstallationApprovalEndpoints
             plan.DisplayName, plan.Version, entry.CallerName, body, RemovalStyles);
     }
 
-    private static string RenderRemovalChoices(AppRemoveRequest options)
+    private static string RenderRemovalChoices(AppRemovalPlan plan)
     {
-        static string Choice(string name, string label, bool selected) =>
-            $"<p><label><input type=checkbox name={name} value=true{(selected ? " checked" : "")}><span>{label}</span></label></p>";
+        var options = plan.Options;
+        var source = plan.SourceReview?.HasManagedSource == true ? ", including the local source checkout" : "";
+        var choice = options.DeleteRuntimeState
+            ? $"""
+                <p><label><input type=checkbox name=deleteAll value=true{(options.DeleteAppDirectory ? " checked" : "")}><span>Delete all app data</span></label></p>
+                <p class=muted>Leave unchecked to keep your data for reinstallation. Checking this permanently deletes the entire app folder{source}, and all Hosty backups for this app. Settings, stored secrets, cache and logs are included.</p>
+                """
+            : "<p class=muted>This request keeps runtime state. Full removal is unavailable.</p>";
         return "<fieldset><legend>Removal options</legend>"
-            + "<p class=muted>Choose what else to delete. You’ll review these choices before anything is removed.</p>"
-            + Choice("deleteData", "Delete app data, cache, stored secrets and retained configuration", options.DeleteData)
-            + Choice("deleteBackups", "Delete backups", options.DeleteBackups)
-            + Choice("deleteSource", "Delete source checkout", options.DeleteSource)
+            + choice
             + $"<details{(options.IgnoreRuntimeErrors ? " open" : "")}><summary>Advanced options</summary>"
-            + Choice("ignoreRuntimeErrors", "Ignore runtime errors", options.IgnoreRuntimeErrors)
-            + "<p class=muted>Continue even if services fail to stop. Some processes or containers may keep running. This requires keeping the source checkout.</p>"
+            + $"<p><label><input type=checkbox name=ignoreRuntimeErrors value=true{(options.IgnoreRuntimeErrors ? " checked" : "")}><span>Ignore runtime errors</span></label></p>"
+            + "<p class=muted>Continue even if services fail to stop. Some processes or containers may keep running. This requires keeping app data.</p>"
             + "</details></fieldset>"
-            + $"<p class=warning role=alert id=conflict{(options.DeleteSource && options.IgnoreRuntimeErrors ? "" : " hidden")}>Choose either Delete source checkout or Ignore runtime errors before confirming removal.</p>";
+            + (options.DeleteRuntimeState
+                ? $"<p class=warning role=alert id=conflict{(options.DeleteAppDirectory && options.IgnoreRuntimeErrors ? "" : " hidden")}>Full removal requires a successful runtime shutdown. Clear Ignore runtime errors or keep app data.</p>"
+                : "");
     }
 
-    private static string RenderRemovalSummary(string id, AppRemoveRequest options)
+    private static string RenderRemovalSummary(string id, AppRemovalPlan plan)
     {
-        static string Item(string name, string label, bool delete) =>
-            $"<div><dt>{label}</dt><dd>{(delete ? $"<input type=hidden name={name} value=true><strong>Delete</strong>" : "Keep")}</dd></div>";
+        var options = plan.Options;
+        var delete = options.DeleteAppDirectory;
+        string Item(string label) => $"<div><dt>{label}</dt><dd>{(delete ? "<strong>Delete</strong>" : "Keep")}</dd></div>";
         return $"<div class=removal-heading><h2>Review choices</h2><a href=\"/install/confirm/{id}\">Edit choices</a></div>"
+            + (delete ? "<input type=hidden name=deleteAll value=true>" : "")
             + "<dl class=removal-summary>"
-            + Item("deleteData", "App data, cache, stored secrets and retained configuration", options.DeleteData)
-            + Item("deleteBackups", "Backups", options.DeleteBackups)
-            + Item("deleteSource", "Hosty-managed source checkout", options.DeleteSource)
+            + Item($"App folder <code>apps/{WebUtility.HtmlEncode(plan.AppId)}</code>" + (delete ? " and all its contents" : " for reinstallation"))
+            + Item("Data, settings, stored secrets, cache and logs")
+            + Item("Hosty backups for this app")
+            + (plan.SourceReview?.HasManagedSource == true ? Item("Local source checkout") : "")
             + "</dl>"
             + (options.IgnoreRuntimeErrors
                 ? "<input type=hidden name=ignoreRuntimeErrors value=true><p class=warning>Ignore runtime errors is on. Processes or containers may keep running after removal.</p>"
@@ -98,12 +106,12 @@ internal static partial class InstallationApprovalEndpoints
         const conflict = document.getElementById('conflict');
         if (conflict) {
           const check = () => {
-            const source = form.elements.deleteSource;
-            const invalid = source.checked && form.elements.ignoreRuntimeErrors.checked;
+            const full = form.elements.deleteAll;
+            const invalid = full.checked && form.elements.ignoreRuntimeErrors.checked;
             const previous = document.getElementById('source-check');
-            if (previous) previous.hidden = source.checked !== source.defaultChecked;
+            if (previous) previous.hidden = full.checked !== full.defaultChecked;
             const warning = document.getElementById('source-warning');
-            if (warning) warning.hidden = !source.checked;
+            if (warning) warning.hidden = !full.checked;
             conflict.hidden = !invalid;
             form.querySelector('.primary').disabled = invalid;
           };

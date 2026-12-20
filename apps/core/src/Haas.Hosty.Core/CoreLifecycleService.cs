@@ -2991,14 +2991,21 @@ internal sealed partial class CoreLifecycleService(
         await RequireStorageLayoutSettledAsync(appId, cancellationToken);
         await ClearUpdateAvailability(appId);
         var app = await apps.GetAppAsync(appId, cancellationToken);
+        if (request.DeleteAppDirectory)
+        {
+            if (app?.Id != appId || request != AppRemoveRequest.FullRemoval())
+                throw new AppLifecycleException("removal_request_invalid", "Review full removal for the installed app first.");
+            RequireRemovalRoots(appId, inspectContents: false, cancellationToken);
+        }
         var runtimeRemoved = false;
         if (app is not null && !string.IsNullOrWhiteSpace(app.ManifestPath))
         {
             try
             {
                 var selection = await LoadSelectionForAppAsync(app, cancellationToken);
+                var context = await CreateRuntimeContextAsync(app, selection, cancellationToken);
                 var removed = await ResolveAdapter(selection.RuntimeProfile.Type).RemoveAsync(
-                    await CreateRuntimeContextAsync(app, selection, cancellationToken), cancellationToken);
+                    context with { ConfirmServiceAbsence = request.DeleteAppDirectory }, cancellationToken);
                 runtimeRemoved = removed.RuntimeState == "removed" && !HasUnsettledLocalStorageWriter(app, selection);
             }
             catch (Exception ex) when (ex is AppLifecycleException or AppManifestException)
@@ -3008,6 +3015,13 @@ internal sealed partial class CoreLifecycleService(
                     throw;
                 }
             }
+        }
+
+        if (request.DeleteAppDirectory)
+        {
+            if (!runtimeRemoved)
+                throw new AppLifecycleException("removal_runtime_unverified", "Hosty could not verify that all services stopped. App files were kept.");
+            RequireRemovalRoots(appId, inspectContents: true, cancellationToken);
         }
 
         if (request.DeleteSource)
@@ -3020,8 +3034,9 @@ internal sealed partial class CoreLifecycleService(
                 throw new AppLifecycleException("removal_source_changed", "Source changed while stopping the runtime. Files are kept; review removal again.");
             try
             {
+                // Git pack files can be read-only on Windows. Only clean the reviewed, managed roots.
                 foreach (var source in safety.DeletionPaths(appId))
-                    if (Directory.Exists(source)) Directory.Delete(source, recursive: true);
+                    CoreOwnedDirectoryCleanup.Delete(source);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -3047,7 +3062,7 @@ internal sealed partial class CoreLifecycleService(
                 logger.LogWarning(ex, "Failed to retain configuration for app {AppId} during uninstall.", appId);
             }
         }
-        else if (request.DeleteData)
+        else if (request.DeleteData && !request.DeleteAppDirectory)
         {
             // Repeating cleanup after uninstall must not drop the provenance of source kept on disk.
             // Read strictly: an unreadable retention record cannot authorize losing that binding.
@@ -3066,13 +3081,30 @@ internal sealed partial class CoreLifecycleService(
 
         // Removal revokes agent offers even when the operator retains runtime state.
         await (agentPolicies ?? new AgentPolicyStore(paths)).ChangeAsync(appId, null, cancellationToken);
-        if (request.DeleteRuntimeState)
+        if (request.DeleteAppDirectory)
+        {
+            var gate = backups.AppInitiatedGate(appId);
+            await gate.WaitAsync(cancellationToken);
+            try
+            {
+                await backups.DeleteAllBackupsAsync(appId, cancellationToken);
+                // The registry lock fences state and secret writes through the final directory removal.
+                await apps.RemoveAppAsync(appId, cancellationToken);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                logger.LogWarning(ex, "Full removal did not finish for {AppId}.", appId);
+                throw new AppLifecycleException("app_cleanup_failed", "Full removal is incomplete. Check the app folder and backups before retrying.");
+            }
+            finally { gate.Release(); }
+        }
+        else if (request.DeleteRuntimeState)
         {
             TryDelete(Path.Combine(GetAppRoot(appId), "state.json"));
             TryDelete(Path.Combine(GetAppRoot(appId), "manifest.json"));
         }
 
-        if (request.DeleteData)
+        if (!request.DeleteAppDirectory && request.DeleteData)
         {
             TryDeleteDirectory(GetAppDataPath(appId));
             // The cache follows the data directory's fate: it is keyed by identities in the app's own
@@ -3093,7 +3125,7 @@ internal sealed partial class CoreLifecycleService(
             }
         }
 
-        if (request.DeleteBackups)
+        if (!request.DeleteAppDirectory && request.DeleteBackups)
         {
             await backups.DeleteAllBackupsAsync(appId, cancellationToken);
         }
@@ -3113,7 +3145,7 @@ internal sealed partial class CoreLifecycleService(
             }
         }
 
-        TryDeleteDirectoryIfEmpty(GetAppRoot(appId));
+        if (!request.DeleteAppDirectory) TryDeleteDirectoryIfEmpty(GetAppRoot(appId));
         // Telemetry now lives in the backend, which ages out an uninstalled app's data via retention
         // (Core no longer holds a per-app store to purge here).
         await ReconcileIngressAsync(cancellationToken);
@@ -7205,7 +7237,16 @@ internal sealed record AppRemoveRequest(
     bool DeleteData = false,
     bool DeleteBackups = false,
     bool DeleteSource = false,
-    bool IgnoreRuntimeErrors = false);
+    bool IgnoreRuntimeErrors = false)
+{
+    // Included in the decision digest and audit, but never settable by a JSON caller.
+    // The old combination of granular flags does not authorize deleting arbitrary app files.
+    public bool DeleteAppDirectory { get; private init; }
+
+    internal static AppRemoveRequest FullRemoval(bool ignoreRuntimeErrors = false)
+        => new(DeleteData: true, DeleteBackups: true, DeleteSource: true, IgnoreRuntimeErrors: ignoreRuntimeErrors)
+        { DeleteAppDirectory = true };
+}
 
 // Read-only preview of what an uninstall would affect, for the confirmation surfaces (Shell's remove
 // panel, `hosty setup`). Advisory by contract: nothing here blocks a removal, and an app that affects

@@ -7,7 +7,7 @@ public sealed partial class CoreLifecycleServiceTests
     private static async Task<(LifecycleFixture Fixture, WorkspaceOwner Owner, DevelopmentWorkspaceService Workspaces,
         DevelopmentWorkspace Tree, AppCreationResult Created, LocalAppHandoffRequest Request)> LocalHandoffFixture(bool shortPaths = false)
     {
-        var f = await LifecycleFixture.CreateAsync(shortPaths: shortPaths);
+        var f = await LifecycleFixture.CreateAsync(shortPaths: shortPaths || OperatingSystem.IsWindows());
         var owner = WorkspaceTestOwner(f);
         var input = NewApp();
         var created = await f.Service.CreateLocalAppAsync(owner, input, null, default);

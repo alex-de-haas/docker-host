@@ -51,6 +51,11 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
     // deletion decision so a previously computed plan cannot remove a newly protected archive.
     private readonly ConcurrentDictionary<string, SemaphoreSlim> retentionGates = new(StringComparer.Ordinal);
 
+    // A service can request a backup while starting, so it cannot take the lifecycle operation
+    // lock. Full removal takes this gate after stopping the runtime, through registry deletion.
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> appBackupGates = new(StringComparer.Ordinal);
+    internal SemaphoreSlim AppInitiatedGate(string appId) => appBackupGates.GetOrAdd(appId, _ => new(1, 1));
+
     private string WorkspaceReturnFile(string appId) => Path.Combine(GetBackupRoot(appId), "workspace-return");
     private Task<WorkspaceReturnBackup?> ReadWorkspaceReturnBackupAsync(string appId, CancellationToken ct)
         => JsonStorage.ReadAsync<WorkspaceReturnBackup>(WorkspaceReturnFile(appId), ct);
@@ -270,11 +275,7 @@ internal sealed partial class AppBackupService(CoreDataPaths paths, IClock clock
     public Task DeleteAllBackupsAsync(string appId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var backupRoot = GetBackupRoot(appId);
-        if (Directory.Exists(backupRoot))
-        {
-            Directory.Delete(backupRoot, recursive: true);
-        }
+        CoreOwnedDirectoryCleanup.Delete(GetBackupRoot(appId), cancellationToken);
 
         return Task.CompletedTask;
     }

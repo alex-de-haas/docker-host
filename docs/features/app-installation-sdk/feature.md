@@ -1,6 +1,6 @@
 ---
 created: 2026-09-18
-updated: 2026-12-19
+updated: 2026-12-20
 summary: A shared install dialog for Marketplace and Shell, with final authorization on a separate Core-origin confirmation page.
 components: [packages/app-sdk, apps/marketplace, apps/shell, apps/core]
 ---
@@ -131,11 +131,19 @@ reflects and preserves that flag rather than offering another checkbox.
 The isolated Core page shows the requester, target ID/name/version, a short runtime-state
 explanation, stop/removal warning, permanent deletion warning and advisory dependency/publication
 impact. It also shows the active-Shell availability warning and recovery hint when applicable.
-The first step offers data, backups and the source checkout. Advanced options contains
-Ignore runtime errors and opens automatically when that option is selected. Continue always
-rechecks impact and source facts for the same installation, including when all defaults are kept.
-The second step lists what Hosty deletes and keeps. Edit choices returns to the prefilled first
-step and invalidates the previous confirmation. Only Confirm removal submits the reviewed choice.
+The first step offers one **Delete all app data** checkbox, initially unchecked. Keeping data
+preserves settings, secrets, cache, backups and managed source for reinstallation. Checking it
+requests removal of the entire app folder (including logs and other local files), Hosty backups
+for this app and both current and legacy managed checkouts. Source appears in the summary only
+when a managed checkout exists. Advanced options contains Ignore runtime errors, which is
+incompatible with full removal. A request that explicitly preserves runtime state cannot delete
+the folder. Caller-supplied cleanup flags never preselect full removal.
+
+Continue always rechecks impact and source facts for the same installation. The second step lists
+what Hosty deletes and keeps. Edit choices returns to the prefilled first step and invalidates the
+previous confirmation. Only Confirm removal submits the reviewed choice. The digest and audit
+include the distinct full-folder decision. Legacy API and CLI flags retain their granular meaning
+even when all three cleanup flags are true.
 
 Both steps show a spinner and a status message while submitting. The page blocks repeat actions
 and preserves the submitted button and options. Core consumes the page nonce before starting
@@ -143,6 +151,9 @@ the review and issues a new nonce for the result. A stale nonce or digest cannot
 options. Legacy decisions without either review field retain their frozen prepared choices.
 App submit payloads cannot change cleanup flags.
 
+Full removal requires verified runtime shutdown. Core checks managed directory boundaries and
+does not follow links to external data. The registry lock fences state and secret writes through
+folder deletion. Incomplete cleanup is reported as a failure. Files already removed are not restored.
 Source deletion retains its bounded source review, repository admission and execution-time checks.
 Combining source deletion with ignored runtime errors or unverifiable source contents keeps
 the choices editable and shows a warning. Core withholds the confirmation action and revalidates
@@ -300,6 +311,8 @@ Verification at the same baseline passes:
   fresh impact/source facts, nonce/digest rotation, legacy frozen decisions and explicit runtime-state
   compatibility. Cover unsafe source choices, denial/replay, missing or reinstalled targets, revoked
   grants and trusted operator cleanup.
+- Verify that full removal clears extra app files without affecting link targets or sibling apps.
+  Verify retention on failed runtime verification, edited source and ordinary uninstall.
 - Test both removal steps with default and changed choices, editing, double submission, the form
   script hash, progress until completion, error visibility and narrow layouts.
 - Test administrator-only Apps Uninstall and direct Core review from every Shell removal entry.

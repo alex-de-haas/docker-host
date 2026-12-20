@@ -45,8 +45,10 @@ public sealed class RemovalApprovalHttpTests
         Assert.Contains(Target, html);
         Assert.Contains("&lt;Target&gt;", html);
         Assert.DoesNotContain("<Target>", html);
+        // Even a caller requesting every granular flag cannot opt the user into deleting the folder.
+        Assert.Contains("type=checkbox name=deleteAll value=true>", html);
         foreach (var name in new[] { "deleteData", "deleteBackups", "deleteSource" })
-            Assert.Contains($"type=checkbox name={name} value=true{(destructive ? " checked" : "")}>", html);
+            Assert.DoesNotContain($"name={name}", html);
         Assert.Contains("type=checkbox name=ignoreRuntimeErrors value=true>", html);
         Assert.Contains("Runtime state is deleted.", html);
         var nonce = Nonce(html);
@@ -61,6 +63,7 @@ public sealed class RemovalApprovalHttpTests
         Assert.Null(await Apps(host).GetAppAsync(Target));
         Assert.NotNull(await Apps(host).GetAppAsync(Caller));
         foreach (var file in DataFiles(host)) Assert.Equal(!destructive, File.Exists(file));
+        Assert.True(File.Exists(ExtraFile(host)));
         using var replay = await Decide(browser, id, nonce, "approve");
         Assert.Equal(HttpStatusCode.Conflict, replay.StatusCode);
     }
@@ -133,15 +136,17 @@ public sealed class RemovalApprovalHttpTests
     {
         await using var host = await CoreHttpHarness.StartAsync();
         using var app = await Setup(host);
-        var id = await Prepare(app, Internal, true);
+        var id = await Prepare(app, Internal, false);
         (await app.PostAsJsonAsync($"{Internal}/{id}/submit", new { })).EnsureSuccessStatusCode();
         using var browser = Browser(host);
-        var html = await browser.GetStringAsync($"/install/confirm/{id}");
+        var original = await browser.GetStringAsync($"/install/confirm/{id}");
+        using var changed = await DecideChoices(browser, id, original, "removal-options", deleteAll: true);
+        var html = await changed.Content.ReadAsStringAsync();
         Assert.Contains("Source and workspace state", html);
         Assert.Contains("No Git history", html);
         var source = host.Services.GetRequiredService<CoreDataPaths>().ResolveManagedCheckoutPath(Target);
         await File.WriteAllTextAsync(Path.Combine(source, "keep.txt"), "changed after review");
-        (await Decide(browser, id, Nonce(html), "approve")).EnsureSuccessStatusCode();
+        (await DecideChoices(browser, id, html, "approve", deleteAll: true)).EnsureSuccessStatusCode();
         Assert.Equal("failed", await Wait(host, id));
         Assert.Equal("changed after review", await File.ReadAllTextAsync(Path.Combine(source, "keep.txt")));
         Assert.NotNull(await Apps(host).GetAppAsync(Target));
@@ -154,16 +159,15 @@ public sealed class RemovalApprovalHttpTests
     [InlineData("approve", true, false)]
     [InlineData("removal-options", false, false)]
     [InlineData("removal-options", true, false)]
-    [InlineData("removal-options", true, true)]
-    public async Task CoreCleanupChoices_RequireNewReviewBeforeExecution(string decision, bool deleteData, bool deleteAll)
+    [InlineData("removal-options", false, true)]
+    public async Task CoreCleanupChoices_RequireNewReviewBeforeExecution(string decision, bool deleteAll, bool callerRequestedCleanup)
     {
         await using var host = await CoreHttpHarness.StartAsync();
         using var app = await Setup(host);
-        var id = await Prepare(app, Internal, false);
+        var id = await Prepare(app, Internal, callerRequestedCleanup);
         (await app.PostAsJsonAsync($"{Internal}/{id}/submit", new { })).EnsureSuccessStatusCode();
         using var browser = Browser(host);
-        Task<HttpResponseMessage> Submit(string html, string action) =>
-            DecideChoices(browser, id, html, action, deleteData: deleteData, deleteSource: deleteAll, deleteBackups: deleteAll);
+        Task<HttpResponseMessage> Submit(string html, string action) => DecideChoices(browser, id, html, action, deleteAll);
         using var page = await browser.GetAsync($"/install/confirm/{id}");
         var original = await AssertRemovalForm(page, "Reviewing choices…");
         Assert.Contains("value=removal-options", original);
@@ -172,20 +176,18 @@ public sealed class RemovalApprovalHttpTests
         Assert.DoesNotContain("Review cleanup choices", original);
         var advanced = Regex.Match(original, @"<details>\s*<summary>Advanced options</summary>.*?</details>", RegexOptions.Singleline).Value;
         Assert.Contains("name=ignoreRuntimeErrors", advanced);
-        Assert.Equal(3, Regex.Matches(original.Replace(advanced, ""), "<input type=checkbox").Count);
+        Assert.Single(Regex.Matches(original.Replace(advanced, ""), "<input type=checkbox"));
+        Assert.Contains("type=checkbox name=deleteAll value=true>", original);
+        Assert.Contains("Delete all app data", original);
         Assert.DoesNotContain("name=deleteRuntimeState", original);
         using var changed = await Submit(original, decision);
         var review = await AssertRemovalForm(changed, "Removing app…");
         Assert.Contains("value=approve", review);
         Assert.Contains("Confirm removal", review);
-        if (!deleteAll) Assert.Contains("Keep", review);
-        if (deleteData) Assert.Contains("Delete", review);
         Assert.DoesNotContain("<input type=checkbox", review);
         Assert.DoesNotContain("value=removal-options", review);
-        Assert.Equal(deleteAll, review.Contains("type=hidden name=deleteBackups value=true"));
-        Assert.Equal(deleteAll, review.Contains("type=hidden name=deleteSource value=true"));
-        Assert.Equal(deleteData, review.Contains("type=hidden name=deleteData value=true"));
-        Assert.Equal(deleteData, review.Contains("This cannot be undone"));
+        Assert.Equal(deleteAll, review.Contains("type=hidden name=deleteAll value=true"));
+        Assert.Equal(deleteAll, review.Contains("This cannot be undone"));
         Assert.NotEqual(Nonce(original), Nonce(review));
         Assert.Equal("pending", host.Services.GetRequiredService<InstallationApprovalStore>().Get(id).Status);
         await AssertIntact(host);
@@ -198,10 +200,47 @@ public sealed class RemovalApprovalHttpTests
         using var replay = await Submit(review, "approve");
         Assert.Equal(HttpStatusCode.Conflict, replay.StatusCode);
         var paths = host.Services.GetRequiredService<CoreDataPaths>();
-        Assert.Equal(!deleteData, File.Exists(Path.Combine(paths.AppsRoot, Target, "data", "keep.txt")));
-        Assert.Equal(!deleteData, File.Exists(Path.Combine(paths.AppsRoot, Target, "cache", "keep.txt")));
-        Assert.Equal(!deleteAll, File.Exists(Path.Combine(paths.BackupsRoot, Target, "keep.txt")));
-        Assert.Equal(!deleteAll, File.Exists(Path.Combine(paths.ResolveManagedCheckoutPath(Target), "keep.txt")));
+        foreach (var file in DataFiles(host).Append(ExtraFile(host))) Assert.Equal(!deleteAll, File.Exists(file));
+        Assert.Equal(!deleteAll, Directory.Exists(Path.Combine(paths.AppsRoot, Target)));
+    }
+
+    [Fact]
+    public async Task RemovalWithoutManagedSource_OmitsCheckoutFromBothSteps()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        using var app = await Setup(host, withSource: false);
+        var id = await Prepare(app, Internal, false);
+        (await app.PostAsJsonAsync($"{Internal}/{id}/submit", new { })).EnsureSuccessStatusCode();
+        using var browser = Browser(host);
+        var original = await browser.GetStringAsync($"/install/confirm/{id}");
+        Assert.DoesNotContain("source checkout", original, StringComparison.OrdinalIgnoreCase);
+        using var changed = await DecideChoices(browser, id, original, "removal-options", deleteAll: true);
+        var review = await AssertRemovalForm(changed, "Removing app…");
+        Assert.Contains("Confirm removal", review);
+        Assert.DoesNotContain("source checkout", review, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task FullRemoval_RequiresConfirmationOfTheExactFolderDecision()
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        using var app = await Setup(host);
+        var id = await Prepare(app, Internal, true);
+        (await app.PostAsJsonAsync($"{Internal}/{id}/submit", new { })).EnsureSuccessStatusCode();
+        using var browser = Browser(host);
+        var original = await browser.GetStringAsync($"/install/confirm/{id}");
+        var entry = host.Services.GetRequiredService<InstallationApprovalStore>().Get(id);
+        var granular = entry.RemovalPlan!;
+        Assert.False(granular.Options.DeleteAppDirectory);
+        using var changed = await DecideChoices(browser, id, original, "removal-options", deleteAll: true);
+        var review = await changed.Content.ReadAsStringAsync();
+        Assert.Contains("apps/example.target", review);
+        Assert.Contains("Local source checkout", review);
+        Assert.True(entry.RemovalPlan!.Options.DeleteAppDirectory);
+        Assert.NotEqual(granular.DecisionDigest, entry.RemovalPlan.DecisionDigest);
+        using var forged = await Decide(browser, id, Nonce(review), "approve");
+        Assert.Equal(HttpStatusCode.Conflict, forged.StatusCode);
+        await AssertIntact(host);
     }
 
     [Fact]
@@ -214,22 +253,22 @@ public sealed class RemovalApprovalHttpTests
         using var browser = Browser(host);
         var path = $"/install/confirm/{id}";
         var original = await browser.GetStringAsync(path);
-        using var changed = await DecideChoices(browser, id, original, "removal-options", deleteData: true);
+        using var changed = await DecideChoices(browser, id, original, "removal-options", deleteAll: true);
         var review = await changed.Content.ReadAsStringAsync();
         Assert.Contains($"href=\"{path}\"", review);
         Assert.Contains("Edit choices", review);
         var edit = await browser.GetStringAsync(path);
-        Assert.Contains("name=deleteData value=true checked", edit);
+        Assert.Contains("name=deleteAll value=true checked", edit);
         Assert.DoesNotContain("value=approve", edit);
-        using var stale = await DecideChoices(browser, id, review, "approve", deleteData: true);
+        using var stale = await DecideChoices(browser, id, review, "approve", deleteAll: true);
         Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
-        using var again = await DecideChoices(browser, id, edit, "approve", deleteData: true);
+        using var again = await DecideChoices(browser, id, edit, "approve", deleteAll: true);
         var updated = await again.Content.ReadAsStringAsync();
         Assert.Contains("Confirm removal", updated);
-        using var cancel = await DecideChoices(browser, id, updated, "deny", deleteData: true);
+        using var cancel = await DecideChoices(browser, id, updated, "deny", deleteAll: true);
         cancel.EnsureSuccessStatusCode();
         Assert.Equal("denied", await Wait(host, id));
-        using var replay = await DecideChoices(browser, id, updated, "approve", deleteData: true);
+        using var replay = await DecideChoices(browser, id, updated, "approve", deleteAll: true);
         Assert.Equal(HttpStatusCode.Conflict, replay.StatusCode);
         await AssertIntact(host);
     }
@@ -268,7 +307,10 @@ public sealed class RemovalApprovalHttpTests
     [InlineData("digest")]
     [InlineData("origin")]
     [InlineData("reinstall")]
-    [InlineData("duplicate-choice")]
+    [InlineData("deleteAll")]
+    [InlineData("deleteData")]
+    [InlineData("deleteBackups")]
+    [InlineData("deleteSource")]
     public async Task CleanupChoiceChanges_RejectStaleOrUntrustedForms(string change)
     {
         await using var host = await CoreHttpHarness.StartAsync();
@@ -279,9 +321,10 @@ public sealed class RemovalApprovalHttpTests
         var review = await browser.GetStringAsync($"/install/confirm/{id}");
         if (change == "reinstall")
             await Apps(host).UpsertAppAsync((await Apps(host).GetAppAsync(Target))! with { InstalledAt = DateTimeOffset.UtcNow.AddDays(1) });
-        using var response = await DecideChoices(browser, id, review, "removal-options", deleteData: true,
+        using var response = await DecideChoices(browser, id, review, "removal-options", deleteAll: true,
             digest: change == "digest" ? "forged" : null,
-            origin: change == "origin" ? "http://market.example" : "http://localhost", duplicateData: change == "duplicate-choice");
+            origin: change == "origin" ? "http://market.example" : "http://localhost",
+            extraChoice: change.StartsWith("delete", StringComparison.Ordinal) ? change : null);
         Assert.Equal(change == "origin" ? HttpStatusCode.Forbidden : HttpStatusCode.Conflict, response.StatusCode);
         Assert.Equal("pending", host.Services.GetRequiredService<InstallationApprovalStore>().Get(id).Status);
         await AssertIntact(host);
@@ -321,13 +364,13 @@ public sealed class RemovalApprovalHttpTests
         (await app.PostAsJsonAsync($"{Internal}/{id}/submit", new { })).EnsureSuccessStatusCode();
         using var browser = Browser(host);
         var review = await browser.GetStringAsync($"/install/confirm/{id}");
-        (await DecideChoices(browser, id, review, "deny", deleteData: true)).EnsureSuccessStatusCode();
+        (await DecideChoices(browser, id, review, "deny", deleteAll: true)).EnsureSuccessStatusCode();
         Assert.Equal("denied", await Wait(host, id));
         await AssertIntact(host);
     }
 
     [Fact]
-    public async Task SourceDeletionAndIgnoredRuntimeErrors_CannotBeApprovedTogether()
+    public async Task FullRemovalAndIgnoredRuntimeErrors_CannotBeApprovedTogether()
     {
         await using var host = await CoreHttpHarness.StartAsync();
         using var app = await Setup(host);
@@ -335,15 +378,15 @@ public sealed class RemovalApprovalHttpTests
         (await app.PostAsJsonAsync($"{Internal}/{id}/submit", new { })).EnsureSuccessStatusCode();
         using var browser = Browser(host);
         var original = await browser.GetStringAsync($"/install/confirm/{id}");
-        using var changed = await DecideChoices(browser, id, original, "removal-options", deleteSource: true, ignoreRuntimeErrors: true);
+        using var changed = await DecideChoices(browser, id, original, "removal-options", deleteAll: true, ignoreRuntimeErrors: true);
         changed.EnsureSuccessStatusCode();
         var review = await changed.Content.ReadAsStringAsync();
-        Assert.Contains("Choose either Delete source checkout or Ignore runtime errors", review);
+        Assert.Contains("Full removal requires a successful runtime shutdown.", review);
         Assert.Contains("<details open>", review);
         Assert.Contains("name=ignoreRuntimeErrors value=true checked", review);
         Assert.Contains("value=removal-options", review);
         Assert.DoesNotContain("value=approve", review);
-        using var forged = await DecideChoices(browser, id, review, "approve", deleteSource: true, ignoreRuntimeErrors: true);
+        using var forged = await DecideChoices(browser, id, review, "approve", deleteAll: true, ignoreRuntimeErrors: true);
         forged.EnsureSuccessStatusCode();
         Assert.DoesNotContain("value=approve", await forged.Content.ReadAsStringAsync());
         Assert.Equal("pending", host.Services.GetRequiredService<InstallationApprovalStore>().Get(id).Status);
@@ -363,10 +406,17 @@ public sealed class RemovalApprovalHttpTests
         using var browser = Browser(host);
         var original = await browser.GetStringAsync($"/install/confirm/{id}");
         Assert.Contains("Runtime state is kept for this request.", original);
-        using var changed = await DecideChoices(browser, id, original, "removal-options", deleteData: true);
+        Assert.DoesNotContain("name=deleteAll", original);
+        using var forged = await DecideChoices(browser, id, original, "removal-options", deleteAll: true);
+        Assert.Equal(HttpStatusCode.Conflict, forged.StatusCode);
+        using var changed = await DecideChoices(browser, id, original, "removal-options");
         changed.EnsureSuccessStatusCode();
-        Assert.Contains("Runtime state is kept for this request.", await changed.Content.ReadAsStringAsync());
+        var review = await changed.Content.ReadAsStringAsync();
+        Assert.Contains("Runtime state is kept for this request.", review);
+        Assert.DoesNotContain("name=deleteAll", review);
         Assert.False(host.Services.GetRequiredService<InstallationApprovalStore>().Get(id).RemovalPlan!.Options.DeleteRuntimeState);
+        (await DecideChoices(browser, id, review, "approve")).EnsureSuccessStatusCode();
+        Assert.Equal("succeeded", await Wait(host, id));
         await AssertIntact(host);
     }
 
@@ -385,8 +435,8 @@ public sealed class RemovalApprovalHttpTests
     }
 
     private static Task<HttpResponseMessage> DecideChoices(HttpClient client, string id, string review, string decision,
-        bool deleteData = false, bool deleteSource = false, bool deleteBackups = false, bool ignoreRuntimeErrors = false,
-        string? digest = null, string origin = "http://localhost", bool duplicateData = false)
+        bool deleteAll = false, bool ignoreRuntimeErrors = false, string? digest = null,
+        string origin = "http://localhost", string? extraChoice = null)
     {
         var values = new List<KeyValuePair<string, string>> {
             new("nonce", Nonce(review)), new("decision", decision), new("removalOptions", "true"),
@@ -394,10 +444,8 @@ public sealed class RemovalApprovalHttpTests
             // A Core review never accepts a replacement target or an editable runtime-state flag.
             new("removeAppId", Caller), new("deleteRuntimeState", "false"),
         };
-        if (deleteData) values.Add(new("deleteData", "true"));
-        if (duplicateData) values.Add(new("deleteData", "true"));
-        if (deleteSource) values.Add(new("deleteSource", "true"));
-        if (deleteBackups) values.Add(new("deleteBackups", "true"));
+        if (deleteAll) values.Add(new("deleteAll", "true"));
+        if (extraChoice is not null) values.Add(new(extraChoice, "true"));
         if (ignoreRuntimeErrors) values.Add(new("ignoreRuntimeErrors", "true"));
         return client.SendAsync(new HttpRequestMessage(HttpMethod.Post, $"/install/confirm/{id}") {
             Content = new FormUrlEncodedContent(values), Headers = { { "Origin", origin } },
@@ -405,26 +453,40 @@ public sealed class RemovalApprovalHttpTests
     }
 
     private static object Options(bool destructive) => new { deleteRuntimeState = true, deleteData = destructive,
-        deleteBackups = destructive, deleteSource = destructive, ignoreRuntimeErrors = false };
+        // A caller cannot opt into full folder deletion, even by sending the server-only field.
+        deleteBackups = destructive, deleteSource = destructive, deleteAppDirectory = destructive, ignoreRuntimeErrors = false };
     private static AppRegistryStore Apps(CoreHttpHarness host) => host.Services.GetRequiredService<AppRegistryStore>();
-    private static IEnumerable<string> DataFiles(CoreHttpHarness host)
+    private static string ExtraFile(CoreHttpHarness host) =>
+        Path.Combine(host.Services.GetRequiredService<CoreDataPaths>().AppsRoot, Target, "other.txt");
+    private static IEnumerable<string> DataFiles(CoreHttpHarness host, bool withSource = true)
     {
         var paths = host.Services.GetRequiredService<CoreDataPaths>();
-        foreach (var dir in new[] { Path.Combine(paths.AppsRoot, Target, "data"), Path.Combine(paths.AppsRoot, Target, "cache"),
-            paths.ResolveManagedCheckoutPath(Target), Path.Combine(paths.BackupsRoot, Target) })
-            yield return Path.Combine(dir, "keep.txt");
+        yield return Path.Combine(paths.AppsRoot, Target, "data", "keep.txt");
+        yield return Path.Combine(paths.AppsRoot, Target, "cache", "keep.txt");
+        yield return Path.Combine(paths.BackupsRoot, Target, "keep.txt");
+        if (withSource) yield return Path.Combine(paths.ResolveManagedCheckoutPath(Target), "keep.txt");
     }
-    private static async Task<HttpClient> Setup(CoreHttpHarness host)
+    private static async Task<HttpClient> Setup(CoreHttpHarness host, bool withSource = true)
     {
         var client = await AppManagementHttpTests.CreateAppClient(host, Caller, [CoreAppPermissions.Install]);
         await host.Services.GetRequiredService<UserDirectoryStore>().UpdateAsync(s => s with {
             Sessions = s.Sessions.Select(session => session with { BrowserOrigin = "http://localhost" }).ToArray(),
         });
+        // A stopped local service exercises real runtime removal without starting any process.
+        var paths = host.Services.GetRequiredService<CoreDataPaths>();
+        var root = Directory.CreateDirectory(Path.Combine(paths.AppsRoot, Target)).FullName;
+        var manifest = Path.Combine(root, "manifest.json");
+        await File.WriteAllTextAsync(manifest, """
+            {"schemaVersion":"app.0.1","id":"example.target","name":"Target","version":"1.0.0",
+             "runtimeProfiles":[{"key":"local","type":"localCommand","default":true}],"defaultRuntime":"local",
+             "services":[{"key":"app","runtimes":{"local":{"type":"localCommand","command":"echo unused","workingDirectory":"."}}}]}
+            """);
         var now = DateTimeOffset.UtcNow;
         await Apps(host).UpsertAppAsync(new AppRecord(Target, "<Target>", null, "1.0.0", "runtime", false,
-            "manifest", null, null, "dev", "installed", "stopped", null, null, [], new Dictionary<string, AppSettingValue>(),
+            "manifest", manifest, null, "local", "installed", "stopped", null, null, [], new Dictionary<string, AppSettingValue>(),
             [], [], [], now, now));
-        foreach (var file in DataFiles(host)) { Directory.CreateDirectory(Path.GetDirectoryName(file)!); await File.WriteAllTextAsync(file, "original"); }
+        await File.WriteAllTextAsync(ExtraFile(host), "original");
+        foreach (var file in DataFiles(host, withSource)) { Directory.CreateDirectory(Path.GetDirectoryName(file)!); await File.WriteAllTextAsync(file, "original"); }
         return client;
     }
     private static HttpClient Browser(CoreHttpHarness host)
@@ -457,6 +519,6 @@ public sealed class RemovalApprovalHttpTests
     private static async Task AssertIntact(CoreHttpHarness host)
     {
         Assert.NotNull(await Apps(host).GetAppAsync(Target));
-        foreach (var file in DataFiles(host)) Assert.Equal("original", await File.ReadAllTextAsync(file));
+        foreach (var file in DataFiles(host).Append(ExtraFile(host))) Assert.Equal("original", await File.ReadAllTextAsync(file));
     }
 }

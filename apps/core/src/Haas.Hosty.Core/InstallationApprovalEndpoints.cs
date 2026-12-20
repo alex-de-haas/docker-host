@@ -526,8 +526,13 @@ internal static partial class InstallationApprovalEndpoints
                             throw new AppLifecycleException("removal_request_invalid", "Choose each cleanup option once.");
                         return value == "true";
                     }
-                    var options = new AppRemoveRequest(removal.Options.DeleteRuntimeState,
-                        Choice("deleteData"), Choice("deleteBackups"), Choice("deleteSource"), Choice("ignoreRuntimeErrors"));
+                    var full = Choice("deleteAll");
+                    if (full && !removal.Options.DeleteRuntimeState || form.ContainsKey("deleteData") ||
+                        form.ContainsKey("deleteBackups") || form.ContainsKey("deleteSource"))
+                        throw new AppLifecycleException("removal_request_invalid", "Open the removal page again to review these choices.");
+                    var ignore = Choice("ignoreRuntimeErrors");
+                    var options = full ? AppRemoveRequest.FullRemoval(ignore)
+                        : new AppRemoveRequest(removal.Options.DeleteRuntimeState, IgnoreRuntimeErrors: ignore);
                     if (!entry.RemovalReviewed || options != removal.Options || form["decision"] == "removal-options")
                     {
                         var reservation = store.BeginRemovalReview(entry, nonce, sessionId);
@@ -944,11 +949,11 @@ internal static partial class InstallationApprovalEndpoints
             ? "<ul>" + string.Join("", source.Details.Select(d => $"<li>{E(d)}</li>")) + "</ul>" : "";
         return (reviewed && (options.DeleteData || options.DeleteBackups || options.DeleteSource)
                 ? "<p class=warning>Selected items will be permanently deleted. This cannot be undone through Hosty.</p>" : "")
-            + (options.DeleteSource && plan.SourceReview?.Unknown == true ? "<p class=warning id=source-warning>Source contents cannot be verified. Keep source, or resolve its reported state before reviewing deletion again.</p>" : "")
+            + (options.DeleteSource && plan.SourceReview?.Unknown == true ? "<p class=warning id=source-warning>Source contents cannot be verified. Keep app data or resolve the reported source issue before trying full removal again.</p>" : "")
             + (impact.System ? "<p class=warning>This is a system app. Its provided functions become unavailable after removal.</p>" : "")
             + (plan.AppId == ShellBootstrap.AppId ? $"<p class=warning>This is the Shell serving the Hosty web interface. Removing it takes this UI offline; Core and other apps keep running and remain reachable from the terminal. Reinstall with <code>hosty setup --with {E(plan.AppId)}</code>.</p>" : "")
             + (callerAppId == plan.AppId ? "<p class=warning>This removes the app requesting confirmation. Its interface becomes unavailable; Core continues the operation.</p>" : "")
-            + (sourceDetails.Length == 0 ? "" : reviewed
+            + (sourceDetails.Length == 0 || !reviewed && options.DeleteSource != options.DeleteAppDirectory ? "" : reviewed
                 ? $"<h2>Source and workspace state</h2>{sourceDetails}"
                 : $"<details id=source-check><summary>Source and workspace state at last check</summary>{sourceDetails}</details>")
             + (dependents.Length + consumers.Length > 0 ? $"<h2>Affected apps</h2><ul>{dependents}{consumers}</ul>" : "")

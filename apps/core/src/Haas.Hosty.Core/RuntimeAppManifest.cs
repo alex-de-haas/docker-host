@@ -2351,7 +2351,8 @@ internal sealed partial class DockerRuntimeAdapter(
     {
         foreach (var service in context.Manifest.Services)
         {
-            await RemoveContainerIfOwnedAsync(context.App.Id, BuildContainerName(config.InstanceId, context.App.Id, service.Key), cancellationToken);
+            await RemoveContainerIfOwnedAsync(context.App.Id, BuildContainerName(config.InstanceId, context.App.Id, service.Key),
+                cancellationToken, requireSuccess: context.ConfirmServiceAbsence);
         }
 
         // Drop the per-app discovery network (no-op when it was never created); containers are
@@ -2505,9 +2506,7 @@ internal sealed partial class DockerRuntimeAdapter(
             var name = namesByService[serviceKey];
             if (!parsedByName.TryGetValue(name, out var parsed))
             {
-                var stopped = !requireConfirmedAbsence || inspect.StandardError.Split('\n').Any(line =>
-                    line.TrimEnd().EndsWith("No such object: " + name, StringComparison.OrdinalIgnoreCase) ||
-                    line.TrimEnd().EndsWith("No such container: " + name, StringComparison.OrdinalIgnoreCase));
+                var stopped = !requireConfirmedAbsence || IsMissingContainer(inspect.StandardError, name);
                 services.Add(new AppRuntimeServiceHealth(serviceKey, stopped ? "stopped" : "unknown", null, null, null, null,
                     stopped ? null : "Docker could not verify the state of this container."));
                 continue;
@@ -2711,8 +2710,8 @@ internal sealed partial class DockerRuntimeAdapter(
             cancellationToken);
         if (inspect.ExitCode != 0)
         {
-            if (requireSuccess && !inspect.StandardError.Contains("No such", StringComparison.OrdinalIgnoreCase))
-                throw new AppLifecycleException("docker_state_unknown", "Cannot verify the obsolete service container owner.");
+            if (requireSuccess && !IsMissingContainer(inspect.StandardError, containerName))
+                throw new AppLifecycleException("docker_state_unknown", "Cannot verify the service container owner.");
             return;
         }
 
@@ -2737,6 +2736,11 @@ internal sealed partial class DockerRuntimeAdapter(
 
         _ = await RunDockerAsync(["rm", "-f", containerName], ignoreFailures: !requireSuccess, cancellationToken);
     }
+
+    private static bool IsMissingContainer(string error, string name)
+        => error.Split('\n').Any(line =>
+            line.TrimEnd().EndsWith("No such object: " + name, StringComparison.OrdinalIgnoreCase) ||
+            line.TrimEnd().EndsWith("No such container: " + name, StringComparison.OrdinalIgnoreCase));
 
     private async Task<bool> IsContainerRunningAsync(string containerName, CancellationToken cancellationToken)
     {

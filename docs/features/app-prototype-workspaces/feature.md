@@ -1,6 +1,6 @@
 ---
 created: 2026-10-17
-updated: 2026-12-19
+updated: 2026-12-20
 summary: Local Git app creation, child Core Docker preview, local acceptance, remote publication and versioned development guidance through Harness, MCP and CLI.
 components: [apps/core, apps/cli, apps/harness]
 ---
@@ -329,8 +329,10 @@ entries and 256 MiB of non-Git file contents. Unreadable or over-limit source is
 be deleted through that review; keeping source remains available when activity is verifiably idle.
 Source changes after review, including edits with unchanged Git status, require a fresh review.
 Core verifies the facts again after successful runtime removal. Ignoring runtime errors cannot be
-combined with source deletion. Source deletion failures retain the app record for inspection and a
-fresh review; partially completed filesystem deletion is not rolled back.
+combined with source deletion. On Windows, Core clears read-only attributes on files in current
+and legacy managed checkouts during deletion, including Git pack files. It removes links without
+following them. If cleanup fails, Core keeps the app record for inspection and a fresh review.
+Files already removed are not restored.
 
 Keeping local source retains its binding and accepted commit in the existing retained configuration
 file. Deleting app data clears settings, mounts and autostart while keeping that source provenance.
@@ -454,6 +456,8 @@ are Core/CLI 0.140.0 and Harness 0.57.0; local acceptance does not attest to reg
 - Removal/source changes reject active, pending or unreadable consumers under repository admission.
 - Legacy omitted/null sandbox-consumer lists allow idle override removal and subsequent consumer
   registration across restart, while active leases and malformed activity still block source changes.
+- Reviewed removal deletes read-only Git packs from current and legacy checkouts on Windows
+  and preserves the upstream repository.
 - Destructive review detects content-only edits; runtime failure and late edits retain source.
 - Repeated keep-source uninstall and restart preserve provenance and all retained source files;
   explicit reinstall does not accept new work or take over an old workspace.

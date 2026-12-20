@@ -100,7 +100,7 @@ public sealed class InstallationApprovalRenderingTests
             Status = "pending", RemovalPlan = removal,
         }, "nonce");
         Assert.Contains("Runtime state is deleted.", html);
-        foreach (var name in new[] { "deleteData", "deleteBackups", "deleteSource", "ignoreRuntimeErrors" })
+        foreach (var name in new[] { "deleteAll", "ignoreRuntimeErrors" })
             Assert.Contains($"type=checkbox name={name} value=true>", html);
         Assert.Contains("&lt;Dependent&gt;", html);
         Assert.Contains("&lt;api&gt;", html);

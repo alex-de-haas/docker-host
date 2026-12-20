@@ -2,6 +2,32 @@ namespace Haas.Hosty.Core;
 
 internal sealed partial class CoreLifecycleService
 {
+    // Do not infer ownership from a directory name alone. Check the roots before touching
+    // runtime files, then check again after shutdown when writers have settled.
+    private void RequireRemovalRoots(string appId, bool inspectContents, CancellationToken ct)
+    {
+        static AppLifecycleException UnsafePath() => new("removal_path_unverified",
+            "The app folder, backups or source contain an unverified path or mount. Check the app storage before full removal.");
+
+        var root = GetAppRoot(appId);
+        if (CoreDataPaths.ContainsSymbolicLink(paths.DataRoot, Path.Combine(root, "run")) ||
+            StorageFileSystem.ReadManagedEntry(paths.DataRoot, $"apps/{appId}/state.json") is not { Directory: false })
+            throw UnsafePath();
+        foreach (var path in new[] { root, CoreDataPaths.ResolveContainedPath(paths.BackupsRoot, appId),
+                     CoreDataPaths.ResolveContainedPath(paths.SourcesRoot, appId) })
+        {
+            if (CoreDataPaths.ContainsSymbolicLink(paths.DataRoot, path)) throw UnsafePath();
+            if (path != root && !Path.Exists(path)) continue;
+            var relative = Path.GetRelativePath(paths.DataRoot, path).Replace(Path.DirectorySeparatorChar, '/');
+            if (StorageFileSystem.ReadManagedEntry(paths.DataRoot, relative) is not { Directory: true }) throw UnsafePath();
+            // The Windows remover unlinks junctions without entering them. Unix recursive delete
+            // skips symlinks but would cross a nested mount, including a same-device bind mount.
+            if (inspectContents && !OperatingSystem.IsWindows() &&
+                new StorageFileSystem().Walk(path, ct).Any(entry => entry.Mount || entry.Error is not null))
+                throw UnsafePath();
+        }
+    }
+
     private static string RemovalIdentity(AppRecord app)
         => PermissionIdentity(app) + "\n" + app.Version + "\n" + app.DisplayName;
 

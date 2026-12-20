@@ -1,6 +1,6 @@
 ---
 created: 2026-06-03
-updated: 2026-11-27
+updated: 2026-12-20
 summary: Source checkouts, local overrides and runtime switching for installed apps, with Git inspection.
 components: [apps/core, apps/shell]
 ---
@@ -193,7 +193,9 @@ Image-only Docker profiles do not need a source root. Docker source and mixed de
 
 Docker-only apps remain valid without source metadata. Resolving source for an app with no source repository returns a Core validation error instead of changing the app.
 
-The managed checkout lives inside the app root, so removing the app with "Delete source checkout" enabled removes it (both the current in-root location and the retired top-level `sources/<app-id>` location, for installs that predate the move). The dedicated `source-cleanup` commands and Core cleanup endpoints were removed together with the top-level `sources/` root.
+The managed checkout lives inside the app root. Selecting **Delete all app data** in Core removes
+the app folder and any legacy checkout at `sources/<app-id>`. The granular CLI source option
+continues to remove only managed source when requested on its own. The dedicated `source-cleanup` commands and Core cleanup endpoints were removed together with the top-level `sources/` root.
 
 Local command runtimes are Core-supervised process runtimes. Core starts each service command from the resolved working directory, injects app data/settings/dependency/port/Core identity environment, captures stdout/stderr into app logs, and reports per-service health with process state, PID, exit code, log path, and working directory. Core fails the start when the resolved working directory does not exist; it does not create missing source directories on behalf of the app.
 
