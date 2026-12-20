@@ -2998,6 +2998,7 @@ internal sealed partial class CoreLifecycleService(
             RequireRemovalRoots(appId, inspectContents: false, cancellationToken);
         }
         var runtimeRemoved = false;
+        var verifiedLocalRemoval = false;
         if (app is not null && !string.IsNullOrWhiteSpace(app.ManifestPath))
         {
             try
@@ -3007,6 +3008,9 @@ internal sealed partial class CoreLifecycleService(
                 var removed = await ResolveAdapter(selection.RuntimeProfile.Type).RemoveAsync(
                     context with { ConfirmServiceAbsence = request.DeleteAppDirectory }, cancellationToken);
                 runtimeRemoved = removed.RuntimeState == "removed" && !HasUnsettledLocalStorageWriter(app, selection);
+                verifiedLocalRemoval = runtimeRemoved && selection.RuntimeProfile.Type == "localCommand" &&
+                    selection.Manifest.RuntimeProfiles.All(profile => profile.Type == "localCommand") &&
+                    app.RuntimeProfiles?.Any(profile => profile.Type != "localCommand") != true;
             }
             catch (Exception ex) when (ex is AppLifecycleException or AppManifestException)
             {
@@ -3053,7 +3057,7 @@ internal sealed partial class CoreLifecycleService(
             // stop uninstall before the installation record is removed.
             try
             {
-                await WriteRetainedConfigAsync(app, request, runtimeRemoved, cancellationToken);
+                await WriteRetainedConfigAsync(app, request, runtimeRemoved, verifiedLocalRemoval, cancellationToken);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {
@@ -3072,7 +3076,7 @@ internal sealed partial class CoreLifecycleService(
                 await JsonStorage.WriteAsync(GetRetainedConfigPath(appId), retained with
                 {
                     Settings = new Dictionary<string, AppSettingValue>(), Mounts = [], Autostart = null,
-                    StorageLayout = null, RuntimeRemoved = false,
+                    StorageLayout = null, RuntimeRemoved = false, VerifiedLocalRemoval = false,
                 }, restrictToOwner: true, cancellationToken);
             else TryDelete(GetRetainedConfigPath(appId));
         }
@@ -5702,13 +5706,15 @@ internal sealed partial class CoreLifecycleService(
     private string GetRetainedConfigPath(string appId)
         => Path.Combine(GetAppRoot(appId), "retained-config.json");
 
-    private async Task WriteRetainedConfigAsync(AppRecord app, AppRemoveRequest options, bool runtimeRemoved, CancellationToken cancellationToken)
+    private async Task WriteRetainedConfigAsync(AppRecord app, AppRemoveRequest options, bool runtimeRemoved,
+        bool verifiedLocalRemoval, CancellationToken cancellationToken)
         => await JsonStorage.WriteAsync(
             GetRetainedConfigPath(app.Id),
             new RetainedAppConfig(1, options.DeleteData ? new Dictionary<string, AppSettingValue>() : app.Settings,
                 options.DeleteData ? [] : app.Mounts ?? [], options.DeleteData ? null : app.Autostart,
                 !options.DeleteSource && app.SourceState?.Type == "local-git" ? app.SourceState : null,
-                options.DeleteData ? null : app.StorageGroups, !options.DeleteData && runtimeRemoved),
+                options.DeleteData ? null : app.StorageGroups, !options.DeleteData && runtimeRemoved,
+                !options.DeleteData && verifiedLocalRemoval),
             // Holds secret setting values, so keep it owner-only on Unix like other secret stores.
             restrictToOwner: true,
             cancellationToken);

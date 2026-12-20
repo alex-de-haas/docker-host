@@ -406,7 +406,10 @@ internal sealed record RetainedAppConfig(
     bool? Autostart,
     AppSourceState? LocalSource = null,
     StorageGroupLayout? StorageLayout = null,
-    bool RuntimeRemoved = false);
+    bool RuntimeRemoved = false,
+    // Legacy RuntimeRemoved also covers best-effort Docker removal. Only verified local-only
+    // shutdown can stand in for a live container inventory during retained folder cleanup.
+    bool VerifiedLocalRemoval = false);
 
 internal sealed record AgentPermissionContinuity(string Revision, string Epoch);
 

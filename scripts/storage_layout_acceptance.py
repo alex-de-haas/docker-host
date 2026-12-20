@@ -283,3 +283,21 @@ def check(ctx):
         lifecycle('stop')
         say('Cold restore into empty data and cache passed, attempt ' + str(attempt) + ' of 3')
     say('PASS: original and adopted layout, conflict rollback, full and grouped checkpoints, idle cleanup, cold restore and exact replay.')
+
+    # A stopped app stays installed. Only a separate, reviewed request after uninstall
+    # can remove its retained private tree. The original archive is outside that tree.
+    def folders():
+        return request('/api/storage/cleanup/preview', {'mode': 'uninstalled'})['groups']
+    assert not any(row['ownerId'] == app_id for row in folders())
+    run([ctx['cli'], '--data-root', root, 'apps', 'remove', app_id])
+    assert (data / 'settings/wanted.json').read_bytes() == settings
+    [folder] = [row for row in folders() if row['ownerId'] == app_id]
+    assert folder['source'] == 'app-folder' and folder['state'] == 'eligible', folder.get('reason')
+    assert folder['eligibleBytes'] >= len(blob)
+    choice = {key: folder[key] for key in ('ownerId', 'source', 'groupId', 'planDigest')}
+    removal = {'mode': 'uninstalled', 'requestId': str(uuid.uuid4()), 'groups': [choice]}
+    receipt = request('/api/storage/cleanup/apply', removal)
+    assert receipt['results'][0]['state'] == 'completed' and not app_root.exists(), receipt
+    assert request('/api/storage/cleanup/apply', removal) == receipt
+    assert Path(grouped['archivePath']).is_file()
+    say('PASS: reviewed uninstalled folder deletion, backup preservation and exact replay.')

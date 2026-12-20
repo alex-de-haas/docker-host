@@ -1,7 +1,7 @@
 ---
 status: In Progress
 created: 2026-11-26
-updated: 2026-11-30
+updated: 2026-12-20
 summary: Show hourly storage measurements and offer host-wide or per-app cleanup, a separate app reset and declarative migration of existing storage groups.
 components: [apps/core, apps/cli, apps/shell, apps/codex-provider, apps/harness, packages/agent-provider-runtime]
 ---
@@ -107,6 +107,8 @@ Reuse existing retention schedules and locks. Group owners can propose time-to-l
 ### Generic operator controls
 
 - [x] D18. Combine both Storage actions in one review dialog with independent opt-ins for nonessential data and deletion of all reviewed application backups. Support host and app scope, archive counts and sizes, protected settings, exact retry and a separate confirmation from opening or cancelling the review.
+
+- [x] D22. Add an administrator-only Uninstalled apps tab to host cleanup. Review and remove explicitly selected retained app directories with a fresh ownership, runtime and installation check. Keep backups, external paths, normal cleanup and automatic policies separate. Verify mixed selections, changed folders, reinstall, read-only files, replay and confirmation in Core and Shell.
 
 - [x] D4. Publish the optional manifest group bindings and live owner interface, permission model, bounded policy schema and SDK guidance. Implement preview, apply, durable replay, audit and partial failure handling. Demonstrate the contract with an empty registry and an unrelated third-party app ID.
 - [x] D5. Make named groups the primary app view. Show Core-measured bytes alongside owner-reported eligibility, backup inclusion, recovery cost, protected/unavailable reasons, progress and recount in both Storage views. Route backups, workspaces and test environments through their owning flows. Keep read-only installations and older Core/app versions usable.

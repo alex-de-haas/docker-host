@@ -257,6 +257,7 @@ internal static class HostyCoreApplication
         builder.Services.AddSingleton<AppStorageMaintenance>();
         builder.Services.AddHostedService<StorageMaintenanceScheduler>();
         builder.Services.AddSingleton<CoreStorageCleanup>();
+        builder.Services.AddSingleton<UninstalledAppCleanup>();
         builder.Services.AddSingleton<StorageCleanupBatch>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<StorageUsageService>());
         // One controller: it reads the live ingress provider from CoreSettingsService and no-ops for every

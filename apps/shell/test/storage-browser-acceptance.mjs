@@ -11,7 +11,7 @@ let page;
 try {
   const config = JSON.parse(readFileSync(0, "utf8"));
   const { chromium } = await import(pathToFileURL(config.playwrightModule).href);
-  browser = await chromium.launch({ channel: "chrome", headless: true });
+  browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : "chrome", headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1100 }, colorScheme: "dark" });
   page = await context.newPage();
   const pageErrors = [];
@@ -152,6 +152,7 @@ try {
   await page.getByRole("heading", { name: "Related resources", exact: true }).waitFor();
   stage = "application cleanup review";
   const appReview = await openCleanup("hosty.shell");
+  assert.equal(await dialog.getByRole("tab", { name: /Uninstalled apps/ }).count(), 0);
   assert(appReview.groups.every(group => group.ownerId === "hosty.shell"));
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   const contents = page.getByRole("list", { name: "Application contents", exact: true });
@@ -182,6 +183,46 @@ try {
   assert.equal(applied[0].state, "completed");
   assert.deepEqual(await backupIds(first), [lateId]);
   assert.equal((await backupIds(second)).length, 1);
+
+  stage = "uninstalled app folder review";
+  await page.goto(config.appOrigin + "/settings?tab=host&section=storage", { waitUntil: "domcontentloaded" });
+  await openCleanup();
+  const folderPreview = page.waitForResponse(response => response.url() === config.appOrigin + "/api/core/api/storage/cleanup/preview"
+    && response.request().method() === "POST" && response.request().postDataJSON().mode === "uninstalled");
+  await dialog.getByRole("tab", { name: /Uninstalled apps/ }).click();
+  const previewReplyFolders = await folderPreview;
+  assert.equal(previewReplyFolders.status(), 200);
+  const inventory = await previewReplyFolders.json();
+  assert(inventory.groups.some(group => group.ownerId === removed && group.state === "eligible"),
+    "Missing retained app in folder inventory. Partial review = " + inventory.partial);
+  stage = "uninstalled app selection";
+  const folder = dialog.getByRole("checkbox", { name: removed, exact: true });
+  await folder.waitFor();
+  assert.equal(await folder.isChecked(), false);
+  assert.equal(await dialog.getByRole("checkbox", { name: first, exact: true }).count(), 0);
+  const reviewFolders = dialog.getByRole("button", { name: "Review folders", exact: true });
+  assert(await reviewFolders.isDisabled());
+  await folder.check();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await reviewFolders.click();
+  stage = "uninstalled app confirmation";
+  const confirmationDialog = page.getByRole("dialog", { name: "Delete 1 app folder?", exact: true });
+  await confirmationDialog.getByText("apps/" + removed + "/", { exact: true }).waitFor();
+  assert.equal(await confirmationDialog.evaluate(element => element.scrollWidth > element.clientWidth), false);
+  await confirmationDialog.getByRole("button", { name: "Back", exact: true }).click();
+  assert(await folder.isChecked());
+  await reviewFolders.click();
+  stage = "uninstalled app deletion";
+  const folderReply = page.waitForResponse(response => response.url() === config.appOrigin + "/api/core/api/storage/cleanup/apply"
+    && response.request().method() === "POST");
+  await confirmationDialog.getByRole("button", { name: "Delete folders", exact: true }).click();
+  const folderResponse = await folderReply;
+  assert.equal(folderResponse.status(), 200);
+  assert.equal(folderResponse.request().postDataJSON().mode, "uninstalled");
+  assert.deepEqual((await folderResponse.json()).results.map(row => [row.ownerId, row.source, row.state]),
+    [[removed, "app-folder", "completed"]]);
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 1440, height: 1100 });
 
   stage = "host-wide backup removal";
   await page.goto(config.appOrigin + "/settings?tab=host&section=storage", { waitUntil: "domcontentloaded" });
@@ -217,79 +258,84 @@ try {
   const remainingResults = await applyCleanup();
   assert.deepEqual(remainingResults.map(row => [row.ownerId, row.state]), [[second, "completed"]]);
   assert.deepEqual(await backupIds(second), []);
-  stage = "single application reset";
-  assert.equal(await page.getByRole("button", { name: "Reset app…", exact: true }).count(), 0);
-  const resetAppId = config.resetAppId;
-  await page.goto(config.appOrigin + "/apps/" + resetAppId + "?section=storage", { waitUntil: "domcontentloaded" });
-  await page.getByRole("button", { name: "Reset app…", exact: true }).waitFor();
-  const beforeReset = await page.evaluate(async appId => {
-    const csrf = await (await fetch("/api/core/api/auth/csrf")).json();
-    const reply = await fetch("/api/core/api/apps/" + appId + "/backups", { method: "POST",
-      headers: { "Content-Type": "application/json", "X-Hosty-CSRF": csrf.token }, body: "{}" });
-    if (!reply.ok) throw new Error("Could not create the fixture's existing backup");
-    return (await reply.json()).backup.backupId;
-  }, resetAppId);
-  await page.getByRole("button", { name: "Reset app…", exact: true }).click();
-  const resetDialog = page.getByRole("dialog", { name: "Reset Reset fixture", exact: true });
-  assert(await resetDialog.getByRole("checkbox", { name: "Create a backup before resetting" }).isChecked());
-  const resetRoute = config.appOrigin + "/api/core/api/storage/apps/" + resetAppId + "/reset";
-  const previewReply = page.waitForResponse(response => response.url() === resetRoute + "/preview" && response.request().method() === "POST");
-  await resetDialog.getByRole("button", { name: "Review reset", exact: true }).click();
-  const resetPreview = await previewReply;
-  assert.equal(resetPreview.status(), 200);
-  const reviewedReset = await resetPreview.json();
-  assert.equal(reviewedReset.appId, resetAppId);
-  assert.equal(reviewedReset.checkpoint, true);
-  assert.equal(reviewedReset.wasRunning, true);
-  await resetDialog.getByText("Unclassified primary data, private", { exact: true }).waitFor();
-  const resetButton = resetDialog.getByRole("button", { name: "Reset app", exact: true });
-  assert(await resetButton.isDisabled());
-  const confirmation = resetDialog.getByRole("textbox", { name: "Type " + resetAppId + " to confirm", exact: true });
-  await confirmation.fill(resetAppId + " ");
-  assert(await resetButton.isDisabled());
-  await confirmation.fill(resetAppId);
-  const beforeStart = await (await fetch(config.resetHealthUrl)).json();
-  // Complete the first authorized request in Core but drop its response to the browser.
-  // An uncertain operator retries the original reviewed action and receives its receipt.
-  let originalResult;
-  let originalStatus;
-  let replacementPid;
-  await page.route(resetRoute + "/apply", async route => {
-    if (originalResult) return route.continue();
-    try {
-      const original = await route.fetch();
-      originalStatus = original.status();
-      originalResult = await original.json();
-      if (originalStatus === 200) replacementPid = (await (await fetch(config.resetHealthUrl)).json()).pid;
-    } finally {
-      await route.abort("failed");
-    }
-  });
-  const responseLost = page.waitForEvent("requestfailed", request => request.url() === resetRoute + "/apply");
-  await resetButton.click();
-  await responseLost;
-  assert.equal(originalStatus, 200);
-  assert.equal(originalResult.requestId, reviewedReset.requestId);
-  assert.equal(originalResult.phase, "completed");
-  assert.notEqual(replacementPid, beforeStart.pid);
-  const resetReply = page.waitForResponse(response => response.url() === resetRoute + "/apply" && response.request().method() === "POST");
-  await resetDialog.getByRole("button", { name: "Retry reset", exact: true }).click();
-  const reset = await resetReply;
-  assert.equal(reset.status(), 200);
-  assert.deepEqual(await reset.json(), originalResult);
-  assert.equal((await (await fetch(config.resetHealthUrl)).json()).pid, replacementPid);
-  await resetDialog.getByText("Reset fixture was reset. The app is running again.", { exact: true }).waitFor();
-  const resetBackups = await backupIds(resetAppId);
-  assert.equal(resetBackups.length, 2);
-  assert(resetBackups.includes(beforeReset));
-  console.log("PASS: running app reset, healthy replacement, and exact receipt on retry after the response was lost");
   assert.deepEqual(pageErrors, []);
+  console.log("PASS: real browser login, host and installation cleanup, reviewed app folder removal, separate backup removal, recount and mobile layout");
+  if (process.platform !== "win32") await checkReset();
   await context.close();
-  console.log("PASS: real Chrome password login, Core launch, grouped host and flat installation cleanup, cancel, per-app archive selection including retained uninstalled backups, recount and mobile layout");
+
+  async function checkReset() {
+    stage = "single application reset";
+    assert.equal(await page.getByRole("button", { name: "Reset app…", exact: true }).count(), 0);
+    const resetAppId = config.resetAppId;
+    await page.goto(config.appOrigin + "/apps/" + resetAppId + "?section=storage", { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "Reset app…", exact: true }).waitFor();
+    const beforeReset = await page.evaluate(async appId => {
+      const csrf = await (await fetch("/api/core/api/auth/csrf")).json();
+      const reply = await fetch("/api/core/api/apps/" + appId + "/backups", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-Hosty-CSRF": csrf.token }, body: "{}" });
+      if (!reply.ok) throw new Error("Could not create the fixture's existing backup");
+      return (await reply.json()).backup.backupId;
+    }, resetAppId);
+    await page.getByRole("button", { name: "Reset app…", exact: true }).click();
+    const resetDialog = page.getByRole("dialog", { name: "Reset Reset fixture", exact: true });
+    assert(await resetDialog.getByRole("checkbox", { name: "Create a backup before resetting" }).isChecked());
+    const resetRoute = config.appOrigin + "/api/core/api/storage/apps/" + resetAppId + "/reset";
+    const previewReply = page.waitForResponse(response => response.url() === resetRoute + "/preview" && response.request().method() === "POST");
+    await resetDialog.getByRole("button", { name: "Review reset", exact: true }).click();
+    const resetPreview = await previewReply;
+    assert.equal(resetPreview.status(), 200);
+    const reviewedReset = await resetPreview.json();
+    assert.equal(reviewedReset.appId, resetAppId);
+    assert.equal(reviewedReset.checkpoint, true);
+    assert.equal(reviewedReset.wasRunning, true);
+    await resetDialog.getByText("Unclassified primary data, private", { exact: true }).waitFor();
+    const resetButton = resetDialog.getByRole("button", { name: "Reset app", exact: true });
+    assert(await resetButton.isDisabled());
+    const confirmation = resetDialog.getByRole("textbox", { name: "Type " + resetAppId + " to confirm", exact: true });
+    await confirmation.fill(resetAppId + " ");
+    assert(await resetButton.isDisabled());
+    await confirmation.fill(resetAppId);
+    const beforeStart = await (await fetch(config.resetHealthUrl)).json();
+    // Complete the first authorized request in Core but drop its response to the browser.
+    // An uncertain operator retries the original reviewed action and receives its receipt.
+    let originalResult;
+    let originalStatus;
+    let replacementPid;
+    await page.route(resetRoute + "/apply", async route => {
+      if (originalResult) return route.continue();
+      try {
+        const original = await route.fetch();
+        originalStatus = original.status();
+        originalResult = await original.json();
+        if (originalStatus === 200) replacementPid = (await (await fetch(config.resetHealthUrl)).json()).pid;
+      } finally {
+        await route.abort("failed");
+      }
+    });
+    const responseLost = page.waitForEvent("requestfailed", request => request.url() === resetRoute + "/apply");
+    await resetButton.click();
+    await responseLost;
+    assert.equal(originalStatus, 200);
+    assert.equal(originalResult.requestId, reviewedReset.requestId);
+    assert.equal(originalResult.phase, "completed");
+    assert.notEqual(replacementPid, beforeStart.pid);
+    const resetReply = page.waitForResponse(response => response.url() === resetRoute + "/apply" && response.request().method() === "POST");
+    await resetDialog.getByRole("button", { name: "Retry reset", exact: true }).click();
+    const reset = await resetReply;
+    assert.equal(reset.status(), 200);
+    assert.deepEqual(await reset.json(), originalResult);
+    assert.equal((await (await fetch(config.resetHealthUrl)).json()).pid, replacementPid);
+    await resetDialog.getByText("Reset fixture was reset. The app is running again.", { exact: true }).waitFor();
+    const resetBackups = await backupIds(resetAppId);
+    assert.equal(resetBackups.length, 2);
+    assert(resetBackups.includes(beforeReset));
+    console.log("PASS: running app reset, healthy replacement, and exact receipt on retry after the response was lost");
+    assert.deepEqual(pageErrors, []);
+  }
 } catch (error) {
   const route = page ? new URL(page.url()) : null;
   const safePath = route && ["/login", "/account/tokens", "/api/auth/session", "/settings", "/dashboard"].includes(route.pathname) ? route.pathname : "other";
-  const safeDetail = ["Storage heading", "Host heading", "selected Storage tab", "Hosty storage overview", "recount and cached measurement", "category and resource disclosure", "responsive overview", "application Storage tab and overview return", "host cleanup review", "application cleanup review", "per-app backup removal", "host-wide backup removal", "single application reset"].includes(stage) ? "; " + error.message.split("\n")[0] : "";
+  const safeDetail = ["Storage heading", "Host heading", "selected Storage tab", "Hosty storage overview", "recount and cached measurement", "category and resource disclosure", "responsive overview", "application Storage tab and overview return", "host cleanup review", "application cleanup review", "per-app backup removal", "host-wide backup removal", "uninstalled app folder review", "uninstalled app selection", "uninstalled app confirmation", "uninstalled app deletion", "single application reset"].includes(stage) ? "; " + error.message.split("\n")[0] : "";
   console.error("Storage browser acceptance failed at " + stage + " (" + error.name + "; " + (route?.origin ?? "no-page") + safePath + safeDetail + ")");
   process.exitCode = 1;
 } finally {

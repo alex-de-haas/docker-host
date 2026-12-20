@@ -156,6 +156,126 @@ const native = { ...cache, groupId: "context", label: "Native context", eligible
 const backup = { ...cache, source: "backup", kind: "backup", groupId: "backups", label: "Backup archives", eligibleBytes: 4096, eligibleFiles: 3, planDigest: "backup-review",
   recovery: "Review can include manual backups, the last recovery copy and backups used by Return. Deletion is permanent." };
 
+const retained = { ownerId: "old.notes", ownerLabel: "old.notes", installationId: null, groupId: "app-folder", source: "app-folder",
+  kind: "app-folder", label: "App folder", state: "eligible", planDigest: "folder-review", eligibleBytes: 120, eligibleFiles: 3,
+  recovery: "The Git checkout is incomplete.", parts: [{ label: "Cache", bytes: 10 }, { label: "Local source", bytes: 110 }] };
+const selectCleanupTab = (name: string) => act(async () => {
+  button(name, dialog()).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+});
+
+it("separates host folder choices from storage groups and applies only confirmed app folders", async () => {
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsUninstalledCleanup: true,
+    supportsOptionalCleanup: true, supportsBackupCleanup: true }));
+  const smaller = { ...retained, ownerId: "smaller.app", eligibleBytes: 8, parts: [], planDigest: "small-review" };
+  const blocked = { ...retained, ownerId: "busy.app", eligibleBytes: null, state: "blocked", reason: "operation_in_progress", planDigest: null };
+  let finish!: (response: Response) => void;
+  api.send.mockResolvedValueOnce(Response.json({ groups: [cache, backup, retained] }))
+    .mockResolvedValueOnce(Response.json({ groups: [smaller, blocked, cache, backup, retained] }))
+    .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+  await render(); await openCleanup();
+  expect(api.send).toHaveBeenCalledTimes(1);
+  expect(checkbox(retained.ownerId)).toBeNull();
+  await click(checkbox("Select all for Notes"));
+  await selectCleanupTab("Uninstalled apps");
+  expect(api.send.mock.calls[1][1]).toEqual({ mode: "uninstalled" });
+  expect([...dialog().querySelectorAll('input[type="checkbox"]')].map(item => item.getAttribute("aria-label")))
+    .toEqual([retained.ownerId, smaller.ownerId, blocked.ownerId]);
+  expect(checkbox(blocked.ownerId).disabled).toBe(true);
+  expect(dialog().textContent).toContain("operation in progress");
+  expect(checkbox(retained.ownerId).checked).toBe(false);
+  expect(button("Review folders", dialog()).disabled).toBe(true);
+  await click(dialog().querySelector<HTMLButtonElement>(`[aria-label="Show contents of ${retained.ownerId}"]`)!);
+  expect(dialog().querySelector("dl")?.textContent).toContain("110 B");
+  expect(dialog().textContent).toContain(retained.recovery);
+  await click(checkbox(retained.ownerId));
+  await selectCleanupTab("Storage groups");
+  expect(checkbox("Select all for Notes").checked).toBe(true);
+  expect(dialog().querySelector('[aria-label="Cleanup summary"]')?.textContent).toContain(formatStorageBytes(5120));
+  await selectCleanupTab("Uninstalled apps");
+  expect(checkbox(retained.ownerId).checked).toBe(true);
+  expect(dialog().querySelector('[aria-label="Cleanup summary"]')?.textContent).toContain("120 B");
+  await click(button("Review folders", dialog()));
+  expect(dialog().querySelector("h2")?.textContent).toBe("Delete 1 app folder?");
+  expect(dialog().textContent).toContain("apps/old.notes/");
+  expect(dialog().textContent).not.toContain(smaller.ownerId);
+  expect(dialog().textContent).toContain(retained.recovery);
+  expect(dialog().textContent).toContain("Unpublished changes");
+  expect(dialog().querySelector('[role="tab"]')).toBeNull();
+  await click(button("Back", dialog()));
+  expect(checkbox(retained.ownerId).checked).toBe(true);
+  await click(button("Review folders", dialog()));
+  expect(api.send).toHaveBeenCalledTimes(2);
+  await click(button("Delete folders", dialog()));
+  expect(api.send.mock.calls[2][1]).toEqual({ mode: "uninstalled", requestId: expect.any(String), groups: [
+    { ownerId: retained.ownerId, installationId: null, groupId: "app-folder", source: "app-folder", planDigest: retained.planDigest },
+  ] });
+  expect(dialog().textContent).toContain("Checking and deleting app folders");
+  expect(button("Resume cleanup", dialog()).disabled).toBe(true);
+  await act(async () => finish(Response.json({ results: [{ ...retained, state: "completed", removedBytes: 120 }] })));
+  expect(dialog()).toBeNull();
+  expect(sessionStorage.length).toBe(0);
+  expect(notifications.success).toHaveBeenCalledExactlyOnceWith("Cleanup complete", { description: "1 folder cleaned · 120 B removed" });
+});
+
+it("keeps app folders out of previews on older Core and in application scope", async () => {
+  api.read.mockResolvedValueOnce(Response.json({ ...status(), cleanupVersion: 1 }))
+    .mockResolvedValueOnce(Response.json({ ...status(), cleanupVersion: 1, supportsUninstalledCleanup: true }));
+  api.send.mockImplementation(async () => Response.json({ groups: [retained] }));
+  for (const view of [<StoragePage key="host" dataRoot="/isolated/hosty" />, <AppStoragePanel key="app" appId="third.party" installationId="instance" />]) {
+    await render(view); await openCleanup();
+    expect(dialog().querySelector('[role="tab"]')).toBeNull();
+    expect(dialog().querySelector('input[type="checkbox"]')).toBeNull();
+    expect(confirm().disabled).toBe(true);
+    await click(button("Cancel", dialog()));
+  }
+});
+
+it("aborts stale folder scans and retries a refused preview without mixing scopes", async () => {
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsUninstalledCleanup: true }));
+  let finish!: (response: Response) => void;
+  api.send.mockResolvedValueOnce(Response.json({ groups: [] }))
+    .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(Response.json({ message: "Folder inventory unavailable." }, { status: 403 }))
+    .mockResolvedValueOnce(Response.json({ groups: [], partial: true }));
+  await render(); await openCleanup();
+  await selectCleanupTab("Uninstalled apps");
+  expect(dialog().textContent).toContain("Checking app folders…");
+  expect(button("Review folders", dialog()).disabled).toBe(true);
+  await selectCleanupTab("Storage groups");
+  expect(api.send.mock.calls[1][3].aborted).toBe(true);
+  await act(async () => finish(Response.json({ groups: [retained] })));
+  expect(dialog().textContent).toContain("Nothing to clean up");
+  await selectCleanupTab("Uninstalled apps");
+  expect(dialog().textContent).toContain("Folder inventory unavailable.");
+  await click(button("Retry review", dialog()));
+  expect(api.send.mock.calls[3][1]).toEqual({ mode: "uninstalled" });
+  expect(dialog().textContent).toContain("No app folders were found in this partial review.");
+  expect(button("Review folders", dialog()).disabled).toBe(true);
+});
+
+it("resumes confirmed folder cleanup with the original id after a lost response and reports a skipped folder", async () => {
+  api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1, supportsUninstalledCleanup: true }));
+  api.send.mockResolvedValueOnce(Response.json({ groups: [] }))
+    .mockResolvedValueOnce(Response.json({ groups: [retained] }))
+    .mockRejectedValueOnce(new Error("Connection closed"))
+    .mockResolvedValueOnce(Response.json({ results: [{ ...retained, state: "skipped", reason: "storage_folder_changed" }] }));
+  await render(); await openCleanup();
+  await selectCleanupTab("Uninstalled apps");
+  await click(checkbox(retained.ownerId));
+  await click(button("Review folders", dialog()));
+  await click(button("Delete folders", dialog()));
+  await render(<div />); await render(); await openCleanup();
+  expect(dialog().textContent).toContain("Confirmed folders (1)");
+  expect(dialog().textContent).toContain("apps/old.notes/");
+  await click(button("Resume cleanup", dialog()));
+  expect(api.send.mock.calls[3][1]).toEqual(api.send.mock.calls[2][1]);
+  expect(sessionStorage.length).toBe(0);
+  expect(notifications.warning.mock.calls[0][1].description).toBe("1 folder skipped");
+  await act(async () => notifications.warning.mock.calls[0][1].action.onClick());
+  expect(dialog().textContent).toContain("apps/old.notes/");
+  expect(dialog().textContent).toContain("This folder changed or is no longer eligible.");
+});
+
 it("shows a flat installation-scoped review with cache selected and uses recoverable mode on older Core", async () => {
   api.read.mockImplementation(async () => Response.json({ ...status(), cleanupVersion: 1 }));
   api.send.mockResolvedValueOnce(Response.json({ groups: [cache, models] }))

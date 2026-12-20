@@ -12,9 +12,11 @@ internal sealed record StorageCleanupBatchPreviewInput(string Mode, string? AppI
 internal sealed record StorageCleanupBatchPick(string OwnerId, string? InstallationId, string GroupId, string PlanDigest, string? Source = null);
 internal sealed record StorageCleanupBatchApplyInput(string Mode, Guid RequestId, StorageCleanupBatchPick[] Groups,
     string? AppId = null, string? InstallationId = null, bool IncludeBackups = false);
+internal sealed record StorageCleanupFolderPart(string Label, long Bytes);
 internal sealed record StorageCleanupBatchGroup(string OwnerId, string? InstallationId, string OwnerLabel, string GroupId,
     string Label, string Kind, long? EligibleBytes, long? EligibleFiles, string State, string? Reason = null,
-    string? Recovery = null, string? PlanDigest = null, string? Source = null);
+    string? Recovery = null, string? PlanDigest = null, string? Source = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StorageCleanupFolderPart[]? Parts = null);
 internal sealed record StorageCleanupBatchPreview(StorageCleanupBatchGroup[] Groups, bool Partial = false);
 internal sealed record StorageCleanupBatchResultItem(string OwnerId, string GroupId, string State, long? RemovedBytes, string? Reason = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? InstallationId = null,
@@ -25,9 +27,12 @@ internal sealed record StorageCleanupBatchReceipt(Guid RequestId, string Princip
     StorageCleanupBatchPick[] Groups, DateTimeOffset CreatedAt, StorageCleanupBatchResultItem[] Results);
 
 internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore registry, CoreStorageCleanup core,
-    AppStorageCleanupService apps, AppBackupService backups, StorageUsageService storage, AuditStore audit, DelegatedTokenSigningKey signing, IClock clock)
+    AppStorageCleanupService apps, AppBackupService backups, UninstalledAppCleanup folders, StorageUsageService storage,
+    AuditStore audit, DelegatedTokenSigningKey signing, IClock clock)
 {
     private const string CoreOwner = "hosty:core";
+    private const string FolderSource = "app-folder";
+    private const string FolderMode = "uninstalled";
     private const string BackupSource = "backup";
     private const string BackupGroup = "backups";
     private const int MaximumPreviewGroups = 256;
@@ -40,7 +45,19 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
         StorageCleanupBatchPreviewInput scope, CancellationToken ct)
     {
         ValidateScope(scope);
-        if (scope.IncludeBackups) RequireBackupAuthority(caller);
+        RequireScopeAuthority(caller, scope);
+        if (scope.Mode == FolderMode)
+        {
+            var inventory = await folders.PreviewAsync(MaximumPreviewGroups, ct);
+            foreach (var (index, group) in inventory.Groups.Index())
+            {
+                if (group is not { State: "eligible", PlanDigest: { } digest }) continue;
+                var pick = new StorageCleanupBatchPick(group.OwnerId, null, FolderSource, digest, FolderSource);
+                inventory.Groups[index] = group with { PlanDigest = Sign(caller, scope, pick) };
+            }
+            return new(inventory.Groups, inventory.Partial);
+        }
+
         var groups = new List<(StorageCleanupBatchGroup Group, bool NeedsPreview)>();
         var partial = false;
         if (scope.AppId is null)
@@ -150,11 +167,11 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
     {
         var scope = new StorageCleanupBatchPreviewInput(input.Mode, input.AppId, input.InstallationId, input.IncludeBackups);
         ValidateScope(scope);
-        if (scope.IncludeBackups) RequireBackupAuthority(caller);
+        RequireScopeAuthority(caller, scope);
         async Task<CoreCapabilityCaller> Reauthorize(CancellationToken token)
         {
             var current = await authorize(token);
-            if (scope.IncludeBackups) RequireBackupAuthority(current);
+            RequireScopeAuthority(current, scope);
             return current;
         }
         if (input.RequestId == Guid.Empty || input.Groups is not { Length: > 0 and <= MaximumApplyGroups })
@@ -166,6 +183,7 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
         if (choices.Select(group => (group.Source, group.OwnerId, group.InstallationId, group.GroupId)).Distinct().Count() != choices.Length)
             throw Denied("storage_cleanup_invalid", "Select every storage group at most once.", 400);
 
+        var recountFolders = false;
         try
         {
             using var gate = Lock();
@@ -195,6 +213,7 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
                 if (Principal(liveCaller) != principal)
                     throw Denied("storage_cleanup_denied", "The initiating cleanup authority changed.", 403);
                 receipt.Results[index] = await ApplyGroupAsync(liveCaller, scope, receipt.Groups[index], input.RequestId, Reauthorize, ct);
+                recountFolders |= scope.Mode == FolderMode && receipt.Results[index].State is "completed" or "failed";
                 await SaveAsync(receipt);
             }
             return new(input.RequestId, receipt.Results);
@@ -202,6 +221,12 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             throw Denied("storage_cleanup_busy", "The cleanup receipt is unavailable. Retry with the same request ID.", retryable: true);
+        }
+        finally
+        {
+            // A scan holds directory handles on Windows. Recount once after all folder
+            // removals in this pass so a refresh cannot block the next selected folder.
+            if (recountFolders) storage.StorageChanged();
         }
     }
 
@@ -293,15 +318,28 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
         var result = ResultFor(group, "completed");
         try
         {
+            var principal = Principal(caller);
+            async Task ConfirmCaller(CancellationToken token)
+            {
+                if (Principal(await authorize(token)) != principal)
+                    throw Denied("storage_cleanup_denied", "The initiating cleanup authority changed.", 403);
+            }
+
+            if (group.Source == FolderSource)
+            {
+                var removed = await folders.ApplyAsync(group.OwnerId, group.PlanDigest, ConfirmCaller, ct);
+                await audit.AppendAsync(new(Guid.NewGuid().ToString("N"), "storage.folder.cleanup", "app.folder", group.OwnerId,
+                    "succeeded", caller.User.Id, clock.UtcNow, new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["requestId"] = requestId.ToString("D"),
+                        ["deleted"] = removed.Files.ToString(CultureInfo.InvariantCulture),
+                    }), CancellationToken.None);
+                return result with { RemovedBytes = removed.Bytes, RemovedFiles = removed.Files };
+            }
             if (group.Source == BackupSource)
             {
-                var principal = Principal(caller);
                 var backupResult = await backups.ApplyStorageArchivesAsync(group.OwnerId, group.InstallationId, group.PlanDigest,
-                    subId, async token =>
-                    {
-                        if (Principal(await authorize(token)) != principal)
-                            throw Denied("storage_cleanup_denied", "The initiating cleanup authority changed.", 403);
-                    }, ct);
+                    subId, ConfirmCaller, ct);
                 if (backupResult.RemovedFiles > 0) storage.StorageChanged();
                 var auditOutcome = backupResult.State switch
                 {
@@ -320,7 +358,6 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
             }
             if (group.OwnerId == CoreOwner)
             {
-                var principal = Principal(caller);
                 var coreResult = await core.ApplyAsync(new(subId, [group.GroupId], group.PlanDigest), principal, caller.User.Id,
                     ConfiguredCli(), async token => Principal(await authorize(token)) == principal, ct);
                 var skipped = coreResult.Items.Any(item => item.State == "skipped");
@@ -342,7 +379,7 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
         catch (CoreProviderException error)
         {
             if (error.Status == 403) await authorize(ct);
-            var code = group.OwnerId == CoreOwner ? error.Error.Code : OwnerReason(error);
+            var code = group.OwnerId == CoreOwner || group.Source == FolderSource ? error.Error.Code : OwnerReason(error);
             var state = error.Error.Retryable || error.Status == 429 || code is "storage_cleanup_busy" or "storage_cleanup_pending" ? "pending"
                 : error.Status is 404 or 409 ? "skipped" : "failed";
             return result with { State = state, Reason = code };
@@ -359,8 +396,8 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
     }
 
     private static StorageCleanupBatchResultItem ResultFor(StorageCleanupBatchPick group, string state)
-        => group.Source == BackupSource
-            ? new(group.OwnerId, group.GroupId, state, null, InstallationId: group.InstallationId, Source: BackupSource)
+        => group.Source is not null
+            ? new(group.OwnerId, group.GroupId, state, null, InstallationId: group.InstallationId, Source: group.Source)
             : new(group.OwnerId, group.GroupId, state, null);
 
     private static string BackupReason(AppLifecycleException error) => error.Code switch
@@ -370,10 +407,21 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
         _ => "storage_backup_failed",
     };
 
-    private static void RequireBackupAuthority(CoreCapabilityCaller caller)
+    private static void RequireScopeAuthority(CoreCapabilityCaller caller, StorageCleanupBatchPreviewInput scope)
     {
-        // Match the individual backup route: a host administrator's session or an authenticated
-        // application with the same backup-management permission. Scoped tokens are not sessions.
+        if (scope.Mode == FolderMode)
+        {
+            // Whole folders can contain retained configuration and source. Ordinary cache
+            // authority alone must never authorize this, including when resuming a receipt.
+            if (caller.User.Role != "host.admin" || caller.App is null && !caller.OperatorSession)
+                throw Denied("storage_folder_authority_required", "Folder cleanup requires a Host administrator session or approved app.", 403);
+            if (caller.App is not null)
+            {
+                caller.Require("", CoreAppPermissions.Install);
+                caller.Require("", CoreAppPermissions.ConfigureApps);
+            }
+        }
+        if (!scope.IncludeBackups) return;
         if (caller.User.Role != "host.admin" || caller.App is null && !caller.OperatorSession)
             throw Denied("storage_backup_authority_required", "Backup cleanup requires a Host administrator session or approved app.", 403);
         if (caller.App is not null) caller.Require("", CoreAppPermissions.ConfigureApps);
@@ -394,6 +442,8 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
 
     private static void ValidateScope(StorageCleanupBatchPreviewInput scope)
     {
+        if (scope.Mode == FolderMode && scope.AppId is null && scope.InstallationId is null && !scope.IncludeBackups)
+            return;
         if (scope.Mode is not ("cache" or "recoverable" or "optional") || (scope.AppId is null) != (scope.InstallationId is null)
             || scope.AppId == CoreOwner)
             throw Denied("storage_cleanup_invalid", "Choose a cleanup mode and either the host or a current installation.", 400);
@@ -412,7 +462,9 @@ internal sealed class StorageCleanupBatch(CoreDataPaths paths, AppRegistryStore 
         if (pick is null || pick.OwnerId is not { Length: > 0 and <= 256 } || pick.GroupId is not { Length: > 0 and <= 63 }
             || pick.InstallationId is { Length: > 256 } || pick.PlanDigest is not { Length: > 64 and <= 384 }
             || scope.AppId is not null && (scope.AppId != pick.OwnerId || scope.InstallationId != pick.InstallationId)
-            || pick.Source is not (null or BackupSource)
+            || pick.Source is not (null or BackupSource or FolderSource)
+            || (scope.Mode == FolderMode) != (pick.Source == FolderSource)
+            || pick.Source == FolderSource && (pick.GroupId != FolderSource || pick.InstallationId is not null || pick.OwnerId == CoreOwner)
             || pick.Source == BackupSource && (!scope.IncludeBackups || pick.GroupId != BackupGroup || pick.OwnerId == CoreOwner)
             || pick.Source is null && pick.OwnerId != CoreOwner && pick.InstallationId is null
             || pick.OwnerId == CoreOwner && (pick.InstallationId is not null || pick.GroupId is not ("executables" or "generations")))
