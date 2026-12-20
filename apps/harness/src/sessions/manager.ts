@@ -1474,8 +1474,12 @@ export class SessionManager {
             barrier.acknowledgedSequence ??= item.kind === "event" ? item.event.sequence : projection.snapshot.lastSequence;
           const toolUseId = transcriptToolId(displayRunId, tool.source, tool.id);
           const toolKey = `${tool.source?.agentId ?? "root"}:${tool.id}`;
-          if (suggesting && !seen.has(`${displayRunId}:tool:${toolKey}`)) continue;
-          if (tool.name !== "unknown" && !(this.importingPosition.getStore() && item.kind === "event" && item.event.type === "tool.completed"))
+          const positionedCompletion = this.importingPosition.getStore() && item.kind === "event" && item.event.type === "tool.completed";
+          // A retained range can start after tool.started. The live path drops output
+          // without a known call. Let importHistoricalTranscript validate and record
+          // that completion at its own position before marking the output as seen.
+          if ((suggesting || positionedCompletion) && !seen.has(`${displayRunId}:tool:${toolKey}`)) continue;
+          if (tool.name !== "unknown" && !positionedCompletion)
             await append(`tool:${toolKey}`, { type: "tool_use", toolUseId, toolName: tool.name, input: tool.input }, undefined, tool.source);
           const outcome = history && tool.state === "running" && (projection.snapshot.stopConfirmed || projection.snapshot.phase === "interrupted") ? "unknown" : tool.state;
           if (outcome !== "running" && tool.name !== "unknown" && (history || tool.output !== undefined) && (outcome !== "unknown"
