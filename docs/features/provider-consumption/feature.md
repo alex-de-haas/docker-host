@@ -1,6 +1,6 @@
 ---
 created: 2026-09-29
-updated: 2026-11-30
+updated: 2026-12-20
 summary: Apps publish named interface implementations under scoped Core authority so Harness users can choose where to send dictation and text for read-aloud.
 components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet, apps/codex-provider, apps/harness]
 ---
@@ -9,9 +9,9 @@ components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet, apps/codex-pr
 
 ## Permissions And Review
 
-Core accepts `providers.speech-to-text`, `providers.text-to-speech`, `providers.translation` and `providers.assistant`. Each grants discovery and
+Core accepts `providers.speech-to-text`, `providers.text-to-speech`, [`providers.live`](../live-provider/feature.md), `providers.translation` and `providers.assistant`. Each grants discovery and
 use of every confirmed provider in its category, including later installations. There is no separate
-use permission or per-provider ACL. Supply roles are `speech-to-text`, `text-to-speech`, `translation` and `assistant` in `provides`. These
+use permission or per-provider ACL. Supply roles are `speech-to-text`, `text-to-speech`, `live`, `translation` and `assistant` in `provides`. These
 roles require installation/update confirmation. Ordinary runtime apps can supply and consume these
 interfaces. Reviewed `agent` providers and `providers.agent` use the exact-operation execution
 contract described below; their accounts and native sessions belong to independently installed apps.

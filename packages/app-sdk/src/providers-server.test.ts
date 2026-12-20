@@ -12,6 +12,18 @@ const provider = { appId: "speech", key: "default", kind: "speech-to-text" as co
 const client = () => new ProviderClient({ appId: "ordinary", coreOrigin: "http://core.test", serviceToken: "private-service" });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 describe("provider credentials", () => {
+  it("binds Live SDP to the selected implementation and never forwards service credentials", async () => {
+    const live = { ...provider, kind: "live" as const, installationId: "install", implementationId: "billing", url: "https://studio.test/live" };
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ token: "scoped", provider: live }))
+      .mockResolvedValueOnce(Response.json({ sdp: "answer" }));
+    vi.stubGlobal("fetch", fetch);
+    expect(await client().startLive(live, { sdp: "offer", instructions: "hello" })).toEqual({ sdp: "answer" });
+    expect(String(fetch.mock.calls[0]![0])).toMatch(/providers\/live\/token$/);
+    expect(JSON.parse(fetch.mock.calls[0]![1].body)).toMatchObject({ implementationId: "billing", installationId: "install" });
+    expect(String(fetch.mock.calls[1]![0])).toBe("https://studio.test/live/sessions");
+    expect(fetch.mock.calls[1]![1]).toMatchObject({ headers: { authorization: "Bearer scoped" }, redirect: "error" });
+  });
+
   it("keeps service credentials in Core and sends only scoped authority and audio to the chosen provider", async () => {
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({ token: "scoped", provider })).mockResolvedValueOnce(Response.json({ text: "hello" }));
     vi.stubGlobal("fetch", fetch);

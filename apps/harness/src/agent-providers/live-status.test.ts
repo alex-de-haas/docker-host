@@ -14,7 +14,12 @@ it("writes earlier records before a live completion while the state page is dela
     const chat = await f.manager.createSession({ createdBy: f.owner });
     await f.manager.postMessage(chat.id, "Run the task", f.credential, [], { clientRequestId: randomUUID(), actorUserId: f.owner });
     const { sessionId, runId } = f.starts[0]!;
-    await vi.waitFor(() => expect(f.activeHistoryStreams()).toBe(1));
+    // Opening the stream precedes the initial state read. Let that read capture the
+    // running attempt before the fixture starts constructing the reconnect frames.
+    await vi.waitFor(() => {
+      expect(f.activeHistoryStreams()).toBe(1);
+      expect(f.requests.some(r => r.path.includes("/history/states?"))).toBe(true);
+    });
     const initial = f.snapshot(runId);
     // Switch the existing public peer to the live contract on its next connection.
     f.disconnectHistory();
@@ -27,6 +32,9 @@ it("writes earlier records before a live completion while the state page is dela
     const assignment = f.emit(runId, "agent.updated", { agent: { ...child, state: "succeeded", stopConfirmed: true, displayName: "Reviewer", prompt: "Recovered assignment" } }, child);
     const reply = f.emit(runId, "result.available", { result: { status: "succeeded", text: "Recovered child reply" } }, child);
     const terminal = f.complete(runId, "Finished during catch-up");
+    // The independent status poll must not supply the terminal result ahead of
+    // the live frame. Only the reconnect below owns completion in this test.
+    f.runs.set(runId, initial);
     const epoch = "fixture-history";
     const frame = (position: number, item: AgentWatchItem): AgentHistoryObservation => ({
       sessionId, runId, generation: initial.generation, userId: f.owner, principalId: f.owner, epoch,
@@ -63,7 +71,10 @@ it("writes earlier records before a live completion while the state page is dela
     };
     // The live terminal waits for the earlier interval, which its own position reveals; the state page is not needed.
     await vi.waitFor(outcome, { timeout: 8000 });
-    expect((await events()).filter(e => e.type === "tool_result")).toEqual([expect.objectContaining({ output: fullOutput })]);
+    const delivered = await events();
+    expect(delivered.filter(e => e.type === "tool_result")).toEqual([expect.objectContaining({ output: fullOutput })]);
+    expect(delivered.findIndex(e => e.type === "tool_result"))
+      .toBeLessThan(delivered.findIndex(e => e.text === "Finished during catch-up"));
     returnState();
     await vi.waitFor(async () => {
       expect((await events()).filter(e => e.type === "notice").map(e => e.providerEventId))

@@ -7,6 +7,38 @@ namespace HostySdk.App.Tests;
 public sealed class HostyProviderClientTests
 {
     [Fact]
+    public async Task LiveBindsNamedConnectionBeforeSendingContext()
+    {
+        var target = new HostyProvider("studio", "Studio", "live", "default", 1,
+            ["grounded-text"], "http://studio.test/live", true, "install") { ImplementationId = "billing" };
+        using var http = new HttpClient(new LiveHandler(target));
+        var client = new HostyProviderClient(http, new() { AppId = "consumer", CoreOrigin = "http://core.test", ServiceToken = "service" });
+        var answer = await client.AskLiveAsync(target, new("use context", "private line", ["scene"]));
+        Assert.Equal("Hi", answer.Answer);
+        Assert.Equal("scene", Assert.Single(answer.Sources));
+    }
+
+    private sealed class LiveHandler(HostyProvider target) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var body = await request.Content!.ReadAsStringAsync(ct);
+            if (request.RequestUri!.Host == "core.test")
+            {
+                Assert.EndsWith("/providers/live/token", request.RequestUri.AbsolutePath);
+                Assert.DoesNotContain("private line", body);
+                Assert.Contains("billing", body);
+                Assert.Equal("service", request.Headers.Authorization?.Parameter);
+                return new(HttpStatusCode.OK) { Content = System.Net.Http.Json.JsonContent.Create(new { token = "scoped", provider = target }) };
+            }
+            Assert.Equal("http://studio.test/live/answers", request.RequestUri.AbsoluteUri);
+            Assert.Equal("scoped", request.Headers.Authorization?.Parameter);
+            Assert.Contains("private line", body);
+            return new(HttpStatusCode.OK) { Content = System.Net.Http.Json.JsonContent.Create(new { answer = "Hi", sources = new[] { "scene" } }) };
+        }
+    }
+
+    [Fact]
     public async Task ServiceCredentialNeverReachesTheSpeechProvider()
     {
         var handler = new Handler();

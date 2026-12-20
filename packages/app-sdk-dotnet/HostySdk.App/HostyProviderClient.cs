@@ -5,6 +5,15 @@ using System.Text.Json.Serialization;
 
 namespace HostySdk.App;
 
+/// <summary>WebRTC offer with optional instructions for delegated web search.</summary>
+public sealed record HostyLiveOffer(string Sdp, string Instructions, string? SearchInstructions = null);
+/// <summary>Answer SDP for the offered connection.</summary>
+public sealed record HostyLiveSession(string Sdp);
+/// <summary>Grounded question with source labels permitted in the answer.</summary>
+public sealed record HostyLiveQuestion(string Instructions, string Input, IReadOnlyList<string> SourceLabels);
+/// <summary>Provider response with references to supplied sources.</summary>
+public sealed record HostyLiveAnswer(string Answer, IReadOnlyList<string> Sources);
+
 /// <summary>A confirmed, versioned provider and its current availability.</summary>
 public sealed record HostyProvider(string AppId, string DisplayName, string Kind, string Key,
     int? Version, string[] Capabilities, string? Url, bool Available, string? InstallationId = null)
@@ -288,6 +297,25 @@ public sealed partial class HostyProviderClient(HttpClient http, HostyAppOptions
         finally { request.Content = null; }
     }
 
+    /// <summary>Exchange an offer for a WebRTC answer on a Live v1 provider.</summary>
+    public Task<HostyLiveSession> StartLiveAsync(HostyProvider provider, HostyLiveOffer offer, CancellationToken cancellationToken = default)
+        => LiveAsync<HostyLiveSession>(provider, "/sessions", offer, cancellationToken);
+
+    /// <summary>Ask a Live v1 provider to answer from supplied context.</summary>
+    public Task<HostyLiveAnswer> AskLiveAsync(HostyProvider provider, HostyLiveQuestion question, CancellationToken cancellationToken = default)
+        => LiveAsync<HostyLiveAnswer>(provider, "/answers", question, cancellationToken);
+
+    private async Task<T> LiveAsync<T>(HostyProvider provider, string path, object payload, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(25));
+        var binding = await ConnectAsync(provider, "live", null, deadline.Token);
+        using var request = ProviderRequest(binding, HttpMethod.Post, path);
+        request.Content = JsonContent.Create(payload, ProviderJsonContext.Default.GetTypeInfo(payload.GetType())!);
+        using var response = await http.SendAsync(request, deadline.Token);
+        return await ReadAsync<T>(response, deadline.Token);
+    }
+
     private async Task<ProviderBinding> ConnectAsync(HostyProvider provider, string kind, string? userToken, CancellationToken ct)
     {
         if (provider.Kind != kind) throw new ArgumentException("Provider category does not match the operation.", nameof(provider));
@@ -344,7 +372,7 @@ public sealed partial class HostyProviderClient(HttpClient http, HostyAppOptions
     }
     private static void RequireKind(string kind)
     {
-        if (kind is not ("speech-to-text" or "text-to-speech" or "assistant" or "translation" or "tasks" or "task-executor" or "conversation-history" or "agent-sessions" or "agent" or "storage-maintenance")) throw new ArgumentException("Unknown provider category.", nameof(kind));
+        if (kind is not ("speech-to-text" or "text-to-speech" or "live" or "assistant" or "translation" or "tasks" or "task-executor" or "conversation-history" or "agent-sessions" or "agent" or "storage-maintenance")) throw new ArgumentException("Unknown provider category.", nameof(kind));
     }
 }
 
@@ -384,6 +412,10 @@ public record HostyMediatedProviderInvocation(int Version, string UserId, string
 [JsonSerializable(typeof(HostyAgentWorkspaceRequest))]
 [JsonSerializable(typeof(HostyAgentWorkspace))]
 [JsonSerializable(typeof(ProviderList))]
+[JsonSerializable(typeof(HostyLiveOffer))]
+[JsonSerializable(typeof(HostyLiveSession))]
+[JsonSerializable(typeof(HostyLiveQuestion))]
+[JsonSerializable(typeof(HostyLiveAnswer))]
 [JsonSerializable(typeof(TaskDispatchSelection))]
 [JsonSerializable(typeof(HostyTaskDispatchRequest))]
 [JsonSerializable(typeof(HostyTaskWorkspaceRequest))]

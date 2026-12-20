@@ -32,6 +32,17 @@ only for display. Pass the whole selection when requesting capabilities, transcr
 synthesis. The provider resolves the exact implementation from server-side credential introspection.
 The legacy `list` and `ListAsync` methods return static entries.
 
+### Live v1
+
+Review the provider role `live` and grant consumers `providers.live` separately. Use
+`listImplementations("live")` or `ListImplementationsAsync("live")` and select an available
+version 1 entry with the desired capability. Keep credentials on the server. With `webrtc`,
+`startLive` or `StartLiveAsync` exchanges SDP through `POST /sessions`. The request carries
+`sdp`, `instructions` and optionally `searchInstructions`. Only return the answer SDP
+to the client. With `grounded-text`, `askLive` or `AskLiveAsync` sends `instructions`, `input`
+and `sourceLabels` to `POST /answers` and receives `answer` and `sources`. Treat status 422
+as insufficient evidence. Use the reviewed provider flow for both operations.
+
 Text-to-speech v1 requires the reviewed provider role `text-to-speech` and the consumer grant
 `providers.text-to-speech`. The provider serves `GET /capabilities` with `version: 1`, `ready`,
 `backend`, `mediaTypes` containing `audio/pcm` and a positive `maxCharacters` up to 4,000 UTF-16

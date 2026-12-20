@@ -80,6 +80,21 @@ export class ProviderClient {
     if ((this.container || this.core.hostname === "host.docker.internal") && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) url.hostname = "host.docker.internal";
     return { ...issued, url: url.href.replace(/\/$/, "") };
   }
+  private async live<T>(provider: ProviderSelection, path: "sessions" | "answers", body: unknown, signal?: AbortSignal): Promise<T> {
+    const binding = await this.connect({ ...provider, kind: "live" }, signal);
+    const timeout = AbortSignal.timeout(25_000);
+    return read<T>(await fetch(`${binding.url}/${path}`, {
+      method: "POST", redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      headers: { authorization: `Bearer ${binding.token}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+  }
+  startLive(provider: ProviderSelection, offer: import("./providers.js").LiveOffer, signal?: AbortSignal): Promise<{ sdp: string }> {
+    return this.live(provider, "sessions", offer, signal);
+  }
+  askLive(provider: ProviderSelection, question: import("./providers.js").LiveQuestion, signal?: AbortSignal): Promise<import("./providers.js").LiveAnswer> {
+    return this.live(provider, "answers", question, signal);
+  }
   async speechCapabilities(provider: ProviderSelection, signal?: AbortSignal): Promise<SpeechCapabilities> {
     const binding = await this.connect({ ...provider, kind: "speech-to-text" }, signal);
     return read(await fetch(`${binding.url}/capabilities`, { redirect: "error", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000), headers: { authorization: `Bearer ${binding.token}` } }));
