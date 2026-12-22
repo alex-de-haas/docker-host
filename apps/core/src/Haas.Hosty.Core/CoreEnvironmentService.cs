@@ -20,7 +20,13 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
         record.Process, record.Error, record.Operations ?? [], CoreEnvironmentResources.Limits(record), record.State == "finished" ? null : record.Usage,
         InitializationRequested: record.Request.Initialization is not null, CoreVersion: record.Process?.Version ?? record.ObservedCoreVersion, Consumers: record.Consumers ?? []);
     private async Task<CoreEnvironmentView> ViewAsync(CoreEnvironmentRecord record, CancellationToken ct, Dictionary<string, Task<string>>? digests = null)
-        => View(record) with { Access = consent is null ? null : await consent.AccessAsync(record, ct, digests) };
+        => View(record) with
+        {
+            Access = consent is null ? null : await consent.AccessAsync(record, ct, digests),
+            // Context-bound clients already receive workflow updates through workspace inventory.
+            WorkspaceCompleted = record.State == "stopped" && record.Request.Context?.WorkspaceId is null &&
+                await HasWorkflowAsync(record, state => state.State == "completed", ct)
+        };
     internal Task RequireConsentAsync(SandboxActor actor, CoreEnvironmentRecord record, bool launch, CancellationToken ct)
         => consent?.RequireAsync(actor, record, launch, ct) ?? Task.CompletedTask;
     internal async Task<CoreEnvironmentRecord> RequireAsync(SandboxActor actor, string id, CancellationToken ct)
@@ -173,6 +179,10 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
         try
         {
             if (!accepting) throw new SandboxException("environment_shutdown", "Core is stopping; new environments are closed.", 409);
+            // A worktree-only request may have waited behind completion since validation.
+            foreach (var treeId in input.WorktreeIds ?? [])
+                if (!DevelopmentWorkspaceService.IsBackgroundActive(await workspaces!.WorkflowAsync((await workspaces.Read(treeId, null, ct)).Owner, ct)))
+                    throw new SandboxException("environment_workspace_closed", "Resume the workspace before creating an environment.", 409);
             var budget = await store.BudgetStoreAsync(ct);
             using var reservation = await budget.LockAllocationAsync(ct);
             var all = await store.ListAsync(ct);
@@ -301,130 +311,137 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
             throw new SandboxException("environment_forbidden", "Workspace deletion only authorizes finishing its resources.", 403);
         if (kind is not ("start" or "stop" or "restart" or "finish"))
             throw new SandboxException("environment_operation_invalid", "Unknown environment operation.", 400);
+        var gate = Gate(id); await gate.WaitAsync(ct);
+        try { return await CommandUnderGateAsync(actor, id, kind, input, ct); }
+        finally { gate.Release(); }
+    }
+
+    private async Task<CoreEnvironmentView> CommandUnderGateAsync(SandboxActor actor, string id, string kind,
+        CoreEnvironmentCommand input, CancellationToken ct)
+    {
         var requestId = RequestId(input.RequestId);
         var fingerprint = SandboxValidation.Hash(kind + "|" + CoreJson.Text(input with { RequestId = requestId }));
-        var gate = Gate(id); await gate.WaitAsync(ct);
+        var record = await RequireAsync(actor, id, ct);
+        var operations = (record.Operations ?? []).ToList();
+        var prior = operations.FirstOrDefault(o => o.Id == requestId);
+        if (prior is not null)
+        {
+            if (prior.Fingerprint != fingerprint) throw ReplayConflict();
+            if (prior.State == "succeeded" || operations.Last().Id != requestId || record.State == "finished") return await ViewAsync(record, ct);
+        }
+        if (kind is "stop" or "restart" or "finish") RequireStoppedConsumers(record);
+        if (kind is "start" or "restart" && (record.Request.Mode == "source" || record.Request.WorktreeIds?.Length > 0))
+            actor.Capability?.Require(AccessTokenScopes.McpWorkspaces, CoreAppPermissions.Sources);
+        // Exact terminal replays do not launch anything. New and retryable operations still
+        // require live consent before changing the journal or preparing the child.
+        if (kind is "start" or "restart")
+        {
+            await RequireResumedAsync(record, ct);
+            await RequireConsentAsync(actor, record, true, ct);
+        }
+        if (prior is not null)
+        {
+            if (!accepting) throw new SandboxException("environment_shutdown", "Core is stopping.", 409);
+            operations = operations.Select(o => o.Id == requestId ? o with { State = "running", Error = null } : o).ToList();
+            record = record with { Revision = record.Revision + 1, Operations = operations, Error = null };
+            await store.WriteAsync(record, ct);
+        }
+        else
+        {
+            if (input.ExpectedRevision != record.Revision)
+                throw new SandboxException("environment_revision_conflict", "Read the current environment revision before changing it.", 409);
+            if (record.State == "finished") return await ViewAsync(record, ct);
+            if (!accepting) throw new SandboxException("environment_shutdown", "Core is stopping.", 409);
+            if (kind != "finish" && (record.RootDeletionStarted || operations.Any(o => o.Kind == "finish")))
+                throw new SandboxException("environment_finishing", "Finish has closed this environment; retry its original request.", 409);
+            if (operations.Count >= 1024 && kind != "finish") throw new SandboxException("environment_operation_capacity", "The environment operation journal is full; finish it.", 409);
+            operations.Add(new(requestId, kind, fingerprint, "running"));
+            record = record with { Revision = record.Revision + 1, Operations = operations, Error = null };
+            await store.WriteAsync(record, ct);
+        }
+        // Client disconnects do not interrupt a durable accepted operation. The bounded runtime
+        // controls its own deadlines, and shutdown closes admission before draining these gates.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operationsStopping.Token);
+        deadline.CancelAfter(TimeSpan.FromMinutes(8));
         try
         {
-            var record = await RequireAsync(actor, id, ct);
-            var operations = (record.Operations ?? []).ToList();
-            var prior = operations.FirstOrDefault(o => o.Id == requestId);
-            if (prior is not null)
+            if (kind is "start" or "restart")
             {
-                if (prior.Fingerprint != fingerprint) throw ReplayConflict();
-                if (prior.State == "succeeded" || operations.Last().Id != requestId || record.State == "finished") return await ViewAsync(record, ct);
+                await ValidateWorktreesAsync(record.Owner, record.Request, deadline.Token);
+                await EnsureRootAsync(record, deadline.Token);
             }
-            if (kind is "stop" or "restart" or "finish") RequireStoppedConsumers(record);
-            if (kind is "start" or "restart" && (record.Request.Mode == "source" || record.Request.WorktreeIds?.Length > 0))
-                actor.Capability?.Require(AccessTokenScopes.McpWorkspaces, CoreAppPermissions.Sources);
-            // Exact terminal replays do not launch anything. New and retryable operations still
-            // require live consent before changing the journal or preparing the child.
-            if (kind is "start" or "restart") await RequireConsentAsync(actor, record, true, ct);
-            if (prior is not null)
+            store.VerifyRoot(record);
+            var root = store.Root(id);
+            if (kind is "start" or "restart")
             {
-                if (!accepting) throw new SandboxException("environment_shutdown", "Core is stopping.", 409);
-                operations = operations.Select(o => o.Id == requestId ? o with { State = "running", Error = null } : o).ToList();
-                record = record with { Revision = record.Revision + 1, Operations = operations, Error = null };
-                await store.WriteAsync(record, ct);
+                record = record with { State = record.Request.Mode == "source" ? "building" : "starting" };
+                await store.WriteAsync(record, deadline.Token);
+                var executable = await runtime.PrepareAsync(record, root, deadline.Token);
+                // Retention must see the prepared generation even if consent changed during
+                // the build. No process is launched before revalidation succeeds.
+                record = record with { Executable = executable };
+                await store.WriteAsync(record, deadline.Token);
+                await RequireConsentAsync(actor, record, true, deadline.Token);
             }
-            else
+            if (kind is "stop" or "restart" or "finish")
             {
-                if (input.ExpectedRevision != record.Revision)
-                    throw new SandboxException("environment_revision_conflict", "Read the current environment revision before changing it.", 409);
-                if (record.State == "finished") return await ViewAsync(record, ct);
-                if (!accepting) throw new SandboxException("environment_shutdown", "Core is stopping.", 409);
-                if (kind != "finish" && (record.RootDeletionStarted || operations.Any(o => o.Kind == "finish")))
-                    throw new SandboxException("environment_finishing", "Finish has closed this environment; retry its original request.", 409);
-                if (operations.Count >= 1024 && kind != "finish") throw new SandboxException("environment_operation_capacity", "The environment operation journal is full; finish it.", 409);
-                operations.Add(new(requestId, kind, fingerprint, "running"));
-                record = record with { Revision = record.Revision + 1, Operations = operations, Error = null };
-                await store.WriteAsync(record, ct);
+                record = record with { State = kind == "finish" ? "finishing" : "stopping",
+                    CleanupOwners = kind == "finish" ? record.CleanupOwners ?? await store.CleanupOwnersAsync(record, deadline.Token) : record.CleanupOwners };
+                await store.WriteAsync(record, deadline.Token);
+                await runtime.StopAsync(record, root, kind == "finish", deadline.Token);
+                record = record with { Process = null, State = kind == "finish" ? "finishing" : "stopped",
+                    ObservedCoreVersion = record.Process?.Version ?? record.ObservedCoreVersion };
             }
-            // Client disconnects do not interrupt a durable accepted operation. The bounded runtime
-            // controls its own deadlines, and shutdown closes admission before draining these gates.
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operationsStopping.Token);
-            deadline.CancelAfter(TimeSpan.FromMinutes(8));
-            try
+            if (kind is "start" or "restart")
             {
-                if (kind is "start" or "restart")
+                record = record with { State = "starting" };
+                await store.WriteAsync(record, deadline.Token);
+                for (var attempt = 0; ; attempt++)
                 {
-                    await ValidateWorktreesAsync(record.Owner, record.Request, deadline.Token);
-                    await EnsureRootAsync(record, deadline.Token);
-                }
-                store.VerifyRoot(record);
-                var root = store.Root(id);
-                if (kind is "start" or "restart")
-                {
-                    record = record with { State = record.Request.Mode == "source" ? "building" : "starting" };
-                    await store.WriteAsync(record, deadline.Token);
-                    var executable = await runtime.PrepareAsync(record, root, deadline.Token);
-                    // Retention must see the prepared generation even if consent changed during
-                    // the build. No process is launched before revalidation succeeds.
-                    record = record with { Executable = executable };
-                    await store.WriteAsync(record, deadline.Token);
-                    await RequireConsentAsync(actor, record, true, deadline.Token);
-                }
-                if (kind is "stop" or "restart" or "finish")
-                {
-                    record = record with { State = kind == "finish" ? "finishing" : "stopping",
-                        CleanupOwners = kind == "finish" ? record.CleanupOwners ?? await store.CleanupOwnersAsync(record, deadline.Token) : record.CleanupOwners };
-                    await store.WriteAsync(record, deadline.Token);
-                    await runtime.StopAsync(record, root, kind == "finish", deadline.Token);
-                    record = record with { Process = null, State = kind == "finish" ? "finishing" : "stopped",
-                        ObservedCoreVersion = record.Process?.Version ?? record.ObservedCoreVersion };
-                }
-                if (kind is "start" or "restart")
-                {
-                    record = record with { State = "starting" };
-                    await store.WriteAsync(record, deadline.Token);
-                    for (var attempt = 0; ; attempt++)
+                    record = await RevalidateInitialPortAsync(record, root, deadline.Token);
+                    try
                     {
-                        record = await RevalidateInitialPortAsync(record, root, deadline.Token);
-                        try
+                        await runtime.StartAsync(record, root, async process =>
                         {
-                            await runtime.StartAsync(record, root, async process =>
-                            {
-                                record = record with { Process = process, ObservedCoreVersion = process.Version ?? record.ObservedCoreVersion };
-                                await store.WriteAsync(record, deadline.Token);
-                            }, deadline.Token);
-                            break;
-                        }
-                        catch (SandboxException ex) when (ex.Code == "environment_port_collision" && attempt < 2
-                            && CanMoveInitialPort(record) && !CoreEnvironmentRuntime.Alive(record.Process))
-                        {
-                            record = record with { Process = null };
-                            record = await RevalidateInitialPortAsync(record, root, deadline.Token, force: true);
-                        }
+                            record = record with { Process = process, ObservedCoreVersion = process.Version ?? record.ObservedCoreVersion };
+                            await store.WriteAsync(record, deadline.Token);
+                        }, deadline.Token);
+                        break;
                     }
-                    record = record with { State = "running", HasStarted = true };
-                    await store.WriteAsync(record, deadline.Token);
-                    await CoreEnvironmentInitialization.ResumeAsync(record, root, deadline.Token);
+                    catch (SandboxException ex) when (ex.Code == "environment_port_collision" && attempt < 2
+                        && CanMoveInitialPort(record) && !CoreEnvironmentRuntime.Alive(record.Process))
+                    {
+                        record = record with { Process = null };
+                        record = await RevalidateInitialPortAsync(record, root, deadline.Token, force: true);
+                    }
                 }
-                if (kind == "finish")
-                {
-                    // This journal lives outside the deleted tree. After all writers and Docker resources
-                    // are gone, a crash during recursive deletion may remove the root identity first.
-                    record = record with { RootDeletionStarted = true };
-                    await store.WriteAsync(record, deadline.Token);
-                    store.DeleteRoot(record);
-                    if (consent is not null) await consent.FinishAsync(record, deadline.Token);
-                    foreach (var treeId in record.Request.WorktreeIds ?? [])
-                        await workspaces!.SetSandboxConsumerAsync(treeId, record.Id, false, deadline.Token);
-                    record = record with { State = "finished", Process = null, Executable = null, Usage = null };
-                }
-                operations = operations.Select(o => o.Id == requestId ? o with { State = "succeeded" } : o).ToList();
-                record = record with { Revision = record.Revision + 1, Operations = operations, Error = null };
+                record = record with { State = "running", HasStarted = true };
+                await store.WriteAsync(record, deadline.Token);
+                await CoreEnvironmentInitialization.ResumeAsync(record, root, deadline.Token);
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
+            if (kind == "finish")
             {
-                operations = operations.Select(o => o.Id == requestId ? o with { State = "failed", Error = ex.Message } : o).ToList();
-                record = record with { Revision = record.Revision + 1, State = kind == "finish" ? "cleanup-failed" : "failed", Error = ex.Message, Operations = operations };
+                // This journal lives outside the deleted tree. After all writers and Docker resources
+                // are gone, a crash during recursive deletion may remove the root identity first.
+                record = record with { RootDeletionStarted = true };
+                await store.WriteAsync(record, deadline.Token);
+                store.DeleteRoot(record);
+                if (consent is not null) await consent.FinishAsync(record, deadline.Token);
+                foreach (var treeId in record.Request.WorktreeIds ?? [])
+                    await workspaces!.SetSandboxConsumerAsync(treeId, record.Id, false, deadline.Token);
+                record = record with { State = "finished", Process = null, Executable = null, Usage = null };
             }
-            await store.WriteAsync(record, CancellationToken.None);
-            if (record.State != "finished") await runtime.CleanupAsync(record, store.Root(id), CancellationToken.None);
-            return await ViewAsync(record, ct);
+            operations = operations.Select(o => o.Id == requestId ? o with { State = "succeeded" } : o).ToList();
+            record = record with { Revision = record.Revision + 1, Operations = operations, Error = null };
         }
-        finally { gate.Release(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            operations = operations.Select(o => o.Id == requestId ? o with { State = "failed", Error = ex.Message } : o).ToList();
+            record = record with { Revision = record.Revision + 1, State = kind == "finish" ? "cleanup-failed" : "failed", Error = ex.Message, Operations = operations };
+        }
+        await store.WriteAsync(record, CancellationToken.None);
+        if (record.State != "finished") await runtime.CleanupAsync(record, store.Root(id), CancellationToken.None);
+        return await ViewAsync(record, ct);
     }
     private static bool CanMoveInitialPort(CoreEnvironmentRecord record)
         => record.Request.CorePort is null && !record.HasStarted

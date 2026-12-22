@@ -46,6 +46,20 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.Equal(0, f.Provider.Observed);
     }
 
+    [Theory]
+    [InlineData("open")]
+    [InlineData("closed")]
+    [InlineData("unavailable")]
+    public async Task ExternalPublication_CompletionRequiresEveryLinkedPullRequestToBeMerged(string state)
+    {
+        var f = await ExternalPublicationFixture();
+        f.Provider.State = state;
+        var error = await Assert.ThrowsAsync<AppLifecycleException>(() => f.Service.CompleteWorkspaceAsync(f.W.Owner, "admin",
+            new(Guid.NewGuid().ToString(), 0), default));
+        Assert.Equal("workspace_pr_unverified", error.Code);
+        Assert.Equal("in-progress", (await f.Workspaces.WorkflowAsync(f.W.Owner, default)).State);
+    }
+
     [Fact]
     public async Task ExternalPublication_MergedEvidenceAcceptsCanonicalUrlCasingWithoutAcceptingOtherRepositories()
     {

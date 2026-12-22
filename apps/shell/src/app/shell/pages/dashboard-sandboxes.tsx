@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { CircleAlert, Ellipsis, ExternalLink } from "lucide-react";
-import type { CoreEnvironment } from "@hosty-sdk/app/sandbox/server";
+import type { CoreEnvironment as Environment } from "@hosty-sdk/app/sandbox/server";
 import type { EnvironmentApps } from "@hosty-sdk/app/sandbox/react";
 import { Button } from "@/components/ui/button";
 import { OperationStatus, StatusBadge } from "../ui";
@@ -27,6 +27,7 @@ import { HostyLoader } from "../../../../../../shared/web/hosty-states";
 import { CreateEnvironmentDialog } from "./create-environment-dialog";
 import type { ActivationWorkspace } from "../workspace-sources";
 
+type CoreEnvironment = Environment & { workspaceCompleted?: boolean };
 type CorePending = { path: string; body: Record<string, unknown>; id?: string; kind: string };
 type Inventory<T> = { loaded: boolean; loading: boolean; items: T[]; error: string };
 type Feedback = { id?: string; message: string; failed?: boolean };
@@ -64,6 +65,7 @@ function SandboxInventory({ coreOrigin, connectedCore, workspaces }: { coreOrigi
   const { sendCsrfJson } = useShellActions();
   const { confirm, dialog } = useConfirmation(coreOrigin);
   const [cores, setCores] = useState<Inventory<CoreEnvironment>>(empty);
+  const [showCompleted, setShowCompleted] = useState(false);
   const [corePending, setCorePending] = useState<CorePending | null>(null);
   const corePendingRef = useRef<CorePending | null>(null);
   const [coreBusy, setCoreBusy] = useState(false);
@@ -188,14 +190,22 @@ function SandboxInventory({ coreOrigin, connectedCore, workspaces }: { coreOrigi
       await runCore({ path: `/${item.id}/operations/finish`, body: { requestId: crypto.randomUUID(), expectedRevision: item.revision }, id: item.id, kind: "finish" });
   };
 
-  const survivingCores = cores.items.filter(item => item.state !== "finished");
   const workspaceById = new Map(workspaces.map(workspace => [workspace.id, workspace]));
+  const completed = (item: CoreEnvironment) => item.workspaceCompleted === true ||
+    workspaceById.get(item.context?.workspaceId ?? "")?.workflow?.state === "completed";
+  // A failure or an active operation must remain visible even on a retained workspace.
+  const retained = cores.items.filter(item => item.state === "stopped" && !item.error && item.id !== corePending?.id && completed(item));
+  const survivingCores = cores.items.filter(item => item.state !== "finished" && (showCompleted || !retained.includes(item)));
   const coreDisabled = coreBusy || corePending !== null;
   const pendingEnvironment = corePending && cores.items.find(item => corePending.id ? item.id === corePending.id
     : item.operations?.some(operation => normalizeId(operation.id) === normalizeId(String(corePending.body.requestId))));
   const pendingNotice = corePending && <PendingNotice kind={corePending.kind} busy={coreBusy} onRetry={() => void runCore(corePending)} />;
   return <section id={DASHBOARD_ENVIRONMENTS_ANCHOR} aria-label="Core instances" className="space-y-3">
-      <div className="flex justify-end">
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        {retained.length > 0 && <label className="flex items-center gap-2 text-sm text-muted-foreground">
+          <input type="checkbox" checked={showCompleted} onChange={event => setShowCompleted(event.target.checked)} />
+          Show completed workspaces ({retained.length})
+        </label>}
         <CreateEnvironmentDialog origin={coreOrigin} disabled={coreDisabled} onCreate={body => { void runCore({ path: "", body, kind: "create" }); }} />
       </div>
     <Frame><FramePanel className="min-w-0 p-0">
@@ -207,7 +217,7 @@ function SandboxInventory({ coreOrigin, connectedCore, workspaces }: { coreOrigi
         label={String(corePending.body.label || "Environment")} state="pending" workspace="" details={false}
         progress={pendingNotice}>{null}</SandboxRow>}
       {survivingCores.map(item => <CoreSandboxRow key={`core:${item.id}`} item={item} origin={coreOrigin} pollVersion={pollVersion}
-        disabled={coreDisabled} request={coreRequest} workspace={item.mode === "source" ? workspaceName(item.context?.workspaceId, workspaceById) : item.coreVersion || "Version unavailable"}
+        completed={completed(item)} disabled={coreDisabled} request={coreRequest} workspace={item.mode === "source" ? workspaceName(item.context?.workspaceId, workspaceById) : item.coreVersion || "Version unavailable"}
         error={item.error || (coreFeedback?.id === item.id && coreFeedback.failed ? coreFeedback.message : undefined)}
         progress={pendingEnvironment?.id === item.id ? pendingNotice : undefined}
         onRefresh={refresh} onCommand={kind => void runCore({ path: `/${item.id}/operations/${kind}`, body: { requestId: crypto.randomUUID(), expectedRevision: item.revision }, id: item.id, kind })}
@@ -273,8 +283,8 @@ function PreviewLink({ href, children }: { href?: string; children: ReactNode })
   const safe = safeUrl(href);
   return safe ? <Button asChild variant="outline" size="sm"><a href={safe} target="_blank" rel="noreferrer">{children}<ExternalLink data-icon="inline-end" /></a></Button> : null;
 }
-function CoreSandboxRow({ item, origin, pollVersion, disabled, request, workspace, error, progress, onRefresh, onCommand, onFinish, onRevoke }: {
-  item: CoreEnvironment; origin: string; pollVersion: number; disabled: boolean; request: Request; workspace: string; error?: string;
+function CoreSandboxRow({ item, origin, pollVersion, completed, disabled, request, workspace, error, progress, onRefresh, onCommand, onFinish, onRevoke }: {
+  item: CoreEnvironment; origin: string; pollVersion: number; completed: boolean; disabled: boolean; request: Request; workspace: string; error?: string;
   progress?: ReactNode;
   onRefresh: () => Promise<void>; onCommand: (kind: string) => void; onFinish: () => void; onRevoke: () => void;
 }) {
@@ -291,7 +301,7 @@ function CoreSandboxRow({ item, origin, pollVersion, disabled, request, workspac
   const setup = () => { void initialization.setupAdministrator(); };
   const actions = <div className="flex shrink-0 items-center gap-1">
     {running && <Button type="button" size="sm" disabled={blocked} onClick={setup}>Get access</Button>}
-    {canStart ? <Button type="button" variant="outline" size="sm" disabled={blocked} onClick={() => onCommand("start")}>Start</Button>
+    {canStart ? <Button type="button" variant="outline" size="sm" disabled={blocked || completed} onClick={() => onCommand("start")}>Start</Button>
       : item.state === "cleanup-failed" ? <Button type="button" variant="outline" size="sm" disabled={blocked} onClick={onFinish}>Retry deletion</Button> : null}
     <DropdownMenu>
       <DropdownMenuTrigger asChild><Button type="button" size="icon-sm" variant="ghost" aria-label={`More actions for ${item.label || "Core sandbox"}`}><Ellipsis /></Button></DropdownMenuTrigger>
@@ -300,7 +310,7 @@ function CoreSandboxRow({ item, origin, pollVersion, disabled, request, workspac
           <DropdownMenuItem onSelect={() => setOpen(true)}>Environment Details</DropdownMenuItem>
           {login && <DropdownMenuItem asChild><a href={new URL("/login", login).href} target="_blank" rel="noreferrer"><ExternalLink />Open Core</a></DropdownMenuItem>}
           {running && <DropdownMenuItem disabled={blocked} onSelect={() => onCommand("stop")}>Stop</DropdownMenuItem>}
-          {running && <DropdownMenuItem disabled={blocked} onSelect={() => onCommand("restart")}>Restart</DropdownMenuItem>}
+          {running && <DropdownMenuItem disabled={blocked || completed} onSelect={() => onCommand("restart")}>Restart</DropdownMenuItem>}
           {initialization.canResume && <DropdownMenuItem disabled={blocked} onSelect={() => void initialization.resume()}>Resume initialization</DropdownMenuItem>}
           {running && item.initializationRequested && <DropdownMenuItem onSelect={initialization.refresh}>Refresh setup status</DropdownMenuItem>}
         </DropdownMenuGroup>
@@ -312,7 +322,7 @@ function CoreSandboxRow({ item, origin, pollVersion, disabled, request, workspac
   return <>
     <SandboxRow rowKey={`core:${item.id}`} label={item.label || "Core environment"} state={item.state} workspace={workspace}
       open={open} onOpenChange={setOpen} actions={actions} error={problem}
-      progress={progress || (summary && <OperationStatus tone={initialization.status?.recoveryRequired || initialization.canSetup ? "attention" : "working"}>{summary}</OperationStatus>)}
+      progress={progress || (completed && <span className="text-sm text-muted-foreground">Reopen the workspace to start this environment.</span>) || (summary && <OperationStatus tone={initialization.status?.recoveryRequired || initialization.canSetup ? "attention" : "working"}>{summary}</OperationStatus>)}
       resources={running ? <ResourceUsage appId={`core-environment:${item.id}`} label={item.label} /> : <span className="px-1.5 text-muted-foreground" aria-label="Resources unavailable">—</span>}>
       <CoreSandboxDetails item={item} origin={origin} pollVersion={pollVersion} disabled={blocked} request={request}
         onRefresh={onRefresh} onRevoke={onRevoke} onInventory={setLegacyState} />

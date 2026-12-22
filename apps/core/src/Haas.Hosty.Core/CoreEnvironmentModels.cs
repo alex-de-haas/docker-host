@@ -19,7 +19,8 @@ internal sealed record CoreEnvironmentView(string Id, string Label, string Mode,
     SandboxContext? Context, string State, long Revision, int Port, string? DataRoot, string PreviewUrl,
     CoreEnvironmentProcess? Process, string? Error, IReadOnlyList<CoreEnvironmentOperation> Operations,
     CoreEnvironmentLimits? Limits = null, CoreEnvironmentUsage? Usage = null, CoreEnvironmentEffectiveAccess? Access = null, bool InitializationRequested = false,
-    string? CoreVersion = null, IReadOnlyList<CoreEnvironmentConsumer>? Consumers = null);
+    string? CoreVersion = null, IReadOnlyList<CoreEnvironmentConsumer>? Consumers = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] bool WorkspaceCompleted = false);
 internal sealed record CoreEnvironmentList(IReadOnlyList<CoreEnvironmentView> Environments, IReadOnlyList<CoreEnvironmentSavedConsent>? Consents = null);
 internal sealed record CoreEnvironmentSetup(string Email, string DisplayName, string Password);
 internal sealed record CoreEnvironmentApiRequest(string Method, string Path, System.Text.Json.JsonElement? Body = null);

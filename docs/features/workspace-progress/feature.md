@@ -1,6 +1,6 @@
 ---
 created: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-22
 summary: Optional Core workspace checklists track parallel steps, session attribution and recovery notes independently of source completion and deletion.
 components: [apps/core, skills/hosty-platform]
 ---
@@ -69,8 +69,9 @@ that binding. Caller-supplied step data never establishes identity or grants acc
 [Workspace workflow](../workspace-lifecycle-controls/feature.md) and checklist revisions
 are independent. Workflow observations and deletion details carry an optional
 `progressWarning` with remaining and blocked counts and a message. The deletion preview also
-includes that message in `warnings`. The warning is advisory, even if progress cannot be read.
-It does not invalidate a discard review or add a confirmation. Completing the checklist
+includes that message in `warnings`. Complete requires any existing checklist to be readable
+and closed. An absent checklist needs no action. The warning remains advisory for Delete and
+does not invalidate a discard review or add a confirmation. Completing the checklist
 leaves source, leases, workspace state and publication unchanged. Workspace completion retains
 progress. Final deletion removes the progress record and receipts.
 

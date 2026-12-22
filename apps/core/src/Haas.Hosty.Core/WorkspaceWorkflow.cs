@@ -24,7 +24,7 @@ internal sealed partial class DevelopmentWorkspaceService
             if (trees.Any(w => w.Leases.Length > 0 || w.Operations.Any(o => o.State is "pending" or "unknown")))
                 throw Error("busy", "Stop active source work and recover pending or unknown Git operations before checking or restarting this preview.");
             var workflow = await WorkflowAsync(owner, ct);
-            if (workflow.Closure is not null || workflow.State is "deferred" or "deleting" or "deleted" || await HasPendingDiscardAsync(owner, ct))
+            if (!IsBackgroundActive(workflow) || await HasPendingDiscardAsync(owner, ct))
                 throw Error("workflow_closed", "Recover workspace closure before running preview actions.");
             return await action();
         }, ct);
@@ -53,7 +53,7 @@ internal sealed partial class DevelopmentWorkspaceService
                 await RequireWorkspaceUserAsync(actor.UserId, ct);
             }
             var workflow = tree is null ? new WorkspaceWorkflow() : await WorkflowAsync(tree.Owner, ct);
-            if (!cleanup && (workflow.Closure is not null || workflow.State is "deferred" or "deleting" or "deleted"
+            if (!cleanup && (!IsBackgroundActive(workflow)
                 || tree is not null && await HasPendingDiscardAsync(tree.Owner, ct)))
                 throw Error("workflow_closed", "This workspace is closing, closed or being deleted. Resume retained source before creating new previews.");
             return await action();
@@ -71,8 +71,7 @@ internal sealed partial class DevelopmentWorkspaceService
     private string WorkflowPath(WorkspaceOwner owner) => System.IO.Path.Combine(Root, "workflows", Hash(OwnerIdentity(owner)) + ".json");
     internal async Task<WorkspaceWorkflow> WorkflowAsync(WorkspaceOwner owner, CancellationToken ct)
         => await recordCache.ReadAsync<WorkspaceWorkflow>(WorkflowPath(owner), ct) ?? new();
-    // Progress is a separate observation. Never persist its warning in workflow receipts or use
-    // it for revision comparisons, admission checks or the background source observer.
+    // Never persist the progress projection in workflow receipts.
     internal async Task<WorkspaceWorkflow> ObservedWorkflowAsync(WorkspaceOwner owner, CancellationToken ct)
         => (await WorkflowAsync(owner, ct)) with { ProgressWarning = await ProgressWarningAsync(owner, ct) };
     private async Task SaveWorkflow(WorkspaceOwner owner, WorkspaceWorkflow value)
@@ -102,16 +101,18 @@ internal sealed partial class DevelopmentWorkspaceService
     }
 
     internal Task<WorkspaceWorkflow> ChangeWorkflowAsync(WorkspaceOwner owner, string actor,
-        string kind, WorkspaceWorkflowCommand input, IReadOnlyDictionary<string, string> mergedHeads, CancellationToken ct, bool prepareOnly = false)
+        string kind, WorkspaceWorkflowCommand input, IReadOnlyDictionary<string, string> mergedHeads, CancellationToken ct, bool prepareOnly = false,
+        IReadOnlyDictionary<string, string[]>? reviewedPullRequests = null)
         // Resource allocation takes this gate before the source-owner gate when attaching a
         // consumer. Close uses the same order so already-admitted previews finish before fencing.
-        => IsPauseAction(kind)
+        => kind == "complete" || IsPauseAction(kind)
             ? Locked("workspace-resources-" + Hash("workspace\n" + OwnerIdentity(owner)),
-                () => ChangeWorkflowUnderOwnerLockAsync(owner, actor, kind, input, mergedHeads, ct, prepareOnly), ct)
-            : ChangeWorkflowUnderOwnerLockAsync(owner, actor, kind, input, mergedHeads, ct, prepareOnly);
+                () => ChangeWorkflowUnderOwnerLockAsync(owner, actor, kind, input, mergedHeads, ct, prepareOnly, reviewedPullRequests), ct)
+            : ChangeWorkflowUnderOwnerLockAsync(owner, actor, kind, input, mergedHeads, ct, prepareOnly, reviewedPullRequests);
 
     private async Task<WorkspaceWorkflow> ChangeWorkflowUnderOwnerLockAsync(WorkspaceOwner owner, string actor,
-        string kind, WorkspaceWorkflowCommand input, IReadOnlyDictionary<string, string> mergedHeads, CancellationToken ct, bool prepareOnly)
+        string kind, WorkspaceWorkflowCommand input, IReadOnlyDictionary<string, string> mergedHeads, CancellationToken ct, bool prepareOnly,
+        IReadOnlyDictionary<string, string[]>? reviewedPullRequests)
         => await Locked(Hash(OwnerIdentity(owner)), async () =>
         {
             RequestId(input.RequestId);
@@ -144,6 +145,16 @@ internal sealed partial class DevelopmentWorkspaceService
             if (trees.Any(w => w.Operations.Any(o => o.State is "pending" or "unknown" && o.Kind != "cleanup")))
                 throw Error("operation_pending", "Resolve outstanding source operations before changing workspace state.");
             if (trees.Any(w => w.Leases.Length > 0)) throw Error("in_use", "An agent still holds an activity lease. Stop it and verify its exit first.");
+            if (kind == "complete")
+            {
+                if (warning is not null) throw Error("progress_incomplete", warning.Message);
+                if (trees.Any(tree => reviewedPullRequests is not null && !reviewedPullRequests.ContainsKey(tree.Id) ||
+                    !tree.PullRequests.SequenceEqual(reviewedPullRequests?.GetValueOrDefault(tree.Id) ?? [])))
+                    throw Error("pr_unverified", "The pull request selection changed or could not be verified.");
+                if ((await new CoreAgentAuthorizationStore(paths).WorkspaceWritersAsync(trees, ct)).Length != 0)
+                    throw Error("in_use", "A workspace writer is still active. Stop it and verify its exit first.");
+                await CheckConsumers(trees.Select(t => t with { SandboxConsumers = [] }).ToArray(), ct);
+            }
             if (kind == "resume")
             {
                 if (trees.Any(w => w.State != "active")) throw Error("released", "Released source requires a new workspace.");
@@ -228,7 +239,13 @@ internal sealed partial class DevelopmentWorkspaceService
             }
             state = state with { Revision = state.Revision + 1, ChangedBy = actor,
                 Operations = [.. (state.Operations ?? []).Where(o => o.Id != input.RequestId), new(input.RequestId, kind, input.ExpectedRevision, "succeeded")] };
-            await SaveWorkflow(owner, state);
-            return state with { ProgressWarning = warning };
+            async Task<WorkspaceWorkflow> Commit()
+            {
+                await SaveWorkflow(owner, state);
+                return state with { ProgressWarning = warning };
+            }
+            return kind == "complete" && environmentService is not null
+                ? await environmentService().WithStoppedPreviewsAsync(owner, actor, trees, Commit, ct)
+                : await Commit();
         }, ct);
 }

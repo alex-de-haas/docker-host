@@ -9,6 +9,7 @@ import type { CoreLaunch } from "./core-development";
 export type ActivationWorkspace = {
   id: string;
   state: string;
+  workflow?: { state: string };
   name?: string;
   owner: { label: string };
   worktrees: {

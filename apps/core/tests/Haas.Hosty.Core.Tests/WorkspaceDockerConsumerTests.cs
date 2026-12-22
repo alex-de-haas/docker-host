@@ -37,6 +37,38 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.True(Directory.Exists(tree.Path));
     }
 
+    [Fact]
+    public async Task WorkspaceDelete_UsesRecordedPathsAndBatchesIncompleteEvidence()
+    {
+        var (f, _) = await SourceFixtureAsync();
+        var docker = new InstanceWorkspaceDockerRunner("");
+        var service = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock, docker: docker);
+        var tree = await service.PrepareAsync(WorkspaceTestOwner(f), WorkspaceRequest(), default);
+        await f.Apps.UpdateAppAsync(SourceTestApp, app => app with
+        {
+            RuntimeState = "running", ActiveSourcePaths = [], ActiveMountPaths = []
+        });
+        await service.RequireDeleteRuntimeIdleAsync(tree, default);
+        var parent = Path.GetDirectoryName(tree.Path)!;
+        await f.Apps.UpdateAppAsync(SourceTestApp, app => app with { ActiveSourcePaths = [parent] });
+        await service.RequireDeleteRuntimeIdleAsync(tree, default);
+        await f.Apps.UpdateAppAsync(SourceTestApp, app => app with { ActiveSourcePaths = [tree.Path] });
+        await Assert.ThrowsAsync<AppLifecycleException>(() => service.RequireDeleteRuntimeIdleAsync(tree, default));
+        await f.Apps.UpdateAppAsync(SourceTestApp, app => app with { ActiveSourcePaths = [], ActiveMountPaths = [parent] });
+        await Assert.ThrowsAsync<AppLifecycleException>(() => service.RequireDeleteRuntimeIdleAsync(tree, default));
+        await f.Apps.UpdateAppAsync(SourceTestApp, app => app with { ActiveMountPaths = [Path.Combine(tree.Path, "src")] });
+        var error = await Assert.ThrowsAsync<AppLifecycleException>(() => service.RequireDeleteRuntimeIdleAsync(tree, default));
+        Assert.Equal("workspace_in_use", error.Code);
+        Assert.Equal(0, docker.Lists);
+
+        await f.Apps.UpdateAppAsync(SourceTestApp, app => app with { ActiveMountPaths = null });
+        docker.Source = tree.Path;
+        var other = tree with { Path = tree.Path + "-other" };
+        await Assert.ThrowsAsync<AppLifecycleException>(() => service.RequireDeleteRuntimeIdleAsync([other, tree], default, []));
+        Assert.Equal(1, docker.Lists);
+        Assert.Equal(1, docker.Inspections);
+    }
+
     [Theory]
     [InlineData("abc123")]
     [InlineData("bad-id!\t")]
@@ -59,9 +91,11 @@ public sealed partial class CoreLifecycleServiceTests
         internal string? Source { get; set; }
         internal string? Response { get; init; }
         internal int Inspections { get; private set; }
+        internal int Lists { get; private set; }
         public Task<DockerCommandResult> RunAsync(IReadOnlyList<string> args, IReadOnlyDictionary<string, string>? environment = null,
             CancellationToken cancellationToken = default)
         {
+            if (args[0] == "ps") Lists++;
             if (args[0] == "ps") return Task.FromResult(new DockerCommandResult(0, Response ?? "abc123\t" + instance, ""));
             Inspections++;
             return Task.FromResult(new DockerCommandResult(0, JsonSerializer.Serialize(new[] { new { Source } }), ""));
