@@ -47,7 +47,7 @@ internal static class SessionRetentionEndpoints
                 bool Owns(SandboxActor actor, SandboxContext? context) => actor.AppId == owner.AppId &&
                     actor.Installation == owner.Installation && actor.UserId == owner.UserId &&
                     (context?.SessionId == sessionId || context?.WorkspaceId == DevelopmentWorkspaceService.WorkspaceIdFor(owner));
-                var children = (await environments.ListAsync(ct)).Where(e => Owns(e.Owner, e.Request.Context)).ToArray();
+                var children = (await environments.ListAsync(ct)).Where(e => Owns(e.Owner, e.WorkspaceContext)).ToArray();
                 if (input.Cleanup is not null)
                 {
                     if (!AppManagementAuthorization.HasPermission(caller, CoreAppPermissions.WorkspacesCleanup) ||
@@ -58,7 +58,7 @@ internal static class SessionRetentionEndpoints
                     // The existing coordinator rechecks every head, merge, lease and consumer, journals
                     // Finish and release, and rejects unfinished work. No arbitrary workspace ID input.
                     workflow = await cleanup.DeleteAsync(DevelopmentWorkspaceService.WorkspaceIdFor(owner), owner.UserId, appId, input.Cleanup, ct);
-                    children = (await environments.ListAsync(ct)).Where(e => Owns(e.Owner, e.Request.Context)).ToArray();
+                    children = (await environments.ListAsync(ct)).Where(e => Owns(e.Owner, e.WorkspaceContext)).ToArray();
                 }
                 return CoreJson.Json(new SessionRetentionSnapshot(trees.Length > 0 || workflow?.State == "deleted" ? "workspace" :
                     children.Length > 0 ? "sandbox" : "chat", workflow,

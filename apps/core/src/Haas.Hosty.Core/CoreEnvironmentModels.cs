@@ -14,7 +14,14 @@ internal sealed record CoreEnvironmentRecord(string Id, SandboxActor Owner, Core
     IReadOnlyList<CoreEnvironmentOperation>? Operations = null, bool RootDeletionStarted = false,
     string[]? CleanupOwners = null, CoreEnvironmentUsage? Usage = null, CoreEnvironmentConsent? Consent = null, bool OperatorApproved = false, bool HasStarted = false,
     string? ObservedCoreVersion = null, IReadOnlyList<CoreEnvironmentConsumer>? Consumers = null,
-    IReadOnlyList<CoreEnvironmentConsumerOperation>? ConsumerOperations = null);
+    IReadOnlyList<CoreEnvironmentConsumerOperation>? ConsumerOperations = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? SessionWorkspaceId = null)
+{
+    // One-run approval and replay both depend on the exact original request.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal SandboxContext? WorkspaceContext => SessionWorkspaceId is { } id && Request.Context is { WorkspaceId: null } context
+        ? context with { WorkspaceId = id } : Request.Context;
+}
 internal sealed record CoreEnvironmentView(string Id, string Label, string Mode, string? ProjectPath,
     SandboxContext? Context, string State, long Revision, int Port, string? DataRoot, string PreviewUrl,
     CoreEnvironmentProcess? Process, string? Error, IReadOnlyList<CoreEnvironmentOperation> Operations,

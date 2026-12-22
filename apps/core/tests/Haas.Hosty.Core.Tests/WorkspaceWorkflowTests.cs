@@ -136,7 +136,8 @@ public sealed partial class CoreLifecycleServiceTests
         if (legacy)
         {
             var old = (await store.ReadAsync(child.Id, default))!;
-            await store.WriteAsync(old with { Request = old.Request with { Context = request.Context } }, default);
+            Assert.Equal(request.Context, old.Request.Context);
+            await store.WriteAsync(old with { SessionWorkspaceId = null }, default);
         }
         else
             await service.ChangeSessionAsync(state.Id, participant, "detach",

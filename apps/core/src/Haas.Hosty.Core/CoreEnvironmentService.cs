@@ -15,7 +15,7 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
     internal static string RequestId(string id) => Guid.TryParse(id, out var value) ? value.ToString("N")
         : throw new SandboxException("environment_request_invalid", "Persist a request UUID before sending an operation.", 400);
     internal CoreEnvironmentView View(CoreEnvironmentRecord record) => new(record.Id, record.Request.Label,
-        record.Request.Mode, record.Request.ProjectPath, record.Request.Context, record.State, record.Revision, record.Port,
+        record.Request.Mode, record.Request.ProjectPath, record.WorkspaceContext, record.State, record.Revision, record.Port,
         record.State == "finished" ? null : store.Root(record.Id), $"http://core.i-{record.Id}.hosty.localhost:{record.Port}",
         record.Process, record.Error, record.Operations ?? [], CoreEnvironmentResources.Limits(record), record.State == "finished" ? null : record.Usage,
         InitializationRequested: record.Request.Initialization is not null, CoreVersion: record.Process?.Version ?? record.ObservedCoreVersion, Consumers: record.Consumers ?? []);
@@ -24,7 +24,7 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
         {
             Access = consent is null ? null : await consent.AccessAsync(record, ct, digests),
             // Context-bound clients already receive workflow updates through workspace inventory.
-            WorkspaceCompleted = record.State == "stopped" && record.Request.Context?.WorkspaceId is null &&
+            WorkspaceCompleted = record.State == "stopped" && record.WorkspaceContext?.WorkspaceId is null &&
                 await HasWorkflowAsync(record, state => state.State == "completed", ct)
         };
     internal Task RequireConsentAsync(SandboxActor actor, CoreEnvironmentRecord record, bool launch, CancellationToken ct)
@@ -32,7 +32,7 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
     internal async Task<CoreEnvironmentRecord> RequireAsync(SandboxActor actor, string id, CancellationToken ct)
     {
         var record = await store.ReadAsync(id, ct) ?? throw new SandboxException("environment_not_found", "Environment not found.", 404);
-        if (actor.CanDeleteResource(record.Owner, record.Request.Context, record.Request.WorktreeIds))
+        if (actor.CanDeleteResource(record.Owner, record.WorkspaceContext, record.Request.WorktreeIds))
         {
             if (workspaces is not null) await workspaces.RequireWorkspaceUserAsync(actor.UserId, ct);
             return record;
@@ -236,11 +236,9 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
             // races concurrent allocators; revalidate automatic ports at the actual first launch.
             if (input.CorePort is not null && (reserved.Contains(port) || !RuntimePortHelper.IsLoopbackTcpPortAvailable(port)))
                 throw new SandboxException("environment_port_occupied", "The requested Core port is already occupied or reserved.", 409);
-            // Pin the workspace admitted for this session even if it later detaches.
-            // Keep the original request fingerprint for idempotent retries.
-            if (context?.WorkspaceId is { } workspaceId && input.Context is { WorkspaceId: null } original)
-                input = input with { Context = original with { WorkspaceId = workspaceId } };
-            var record = new CoreEnvironmentRecord(id, actor with { GrantId = null, ScopeId = null }, input, fingerprint, port, 1, "stopped", clock.UtcNow, Consent: approved, OperatorApproved: operatorApproved || actor.AppId is null);
+            var record = new CoreEnvironmentRecord(id, actor with { GrantId = null, ScopeId = null }, input, fingerprint, port, 1, "stopped", clock.UtcNow,
+                Consent: approved, OperatorApproved: operatorApproved || actor.AppId is null,
+                SessionWorkspaceId: input.Context?.WorkspaceId is null ? context?.WorkspaceId : null);
             // Persist ownership before creating any root or process so an interrupted allocation is visible.
             await store.WriteAsync(record, ct);
             await EnsureRootAsync(record, ct);

@@ -4,8 +4,8 @@ internal sealed partial class CoreEnvironmentService
 {
     // Older records may only carry the participant's session, even in a shared workspace.
     private async Task<SandboxContext?> ResourceContextAsync(CoreEnvironmentRecord child, CancellationToken ct)
-        => workspaces is null ? child.Request.Context
-            : await workspaces.ResolveResourceContextAsync(child.Owner, child.Request.Context, ct);
+        => workspaces is null ? child.WorkspaceContext
+            : await workspaces.ResolveResourceContextAsync(child.Owner, child.WorkspaceContext, ct);
 
     // Launch and completion both hold the child's gate while checking/changing the workflow.
     // Replayed terminal operations do not pass through launch admission.

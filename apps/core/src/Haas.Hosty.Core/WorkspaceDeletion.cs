@@ -204,7 +204,7 @@ internal sealed partial class WorkspaceCleanupService
     {
         bool Matches(SandboxActor actor, SandboxContext? context) => context?.WorkspaceId == workspaceId ||
             owner is not null && Belongs(actor, context, owner, workspaceId);
-        foreach (var child in (await environments.ListAsync(ct)).Where(e => Matches(e.Owner, e.Request.Context)))
+        foreach (var child in (await environments.ListAsync(ct)).Where(e => Matches(e.Owner, e.WorkspaceContext)))
             if (child.State != "finished" || DevelopmentWorkspaceService.PathEntryExists(environments.Root(child.Id)))
                 throw DevelopmentWorkspaceService.Error("cleanup_pending", "Workspace child Core cleanup is not finished.");
     }

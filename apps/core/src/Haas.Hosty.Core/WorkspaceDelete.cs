@@ -119,7 +119,7 @@ internal sealed partial class WorkspaceCleanupService
         var resources = new List<WorkspaceDiscardResource>();
         var worktreeIds = (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.WorkspaceId == workspaceId && t.Owner.SameIdentity(owner))
             .Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
-        foreach (var child in (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.Request.Context, owner, workspaceId)
+        foreach (var child in (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.WorkspaceContext, owner, workspaceId)
             || e.Request.WorktreeIds?.Any(worktreeIds.Contains) == true))
             if (child.State != "finished" || DevelopmentWorkspaceService.PathEntryExists(environments.Root(child.Id)))
                 resources.Add(new(child.Id, "core", child.Request.Label, environments.Root(child.Id), child.State, child.Revision));
@@ -234,7 +234,7 @@ internal sealed partial class WorkspaceCleanupService
                     if (resource.Kind == "core")
                     {
                         var record = await environments.ReadAsync(resource.Id, ct);
-                        if (record is null || !Belongs(record.Owner, record.Request.Context, removalOwner, workspaceId)
+                        if (record is null || !Belongs(record.Owner, record.WorkspaceContext, removalOwner, workspaceId)
                             && record.Request.WorktreeIds?.Any(id => journal.Snapshots?.Any(t => t.Id == id) == true) != true)
                             throw DevelopmentWorkspaceService.Error("consumer_unavailable", "The accepted child Core cannot be identified.");
                         recorded = record.Operations?.Any(o => o.Id == CoreEnvironmentService.RequestId(resource.RequestId)) == true;
