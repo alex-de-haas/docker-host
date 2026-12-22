@@ -888,16 +888,29 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
             var mounts = app.ActiveMountPaths;
             var sources = app.ActiveSourcePaths;
             static bool Absolute(string path) => !string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path);
-            // CodePaths includes the installation manifest's parent even for an image runtime.
-            // Only a source inside the tree consumes it. A bind mount can expose it from above.
-            if (sources?.Any(p => Absolute(p) && trees.Any(t => DockerMountPaths.Overlaps(p, t.Path) && IsUnder(t.Path, p))) == true ||
-                mounts?.Any(p => Absolute(p) && Overlaps(p) && !ManagedWorkspaceMounts.IsOwnedRoot(paths, app, p)) == true)
+            // CodePaths includes installation directories, not the resolved Docker sourceMount.
+            // A parent directory may expose the tree or just a sibling. Inspect that case live.
+            var sourcesClear = sources is not null;
+            foreach (var sourceRoot in sources ?? [])
+            {
+                if (!Absolute(sourceRoot)) { sourcesClear = false; continue; }
+                foreach (var tree in trees)
+                {
+                    if (!DockerMountPaths.Overlaps(sourceRoot, tree.Path)) continue;
+                    if (IsUnder(tree.Path, sourceRoot))
+                        throw Error("in_use", "A running service uses this workspace. Return it before proceeding.");
+                    sourcesClear = false;
+                }
+            }
+            if (mounts?.Any(p => Absolute(p) && Overlaps(p) && !ManagedWorkspaceMounts.IsOwnedRoot(paths, app, p)) == true)
                 throw Error("in_use", "A running service uses this workspace. Return it before proceeding.");
-            if (app.RuntimeState == "running" && mounts?.All(Absolute) == true && sources?.All(Absolute) == true)
+            if (app.RuntimeState == "running" && mounts?.All(Absolute) == true && sourcesClear)
                 continue;
             if (docker is null || app.ManifestPath is null) continue;
             var manifest = await JsonStorage.ReadAsync<RuntimeAppManifest>(app.ManifestPath, ct);
-            if (manifest?.Services.Any(s => s.Runtimes.TryGetValue(app.SelectedRuntime ?? "", out var runtime) && runtime.Type == "docker") == true)
+            var profile = manifest?.RuntimeProfiles.FirstOrDefault(p => p.Key == app.SelectedRuntime);
+            if (manifest?.Services.Any(s => s.Runtimes.TryGetValue(app.SelectedRuntime ?? "", out var runtime) &&
+                (runtime.Type ?? profile?.Type) == "docker") == true)
                 await CheckDockerConsumers(trees, app, manifest, ct);
         }
     }

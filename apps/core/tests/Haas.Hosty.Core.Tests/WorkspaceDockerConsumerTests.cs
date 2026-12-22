@@ -50,7 +50,7 @@ public sealed partial class CoreLifecycleServiceTests
         });
         await service.RequireDeleteRuntimeIdleAsync(tree, default);
         var parent = Path.GetDirectoryName(tree.Path)!;
-        await f.Apps.UpdateAppAsync(SourceTestApp, app => app with { ActiveSourcePaths = [parent] });
+        await f.Apps.UpdateAppAsync(SourceTestApp, app => app with { ActiveSourcePaths = [tree.Path + "-sibling"] });
         await service.RequireDeleteRuntimeIdleAsync(tree, default);
         await f.Apps.UpdateAppAsync(SourceTestApp, app => app with { ActiveSourcePaths = [tree.Path] });
         await Assert.ThrowsAsync<AppLifecycleException>(() => service.RequireDeleteRuntimeIdleAsync(tree, default));
@@ -65,6 +65,31 @@ public sealed partial class CoreLifecycleServiceTests
         docker.Source = tree.Path;
         var other = tree with { Path = tree.Path + "-other" };
         await Assert.ThrowsAsync<AppLifecycleException>(() => service.RequireDeleteRuntimeIdleAsync([other, tree], default, []));
+        Assert.Equal(1, docker.Lists);
+        Assert.Equal(1, docker.Inspections);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WorkspaceDelete_InspectsActualMountWhenSourceIsAnAncestor(bool exposesTree)
+    {
+        var (f, _) = await SourceFixtureAsync();
+        var docker = new InstanceWorkspaceDockerRunner("");
+        var service = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock, docker: docker);
+        var tree = await service.PrepareAsync(WorkspaceTestOwner(f), WorkspaceRequest(), default);
+        var parent = Path.GetDirectoryName(tree.Path)!;
+        await f.Apps.UpdateAppAsync(SourceTestApp, app => app with
+        {
+            RuntimeState = "running", ActiveSourcePaths = [parent], ActiveMountPaths = []
+        });
+        docker.Source = exposesTree ? parent : Path.Combine(parent, "sibling");
+        if (exposesTree)
+        {
+            var error = await Assert.ThrowsAsync<AppLifecycleException>(() => service.RequireDeleteRuntimeIdleAsync(tree, default));
+            Assert.Equal("workspace_in_use", error.Code);
+        }
+        else await service.RequireDeleteRuntimeIdleAsync(tree, default);
         Assert.Equal(1, docker.Lists);
         Assert.Equal(1, docker.Inspections);
     }

@@ -248,8 +248,9 @@ The operator can return these runtimes beforehand or explicitly confirm the exac
 during deletion. Admission, recovery and final removal recheck dependencies. Core checks all
 worktrees together using active source and mount paths from the applied configuration. A source
 inside a tree blocks removal. A mount exposing the tree from a parent directory also blocks it.
-An install manifest above the tree alone does not establish a running dependency. Missing
-or transitional evidence for Docker services triggers live inspection scoped to the current
+When a recorded source root contains the tree, Core inspects Docker to distinguish a mount of
+that root from a mount of an unrelated subdirectory. Missing or transitional evidence for
+Docker services also triggers live inspection scoped to the current
 instance. A fresh request reuses admission until a runtime replacement or child cleanup requires
 another check. Logs report admission, child cleanup and source and metadata removal durations.
 Attached sandbox source bindings are released through Finish before source removal, including
