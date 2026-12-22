@@ -113,6 +113,46 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.Equal(2, runtime.Starts);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkspaceWorkflow_StopsParticipantPreviewAndFencesLaunch(bool legacy)
+    {
+        using var f = await DiscardFixtureAsync();
+        var store = new CoreEnvironmentStore(f.F.Paths);
+        CoreEnvironmentService environments = null!;
+        var service = new DevelopmentWorkspaceService(f.F.Paths, f.F.Apps, f.F.Clock, environmentService: () => environments);
+        environments = new(store, new ResourceControlRuntime(), f.F.Clock, service);
+        var participant = f.Owner with { SessionId = "review-session" };
+        var state = await service.ParticipationAsync(f.Tree.WorkspaceId, f.Owner.UserId, default);
+        state = await service.ChangeSessionAsync(state.Id, participant, "attach",
+            new(Guid.NewGuid().ToString(), state.Revision, "Review", "/chat/review-session"), default);
+        var actor = new SandboxActor(participant.UserId, participant.AppId, participant.Installation);
+        var request = new CoreEnvironmentCreate(Guid.NewGuid().ToString(), "Participant preview",
+            Context: new(SessionId: participant.SessionId));
+        var child = await environments.CreateAsync(actor, request, default, operatorApproved: true);
+        Assert.Equal(state.Id, child.Context?.WorkspaceId);
+        Assert.Equal(child.Id, (await environments.CreateAsync(actor, request, default, operatorApproved: true)).Id);
+        if (legacy)
+        {
+            var old = (await store.ReadAsync(child.Id, default))!;
+            await store.WriteAsync(old with { Request = old.Request with { Context = request.Context } }, default);
+        }
+        else
+            await service.ChangeSessionAsync(state.Id, participant, "detach",
+                new(Guid.NewGuid().ToString(), state.Revision), default);
+
+        await environments.CommandAsync(actor, child.Id, "start", new(Guid.NewGuid().ToString(), child.Revision), default);
+        var completed = await service.ChangeWorkflowAsync(f.Owner, actor.UserId, "complete",
+            new(Guid.NewGuid().ToString(), 0), new Dictionary<string, string>(), default);
+        Assert.Equal("completed", completed.State);
+        var saved = (await store.ReadAsync(child.Id, default))!;
+        Assert.Equal("stopped", saved.State);
+        foreach (var kind in new[] { "start", "restart" })
+            Assert.Equal("environment_workspace_closed", (await Assert.ThrowsAsync<SandboxException>(() =>
+                environments.CommandAsync(actor, child.Id, kind, new(Guid.NewGuid().ToString(), saved.Revision), default))).Code);
+    }
+
     [Fact]
     public async Task WorkspacePause_RetainedContextOnlyEnvironmentAllowsManualStart()
     {

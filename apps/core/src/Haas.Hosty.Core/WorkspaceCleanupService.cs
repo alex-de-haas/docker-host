@@ -16,9 +16,9 @@ internal sealed partial class WorkspaceCleanupService(CoreDataPaths paths, Works
 {
     private readonly ConcurrentDictionary<string, SemaphoreSlim> gates = new(StringComparer.Ordinal);
     internal static bool Belongs(SandboxActor actor, SandboxContext? context, WorkspaceOwner owner, string workspaceId)
-        => context?.WorkspaceId == workspaceId ||
-            actor.UserId == owner.UserId && (
-            !owner.IsExternal && context?.SessionId == owner.SessionId && actor.AppId == owner.AppId && actor.Installation == owner.Installation);
+        => context?.WorkspaceId is { } id ? id == workspaceId :
+            actor.UserId == owner.UserId && !owner.IsExternal && context?.SessionId == owner.SessionId
+            && actor.AppId == owner.AppId && actor.Installation == owner.Installation;
     private async Task RequirePermission(string appId, string permission, CancellationToken ct)
     {
         var app = await apps.GetAppAsync(appId, ct);

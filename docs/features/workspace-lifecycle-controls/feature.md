@@ -34,7 +34,9 @@ corrective publication retains its verified merge evidence. Return any Core or o
 runtime using the source before completing. Core also checks retained provider writer claims.
 
 Complete stops associated child Cores while retaining worktrees, child data and sandbox bindings.
-It checks both workspace context and worktree IDs. A busy child or failed stop leaves the workflow
+It checks both workspace context and worktree IDs. A preview created with just an attached
+session ID retains the workspace selected at creation even if the session detaches. For older
+session-only records, Core checks the current association. A busy child or failed stop leaves the workflow
 uncompleted. A retry can reuse a child already stopped. Creation, Start and Restart remain blocked
 until Resume. Reopening starts no processes. Shell hides stopped previews of completed workspaces
 by default. **Show completed workspaces** reveals them with Start disabled. Failures stay visible.

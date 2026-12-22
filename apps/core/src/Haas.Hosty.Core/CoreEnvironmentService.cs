@@ -168,9 +168,10 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
         return input;
     }
     public Task<CoreEnvironmentView> CreateAsync(SandboxActor actor, CoreEnvironmentCreate input, CancellationToken ct, bool operatorApproved = false)
-        => workspaces is null ? CreateResourceAsync(actor, input, ct, operatorApproved)
-            : workspaces.WithResourceContextAsync(actor, input.Context, () => CreateResourceAsync(actor, input, ct, operatorApproved), ct);
-    private async Task<CoreEnvironmentView> CreateResourceAsync(SandboxActor actor, CoreEnvironmentCreate input, CancellationToken ct, bool operatorApproved)
+        => workspaces is null ? CreateResourceAsync(actor, input, input.Context, ct, operatorApproved)
+            : workspaces.WithResourceContextAsync(actor, input.Context, context => CreateResourceAsync(actor, input, context, ct, operatorApproved), ct);
+    private async Task<CoreEnvironmentView> CreateResourceAsync(SandboxActor actor, CoreEnvironmentCreate input,
+        SandboxContext? context, CancellationToken ct, bool operatorApproved)
     {
         input = await ValidateCreateAsync(actor, input, ct);
         var requestId = input.RequestId;
@@ -235,6 +236,10 @@ internal sealed partial class CoreEnvironmentService(CoreEnvironmentStore store,
             // races concurrent allocators; revalidate automatic ports at the actual first launch.
             if (input.CorePort is not null && (reserved.Contains(port) || !RuntimePortHelper.IsLoopbackTcpPortAvailable(port)))
                 throw new SandboxException("environment_port_occupied", "The requested Core port is already occupied or reserved.", 409);
+            // Pin the workspace admitted for this session even if it later detaches.
+            // Keep the original request fingerprint for idempotent retries.
+            if (context?.WorkspaceId is { } workspaceId && input.Context is { WorkspaceId: null } original)
+                input = input with { Context = original with { WorkspaceId = workspaceId } };
             var record = new CoreEnvironmentRecord(id, actor with { GrantId = null, ScopeId = null }, input, fingerprint, port, 1, "stopped", clock.UtcNow, Consent: approved, OperatorApproved: operatorApproved || actor.AppId is null);
             // Persist ownership before creating any root or process so an interrupted allocation is visible.
             await store.WriteAsync(record, ct);

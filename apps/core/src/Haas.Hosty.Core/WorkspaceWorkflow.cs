@@ -29,20 +29,31 @@ internal sealed partial class DevelopmentWorkspaceService
             return await action();
         }, ct);
 
+    internal async Task<SandboxContext?> ResolveResourceContextAsync(SandboxActor actor, SandboxContext? context, CancellationToken ct)
+    {
+        if (context?.WorkspaceId is not null || context?.SessionId is not { } session ||
+            actor.AppId is not { } app || actor.Installation is not { } installation) return context;
+        var associated = await SessionParticipationAsync(new(app, installation, actor.UserId, session), ct);
+        return associated is null ? context : context with { WorkspaceId = associated.Id };
+    }
+
+    internal Task<T> WithResourceContextAsync<T>(SandboxActor actor, SandboxContext? context,
+        Func<Task<T>> action, CancellationToken ct, bool cleanup = false)
+        => WithResourceContextAsync(actor, context, _ => action(), ct, cleanup);
+
     // Serialize context-only resource allocation with workspace deletion as well as source mounts.
     // Independent QA without a matching workspace keeps the existing sandbox contract.
     internal async Task<T> WithResourceContextAsync<T>(SandboxActor actor, SandboxContext? context,
-        Func<Task<T>> action, CancellationToken ct, bool cleanup = false)
+        Func<SandboxContext?, Task<T>> action, CancellationToken ct, bool cleanup = false)
     {
-        var associated = actor.AppId is not null && actor.Installation is not null && context?.SessionId is not null
-            ? await SessionParticipationAsync(new(actor.AppId, actor.Installation.Value, actor.UserId, context.SessionId), ct) : null;
-        var selectedWorkspace = context?.WorkspaceId ?? associated?.Id;
+        context = await ResolveResourceContextAsync(actor, context, ct);
+        var selectedWorkspace = context?.WorkspaceId;
         var candidates = (await ListAsync(null, true, ct)).Workspaces.Where(w => selectedWorkspace is not null
             ? selectedWorkspace == w.WorkspaceId
             : w.Owner.UserId == actor.UserId && !w.Owner.IsExternal && context?.SessionId == w.Owner.SessionId
                 && actor.AppId == w.Owner.AppId && actor.Installation == w.Owner.Installation).ToArray();
         var tree = candidates.FirstOrDefault();
-        if (tree is null && context?.WorkspaceId is null) return await action();
+        if (tree is null && context?.WorkspaceId is null) return await action(context);
         var workspaceId = tree?.WorkspaceId ?? context!.WorkspaceId!;
         Id(workspaceId);
         return await Locked("workspace-resources-" + workspaceId, async () =>
@@ -56,7 +67,7 @@ internal sealed partial class DevelopmentWorkspaceService
             if (!cleanup && (!IsBackgroundActive(workflow)
                 || tree is not null && await HasPendingDiscardAsync(tree.Owner, ct)))
                 throw Error("workflow_closed", "This workspace is closing, closed or being deleted. Resume retained source before creating new previews.");
-            return await action();
+            return await action(context);
         }, ct);
     }
     internal Task<WorkspaceWorkflow> SessionWorkflowAsync(WorkspaceOwner actor, CancellationToken ct)

@@ -2,9 +2,10 @@ namespace Haas.Hosty.Core;
 
 internal sealed partial class CoreEnvironmentService
 {
-    private static bool UsesWorkspace(CoreEnvironmentRecord child, WorkspaceOwner owner, string workspaceId, HashSet<string> ids)
-        => WorkspaceCleanupService.Belongs(child.Owner, child.Request.Context, owner, workspaceId)
-            || child.Request.WorktreeIds?.Any(ids.Contains) == true;
+    // Older records may only carry the participant's session, even in a shared workspace.
+    private async Task<SandboxContext?> ResourceContextAsync(CoreEnvironmentRecord child, CancellationToken ct)
+        => workspaces is null ? child.Request.Context
+            : await workspaces.ResolveResourceContextAsync(child.Owner, child.Request.Context, ct);
 
     // Launch and completion both hold the child's gate while checking/changing the workflow.
     // Replayed terminal operations do not pass through launch admission.
@@ -20,15 +21,14 @@ internal sealed partial class CoreEnvironmentService
     private async Task<bool> HasWorkflowAsync(CoreEnvironmentRecord child, Func<WorkspaceWorkflow, bool> matches, CancellationToken ct)
     {
         if (workspaces is null) return false;
-        var context = child.Request.Context;
+        var context = await ResourceContextAsync(child, ct);
         // The dashboard can project a stopped preview from its own references without
         // enumerating every workspace for each retained environment.
         var workspaceId = context?.WorkspaceId;
-        if (context?.SessionId is { } session && child.Owner.AppId is { } app && child.Owner.Installation is { } installation)
+        if (workspaceId is null && context?.SessionId is { } session && child.Owner.AppId is { } app && child.Owner.Installation is { } installation)
         {
             var owner = new WorkspaceOwner(app, installation, child.Owner.UserId, session);
             if (matches(await workspaces.WorkflowAsync(owner, ct))) return true;
-            if (DevelopmentWorkspaceService.WorkspaceIdFor(owner) == workspaceId) workspaceId = null;
         }
         foreach (var treeId in child.Request.WorktreeIds ?? [])
         {
@@ -62,7 +62,9 @@ internal sealed partial class CoreEnvironmentService
         {
             foreach (var entry in await store.ListAsync(ct))
             {
-                if (entry.State == "finished" || !UsesWorkspace(entry, owner, trees[0].WorkspaceId, ids)) continue;
+                if (entry.State == "finished") continue;
+                if (entry.Request.WorktreeIds?.Any(ids.Contains) != true &&
+                    !WorkspaceCleanupService.Belongs(entry.Owner, await ResourceContextAsync(entry, ct), owner, trees[0].WorkspaceId)) continue;
                 var gate = Gate(entry.Id);
                 if (!await gate.WaitAsync(0, ct)) throw Busy();
                 held.Add(gate);
