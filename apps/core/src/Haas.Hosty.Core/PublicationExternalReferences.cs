@@ -178,6 +178,8 @@ internal sealed partial class PublicationService
         var heads = new Dictionary<string, string>(StringComparer.Ordinal);
         if (workflow.Operations?.Any(o => o.Id == input.RequestId) != true)
         {
+            if (workflow.Revision != input.ExpectedRevision)
+                throw DevelopmentWorkspaceService.Error("revision_conflict", "Workspace changed. Refresh before choosing an action.");
             if (workflow.ProgressWarning is { } warning)
                 throw DevelopmentWorkspaceService.Error("progress_incomplete", warning.Message);
             heads = await MergedWorkspaceHeadsAsync(owner, ct, actor, reviewed);
@@ -196,7 +198,12 @@ internal sealed partial class PublicationService
         // source authority does not let another operator borrow that connection for completion.
         var authorized = actorId is null || actorId == owner.UserId;
         if (!authorized && reviewed is null) return result;
-        foreach (var tree in (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.Owner.SameIdentity(owner)))
+        var trees = (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.Owner.SameIdentity(owner)).ToArray();
+        // Avoid provider calls for active writers. ChangeWorkflowAsync rechecks admission
+        // under the owner lock because a lease can be acquired during a provider request.
+        if (reviewed is not null && trees.Any(tree => tree.Leases.Length != 0))
+            throw DevelopmentWorkspaceService.Error("in_use", "An agent still holds an activity lease. Stop it and verify its exit first.");
+        foreach (var tree in trees)
         {
             if (reviewed is not null) reviewed.Add(tree.Id, tree.PullRequests);
             var remaining = tree.PullRequests.ToHashSet(StringComparer.OrdinalIgnoreCase);
