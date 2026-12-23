@@ -114,12 +114,17 @@ internal sealed partial class DevelopmentWorkspaceService
 
     private bool RunningCoreUses(DevelopmentWorkspace tree) => coreDevelopment?.Launch.ProjectPath is { } project && IsUnder(tree.Path, project);
 
-    private async Task RequireDevConsumerIdleAsync(DevelopmentWorkspace tree, CancellationToken ct, bool writer = false)
+    private void RequireCoreIdle(DevelopmentWorkspace tree, bool writer = false)
     {
         if (!writer && RunningCoreUses(tree))
             throw Error("in_use", "The running Core uses this worktree. Select another Core target before destructive Git or cleanup.");
         if (CoreActivationConsumers(tree).Any(a => !writer || a.Phase != "active"))
             throw Error("in_use", "Core consumes this worktree through a workspace activation. Return Core before destructive Git or cleanup; resume an interrupted transition before editing.");
+    }
+
+    private async Task RequireDevConsumerIdleAsync(DevelopmentWorkspace tree, CancellationToken ct, bool writer = false)
+    {
+        RequireCoreIdle(tree, writer);
         foreach (var app in await apps.ListAppRecordsAsync(ct))
             if (await AppDevStore.ReadAsync(paths, app, ct) is { Active: true } op && op.WorktreeId == tree.Id &&
                 (!writer || op.Phase != "active"))

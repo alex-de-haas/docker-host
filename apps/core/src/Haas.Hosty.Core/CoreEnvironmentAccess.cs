@@ -134,7 +134,7 @@ internal sealed class CoreEnvironmentAccess(CoreEnvironmentStore store, CoreEnvi
             // source consumers. The ordinary agent API gets the same check/writer serialization.
             if (idleOwner is null && input.Method == "POST" && uri.AbsolutePath.EndsWith("/preview-checks/run", StringComparison.Ordinal) && workspaces is not null)
                 idleOwner = (await workspaces.ListAsync(null, true, ct)).Workspaces.FirstOrDefault(w =>
-                    w.Owner.UserId == record.Owner.UserId && (w.WorkspaceId == record.Request.Context?.WorkspaceId || record.Request.WorktreeIds?.Contains(w.Id) == true))?.Owner;
+                    w.Owner.UserId == record.Owner.UserId && (w.WorkspaceId == record.WorkspaceContext?.WorkspaceId || record.Request.WorktreeIds?.Contains(w.Id) == true))?.Owner;
             return idleOwner is not null && workspaces is not null ? await workspaces.WithIdleSourceAsync(idleOwner, Send, ct) : await Send();
         }
         finally { if (serialize) gate.Release(); }

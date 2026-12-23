@@ -161,6 +161,7 @@ internal static class HostyCoreApplication
         builder.Services.AddSingleton<ISourceGitAccess>(sp => sp.GetRequiredService<PrivateSourceService>());
         builder.Services.AddSingleton<WorkspaceObservationState>();
         builder.Services.AddSingleton<DevelopmentWorkspaceService>();
+        builder.Services.AddSingleton<Func<CoreEnvironmentService>>(services => services.GetRequiredService<CoreEnvironmentService>);
         builder.Services.AddSingleton<SourceRepositoryFetchCoordinator>();
         builder.Services.AddSingleton<WorkspaceInspectionService>();
         builder.Services.AddSingleton<WorkspaceDeletionReturns>();

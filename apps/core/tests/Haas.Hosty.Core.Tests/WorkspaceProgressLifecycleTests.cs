@@ -5,7 +5,7 @@ namespace Haas.Hosty.Core.Tests;
 public sealed partial class CoreLifecycleServiceTests
 {
     [Fact]
-    public async Task WorkspaceProgress_UnfinishedStepsWarnWithoutChangingWorkflowOrBlockingCompletion()
+    public async Task WorkspaceProgress_CompletionRequiresClosingTheChecklist()
     {
         using var f = await DiscardFixtureAsync();
         var service = f.Service;
@@ -28,15 +28,21 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.DoesNotContain("Missing input", CoreJson.Text(observed));
 
         var command = new WorkspaceWorkflowCommand(Guid.NewGuid().ToString(), initial.Revision);
-        var result = await inspection.WorkflowAsync(f.Tree.WorkspaceId, owner.UserId, "complete", command, default);
+        Task<WorkspaceWorkflow> Complete() => inspection.WorkflowAsync(f.Tree.WorkspaceId, owner.UserId, "complete", command, default);
+        Assert.Equal("workspace_progress_incomplete", (await Assert.ThrowsAsync<AppLifecycleException>(Complete)).Code);
+        Assert.Equal(initial.Revision, (await service.WorkflowAsync(owner, default)).Revision);
+        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation,
+            "D1", 2, "completed", "Replay verified"), default);
+        var done = await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressStep(Guid.NewGuid().ToString(), allocation,
+            "D2", 1, "completed", "Documentation verified"), default);
+        Assert.Equal("workspace_progress_incomplete", (await Assert.ThrowsAsync<AppLifecycleException>(Complete)).Code);
+        await service.ChangeProgressAsync(owner, owner, new WorkspaceProgressComplete(Guid.NewGuid().ToString(), allocation, done.Revision, "Done"), default);
+        var result = await Complete();
         Assert.Equal("completed", result.State);
-        Assert.Equal(warning, result.ProgressWarning);
-        Assert.Null((await service.WorkflowAsync(owner, default)).ProgressWarning);
+        Assert.Null(result.ProgressWarning);
         var restarted = new DevelopmentWorkspaceService(f.F.Paths, f.F.Apps, f.F.Clock);
-        Assert.Equal(warning, (await restarted.ObservedWorkflowAsync(owner, default)).ProgressWarning);
         var replay = await restarted.ChangeWorkflowAsync(owner, owner.UserId, "complete", command, new Dictionary<string, string>(), default);
         Assert.Equal(result.Revision, replay.Revision);
-        Assert.Equal(warning, replay.ProgressWarning);
     }
 
     [Fact]
@@ -87,7 +93,7 @@ public sealed partial class CoreLifecycleServiceTests
     }
 
     [Fact]
-    public async Task WorkspaceProgress_UnreadableMetadataWarnsWithoutPreventingCompletionOrDeletion()
+    public async Task WorkspaceProgress_UnreadableMetadataBlocksCompletionButAllowsDeletion()
     {
         using var f = await DiscardFixtureAsync();
         var service = f.Service;
@@ -102,9 +108,9 @@ public sealed partial class CoreLifecycleServiceTests
         var status = await service.ObservedWorkflowAsync(owner, default);
         var warning = Assert.IsType<WorkspaceProgressWarning>(status.ProgressWarning);
         Assert.Contains("unavailable", warning.Message);
-        var result = await service.ChangeWorkflowAsync(owner, owner.UserId, "complete",
-            new(Guid.NewGuid().ToString(), status.Revision), new Dictionary<string, string>(), default);
-        Assert.Equal("completed", result.State);
+        var failure = await Assert.ThrowsAsync<AppLifecycleException>(() => service.ChangeWorkflowAsync(owner, owner.UserId, "complete",
+            new(Guid.NewGuid().ToString(), status.Revision), new Dictionary<string, string>(), default));
+        Assert.Equal("workspace_progress_incomplete", failure.Code);
         var preview = await cleanup.DeleteDetailsAsync(id, owner.UserId, null, default);
         Assert.Equal(warning, preview.ProgressWarning);
         Assert.Empty(preview.Blockers);

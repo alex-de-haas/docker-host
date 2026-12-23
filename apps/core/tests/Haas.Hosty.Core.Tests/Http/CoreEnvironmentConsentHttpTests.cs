@@ -354,6 +354,36 @@ public sealed class CoreEnvironmentConsentHttpTests
         await Assert.ThrowsAsync<AppIdentityException>(() => host.Services.GetRequiredService<BackgroundGrantService>().ValidateAsync("qa.client", grant.Id, "environment", default));
     }
     [Fact]
+    public async Task OneRunConsent_PreservesTheApprovedRequestWhenPinningASessionWorkspace()
+    {
+        var runtime = new PausedStartRuntime();
+        runtime.Resume.SetResult();
+        await using var host = await CoreHttpHarness.StartAsync(configure: services =>
+            services.AddSingleton<ICoreEnvironmentRuntime>(runtime));
+        using var caller = await Caller(host);
+        var app = (await host.Services.GetRequiredService<AppRegistryStore>().GetAppAsync("qa.client"))!;
+        await ExternalWorkspaceMcpHttpTests.SeedSourceAsync(host, "source.app");
+        var service = host.Services.GetRequiredService<DevelopmentWorkspaceService>();
+        var owner = new WorkspaceOwner(app.Id, app.InstalledAt, "actor", "qa-session");
+        var tree = await service.PrepareAsync(owner,
+            new(Guid.NewGuid().ToString(), owner.SessionId, "source.app", "/chat/qa-session"), default);
+        var input = new CoreEnvironmentCreate(Guid.NewGuid().ToString(), "Session preview", Context: new(SessionId: owner.SessionId));
+        await Approve(host, caller, input, saved: false);
+        using var created = await caller.PostAsJsonAsync(Root, input);
+        created.EnsureSuccessStatusCode();
+        var child = (await created.Content.ReadFromJsonAsync<CoreEnvironmentView>())!;
+        Assert.Equal(tree.WorkspaceId, child.Context?.WorkspaceId);
+        foreach (var action in new[] { "start", "restart", "finish" })
+        {
+            using var response = await caller.PostAsJsonAsync(Root + "/" + child.Id + "/operations/" + action,
+                new CoreEnvironmentCommand(Guid.NewGuid().ToString(), child.Revision));
+            Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+            child = (await response.Content.ReadFromJsonAsync<CoreEnvironmentView>())!;
+            Assert.Equal(action == "finish" ? "finished" : "running", child.State);
+        }
+    }
+
+    [Fact]
     public async Task Finish_RetiresOneRunConsent_ButPreservesSavedConsent()
     {
         await using var host = await CoreEnvironmentHttpTests.StartHostAsync(); using var caller = await Caller(host);

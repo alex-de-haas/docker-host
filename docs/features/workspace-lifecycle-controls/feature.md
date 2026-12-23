@@ -1,8 +1,8 @@
 ---
 created: 2026-10-16
-updated: 2026-12-19
+updated: 2026-12-23
 summary: Core coordinates pause, verified completion and explicit workspace deletion while protecting source used by Core or ordinary applications.
-components: [apps/core, apps/harness]
+components: [apps/core, apps/harness, apps/shell]
 ---
 
 # Workspace Lifecycle Controls
@@ -18,8 +18,9 @@ available `completedAt` on each authorized worktree row. An optional `workflowSt
 matching workspaces while preserving their worktree rows and allocation `state`.
 
 When an optional [workspace checklist](../workspace-progress/feature.md) remains open, workflow
-observations and deletion previews include a `progressWarning`. Clients can display it before
-the operator acts. It adds no admission condition and leaves the workflow revision unchanged.
+observations and deletion previews include a `progressWarning`. Complete requires a readable,
+closed checklist when one exists. Even a plan with zero remaining steps requires an explicit
+checklist close. Delete keeps the warning advisory. Checklist edits leave the workflow revision unchanged.
 
 An authorized operator or Harness agent requests completion. Core reobserves every owned repository,
 refuses dirty/conflicted/unavailable source, active writer leases and unresolved source operations,
@@ -27,7 +28,20 @@ and verifies each current head against a freshly fetched target or fresh exact-h
 evidence. It also verifies released historical heads using retained cleanup receipts. One merged
 repository, a closed-unmerged PR, CI success or elapsed time cannot establish completion.
 
-Complete preserves worktrees and previews. Managed source mutation and new preparation require an
+All linked PRs require merge evidence, even when Git already contains the current head.
+An open, closed-unmerged or unverifiable reference blocks completion. The previous PR in a
+corrective publication retains its verified merge evidence. Return any Core or ordinary app
+runtime using the source before completing. Core also checks retained provider writer claims.
+
+Complete stops associated child Cores while retaining worktrees, child data and sandbox bindings.
+It checks both workspace context and worktree IDs. A preview created with just an attached
+session ID retains the workspace selected at creation even if the session detaches. For older
+session-only records, Core checks the current association. A busy child or failed stop leaves the workflow
+uncompleted. A retry can reuse a child already stopped. Creation, Start and Restart remain blocked
+until Resume. Reopening starts no processes. Shell hides stopped previews of completed workspaces
+by default. **Show completed workspaces** reveals them with Start disabled. Failures stay visible.
+
+Managed source mutation and new preparation require an
 in-progress workflow with no pause fence. Pause preserves unfinished work and any existing
 completion evidence. Legacy `deferred` records remain paused until Resume. Resume fetches the current
 target and reobserves every retained worktree before clearing completion, heads/time and the pause
@@ -96,10 +110,8 @@ Legacy delegated-token chats use the service-authenticated Core snapshot for thi
 ordinary chats remain usable without forwarding that token to the app-credential workspace API.
 Deleting/deleted source offers no Resume action or retained-source continuation guidance.
 
-Pause and Delete remain distinct. Optional owned sandbox/conversation cleanup uses the existing
-verified-completion Delete flow. Dirty/unmerged work cannot be deleted by that action or by scheduled
-retention. Interrupted closure is protected from retention even if an earlier iteration was marked
-completed. A separate, explicitly confirmed discard operation removes unwanted unfinished work; it does not weaken these actions or automatic retention.
+Pause retains source. Scheduled retention protects unfinished work and interrupted closure.
+Explicit Delete accepts unfinished work independently of completion or pause.
 
 ## Inactive Observation
 
@@ -111,9 +123,9 @@ provider response. An already-running provider request can finish; it does not s
 scan or cleanup after a pause wins admission.
 
 Explicit inspection, diff and refresh remain available and never clear workflow fences. Complete
-and Delete obtain fresh source and target/provider evidence regardless of the background policy.
-Dirty files or a changed head after completion therefore block Delete without reopening source.
-Resume refreshes target and local state before allowing managed source work again.
+obtains fresh source and merge evidence regardless of the background policy. Confirmed Delete
+accepts local changes made after completion. Resume refreshes target and local state before
+allowing managed source work again.
 
 Harness exposes Complete, Pause, Resume and Delete. A selected inactive workspace loads details on
 entry, lifecycle change or manual refresh, not on recurring inventory refresh. New agent turns
@@ -234,8 +246,15 @@ Admission fences new managed source/resource consumers and records exact allocat
 requests. Attached child Cores and app sandboxes finish through their existing lifecycle services,
 including legacy session context and resources created by another user. Core refuses deletion while
 the running Core, a retained Core activation or an ordinary application consumes any selected worktree.
-The operator selects another runtime or completes Return before deleting; Delete does not stop or
-return ordinary applications. Admission, recovery and final removal recheck these dependencies.
+The operator can return these runtimes beforehand or explicitly confirm the exact replacements
+during deletion. Admission, recovery and final removal recheck dependencies. Core checks all
+worktrees together using active source and mount paths from the applied configuration. A source
+inside a tree blocks removal. A mount exposing the tree from a parent directory also blocks it.
+When a recorded source root contains the tree, Core inspects Docker to distinguish a mount of
+that root from a mount of an unrelated subdirectory. Missing or transitional evidence for
+Docker services also triggers live inspection scoped to the current
+instance. A fresh request reuses admission until a runtime replacement or child cleanup requires
+another check. Logs report admission, child cleanup and source and metadata removal durations.
 Attached sandbox source bindings are released through Finish before source removal, including
 environments associated by registered worktree IDs without workspace context. Unmatched sandbox
 bindings and cleanup failures retain source and the original request for retry. Unknown external execution is reported separately;
@@ -248,6 +267,9 @@ no Git metadata can be removed. Deletion removes worktrees, their local branches
 published PRs, shared repository caches and ordinary application data retain their own lifetimes.
 
 Core confirms removal after it verifies the original directory, Git branch and worktree registration have gone. A later allocation for the same logical workspace receives a different worktree ID, path and branch. On POSIX, a detached process can retain an open deleted file until it closes the descriptor. An admitted provider retains its cleanup obligation even if an administrator already removed its workspace activity marker. Busy managed resources, a sharing violation, denied filesystem access or a failed cleanup leave the admitted request pending with its cause.
+The pending receipt includes an error code for clients to explain failures without disclosing host
+paths. The independent Harness keeps chats and its workspace entry until Core confirms removal.
+A retry continues the same request and confirmed selection.
 
 On Windows, physical cleanup removes directory links themselves without following their targets and
 handles read-only generated files. Git worktree registration paths use filesystem path comparison,
@@ -283,6 +305,8 @@ See [workspace branch names](../assistant-session-workspaces/feature.md#workspac
 ## Testing Expectations
 
 - Retain pause/completion, exact-head merge evidence and private provider credential checks.
+- Cover complete and missing path evidence, multiple trees, open checklists and unmerged PRs.
+- Verify child stop failure, manual restart after Resume, retained data and the Shell filter.
 - Cover direct deletion of dirty source, active/unknown leases, partial preparation and missing paths.
 - Refuse deletion before admission and during interrupted cleanup when the factual Core, retained Core activation or an ordinary app uses source; preserve its runtime, worktree and local branch.
 - Finish attached child Core environments before removing source, retaining cleanup failures and request identities.

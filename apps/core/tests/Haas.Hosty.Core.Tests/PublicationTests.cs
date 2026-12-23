@@ -365,7 +365,7 @@ public sealed partial class CoreLifecycleServiceTests
         await f.Service.CommandAsync(f.W.Id, f.W.Owner, "publish", new(Guid.NewGuid().ToString(), head, Title: "Feature"), default);
         f.Provider.State = "merged"; f.Provider.Complete = true;
         await f.Service.CommandAsync(f.W.Id, f.W.Owner, "complete", new(Guid.NewGuid().ToString(), head, Outcome: "merged"), default);
-        await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "complete", new(Guid.NewGuid().ToString(), 0), new Dictionary<string, string> { [f.W.Id] = head }, default);
+        await f.Service.CompleteWorkspaceAsync(f.W.Owner, f.W.Owner.UserId, new(Guid.NewGuid().ToString(), 0), default);
         await Assert.ThrowsAsync<PublicationException>(() => f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", new(Guid.NewGuid().ToString(), head), default));
         await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "resume", new(Guid.NewGuid().ToString(), 1), new Dictionary<string, string>(), default);
         var result = await f.Service.CommandAsync(f.W.Id, f.W.Owner, "corrective", new(Guid.NewGuid().ToString(), head), default);
@@ -381,7 +381,7 @@ public sealed partial class CoreLifecycleServiceTests
             await f.Service.CommandAsync(f.W.Id, f.W.Owner, "publish", new(Guid.NewGuid().ToString(), head, Title: "Feature"), default);
             f.Provider.State = "merged"; f.Provider.Complete = true;
             await f.Service.CommandAsync(f.W.Id, f.W.Owner, "complete", new(Guid.NewGuid().ToString(), head, Outcome: "merged"), default);
-            await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "complete", new(Guid.NewGuid().ToString(), cycle * 2), new Dictionary<string, string> { [f.W.Id] = head }, default);
+            await f.Service.CompleteWorkspaceAsync(f.W.Owner, f.W.Owner.UserId, new(Guid.NewGuid().ToString(), cycle * 2), default);
             if (cycle == 0)
             {
                 await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "resume", new(Guid.NewGuid().ToString(), 1), new Dictionary<string, string>(), default);

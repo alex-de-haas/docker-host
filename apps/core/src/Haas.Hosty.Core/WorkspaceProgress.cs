@@ -47,7 +47,7 @@ internal sealed partial class DevelopmentWorkspaceService
         try { record = await ReadProgressAsync(owner, ct); }
         catch (AppLifecycleException ex) when (ex.Code == "workspace_progress_unavailable")
         {
-            // Loss of progress visibility must not change workflow or deletion admission.
+            // Completion needs positive evidence. Delete can still show this warning and proceed.
             return new(0, 0, "Workspace progress is unavailable. Check for unfinished work before continuing.");
         }
         if (record?.Progress is not { CompletedAt: null } progress) return null;

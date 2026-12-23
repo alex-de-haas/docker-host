@@ -23,9 +23,11 @@ internal sealed class CoreWorkflowAdapter(CoreCapabilityAuthorization authorizat
         var (caller, owner) = await Context(request, input.WorkspaceId, ct, kind == "complete");
         if (kind is not ("complete" or "resume" or "pause") || input.Confirm && kind != "pause")
             throw DevelopmentWorkspaceService.Error("workflow_invalid", "Choose complete, resume or pause; confirmation applies only to pause.");
-        var heads = kind == "complete" ? await publications.MergedWorkspaceHeadsAsync(owner, ct, caller.User.Id) : new Dictionary<string, string>();
-        await Context(request, input.WorkspaceId, ct, kind == "complete");
-        return await workspaces.ChangeWorkflowAsync(owner, caller.User.Id, kind, input.Input, heads, ct, prepareOnly: kind == "pause" && !input.Confirm);
+        if (kind == "complete")
+            return await publications.CompleteWorkspaceAsync(owner, caller.User.Id, input.Input, ct,
+                () => Context(request, input.WorkspaceId, ct, true));
+        await Context(request, input.WorkspaceId, ct);
+        return await workspaces.ChangeWorkflowAsync(owner, caller.User.Id, kind, input.Input, new Dictionary<string, string>(), ct, prepareOnly: kind == "pause" && !input.Confirm);
     }
 }
 internal static class CoreWorkflowApi
@@ -46,7 +48,7 @@ internal sealed class CoreWorkflowMcpTools(IHttpContextAccessor accessor, CoreWo
     [Description("Read lifecycle state, retained operation receipts and any unfinished progress warning before completing or deleting a registered workspace. Requires workspace authority; chats and environments have independent lifetimes.")]
     public Task<CallToolResult> Get(CoreWorkflowQuery input, CancellationToken cancellationToken) => CorePublicationResults.Run(() => service.Get(Request, input, cancellationToken));
     [McpServerTool(Name = "workflow_complete", ReadOnly = false, Destructive = false, Idempotent = true)]
-    [Description("Inspect workflow_status for unfinished progress before completing at expectedRevision using verified publication evidence. Progress warnings are advisory. Requires workspace and publication-read authority. Retain requestId; this does not delete chats or Finish independent test environments.")]
+    [Description("Complete at expectedRevision after closing progress, merging changes and linked PRs, and returning live runtimes. Stops retained test environments until Resume. Requires workspace and publication-read authority. Retain requestId.")]
     public Task<CallToolResult> Complete(CoreWorkflowChange input, CancellationToken cancellationToken) => CorePublicationResults.Run(() => service.Change(Request, "complete", input, cancellationToken));
     [McpServerTool(Name = "workflow_resume", ReadOnly = false, Destructive = false, Idempotent = true)]
     [Description("Explicitly resume retained workspace source at its expectedRevision. Preserve the original requestId after uncertainty; this never starts an agent or runtime.")]

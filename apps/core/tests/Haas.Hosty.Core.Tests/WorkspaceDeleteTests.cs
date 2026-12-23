@@ -390,6 +390,7 @@ public sealed partial class CoreLifecycleServiceTests
         var pending = await cleanup.ApplyDeleteAsync(f.Tree.WorkspaceId, "admin", null, request, default);
         Assert.Equal("pending", pending.State);
         Assert.NotNull(pending.Error);
+        Assert.Equal("workspace_ownership_invalid", pending.ErrorCode);
         Assert.Equal(request.RequestId, pending.RequestId);
         Assert.True(File.Exists(Path.Combine(unrelated, "keep.txt")));
         Directory.Delete(f.Tree.Path);
