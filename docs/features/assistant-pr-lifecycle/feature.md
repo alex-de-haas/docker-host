@@ -1,6 +1,6 @@
 ---
 created: 2026-09-29
-updated: 2026-12-19
+updated: 2026-12-23
 summary: GitHub pull request publication, review, merge and completion for assistant session workspaces.
 components: [apps/core, apps/harness]
 ---
@@ -187,6 +187,9 @@ requirement, its kind, merge commit and state (`missing`, `pending`, `failed`, `
 `unavailable`), plus a diagnostic error. Workspace cards present this structured issue separately from PR-head
 checks: missing/pending results are waiting, unavailable/unverified results are unknown, and stale
 failures are neutral last-observed evidence. Completion still requires the same verified policy.
+Checks and completion issues can carry a [GitHub Actions](../github-actions/feature.md)
+link with the run ID, a canonical URL and the attempt and job ID when known. A retry
+requires separate authority and leaves the completion policy intact.
 Provider failures retain the merged PR state without
 exposing response bodies or credentials. Checks with duplicate names must all succeed; incomplete
 pages and unknown states remain unavailable. The latest matching workflow must be completed and

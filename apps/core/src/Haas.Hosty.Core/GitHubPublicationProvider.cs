@@ -31,16 +31,21 @@ internal sealed partial class GitHubPublicationProvider(HttpClient http, IClock 
         try { return await RequestBudgeted(c, method, path, body, ct); }
         catch (PullRequestException e) { throw new PublicationException(e.Code, e.Message); }
     }
-    private async Task<JsonNode> RequestBudgeted(UserProviderConnection c, HttpMethod method, string path, JsonNode? body, CancellationToken ct,
-        Func<Task>? beforeSend = null, Action<HttpResponseMessage>? inspect = null)
+    private static HttpRequestMessage GitHubRequest(UserProviderConnection c, HttpMethod method, string path)
     {
         if (c.Provider != "github") throw new PublicationException("provider_unsupported", "Select a GitHub connection.");
-        using var budgetLease = budget is null ? null : await budget.AcquireAsync(c, path == "/graphql", false, ct, waitForPacing: true);
-        using var request = new HttpRequestMessage(method, "https://api.github.com" + path);
+        var request = new HttpRequestMessage(method, "https://api.github.com" + path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", c.AccessToken);
         request.Headers.UserAgent.ParseAdd("Hosty/1.0");
         request.Headers.Accept.ParseAdd("application/vnd.github+json");
         request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+        return request;
+    }
+    private async Task<JsonNode> RequestBudgeted(UserProviderConnection c, HttpMethod method, string path, JsonNode? body, CancellationToken ct,
+        Func<Task>? beforeSend = null, Action<HttpResponseMessage>? inspect = null)
+    {
+        using var request = GitHubRequest(c, method, path);
+        using var budgetLease = budget is null ? null : await budget.AcquireAsync(c, path == "/graphql", false, ct, waitForPacing: true);
         if (body is not null) request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
         if (beforeSend is not null) await beforeSend();
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -170,7 +175,7 @@ internal sealed partial class GitHubPublicationProvider(HttpClient http, IClock 
                           contexts(first: 100) {
                             pageInfo { hasNextPage }
                             nodes {
-                              ... on CheckRun { name status conclusion }
+                              ... on CheckRun { name status conclusion detailsUrl }
                               ... on StatusContext { context state }
                             }
                           }
@@ -206,7 +211,8 @@ internal sealed partial class GitHubPublicationProvider(HttpClient http, IClock 
         if (threads["pageInfo"]?["hasNextPage"]?.GetValue<bool>() == true || contexts?["pageInfo"]?["hasNextPage"]?.GetValue<bool>() == true)
             throw new PublicationException("observation_incomplete", "Review or check results exceed the supported observation page; merge is unavailable.");
         var checks = contexts?["nodes"]?.AsArray().Select(n => new PublicationCheck(Text(n, "name") is { Length: > 0 } name ? name : Text(n, "context"),
-            Text(n, "status") is { Length: > 0 } status ? status == "COMPLETED" ? Text(n, "conclusion") : status : Text(n, "state"))).ToArray() ?? [];
+            Text(n, "status") is { Length: > 0 } status ? status == "COMPLETED" ? Text(n, "conclusion") : status : Text(n, "state"),
+            CheckLink(r.Repository, n?["detailsUrl"]))).ToArray() ?? [];
         var state = Text(pr, "state").ToLowerInvariant(); var merge = Text(pr["mergeCommit"], "oid");
         var complete = false; string? completionError = null; PublicationCompletionIssue? completionIssue = null;
         if (state == "merged" && requireWorkspaceBranch)

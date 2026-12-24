@@ -69,6 +69,7 @@ internal static class HostyCoreApplication
             .WithTools<CoreWorkflowMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreAppCreationMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CorePublicationMcpTools>(CoreJsonSerializerContext.Default.Options)
+            .WithTools<CoreActionsMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreRepositoryMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreProviderMcpTools>(CoreJsonSerializerContext.Default.Options)
             .WithTools<CoreTaskSessionMcpTools>(CoreJsonSerializerContext.Default.Options)
@@ -173,6 +174,9 @@ internal static class HostyCoreApplication
         builder.Services.AddSingleton<PublicationService>();
         builder.Services.AddSingleton<CorePublicationAdapter>();
         builder.Services.AddSingleton<RepositoryService>();
+        builder.Services.AddSingleton<ActionsRerunService>();
+        builder.Services.AddSingleton<CoreSourceMcpAccess<IRepositoryProvider>>();
+        builder.Services.AddSingleton<CoreSourceMcpAccess<IActionsProvider>>();
         builder.Services.AddSingleton<CoreAppCreationAdapter>();
         builder.Services.AddSingleton<CoreWorkspaceProgressApi>();
         builder.Services.AddSingleton<CoreWorkflowAdapter>();

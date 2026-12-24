@@ -38,7 +38,9 @@ public sealed class McpToolApprovalHttpTests
         McpToolChange Change(string name, string mode) => new(core, "default", name, catalog.Single(t => t.Name == name).Digest, mode);
         var requestId = Guid.NewGuid().ToString();
         McpToolChangeRequest Request(string mode) => new(requestId,
-            [Change("list_apps", mode), Change("get_app", "ask"), Change("restart_app", "disabled")]);
+            [Change("list_apps", mode), Change("get_app", "ask"), Change("restart_app", "disabled"),
+                Change("actions_list_runs", "run"), Change("actions_get_run", "run"),
+                Change("actions_get_logs", "disabled"), Change("actions_rerun_failed", "ask")]);
         var input = new { mcpTools = Request("run") };
         using var mixed = await app.PostAsJsonAsync(route, new { input.mcpTools, updateAppId = consumer.Id });
         Assert.Equal(HttpStatusCode.Conflict, mixed.StatusCode);

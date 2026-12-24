@@ -32,6 +32,7 @@ internal static class AuditDetailsPolicy
             var action when action.StartsWith("backup.", StringComparison.Ordinal) => BackupFields,
             "development.workspace.prepare" => WorkspacePrepareFields,
             "development.repository.create" => Fields("requestId provider visibility"),
+            "development.actions.rerun_failed" => Fields("requestId provider runId headSha attempt"),
             var action when action.StartsWith("development.workspace.", StringComparison.Ordinal) => WorkspaceFields,
             "app.development.enter" or "app.development.restart" or "app.development.return" or "app.development.progress" => DevModeFields,
             "agent.policy.updated" => AgentFields,

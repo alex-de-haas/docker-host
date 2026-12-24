@@ -24,29 +24,32 @@ internal interface IRepositoryProvider
 }
 
 [McpServerToolType]
-internal sealed class CoreRepositoryMcpTools(IHttpContextAccessor accessor, CoreCapabilityAuthorization authorization,
-    UserConnectionService connections, RepositoryService repositories)
+internal sealed class CoreRepositoryMcpTools(CoreSourceMcpAccess<IRepositoryProvider> access, RepositoryService repositories)
 {
     [McpServerTool(Name = "repository_get", ReadOnly = true, Destructive = false)]
     [Description("Look up a GitHub repository by fullName (owner/name) using a connectionId from pr_connections. A missing result can also mean access was denied. Returns an HTTPS URL for remote_connect.")]
     public Task<CallToolResult> Get(RepositoryLookup input, CancellationToken cancellationToken) =>
-        Run("repository_get", input.ConnectionId, (provider, connection, _) =>
+        access.Run("repository_get", input.ConnectionId, (provider, connection, _) =>
             provider.GetRepositoryAsync(connection, input.FullName, cancellationToken), cancellationToken);
 
     [McpServerTool(Name = "repository_list", ReadOnly = true, Destructive = false)]
     [Description("List repositories accessible to a selected GitHub connectionId from pr_connections, including private repositories. Start at page 1, limit 1-100. Follow nextPage with the same limit.")]
     public Task<CallToolResult> List(RepositoryQuery input, CancellationToken cancellationToken) =>
-        Run("repository_list", input.ConnectionId, (provider, connection, _) =>
+        access.Run("repository_list", input.ConnectionId, (provider, connection, _) =>
             provider.ListRepositoriesAsync(connection, input, cancellationToken), cancellationToken);
 
     [McpServerTool(Name = "repository_create", ReadOnly = false, Destructive = false, Idempotent = true)]
     [Description("Create an empty GitHub repository under the selected account. Use connectionId from pr_connections, name without owner, and a fresh UUID requestId. Visibility is public by default or private. Ask about unspecified visibility and licensing before creating an app repository. No license, files, remote binding or push are added. Requires separate repository-create authority. Reuse the same UUID and input after uncertainty.")]
     public Task<CallToolResult> Create(RepositoryCreation input, CancellationToken cancellationToken) =>
-        Run("repository_create", input.ConnectionId, (provider, connection, revalidate) =>
+        access.Run("repository_create", input.ConnectionId, (provider, connection, revalidate) =>
             repositories.CreateAsync(provider, connection, input, revalidate, cancellationToken), cancellationToken);
+}
 
-    private Task<CallToolResult> Run<T>(string tool, string connectionId,
-        Func<IRepositoryProvider, UserProviderConnection, Func<Task>, Task<T>> action, CancellationToken ct) =>
+internal sealed class CoreSourceMcpAccess<TProvider>(IHttpContextAccessor accessor, CoreCapabilityAuthorization authorization,
+    UserConnectionService connections) where TProvider : class
+{
+    internal Task<CallToolResult> Run<T>(string tool, string connectionId,
+        Func<TProvider, UserProviderConnection, Func<Task>, Task<T>> action, CancellationToken ct) =>
         CorePublicationResults.Run(async () =>
         {
             var request = accessor.HttpContext?.Request ?? throw new AppIdentityException("scope_required", "A current caller is required.");
@@ -63,8 +66,8 @@ internal sealed class CoreRepositoryMcpTools(IHttpContextAccessor accessor, Core
             {
                 if (connection.Status != "connected")
                     throw new UserConnectionException("connection_unavailable", "Check or reconnect the selected account.", 409);
-                if (connections.Providers.Resolve(connection.Provider).Publication is not IRepositoryProvider provider)
-                    throw new PublicationException("provider_unsupported", "The connection does not support repository management.");
+                if (connections.Providers.Resolve(connection.Provider).Publication is not TProvider provider)
+                    throw new PublicationException("provider_unsupported", "The connection does not support this operation.");
                 await Revalidate();
                 var result = await action(provider, connection, Revalidate);
                 await Revalidate();

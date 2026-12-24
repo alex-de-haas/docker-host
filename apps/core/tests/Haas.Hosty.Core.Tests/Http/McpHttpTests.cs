@@ -34,7 +34,8 @@ public sealed partial class McpHttpTests
             .ToArray();
         Assert.Equal(
             [
-                "abort_workspace_merge", "acquire_workspace_lease", "agent_run_cancel", "agent_run_get", "agent_session_get",
+                "abort_workspace_merge", "acquire_workspace_lease", "actions_get_logs", "actions_get_run", "actions_list_runs",
+                "actions_rerun_failed", "agent_run_cancel", "agent_run_get", "agent_session_get",
                 "agent_session_launch_options", "agent_session_list", "agent_session_profiles", "agent_session_providers", "app_create", "app_creation_capabilities", "app_creation_guide",
                 "app_creation_status", "app_local_status", "apply_app_dev_mode", "apply_app_update", "apply_app_update_source", "apply_app_update_sources", "commit_workspace",
                 "configure_workspace_runtime", "conversation_get", "conversation_list",
@@ -120,6 +121,17 @@ public sealed partial class McpHttpTests
         Assert.Contains("policyAmendment", publicationSchema);
         Assert.Contains("previousPolicy", publicationSchema);
         Assert.Contains("reason", publicationSchema);
+        foreach (var name in new[] { "actions_list_runs", "actions_get_run", "actions_get_logs", "actions_rerun_failed" })
+        {
+            var tool = tools.Single(tool => tool.GetProperty("name").GetString() == name);
+            var metadata = tool.GetProperty("_meta").GetProperty(CoreMcpCatalog.MetadataKey);
+            Assert.Equal("github-actions", metadata.GetProperty("feature").GetProperty("id").GetString());
+            var access = name == "actions_rerun_failed" ? "write" : "read";
+            var actionsAuthority = metadata.GetProperty("authority");
+            Assert.Equal("core.actions." + access, actionsAuthority.GetProperty("appPermission").GetString());
+            Assert.Equal(["mcp:read", "mcp:workspaces", "mcp:actions-" + access],
+                actionsAuthority.GetProperty("directScopes").EnumerateArray().Select(scope => scope.GetString()));
+        }
         var create = tools.Single(tool => tool.GetProperty("name").GetString() == "repository_create");
         Assert.False(create.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean());
         Assert.True(create.GetProperty("annotations").GetProperty("idempotentHint").GetBoolean());
@@ -419,7 +431,7 @@ public sealed partial class McpHttpTests
         // plan_app_update is here too: it changes nothing, but it reaches the app's source and reports
         // what is available, which is not the "safe to call unattended" promise readOnlyHint makes.
         string[] mutations = ["decision_acknowledge", "decision_continuation", "decision_create", "decision_invalidate", "decision_resolve", "decision_withdraw", "workflow_complete", "workflow_pause", "workflow_resume", "app_create", "pr_resolve_review", "pr_commit", "pr_configure", "pr_push", "pr_publish", "pr_link", "pr_ready", "pr_merge", "pr_complete", "pr_corrective", "remote_connect", "remote_fetch", "remote_push_base", "get_workspace_commit_review", "merge_workspace_upstream", "history_export_create", "history_export_acknowledge", "history_export_revoke", "history_share_create", "history_share_revoke", "task_create", "task_edit", "task_action", "agent_run_cancel", "start_session", "environment_consumer_reconcile", "environment_consumer_register", "environment_consumer_release", "environment_api", "environment_create", "environment_finish", "environment_restart", "environment_setup", "environment_start", "environment_stop", "workspace_activation", "apply_app_dev_mode", "start_app", "stop_app", "restart_app", "restart_core", "plan_app_update", "apply_app_update", "plan_app_update_source", "apply_app_update_source", "apply_app_update_sources",
-            "repository_create", "prepare_workspace", "refresh_workspace", "commit_workspace", "merge_workspace_target", "abort_workspace_merge",
+            "actions_rerun_failed", "repository_create", "prepare_workspace", "refresh_workspace", "commit_workspace", "merge_workspace_target", "abort_workspace_merge",
             "acquire_workspace_lease", "release_workspace_lease", "record_workspace_pull_requests", "rename_workspace", "delete_workspace",
             "workspace_progress_create", "workspace_progress_update", "workspace_progress_step", "workspace_progress_complete",
             "select_app_execution_target", "select_workspace_execution", "configure_workspace_runtime",
