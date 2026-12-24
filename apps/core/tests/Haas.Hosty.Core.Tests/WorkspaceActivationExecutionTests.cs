@@ -68,6 +68,32 @@ public sealed partial class CoreLifecycleServiceTests
     }
 
     [Fact]
+    public async Task ActivationExecution_PreflightAllowsOpenDatabaseAndBacksUpAfterStop()
+    {
+        var (f, owner, workspaces, tree, _, _) = await LocalHandoffFixture();
+        await f.Service.StartAsync("test.created");
+        var service = ActivationService(f, workspaces);
+        var stops = f.Adapter.StopCount;
+        var data = Path.Combine(f.Paths.AppsRoot, "test.created", "data");
+        Directory.CreateDirectory(data);
+        var database = Path.Combine(data, "app.sqlite3");
+        var input = new WorkspaceActivationRequest(Guid.NewGuid().ToString(), owner.UserId, new(false));
+        await using (var writer = File.Open(database, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            await writer.WriteAsync(new byte[] { 1 });
+            await writer.FlushAsync();
+            var prepared = await service.PrepareAsync(tree.WorkspaceId, input, default);
+            Assert.Equal("prepared", prepared.Phase);
+            Assert.Equal(stops, f.Adapter.StopCount);
+            Assert.Empty(await f.Backups.ListBackupsAsync("test.created"));
+            await writer.WriteAsync(new byte[] { 2 });
+        }
+        Assert.Equal("active", (await service.ApplyAppsAsync(input.RequestId, default)).Phase);
+        Assert.Single(await f.Backups.ListBackupsAsync("test.created"));
+        Assert.Equal(new byte[] { 1, 2 }, await File.ReadAllBytesAsync(database));
+    }
+
+    [Fact]
     public async Task ActivationExecution_PreparationFailureLeavesRunningAppsAndCanRetryAfterSourceFix()
     {
         var (f, owner, workspaces, tree, _, _) = await LocalHandoffFixture();
@@ -106,9 +132,13 @@ public sealed partial class CoreLifecycleServiceTests
         var stops = f.Adapter.StopCount;
         if (failure == "backup")
         {
-            var data = Path.Combine(f.Paths.AppsRoot, "test.created/data"); Directory.CreateDirectory(data);
-            File.CreateSymbolicLink(Path.Combine(data, "external"), Path.Combine(tree.Path, "feature.txt"));
-            await Assert.ThrowsAsync<AppLifecycleException>(() => service.PrepareAsync(tree.WorkspaceId, input, default));
+            var data = Path.Combine(f.Paths.AppsRoot, "test.created", "data");
+            Directory.CreateDirectory(data);
+            var link = Path.Combine(data, "external");
+            if (OperatingSystem.IsWindows()) await CreateDeleteDirectoryLink(link, tree.Path);
+            else File.CreateSymbolicLink(link, Path.Combine(tree.Path, "feature.txt"));
+            var error = await Assert.ThrowsAsync<AppLifecycleException>(() => service.PrepareAsync(tree.WorkspaceId, input, default));
+            Assert.Equal("dev_backup_external_link", error.Code);
         }
         else
         {

@@ -535,8 +535,14 @@ internal sealed partial class CoreLifecycleService
         if (settings is not null)
             return await SettingsBackup.HashAsync(paths.AppsRoot, appId, new(settings.Mode, settings.Files), ct);
         var root = GetAppDataPath(appId);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         if (!Directory.Exists(root)) return "absent";
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await InspectDevDataTreeAsync(root, hash, ct);
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    private static async Task InspectDevDataTreeAsync(string root, IncrementalHash? hash, CancellationToken ct)
+    {
         var coverage = new AppBackupCoverage(root);
         // Do not follow links into external storage while inspecting backup coverage.
         var pending = new Stack<string>(); pending.Push(root);
@@ -546,13 +552,13 @@ internal sealed partial class CoreLifecycleService
                 ct.ThrowIfCancellationRequested();
                 var attributes = File.GetAttributes(path);
                 if (coverage.Excludes(path, attributes)) continue;
-                hash.AppendData(Encoding.UTF8.GetBytes(Path.GetRelativePath(root, path) + "\\0"));
+                hash?.AppendData(Encoding.UTF8.GetBytes(Path.GetRelativePath(root, path) + "\\0"));
                 if ((attributes & FileAttributes.ReparsePoint) != 0) throw DevError("backup_external_link", "Managed data contains a symbolic link. Review external data coverage before entering dev mode.");
                 if ((attributes & FileAttributes.Directory) != 0) { pending.Push(path); continue; }
                 await AppSourceService.RequireRegularFileAsync(path, ct);
+                if (hash is null) continue;
                 await using var file = File.OpenRead(path);
                 hash.AppendData(await SHA256.HashDataAsync(file, ct));
             }
-        return Convert.ToHexString(hash.GetHashAndReset());
     }
 }
