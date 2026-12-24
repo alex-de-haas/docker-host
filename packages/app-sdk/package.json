@@ -57,13 +57,13 @@
     "build": "tsc -p tsconfig.build.json && node scripts/fix-dist-extensions.mjs && node scripts/copy-chrome-assets.mjs"
   },
   "dependencies": {
-    "@noble/hashes": "^2.5.0",
-    "lucide-react": "^1.90.0",
+    "@noble/hashes": "^2.5.1",
+    "lucide-react": "^1.94.0",
     "server-only": "^0.0.1",
     "undici": "^8.14.1"
   },
   "peerDependencies": {
-    "next": "^16.5.1",
+    "next": "^16.5.3",
     "react": "^19.2.8",
     "react-dom": "^19.2.8"
   },
@@ -80,13 +80,13 @@
   },
   "devDependencies": {
     "@types/node": "^24.19.5",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "jsdom": "^31.0.1",
+    "jsdom": "^31.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^6",
-    "vite": "^8.4.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   },
   "repository": {
