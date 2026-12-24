@@ -15,10 +15,10 @@
   "dependencies": {
     "@hosty/agent-provider-runtime": "*",
     "@hosty-sdk/app": "*",
-    "@anthropic-ai/claude-agent-sdk": "0.3.345"
+    "@anthropic-ai/claude-agent-sdk": "0.3.353"
   },
   "devDependencies": {
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^6.0.3",
     "@types/node": "^24.19.5",
     "vitest": "^5.1.2"
