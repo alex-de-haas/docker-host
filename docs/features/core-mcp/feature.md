@@ -1,6 +1,6 @@
 ---
 created: 2026-08-09
-updated: 2026-12-19
+updated: 2026-12-23
 summary: Canonical Core tools group platform features and mediate provider-owned tasks, sessions and history with current authority and conservative Harness policy migration.
 components: [apps/core, apps/harness]
 ---
@@ -82,6 +82,8 @@ so a follow-up call needs no disambiguation.
 | `restart_core` | A durable restart operation preserving the factual launch target |
 | `repository_get`, `repository_list` | [Repository metadata](../repository-management/feature.md) for a selected GitHub account |
 | `repository_create` | An empty personal GitHub repository with public (default) or private visibility |
+| `actions_list_runs`, `actions_get_run`, `actions_get_logs` | [GitHub Actions](../github-actions/feature.md) runs, attempt-specific jobs, steps and bounded log excerpts |
+| `actions_rerun_failed` | A reviewed retry of failed jobs and their dependents with a durable request ID |
 
 - **Bounded by construction.** `tail_app_logs` clamps its line count to 1–500 and echoes the budget
   it actually used, so an agent that asked for more knows it was capped rather than concluding the app
@@ -284,7 +286,7 @@ Return preserves current data and live source edits.
 
 Every registered tool carries versioned `io.hosty/core-tool` metadata in MCP `tools/list`.
 CoreMcpCatalog assigns each tool to Host & Core, App management, Logs & audit, Workspaces,
-Git & pull requests, App creation, Runtime & development, Test environments, Agent sessions,
+Git & pull requests, GitHub Actions, App creation, Runtime & development, Test environments, Agent sessions,
 History & search, Tasks or Work lifecycle. Existing public tool names remain valid.
 The metadata contains schemaVersion, platform owner `hosty:core`, stable operationId, feature ID/title
 and current direct-scope/app-permission requirements. Conditional requirements remain explicit;

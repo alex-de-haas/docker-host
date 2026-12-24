@@ -8,7 +8,7 @@ internal sealed partial class GitHubSourceProvider(HttpClient client, IConfigura
 {
     // Public registration identifier for Hosty's device flow; no client secret is distributed.
     internal const string DefaultGitHubClientId = "Ov23liDBHP5MgRKVV30I";
-    public SourceProviderDescriptor Descriptor => new("github", "GitHub", ["device", "pat"], ["repositories", "private-sources", "pull-requests"]);
+    public SourceProviderDescriptor Descriptor => new("github", "GitHub", ["device", "pat"], ["repositories", "private-sources", "pull-requests", "github-actions"]);
     public IPublicationProvider Publication { get; } = publication ?? new GitHubPublicationProvider(client, clock, budget, observationCache);
     public string? ClientId => string.IsNullOrWhiteSpace(config["ProviderConnections:GitHubClientId"])
         ? DefaultGitHubClientId : config["ProviderConnections:GitHubClientId"]!.Trim();

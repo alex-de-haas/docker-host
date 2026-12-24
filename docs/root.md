@@ -154,6 +154,7 @@ Plans: 18 In Progress · 3 Blocked · 52 Draft · 8 On Hold.
 - [External Host-Path Mounts](features/external-mounts/feature.md) — Apps declare external mount slots and operators bind host folders to them, injected as HOSTY_MOUNT_{KEY} and never backed up or deleted.
 - [Workspace Permissions And Deletion](features/external-workspace-access-continuity/feature.md) — Existing app and initiating-user permissions cover all Core workspaces, with stable allocation identity and one UI/MCP Delete operation.
 - [Feedback Composer Tools](features/feedback-composer-tools/feature.md) — App-provided feedback tools own forms and drafts while verified SDK source services supply selection, capture and scoped intake.
+- [GitHub Actions](features/github-actions/feature.md) — Core MCP inspects GitHub Actions runs, jobs and redacted logs and submits failed-job retries through the user's connection.
 - [GitHub Publication Recovery](features/github-publication-recovery/feature.md) — GitHub workflow authorization, actionable push rejection diagnostics and same-account connection renewal preserve existing publication bindings.
 - [Global (Shared) Host-Path Mounts](features/global-mounts/feature.md) — A host-level library of shared host folders that apps attach by reference.
 - [Compact Harness Composer Controls](features/harness-composer-controls/feature.md) — Responsive composer controls with a durable message stack, transcript suggestions, shared agent settings and capability-aware dictation.

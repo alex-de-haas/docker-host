@@ -33,6 +33,7 @@ internal static class CoreMcpCatalog
     private static readonly CoreMcpFeature Apps = new("apps", "App management");
     private static readonly CoreMcpFeature Logs = new("logs", "Logs & audit");
     private static readonly CoreMcpFeature Workspaces = new("workspaces", "Workspaces");
+    private static readonly CoreMcpFeature Actions = new("github-actions", "GitHub Actions");
     private static readonly CoreMcpFeature Git = new("git", "Git & pull requests");
     private static readonly CoreMcpFeature Creation = new("app-creation", "App creation");
     private static readonly CoreMcpFeature Development = new("development", "Runtime development");
@@ -148,6 +149,14 @@ internal static class CoreMcpCatalog
         new("app_creation_status", Creation, Workspace, CoreAppPermissions.Sources),
         new("app_local_status", Creation, Workspace, CoreAppPermissions.Sources),
         new("app_create", Creation, [.. Workspace, AccessTokenScopes.McpAppCreate], CoreAppPermissions.Install),
+        new("actions_list_runs", Actions, [.. Workspace, AccessTokenScopes.McpActionsRead], CoreAppPermissions.ActionsRead,
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.ActionsRead]),
+        new("actions_get_run", Actions, [.. Workspace, AccessTokenScopes.McpActionsRead], CoreAppPermissions.ActionsRead,
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.ActionsRead]),
+        new("actions_get_logs", Actions, [.. Workspace, AccessTokenScopes.McpActionsRead], CoreAppPermissions.ActionsRead,
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.ActionsRead]),
+        new("actions_rerun_failed", Actions, [.. Workspace, AccessTokenScopes.McpActionsWrite], CoreAppPermissions.ActionsWrite,
+            InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.ActionsWrite]),
         new("pr_connections", Git, [.. Workspace, AccessTokenScopes.McpPublicationRead], CoreAppPermissions.Sources),
         new("repository_get", Git, [.. Workspace, AccessTokenScopes.McpRepositoryRead], CoreAppPermissions.RepositoryRead,
             InvocationPermissions: [CoreAppPermissions.Sources, CoreAppPermissions.RepositoryRead]),

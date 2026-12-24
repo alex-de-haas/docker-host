@@ -36,8 +36,11 @@ internal sealed record PublicationReviewFile(string Path, string Status, string?
 internal sealed record PublicationReviewSnapshot(string Url, string Repository, string BaseBranch,
     string Base, string MergeBase, string Head, PublicationObservation Observation,
     PublicationReviewFile[] Files, bool Truncated = false);
-internal sealed record PublicationCheck(string Name, string State);
-internal sealed record PublicationCompletionIssue(string Kind, string Requirement, string State, string MergeCommit);
+internal sealed record PublicationActionsLink(long RunId, int? Attempt, long? JobId, string Url);
+internal sealed record PublicationCheck(string Name, string State,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] PublicationActionsLink? Actions = null);
+internal sealed record PublicationCompletionIssue(string Kind, string Requirement, string State, string MergeCommit,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] PublicationActionsLink? Actions = null);
 internal sealed record PublicationObservation(DateTimeOffset At, string State, string? Head = null,
     string? Base = null, string? MergeCommit = null, bool Draft = false, string? MergeState = null,
     string? ReviewDecision = null, int UnresolvedThreads = 0, bool Complete = false,

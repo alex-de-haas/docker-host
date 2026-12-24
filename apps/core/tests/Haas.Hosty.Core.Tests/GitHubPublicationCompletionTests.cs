@@ -7,6 +7,50 @@ namespace Haas.Hosty.Core.Tests;
 public sealed partial class GitHubPublicationTests
 {
     [Theory]
+    [InlineData("owner/repo", 2)]
+    [InlineData("owner/repo", null)]
+    [InlineData("other/repo", null)]
+    public async Task Completion_BindsActionsJobToMergeWithoutChangingFailure(string repository, int? attempt)
+    {
+        var h = new Http();
+        h.Replies.Enqueue(Graph("MERGED"));
+        h.Replies.Enqueue(new JsonObject { ["total_count"] = 1, ["check_runs"] = new JsonArray(new JsonObject {
+            ["name"] = "CI", ["head_sha"] = "merge", ["status"] = "completed", ["conclusion"] = "failure",
+            ["app"] = new JsonObject { ["slug"] = "github-actions" }, ["id"] = 17,
+            ["details_url"] = $"https://github.com/{repository}/actions/runs/50/job/17?secret=hidden"
+        }) }.ToJsonString());
+        h.Replies.Enqueue("""{"id":17,"head_sha":"merge","run_id":50,"run_attempt":2}""");
+        if (attempt is null) h.Statuses[3] = HttpStatusCode.Forbidden;
+        using var http = new HttpClient(h);
+        var result = await new GitHubPublicationProvider(http, new Clock()).ObserveAsync(Connection,
+            Record with { Policy = new(["CI"], [], []) }, default);
+        Assert.False(result.Complete);
+        Assert.Equal("failed", result.CompletionIssue?.State);
+        Assert.Equal(repository == Record.Repository
+            ? new PublicationActionsLink(50, attempt, 17, "https://github.com/owner/repo/actions/runs/50/job/17") : null,
+            result.CompletionIssue?.Actions);
+        Assert.Equal(repository == Record.Repository ? 3 : 2, h.Calls.Count);
+        Assert.DoesNotContain("hidden", CoreJson.Text(result));
+    }
+
+    [Fact]
+    public async Task Completion_WorkflowFailureCarriesRunAndAttempt()
+    {
+        var h = new Http();
+        h.Replies.Enqueue(Graph("MERGED"));
+        h.Replies.Enqueue("""
+            {"total_count":1,"workflow_runs":[{"id":51077860135,"head_sha":"merge","head_branch":"main",
+            "event":"push","run_number":56,"run_attempt":3,"status":"completed","conclusion":"failure"}]}
+            """);
+        using var http = new HttpClient(h);
+        var result = await new GitHubPublicationProvider(http, new Clock()).ObserveAsync(Connection,
+            Record with { Policy = new([], [17], []) }, default);
+        Assert.False(result.Complete);
+        Assert.Equal(new PublicationActionsLink(51077860135, 3, null, "https://github.com/owner/repo/actions/runs/51077860135"),
+            result.CompletionIssue?.Actions);
+    }
+
+    [Theory]
     [InlineData("head", "completed", "success", "missing")]
     [InlineData("merge", "queued", "", "pending")]
     [InlineData("merge", "in_progress", "", "pending")]

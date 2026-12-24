@@ -27,7 +27,15 @@ internal sealed partial class GitHubPublicationProvider
                     foreach (var run in matches)
                     {
                         var state = RunState(run);
-                        if (state is not null) return Issue(state);
+                        if (state is not null)
+                        {
+                            var link = run?["app"]?["slug"]?.ToString() == "github-actions"
+                                ? CheckLink(r.Repository, run?["details_url"]) : null;
+                            if (link is not null && run?["id"]?.ToString() != link.JobId?.ToString()) link = null;
+                            if (link is not null && state == "failed")
+                                link = await CheckAttempt(c, r.Repository, commit, link, ct);
+                            return Issue(state) with { Actions = link };
+                        }
                     }
                 }
             }
@@ -41,7 +49,7 @@ internal sealed partial class GitHubPublicationProvider
                     .OrderByDescending(n => n?["run_number"]?.GetValue<long>() ?? 0).FirstOrDefault();
                 if (latest is null) return Issue("missing");
                 var state = RunState(latest);
-                if (state is not null) return Issue(state);
+                if (state is not null) return Issue(state) with { Actions = WorkflowLink(r.Repository, latest) };
             }
             foreach (var artifact in r.Policy.Artifacts)
             {
@@ -68,6 +76,44 @@ internal sealed partial class GitHubPublicationProvider
             // Never include provider response bodies, tokens or exception messages in diagnostics.
             return Issue("unavailable");
         }
+    }
+
+    private static PublicationActionsLink? WorkflowLink(string repository, JsonNode run)
+    {
+        if (run["id"] is not JsonValue id || !id.TryGetValue<long>(out var value) || value <= 0) return null;
+        int? attempt = run["run_attempt"] is JsonValue field && field.TryGetValue<int>(out var number) && number > 0
+            ? number : null;
+        return new(value, attempt, null, $"https://github.com/{repository}/actions/runs/{value}");
+    }
+
+    // Keep only numeric IDs on a canonical same-repository GitHub URL. A check
+    // publisher can supply arbitrary details URLs, including signed query strings.
+    private static PublicationActionsLink? CheckLink(string repository, JsonNode? details)
+    {
+        var prefix = $"https://github.com/{repository}/actions/runs/";
+        if (details is not JsonValue field || !field.TryGetValue<string>(out var url) ||
+            url.Length > 512 || !url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        var parts = url[prefix.Length..].Split('?', '#')[0].Split('/');
+        if (parts is not [var run, "job", var job] ||
+            !long.TryParse(run, NumberStyles.None, CultureInfo.InvariantCulture, out var runId) || runId <= 0 ||
+            !long.TryParse(job, NumberStyles.None, CultureInfo.InvariantCulture, out var jobId) || jobId <= 0) return null;
+        return new(runId, null, jobId, $"{prefix}{runId}/job/{jobId}");
+    }
+
+    private async Task<PublicationActionsLink> CheckAttempt(UserProviderConnection connection, string repository,
+        string sha, PublicationActionsLink link, CancellationToken ct)
+    {
+        // A failed check may belong to a prior attempt. Look up that exact job,
+        // never infer the attempt from the current run or change completion evidence.
+        try
+        {
+            var job = await RepositoryRequest(connection, $"/repos/{Slug(repository)}/actions/jobs/{link.JobId}", ct);
+            if (Number(job, "id") == link.JobId && Number(job, "run_id") == link.RunId && Text(job, "head_sha") == sha)
+                return link with { Attempt = checked((int)Number(job, "run_attempt")) };
+        }
+        catch (Exception ex) when (ex is PublicationException or UserConnectionException or HttpRequestException
+            or IOException or JsonException or InvalidOperationException or FormatException or OverflowException) { }
+        return link;
     }
 
     private static JsonArray CompletePage(JsonNode response, string property)
