@@ -14,7 +14,7 @@ public sealed partial class CoreLifecycleServiceTests
         var f = await PublicationFixture(); var head = f.W.Observation!.Head!;
         var before = await f.Service.CommandAsync(f.W.Id, f.W.Owner, "publish", new(Guid.NewGuid().ToString(), head, Title: "Feature"), default);
         f.Provider.State = "merged";
-        await f.Workspaces.ChangeWorkflowAsync(f.W.Owner, "admin", "complete", new(Guid.NewGuid().ToString(), 0), new Dictionary<string, string>(), default);
+        await f.Service.CompleteWorkspaceAsync(f.W.Owner, f.W.Owner.UserId, new(Guid.NewGuid().ToString(), 0), default);
         var command = AmendPolicy(head, before.Policy);
         var actor = WorkspaceOwner.ForExternal(f.W.Owner.UserId, "manual:operator", "repair", "Independent editor");
         var result = await f.Service.CommandAsync(f.W.Id, actor, "configure", command, default, canonical: true);

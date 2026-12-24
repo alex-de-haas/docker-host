@@ -10,7 +10,7 @@ internal sealed partial class WorkspaceCleanupService
         var owner = await inspection.ReadOwnerAsync(workspaceId, userId, ct);
         await RequirePermission(caller, CoreAppPermissions.CoreEnvironmentsManage, ct);
         var child = await environments.ReadAsync(id, ct);
-        if (child is null || !Belongs(child.Owner, child.Request.Context, owner with { UserId = userId }, workspaceId))
+        if (child is null || !Belongs(child.Owner, child.WorkspaceContext, owner with { UserId = userId }, workspaceId))
             throw new SandboxException("environment_not_found", "This sandbox does not belong to the selected workspace.", 404);
         var requestId = CoreEnvironmentService.RequestId(input.RequestId);
         // A terminal replay only observes its receipt. Fresh/retryable starts must pass admission.

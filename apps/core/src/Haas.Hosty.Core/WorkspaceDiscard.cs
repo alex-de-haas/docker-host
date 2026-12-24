@@ -15,18 +15,20 @@ internal sealed record WorkspaceDiscardPlan(string WorkspaceId, string Name, lon
 }
 internal sealed record WorkspaceDiscardItem(string Id, string State, string? Kind = null);
 internal sealed record WorkspaceDiscardProgress(string WorkspaceId, string RequestId, string State, WorkspaceDiscardApply Command,
-    WorkspaceDiscardItem[] Trees, WorkspaceDiscardItem[] Resources, string? Error = null, WorkspaceDeleteActivity[]? Activity = null, string? AttachedChatDelivery = null);
+    WorkspaceDiscardItem[] Trees, WorkspaceDiscardItem[] Resources, string? Error = null, WorkspaceDeleteActivity[]? Activity = null, string? AttachedChatDelivery = null,
+    string? ErrorCode = null);
 internal sealed record WorkspaceDiscardReview(string Actor, WorkspaceOwner Owner, WorkspaceDiscardPlan Plan);
 internal sealed record WorkspaceDiscardJournal(string Actor, string WorkspaceId, WorkspaceDiscardApply Command,
     string State, WorkspaceOwner? Owner, WorkspaceDiscardPlan? Plan, DevelopmentWorkspace[]? Snapshots,
     WorkspaceDiscardItem[] Trees, WorkspaceDiscardItem[] Resources, WorkspaceCleanupResource[] Cleanup,
     string? Error = null, bool SourceRemoved = false, string[]? RelatedRequests = null, string[]? ReviewDigests = null, bool Direct = false, WorkspaceDeleteActivity[]? Activity = null,
-    WorkspaceDeleteOwner? DeleteOwner = null, string[]? SelectedSessions = null, bool SessionsAccepted = false, WorkspaceWriterStop[]? Writers = null)
+    WorkspaceDeleteOwner? DeleteOwner = null, string[]? SelectedSessions = null, bool SessionsAccepted = false, WorkspaceWriterStop[]? Writers = null,
+    string? ErrorCode = null)
 {
     internal WorkspaceDiscardProgress Progress()
     {
         var delivery = SessionsAccepted ? "accepted" : SelectedSessions is { Length: > 0 } ? "pending" : null;
-        return new(WorkspaceId, Command.RequestId, State, Command, Trees, Resources, Error, Activity, delivery);
+        return new(WorkspaceId, Command.RequestId, State, Command, Trees, Resources, Error, Activity, delivery, Error is null ? null : ErrorCode);
     }
 }
 
@@ -92,12 +94,12 @@ internal sealed partial class DevelopmentWorkspaceService
         if (!pending && value.DeleteOwner is not null) DeleteMetadata(marker);
         observationState?.CatalogChanged();
     }
-    internal async Task<WorkspaceDiscardJournal[]> PendingDiscardJournalsAsync(string actor, CancellationToken ct)
+    internal async Task<WorkspaceDiscardJournal[]> PendingDiscardJournalsAsync(string actor, CancellationToken ct, string? workspaceId = null)
     {
         var directory = System.IO.Path.Combine(DiscardRoot, "operations");
         if (!Directory.Exists(directory)) return [];
         var found = new List<WorkspaceDiscardJournal>();
-        foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
+        foreach (var path in Directory.EnumerateFiles(directory, workspaceId is null ? "*.json" : workspaceId + "-*.json"))
         {
             RequireDiscardStorage(path);
             var value = await JsonStorage.ReadAsync<WorkspaceDiscardJournal>(path, ct);
@@ -109,7 +111,7 @@ internal sealed partial class DevelopmentWorkspaceService
     }
 
     private async Task<bool> HasPendingDiscardAsync(WorkspaceOwner owner, CancellationToken ct)
-        => (await PendingDiscardJournalsAsync(owner.UserId, ct)).Any(journal => journal.Owner?.SameIdentity(owner) == true);
+        => (await PendingDiscardJournalsAsync(owner.UserId, ct, WorkspaceIdFor(owner))).Any(journal => journal.Owner?.SameIdentity(owner) == true);
 
     internal Task<WorkspaceDiscardPlan> PrepareDiscardAsync(WorkspaceOwner owner, string actor,
         WorkspaceDiscardResource[] resources, CancellationToken ct)
@@ -426,12 +428,13 @@ internal sealed partial class DevelopmentWorkspaceService
             if (current.Any(t => !snapshots.Any(s => s.Id == t.Id))) throw Error("ownership_invalid", "The workspace gained a repository after confirmation.");
             try
             {
+                // The consumer gate remains held through validation and physical cleanup.
+                if (journal.Direct) await RequireDeleteRuntimeIdleAsync(current, ct, []);
                 foreach (var snapshot in snapshots)
                 {
                     var tree = await Read(snapshot.Id, null, ct);
                     if (!tree.Owner.SameIdentity(owner)) throw Error("forbidden", "The discard allocation owner changed.");
-                    if (journal.Direct) await RequireDeleteRuntimeIdleAsync(tree, ct);
-                    else await CheckDiscardConsumers(tree, [], ct);
+                    if (!journal.Direct) await CheckDiscardConsumers(tree, [], ct);
                     if (!journal.Direct && tree.Operations.Any(o => (o.State is "pending" or "unknown") && o.Id != "discard-" + input.RequestId))
                         throw Error("operation_pending", "An unrelated source operation blocks removal.");
                     if (tree.State == "released") continue;
@@ -455,8 +458,7 @@ internal sealed partial class DevelopmentWorkspaceService
                     if (tree.State != "released")
                     {
                         var reviewed = plan.Trees.Single(t => t.Id == tree.Id);
-                        if (journal.Direct) await RequireDeleteRuntimeIdleAsync(tree, ct);
-                        else await CheckDiscardConsumers(tree, [], ct);
+                        if (!journal.Direct) await CheckDiscardConsumers(tree, [], ct);
                         var operation = new WorkspaceOperation("discard-" + input.RequestId, "discard", input.Digest, "pending", reviewed.Head);
                         tree = tree with { State = "releasing", Operations = [.. tree.Operations.Where(o => o.Id != operation.Id)
                             .Select(o => journal.Direct && o.State is ("pending" or "unknown") ? o with { State = "failed", Error = "Canceled by workspace deletion." } : o), operation] };
@@ -526,11 +528,11 @@ internal sealed partial class DevelopmentWorkspaceService
         {
             // A crash after the last metadata unlink still retains the accepted receipt.
             await RequireAbsentAsync(result.WorkspaceId, ct);
+            if (result.Direct) await RequireDeleteRuntimeIdleAsync(result.Snapshots!, ct, []);
             foreach (var tree in result.Snapshots!)
             {
                 if (tree.State != "released" || PathEntryExists(tree.Path)) throw Error("cleanup_pending", "Source absence cannot be verified.");
-                if (result.Direct) await RequireDeleteRuntimeIdleAsync(tree, ct);
-                else await CheckDiscardConsumers(tree, [], ct);
+                if (!result.Direct) await CheckDiscardConsumers(tree, [], ct);
                 var branch = await Git(RepoPath(tree.RepositoryId), ["show-ref", "--verify", "--quiet", "refs/heads/" + tree.Branch], ct, true);
                 if (branch.ExitCode != 1) throw Error("cleanup_pending", "The private branch is present or cannot be verified.");
                 var registrations = await Git(RepoPath(tree.RepositoryId), ["worktree", "list", "--porcelain", "-z"], ct);
@@ -570,7 +572,7 @@ internal sealed partial class DevelopmentWorkspaceService
             if (id != requestId && journal.State == "pending")
                 throw Error("ownership_invalid", "A superseded removal request is unexpectedly active; metadata was preserved.");
             // Keep only actor-bound replay evidence, never source inventories or private grants.
-            await SaveDiscardAsync(journal with { State = "removed", Owner = null, Plan = null, Snapshots = null, Cleanup = [], Error = null, Writers = null,
+            await SaveDiscardAsync(journal with { State = "removed", Owner = null, Plan = null, Snapshots = null, Cleanup = [], Error = null, ErrorCode = null, Writers = null,
                 DeleteOwner = journal.DeleteOwner is { } origin ? origin with { Authority = null,
                     Returns = origin.Returns?.Select(t => t with { Name = "", Replacement = "", Operation = "", Installation = null }).ToArray() } : null,
                 Activity = journal.Activity?.Select(a => a.Kind == "lease" ? a with { State = "retired", Detail = "Lease retired by deletion; external process exit remains unknown." } : a).ToArray(),

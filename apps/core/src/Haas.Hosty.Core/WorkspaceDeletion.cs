@@ -135,6 +135,7 @@ internal sealed partial class DevelopmentWorkspaceService
 
             // Validate every worktree before removing any metadata. No source or branch is
             // deleted here: unfinished/ambiguous physical cleanup remains with its original owner.
+            if (direct || journal.Direct) await RequireDeleteRuntimeIdleAsync(journal.Worktrees, ct, []);
             foreach (var snapshot in journal.Worktrees)
             {
                 var tree = File.Exists(RecordPath(snapshot.Id)) ? await Read(snapshot.Id, null, ct) : snapshot;
@@ -143,8 +144,7 @@ internal sealed partial class DevelopmentWorkspaceService
                 if (tree.State != "released" || tree.Leases.Length != 0 || tree.SandboxConsumers.Length != 0
                     || tree.Operations.Any(o => o.State is "pending" or "unknown") || PathEntryExists(tree.Path))
                     throw Error("cleanup_pending", "Workspace still has source or unresolved activity.");
-                if (direct || journal.Direct) await RequireDeleteRuntimeIdleAsync(tree, ct);
-                else await CheckConsumers(tree, ct);
+                if (!direct && !journal.Direct) await CheckConsumers(tree, ct);
                 var repo = RepoPath(tree.RepositoryId);
                 if (Directory.Exists(repo))
                 {
@@ -204,7 +204,7 @@ internal sealed partial class WorkspaceCleanupService
     {
         bool Matches(SandboxActor actor, SandboxContext? context) => context?.WorkspaceId == workspaceId ||
             owner is not null && Belongs(actor, context, owner, workspaceId);
-        foreach (var child in (await environments.ListAsync(ct)).Where(e => Matches(e.Owner, e.Request.Context)))
+        foreach (var child in (await environments.ListAsync(ct)).Where(e => Matches(e.Owner, e.WorkspaceContext)))
             if (child.State != "finished" || DevelopmentWorkspaceService.PathEntryExists(environments.Root(child.Id)))
                 throw DevelopmentWorkspaceService.Error("cleanup_pending", "Workspace child Core cleanup is not finished.");
     }

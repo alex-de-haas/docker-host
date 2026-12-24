@@ -11,13 +11,14 @@ internal sealed record WorkspacePreviews(CoreEnvironmentView[] Environments, Dic
 internal sealed partial class WorkspaceCleanupService(CoreDataPaths paths, WorkspaceInspectionService inspection,
     DevelopmentWorkspaceService workspaces, PublicationService publications, AppRegistryStore apps,
     CoreEnvironmentStore environments, CoreEnvironmentService environmentService, CoreEnvironmentAccess access,
-    IHostApplicationLifetime? hostLifetime = null, WorkspaceDeletionReturns? returns = null)
+    IHostApplicationLifetime? hostLifetime = null, WorkspaceDeletionReturns? returns = null,
+    ILogger<WorkspaceCleanupService>? logger = null)
 {
     private readonly ConcurrentDictionary<string, SemaphoreSlim> gates = new(StringComparer.Ordinal);
     internal static bool Belongs(SandboxActor actor, SandboxContext? context, WorkspaceOwner owner, string workspaceId)
-        => context?.WorkspaceId == workspaceId ||
-            actor.UserId == owner.UserId && (
-            !owner.IsExternal && context?.SessionId == owner.SessionId && actor.AppId == owner.AppId && actor.Installation == owner.Installation);
+        => context?.WorkspaceId is { } id ? id == workspaceId :
+            actor.UserId == owner.UserId && !owner.IsExternal && context?.SessionId == owner.SessionId
+            && actor.AppId == owner.AppId && actor.Installation == owner.Installation;
     private async Task RequirePermission(string appId, string permission, CancellationToken ct)
     {
         var app = await apps.GetAppAsync(appId, ct);
@@ -27,7 +28,7 @@ internal sealed partial class WorkspaceCleanupService(CoreDataPaths paths, Works
     public async Task<WorkspacePreviews> PreviewsAsync(string workspaceId, string userId, string appId, CancellationToken ct)
     {
         var owner = await inspection.ReadOwnerAsync(workspaceId, userId, ct);
-        var children = (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.Request.Context, owner with { UserId = userId }, workspaceId) && e.State != "finished").ToArray();
+        var children = (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.WorkspaceContext, owner with { UserId = userId }, workspaceId) && e.State != "finished").ToArray();
         if (children.Length > 0) await RequirePermission(appId, CoreAppPermissions.CoreEnvironmentsRead, ct);
         var applications = new Dictionary<string, CoreEnvironmentApplications>();
         foreach (var child in children.Where(e => e.State == "running"))
@@ -54,7 +55,7 @@ internal sealed partial class WorkspaceCleanupService(CoreDataPaths paths, Works
         var readOnly = action is "checks" or "logs";
         await RequirePermission(caller, readOnly ? CoreAppPermissions.CoreEnvironmentsRead : CoreAppPermissions.CoreEnvironmentsManage, ct);
         var child = await environments.ReadAsync(environmentId, ct);
-        if (child is null || !Belongs(child.Owner, child.Request.Context, owner with { UserId = userId }, workspaceId))
+        if (child is null || !Belongs(child.Owner, child.WorkspaceContext, owner with { UserId = userId }, workspaceId))
             throw new SandboxException("environment_not_found", "This sandbox does not belong to the selected workspace.", 404);
         if (action is not ("checks" or "run" or "restart" or "logs")) throw new SandboxException("preview_action_invalid", "Unknown preview action.", 400);
         var path = "/api/apps/" + Uri.EscapeDataString(targetApp) + (action == "logs" ? "/logs?tail=80" : action == "restart" ? "/restart" : "/preview-checks" + (action == "run" ? "/run" : ""));
@@ -97,7 +98,7 @@ internal sealed partial class WorkspaceCleanupService(CoreDataPaths paths, Works
             if (job is not null && (job.WorkspaceId != workspaceId || job.UserId != userId || job.Input != input))
                 throw DevelopmentWorkspaceService.Error("request_conflict", "This cleanup request belongs to another workspace or revision.");
             job ??= new(workspaceId, userId, input, []);
-            var children = (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.Request.Context, owner, workspaceId) && e.State != "finished").ToArray();
+            var children = (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.WorkspaceContext, owner, workspaceId) && e.State != "finished").ToArray();
             if (children.Length > 0) await RequirePermission(appId, CoreAppPermissions.CoreEnvironmentsManage, ct);
             var resources = job.Resources.ToList();
             foreach (var child in children) if (!resources.Any(r => r.Kind == "core" && r.Id == child.Id))
@@ -124,7 +125,7 @@ internal sealed partial class WorkspaceCleanupService(CoreDataPaths paths, Works
                 {
                     var record = await environments.ReadAsync(resource.Id, ct);
                     if (record?.State == "finished") continue;
-                    if (record is null || !Belongs(record.Owner, record.Request.Context, owner, workspaceId))
+                    if (record is null || !Belongs(record.Owner, record.WorkspaceContext, owner, workspaceId))
                         throw DevelopmentWorkspaceService.Error("consumer_unavailable", "Cannot verify the child Core owner.");
                     await RequirePermission(appId, CoreAppPermissions.CoreEnvironmentsManage, ct);
                     resource = await RefreshUnaccepted(resource, record.Revision,

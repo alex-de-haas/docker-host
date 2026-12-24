@@ -168,26 +168,83 @@ internal sealed partial class PublicationService
             throw new PublicationException("pr_mismatch", "The workspace stopped accepting PR observations.");
     }
 
-    // Fetch fresh provider evidence before acquiring the workspace mutation lock. Publication
-    // commands take publication -> workspace locks; reversing that order would deadlock.
-    internal async Task<Dictionary<string, string>> MergedWorkspaceHeadsAsync(WorkspaceOwner owner, CancellationToken ct, string? actorId = null)
+    // Publication commands take publication -> workspace locks. Keep the selection stable
+    // through the workflow write and recheck externally recorded URLs under the owner lock.
+    internal Task<WorkspaceWorkflow> CompleteWorkspaceAsync(WorkspaceOwner owner, string actor, WorkspaceWorkflowCommand input,
+        CancellationToken ct, Func<Task>? reauthorize = null) => Locked(async () =>
     {
+        var workflow = await workspaces.ObservedWorkflowAsync(owner, ct);
+        var reviewed = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        var heads = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (workflow.Operations?.Any(o => o.Id == input.RequestId) != true)
+        {
+            if (workflow.Revision != input.ExpectedRevision)
+                throw DevelopmentWorkspaceService.Error("revision_conflict", "Workspace changed. Refresh before choosing an action.");
+            if (workflow.ProgressWarning is { } warning)
+                throw DevelopmentWorkspaceService.Error("progress_incomplete", warning.Message);
+            heads = await MergedWorkspaceHeadsAsync(owner, ct, actor, reviewed);
+        }
+        if (reauthorize is not null) await reauthorize();
+        return await workspaces.ChangeWorkflowAsync(owner, actor, "complete", input, heads, ct, reviewedPullRequests: reviewed);
+    }, ct);
+
+    internal async Task<Dictionary<string, string>> MergedWorkspaceHeadsAsync(WorkspaceOwner owner, CancellationToken ct,
+        string? actorId = null, Dictionary<string, string[]>? reviewed = null)
+    {
+        static AppLifecycleException Unverified() => DevelopmentWorkspaceService.Error("pr_unverified",
+            "Every linked pull request must be merged and verifiable by its owner before completing.");
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         // Provider evidence uses the connection belonging to its recorded owner. Collection-wide
         // source authority does not let another operator borrow that connection for completion.
-        if (actorId is not null && actorId != owner.UserId) return result;
-        foreach (var tree in (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.Owner.SameIdentity(owner)))
+        var authorized = actorId is null || actorId == owner.UserId;
+        if (!authorized && reviewed is null) return result;
+        var trees = (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.Owner.SameIdentity(owner)).ToArray();
+        // Avoid provider calls for active writers. ChangeWorkflowAsync rechecks admission
+        // under the owner lock because a lease can be acquired during a provider request.
+        if (reviewed is not null && trees.Any(tree => tree.Leases.Length != 0))
+            throw DevelopmentWorkspaceService.Error("in_use", "An agent still holds an activity lease. Stop it and verify its exit first.");
+        foreach (var tree in trees)
         {
-            if (!owner.IsExternal)
+            if (reviewed is not null) reviewed.Add(tree.Id, tree.PullRequests);
+            var remaining = tree.PullRequests.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!owner.IsExternal || reviewed is not null)
             {
                 var record = await Read(tree.Id, ct);
-                if (record is null || record.WorkspaceId != tree.Id || record.Owner.UserId != owner.UserId) continue;
-                record = await ObserveAsync(tree.Id, null, ct);
-                if (record.Observation is { State: "merged", Complete: true, Head: { } head } && head == record.PublishedHead)
-                    result[tree.Id] = head;
-                continue;
+                if (record is not null)
+                {
+                    if (!authorized || record.WorkspaceId != tree.Id || record.Owner.UserId != owner.UserId)
+                    {
+                        if (reviewed is not null) throw Unverified();
+                        continue;
+                    }
+                    // Corrective publication archives the previous PR only after verifying its merge.
+                    if (reviewed is not null)
+                    {
+                        foreach (var previous in record.History)
+                        {
+                            if (previous.Observation?.State != "merged" && previous.MergeCommit is null) throw Unverified();
+                            remaining.Remove(previous.Url);
+                        }
+                        if (record.Operations.Any(o => o.State is "pending" or "unknown")) throw Unverified();
+                        if (record.Number is not null || record.PublishedHead is not null)
+                        {
+                            record = await Observe(record, ct);
+                            if (record.Observation is not { State: "merged", Head: not null }) throw Unverified();
+                            if (record.Url is not null) remaining.Remove(record.Url);
+                        }
+                    }
+                    else record = await ObserveAsync(tree.Id, null, ct);
+                    if (record.Observation is { State: "merged", Complete: true, Head: { } head } && head == record.PublishedHead)
+                        result[tree.Id] = head;
+                }
+                if (!owner.IsExternal)
+                {
+                    if (reviewed is not null && remaining.Count != 0) throw Unverified();
+                    continue;
+                }
             }
-            if (tree.PullRequests.Length == 0) continue;
+            if (remaining.Count == 0) continue;
+            if (!authorized) throw Unverified();
             try
             {
                 var binding = await ExternalConnection(tree, ct);
@@ -195,16 +252,21 @@ internal sealed partial class PublicationService
                 // Background observation stops while paused. Refresh local evidence explicitly
                 // before selecting a matching PR; the mutation rechecks it under the owner gate.
                 var current = await workspaces.ObserveAsync(tree.Id, owner, ct);
-                foreach (var url in tree.PullRequests.Where(SafeReference))
+                foreach (var url in remaining)
                 {
-                    if (!int.TryParse(new Uri(url).AbsolutePath.Split('/').LastOrDefault(), out var number) ||
-                        number <= 0 || !string.Equals(provider.PullRequestUrl(binding.Repository, number), url, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!SafeReference(url) || !int.TryParse(new Uri(url).AbsolutePath.Split('/').LastOrDefault(), out var number) ||
+                        number <= 0 || !string.Equals(provider.PullRequestUrl(binding.Repository, number), url, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (reviewed is not null) throw Unverified();
+                        continue;
+                    }
                     var record = new PublicationRecord { WorkspaceId = tree.Id, Owner = owner,
                         Repository = binding.Repository, HeadRepository = binding.Repository,
                         ConnectionId = binding.Connection.Id, Provider = binding.Source.Descriptor.Id,
                         Branch = tree.Branch, TargetBranch = binding.TargetBranch, Number = number, Url = url };
                     var observation = await connections.UseForSourceAsync(owner.UserId, binding.Connection.Id,
                         c => provider.ObserveAsync(c, record, ct), ct);
+                    if (reviewed is not null && observation is not { State: "merged", Head: not null }) throw Unverified();
                     if (observation.Error is null && observation.State is "open" or "closed" or "merged")
                         await RetainExternalReferenceAsync(tree, binding.Repository, binding.Connection.Id, binding.Source.Descriptor.Id,
                             binding.TargetBranch, url, number, new(url, observation.Head, observation, null), ct);
@@ -212,8 +274,11 @@ internal sealed partial class PublicationService
                         result[tree.Id] = head;
                 }
             }
-            catch (Exception ex) when (ex is PublicationException or UserConnectionException or HttpRequestException)
-            { /* No provider exemption; the fresh target ancestry check still applies. */ }
+            catch (Exception ex) when (ex is PublicationException or UserConnectionException or HttpRequestException or JsonException)
+            {
+                if (reviewed is not null) throw Unverified();
+                // Legacy cleanup still permits fresh target ancestry as independent proof.
+            }
         }
         return result;
     }

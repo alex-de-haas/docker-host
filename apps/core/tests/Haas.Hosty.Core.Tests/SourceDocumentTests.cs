@@ -280,7 +280,8 @@ public sealed partial class CoreLifecycleServiceTests
         public string NormalizeRepository(string value)
         {
             var local = value.StartsWith("file:", StringComparison.Ordinal) ? new Uri(value).LocalPath : value;
-            return MountPathPolicy.ResolveRealPath(Directory.Exists(Path.Combine(local, ".git")) ? Path.Combine(local, ".git") : local);
+            // Match git rev-parse --path-format=absolute on Windows as well as Unix.
+            return MountPathPolicy.ResolveRealPath(Directory.Exists(Path.Combine(local, ".git")) ? Path.Combine(local, ".git") : local).Replace(Path.DirectorySeparatorChar, '/');
         }
         public SourceRepositoryFile ParseManifest(string url) => throw new NotSupportedException();
         public HttpRequestMessage FileRequest(UserProviderConnection connection, SourceRepositoryFile file) => throw new NotSupportedException();

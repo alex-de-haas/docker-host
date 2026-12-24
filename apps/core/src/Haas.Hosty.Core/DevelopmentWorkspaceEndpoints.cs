@@ -70,8 +70,8 @@ internal static class DevelopmentWorkspaceEndpoints
                 {
                     return await cleanup.DeleteAsync(DevelopmentWorkspaceService.WorkspaceIdFor(owner), actor.UserId, appId, input, ct);
                 }
-                var heads = kind is "complete" or "delete" ? await publications.MergedWorkspaceHeadsAsync(owner, ct, actor.UserId) : new Dictionary<string, string>();
-                return await workspaces.ChangeWorkflowAsync(owner, actor.UserId, kind is "pause-confirm" or "close-confirm" or "defer-confirm" ? kind[..^8] : kind, input, heads, ct, prepareOnly: kind is "pause" or "close");
+                if (kind == "complete") return await publications.CompleteWorkspaceAsync(owner, actor.UserId, input, ct);
+                return await workspaces.ChangeWorkflowAsync(owner, actor.UserId, kind is "pause-confirm" or "close-confirm" or "defer-confirm" ? kind[..^8] : kind, input, new Dictionary<string, string>(), ct, prepareOnly: kind is "pause" or "close");
             }));
         routes.MapPost(internalRoot, async (string appId, string sessionId, HttpRequest request, WorkspacePrepare input,
             WorkspaceAuthorization auth, DevelopmentWorkspaceService workspaces, AppRegistryStore apps, AuditStore audit, IClock clock, CancellationToken ct) =>

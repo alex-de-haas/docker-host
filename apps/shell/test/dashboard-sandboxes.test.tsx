@@ -75,6 +75,21 @@ afterEach(async () => {
   await act(async () => root.unmount()); container.remove(); sessionStorage.clear(); vi.unstubAllGlobals();
 });
 
+it("retains completed previews behind a filter and requires manual start after Resume", async () => {
+  environments = [child({ state: "stopped" }), child({ id: "2".repeat(32), label: "Independent QA", context: {}, state: "stopped" })];
+  await render([{ ...workspace, workflow: { state: "completed" } }]);
+  expect(rows()).toHaveLength(1);
+  expect(button("Start", row("Independent QA")).disabled).toBe(false);
+  const filter = container.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(filter.checked).toBe(false);
+  await act(async () => filter.click());
+  expect(button("Start", row("Playback QA")).disabled).toBe(true);
+  expect(row("Playback QA").textContent).toContain("Reopen the workspace");
+  await render([workspace]);
+  expect(button("Start", row("Playback QA")).disabled).toBe(false);
+  expect(transport.send).not.toHaveBeenCalled();
+});
+
 it("keeps failed, cleanup-failed and stopped resources visible while excluding finished and disposed ones", async () => {
   environments = [child({ state: "failed", label: "Failed build" }), child({ id: "3".repeat(32), state: "cleanup-failed", label: "Cleanup needs retry" }),
     child({ id: "4".repeat(32), state: "stopped", label: "Stopped QA" }), child({ id: "5".repeat(32), state: "finished", label: "Finished QA" })];

@@ -19,7 +19,7 @@ internal sealed partial class WorkspaceCleanupService
     private async Task<WorkspaceDiscardResource[]> DiscardResourcesAsync(string workspaceId, WorkspaceOwner owner, string caller, CancellationToken ct)
     {
         var resources = new List<WorkspaceDiscardResource>();
-        foreach (var child in (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.Request.Context, owner, workspaceId)))
+        foreach (var child in (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.WorkspaceContext, owner, workspaceId)))
             if (child.State != "finished" || DevelopmentWorkspaceService.PathEntryExists(environments.Root(child.Id)))
                 resources.Add(new(child.Id, "core", child.Request.Label, environments.Root(child.Id), child.State, child.Revision));
         if (resources.Any(r => r.Kind == "core"))
@@ -81,7 +81,7 @@ internal sealed partial class WorkspaceCleanupService
                     if (resource.Kind == "core")
                     {
                         var record = await environments.ReadAsync(resource.Id, ct);
-                        if (record is not null && Belongs(record.Owner, record.Request.Context, owner, workspaceId)
+                        if (record is not null && Belongs(record.Owner, record.WorkspaceContext, owner, workspaceId)
                             && record.Operations?.Any(o => o.Id == CoreEnvironmentService.RequestId(resource.RequestId) && o.Kind == "finish") == true)
                             retained.Add(resource);
                     }
@@ -106,7 +106,7 @@ internal sealed partial class WorkspaceCleanupService
                     if (resource.Kind == "core")
                     {
                         var record = await environments.ReadAsync(resource.Id, ct);
-                        if (record is null || !Belongs(record.Owner, record.Request.Context, removalOwner, workspaceId))
+                        if (record is null || !Belongs(record.Owner, record.WorkspaceContext, removalOwner, workspaceId))
                             throw DevelopmentWorkspaceService.Error("consumer_unavailable", "The reviewed child Core owner cannot be verified.");
                         if (record.State != "finished" && record.Revision != resource.Revision
                             && record.Operations?.Any(o => o.Id == CoreEnvironmentService.RequestId(resource.RequestId)) != true)
@@ -122,7 +122,7 @@ internal sealed partial class WorkspaceCleanupService
                     {
                         await RequirePermission(caller, CoreAppPermissions.CoreEnvironmentsManage, ct);
                         var record = await environments.ReadAsync(resource.Id, ct);
-                        if (record is null || !Belongs(record.Owner, record.Request.Context, removalOwner, workspaceId))
+                        if (record is null || !Belongs(record.Owner, record.WorkspaceContext, removalOwner, workspaceId))
                             throw DevelopmentWorkspaceService.Error("consumer_unavailable", "The reviewed child Core owner cannot be verified.");
                         if (record.State != "finished")
                         {

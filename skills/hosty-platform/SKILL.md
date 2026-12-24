@@ -53,8 +53,10 @@ does not establish that its session is still running.
   taking over a stale assignment. After a lost response retry the identical request and UUID.
 - Call `workspace_progress_complete` when all steps are accounted for. Preserve the
   repository's own plan and closeout rules. Check `workflow_status` before workspace
-  completion and review deletion details before deletion. Relay any progress warning.
-  Cleanup still needs its own authorization.
+  completion and review deletion details before deletion. Complete requires a closed
+  checklist if one exists, merged work and returned live runtimes. It stops associated test
+  environments and retains their data until manual restart after Resume. Relay any progress
+  warning before Delete. Cleanup still needs its own authorization.
 
 ## Source And Preview
 

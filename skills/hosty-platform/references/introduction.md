@@ -41,8 +41,9 @@ Workspace progress is optional. For multi-step work in a registered workspace, u
 it helps. Small fixes can skip tracking. Claim your step, record verified results as you go
 and leave blockers with a concrete next action. Check the actual work before resuming.
 Independent steps may run in parallel. Finishing progress leaves the workspace open.
-Before completing or deleting a workspace, surface any unfinished progress warning to the
-operator. The warning itself requires no extra approval.
+Close any existing checklist before completing the workspace. Complete stops and retains
+associated test environments until Resume. Before deletion, report any unfinished progress
+warning to the operator. That warning does not require additional approval.
 
 The `hosty-platform` package contains more operating guidance. Select `hosty-app-skill` for app
 creation, SDK integration and development. Optional packages load through the native agent's skill

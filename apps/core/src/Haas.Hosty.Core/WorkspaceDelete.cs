@@ -19,9 +19,13 @@ internal sealed partial class DevelopmentWorkspaceService
     internal Task RequireDeleteRuntimeIdleAsync(DevelopmentWorkspace tree, CancellationToken ct, IEnumerable<string>? finishingResources = null)
         => CheckConsumers(tree with { Leases = [], SandboxConsumers = tree.SandboxConsumers.Except(finishingResources ?? []).ToArray() }, ct);
 
-    private async Task RequireDeleteRuntimeIdleAsync(IEnumerable<DevelopmentWorkspace> trees, CancellationToken ct, IEnumerable<string> finishingResources)
+    internal Task RequireDeleteRuntimeIdleAsync(IEnumerable<DevelopmentWorkspace> trees, CancellationToken ct, IEnumerable<string> finishingResources)
     {
-        foreach (var tree in trees) await RequireDeleteRuntimeIdleAsync(tree, ct, finishingResources);
+        var finishing = finishingResources.ToHashSet(StringComparer.Ordinal);
+        return CheckConsumers(trees.Select(tree => tree with
+        {
+            Leases = [], SandboxConsumers = tree.SandboxConsumers.Where(id => !finishing.Contains(id)).ToArray()
+        }).ToArray(), ct);
     }
 
     private Task ValidateDeleteTreeAsync(DevelopmentWorkspace tree, CancellationToken ct)
@@ -57,7 +61,7 @@ internal sealed partial class DevelopmentWorkspaceService
                 }
                 return prior;
             }
-            var pending = (await PendingDiscardJournalsAsync(actor, ct)).FirstOrDefault(j => j.WorkspaceId == id);
+            var pending = (await PendingDiscardJournalsAsync(actor, ct, id)).FirstOrDefault(j => j.WorkspaceId == id);
             if (pending is not null)
             {
                 if (deleteOwner?.RemoveAttachedSessions == true || pending.DeleteOwner?.RemoveAttachedSessions == true
@@ -115,7 +119,7 @@ internal sealed partial class WorkspaceCleanupService
         var resources = new List<WorkspaceDiscardResource>();
         var worktreeIds = (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.WorkspaceId == workspaceId && t.Owner.SameIdentity(owner))
             .Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
-        foreach (var child in (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.Request.Context, owner, workspaceId)
+        foreach (var child in (await environments.ListAsync(ct)).Where(e => Belongs(e.Owner, e.WorkspaceContext, owner, workspaceId)
             || e.Request.WorktreeIds?.Any(worktreeIds.Contains) == true))
             if (child.State != "finished" || DevelopmentWorkspaceService.PathEntryExists(environments.Root(child.Id)))
                 resources.Add(new(child.Id, "core", child.Request.Label, environments.Root(child.Id), child.State, child.Revision));
@@ -127,15 +131,13 @@ internal sealed partial class WorkspaceCleanupService
         await RequireDeleteAuthorityAsync(userId, caller, ct);
         var owner = await inspection.WorkflowOwnerAsync(workspaceId, userId, ct);
         var plan = await workspaces.DeleteDetailsAsync(owner, await DeleteResourcesAsync(workspaceId, owner, ct), ct);
-        var blockers = new List<string>();
-        foreach (var tree in (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.WorkspaceId == workspaceId))
-        {
-            try { await workspaces.RequireDeleteRuntimeIdleAsync(tree, ct, plan.Resources.Select(r => r.Id)); }
-            catch (Exception ex) when (ex is AppLifecycleException or IOException or UnauthorizedAccessException)
-            { blockers.Add(tree.Repository + ": " + ex.Message); }
-        }
+        var trees = (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.WorkspaceId == workspaceId);
+        string[] blockers = [];
+        try { await workspaces.RequireDeleteRuntimeIdleAsync(trees, ct, plan.Resources.Select(r => r.Id)); }
+        catch (Exception ex) when (ex is AppLifecycleException or IOException or UnauthorizedAccessException)
+        { blockers = [ex.Message]; }
         var transitions = returns is null ? [] : await returns.InventoryAsync(workspaceId, userId, ct);
-        return plan with { Blockers = blockers.ToArray(), ReturnTargets = transitions };
+        return plan with { Blockers = blockers, ReturnTargets = transitions };
     }
 
     public async Task<WorkspaceDiscardProgress> DeleteStatusAsync(string workspaceId, string userId, string? caller, string requestId, CancellationToken ct)
@@ -156,6 +158,8 @@ internal sealed partial class WorkspaceCleanupService
     {
         await RequireDeleteAuthorityAsync(userId, caller, ct);
         var gate = gates.GetOrAdd(workspaceId, _ => new(1, 1)); await gate.WaitAsync(ct);
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        long? admitted = null, cleaned = null;
         try
         {
             var journal = await workspaces.ReadDiscardAsync(workspaceId, input.RequestId, userId, ct);
@@ -165,6 +169,7 @@ internal sealed partial class WorkspaceCleanupService
                 !(retained.Returns ?? []).Select(t => t.Key).SequenceEqual((input.ReturnTargets ?? []).Order(StringComparer.Ordinal))))
                 throw DevelopmentWorkspaceService.Error("request_conflict", "This request belongs to another actor or confirmed selection.");
             if (journal?.State == "removed") return journal.Progress();
+            var recovering = journal is not null;
             if (journal is null)
             {
                 var owner = await inspection.WorkflowOwnerAsync(workspaceId, userId, ct);
@@ -203,7 +208,8 @@ internal sealed partial class WorkspaceCleanupService
             var removalOwner = journal.Owner!;
             try
             {
-                journal = await workspaces.AdmitDeleteAsync(removalOwner, userId, journal.Command.RequestId, [], ct);
+                if (recovering)
+                    journal = await workspaces.AdmitDeleteAsync(removalOwner, userId, journal.Command.RequestId, [], ct);
                 if (journal.Writers is { Length: > 0 } writers)
                 {
                     var admissions = new CoreAgentAuthorizationStore(paths);
@@ -212,11 +218,14 @@ internal sealed partial class WorkspaceCleanupService
                             throw DevelopmentWorkspaceService.Error("cleanup_pending", "Waiting for the provider to stop the workspace writer and release its original lease.");
                 }
                 if (journal.DeleteOwner is { Returns.Length: > 0, Authority: { } actor } transition)
+                {
                     await (returns ?? throw DevelopmentWorkspaceService.Error("cleanup_pending", "The runtime replacement service is unavailable."))
                         .AdvanceAsync(workspaceId, journal.Command.RequestId, actor, transition.Returns, ct);
-                // Recheck even after a Return was selected: unrelated or superseding live targets stay protected.
-                foreach (var tree in (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.WorkspaceId == workspaceId))
-                    await workspaces.RequireDeleteRuntimeIdleAsync(tree, ct, journal.Resources.Select(r => r.Id));
+                    // A replacement may have introduced a different live target.
+                    var trees = (await workspaces.ListAsync(null, true, ct)).Workspaces.Where(t => t.WorkspaceId == workspaceId);
+                    await workspaces.RequireDeleteRuntimeIdleAsync(trees, ct, journal.Resources.Select(r => r.Id));
+                }
+                admitted = elapsed.ElapsedMilliseconds;
                 foreach (var entry in journal.Cleanup.ToArray())
                 {
                     var resource = entry;
@@ -225,7 +234,7 @@ internal sealed partial class WorkspaceCleanupService
                     if (resource.Kind == "core")
                     {
                         var record = await environments.ReadAsync(resource.Id, ct);
-                        if (record is null || !Belongs(record.Owner, record.Request.Context, removalOwner, workspaceId)
+                        if (record is null || !Belongs(record.Owner, record.WorkspaceContext, removalOwner, workspaceId)
                             && record.Request.WorktreeIds?.Any(id => journal.Snapshots?.Any(t => t.Id == id) == true) != true)
                             throw DevelopmentWorkspaceService.Error("consumer_unavailable", "The accepted child Core cannot be identified.");
                         recorded = record.Operations?.Any(o => o.Id == CoreEnvironmentService.RequestId(resource.RequestId)) == true;
@@ -247,21 +256,36 @@ internal sealed partial class WorkspaceCleanupService
                     await workspaces.SaveDiscardAsync(journal);
                 }
                 await RequireFinishedResourcesAsync(workspaceId, removalOwner, ct);
+                cleaned = elapsed.ElapsedMilliseconds;
                 var finished = await workspaces.FinishDiscardAsync(removalOwner, userId, journal.Command, ct);
                 return finished.Progress();
             }
             catch (Exception ex) when (ex is AppLifecycleException or AppIdentityException or CoreProviderException or SandboxException or IOException or HttpRequestException or UnauthorizedAccessException or OperationCanceledException or InvalidOperationException)
             {
                 journal = await workspaces.ReadDiscardAsync(workspaceId, journal.Command.RequestId, userId, default) ?? journal;
-                if (journal.Error != ex.Message)
+                var code = ex switch
                 {
-                    journal = journal with { Error = ex.Message };
+                    AppLifecycleException lifecycle => lifecycle.Code,
+                    SandboxException sandbox => sandbox.Code,
+                    UnauthorizedAccessException => "workspace_access_denied",
+                    IOException => "workspace_io_failed",
+                    _ => "workspace_cleanup_failed"
+                };
+                if (journal.Error != ex.Message || journal.ErrorCode != code)
+                {
+                    journal = journal with { Error = ex.Message, ErrorCode = code };
                     await workspaces.SaveDiscardAsync(journal);
                 }
                 return journal.Progress();
             }
         }
-        finally { gate.Release(); }
+        finally
+        {
+            gate.Release();
+            var total = elapsed.ElapsedMilliseconds;
+            logger?.LogInformation("Workspace delete {WorkspaceId} took {TotalMs} ms (admission {AdmissionMs} ms, child cleanup {ResourcesMs} ms, source and metadata {SourceMs} ms)",
+                workspaceId, total, admitted ?? total, (cleaned ?? total) - admitted, total - cleaned);
+        }
     }
 
     internal static string DeleteAllocation(DevelopmentWorkspace tree)
