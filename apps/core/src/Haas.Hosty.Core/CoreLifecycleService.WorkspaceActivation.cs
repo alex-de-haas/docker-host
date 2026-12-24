@@ -26,7 +26,16 @@ internal sealed partial class CoreLifecycleService
                     (consumer.ActiveSourcePaths ?? []).Any(p => DevelopmentWorkspaceService.IsUnder(p, plan.SourcePath!) ||
                         DevelopmentWorkspaceService.IsUnder(plan.SourcePath!, p))))
                 throw DevError("preparation_source_in_use", "The candidate source is already used by a running app. Stop it explicitly or choose a separate worktree before preparation.");
-            _ = await DevDataHashAsync(app.Id, AppBackupScope.For(app.Backup, app.StorageGroups), ct); // Link/coverage checks before teardown.
+            var coverage = AppBackupScope.For(app.Backup, app.StorageGroups);
+            if (coverage is null && AppRuntimeStates.IsUp(app.RuntimeState))
+            {
+                // A live database can hold write locks until Stop. Check the full tree for
+                // unsafe entries now. BackupStoppedDevDataAsync hashes the stopped files.
+                var root = GetAppDataPath(app.Id);
+                if (Directory.Exists(root)) await InspectDevDataTreeAsync(root, hash: null, ct);
+            }
+            else
+                _ = await DevDataHashAsync(app.Id, coverage, ct);
             var backupRoot = Path.Combine(paths.BackupsRoot, app.Id);
             SecureFileSystem.EnsurePrivateDirectory(backupRoot);
             var probe = Path.Combine(backupRoot, ".preflight-" + Guid.NewGuid().ToString("N"));

@@ -1,6 +1,6 @@
 ---
 created: 2026-10-19
-updated: 2026-12-18
+updated: 2026-12-24
 summary: Select named app workspaces or installed package runtimes with scoped access review, retained package choices and recoverable Core-owned transitions.
 components: [apps/core, apps/cli, apps/shell, apps/harness, shared]
 ---
@@ -348,6 +348,10 @@ suppress that step, including receipts retained from an older Core. Scratch data
 copied into ordinary storage. Services without those bindings reuse successful setup. Source
 observations are checked again before apply.
 
+For a running app with a full data backup, preflight checks the directory tree and file types
+without reading the contents of open databases. After Stop, Core hashes the data before and
+after taking the backup. A failed backup or a changed hash blocks startup.
+
 `hosty --data-root <root> core activate-workspace <prepared-id>` admits a detached helper and returns
 its request ID and log path. The helper composes the local transition. It
 builds the exact selected Core project into an isolated generation before stopping any participant.
@@ -610,6 +614,9 @@ on subsequent GETs, without changing persisted Git observations, dirty source, r
 activation records or snapshots. Finish removes the child, its processes and test data.
 
 ## Testing Expectations
+
+- Verify preparation with a running database writer, rejection of external links before Stop,
+  and a verified backup of the stopped data before the replacement starts.
 
 - A local app can connect and publish its registered active worktree without a runtime switch. A remote connected during development survives grouped and package Return, including interrupted Return recovery while source edits and current data remain intact.
 
