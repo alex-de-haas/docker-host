@@ -91,8 +91,8 @@
     "agent-providers:doctor": "node packages/agent-provider-runtime/scripts/doctor.mjs"
   },
   "devDependencies": {
-    "@nx/dotnet": "24.1.1",
-    "@nx/js": "24.1.1",
-    "nx": "24.1.1"
+    "@nx/dotnet": "24.2.1",
+    "@nx/js": "24.2.1",
+    "nx": "24.2.1"
   }
 }
