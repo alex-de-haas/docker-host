@@ -42,6 +42,11 @@ ordinary child API requests after setup:
    `GET /api/apps` supplies the resulting UI URL and runtime observations.
 5. `POST /api/apps/<app-id>/restart` with `{}` applies an explicit restart when required.
 
+If `environment_api` returns status 202 for start or restart, the original request is still
+pending. Do not repeat the POST. Wait a few seconds between `GET /api/apps` checks in the
+same environment. Follow the selected app's `launchProgress.stage`, `runtimeState` and
+`health`. Check `lastError` on failure and verify readiness before opening the preview.
+
 For an installed app whose services, images/build revision, mounts or permissions changed,
 repeat steps 2–3 with `"updateAppId": "<app-id>"` added to the installation request. Review
 the complete new manifest, not a second installation. The update keeps the installation and

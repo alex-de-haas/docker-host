@@ -1,6 +1,6 @@
 ---
 created: 2026-10-14
-updated: 2026-12-18
+updated: 2026-12-29
 summary: Parent-managed child Core environments with ordinary applications and accounts, private copied or workspace builds, lifecycle recovery and unified Dashboard controls.
 components: [apps/core, apps/harness, apps/shell, apps/demo-app, packages/app-sdk]
 ---
@@ -262,6 +262,12 @@ Registered active or unknown consumers block Stop, Restart and Finish. A timeout
 caller-supplied stopped claim is not native exit proof. Readiness and retained request receipts remain
 the authoritative lifecycle result. See [Core MCP](../core-mcp/feature.md).
 
+For `environment_api` calls to start or restart a child app, MCP waits up to 15 seconds
+for the ordinary response. A slow launch returns status 202 while the parent keeps the
+original request open. The caller checks `GET /api/apps` in the same child for launch progress,
+errors, runtime state and health before using the app. A pending launch must not be resubmitted.
+Other mutations remain serialized. Direct HTTP clients keep their synchronous response.
+
 ## Testing Expectations
 
 - Preserve current/release/source build selection, replay, quotas, child updates and startup failure
@@ -270,6 +276,8 @@ the authoritative lifecycle result. See [Core MCP](../core-mcp/feature.md).
   independent app data and no inherited parent credentials.
 - Verify nested reservations, Stop/Restart data retention and Finish recovery/resource removal.
   Source, shared mounts and exported reports remain outside deletion.
+- Cover slow child app launches, concurrent authorized inventory reads, cancellation after
+  dispatch, shutdown, fast child errors and duplicate launch attempts through MCP.
 - Verify one upper Core section, workspace/version metadata, full-row lime hover in both themes,
   child-only metrics and shared stream recovery without per-row inventory polling.
 - Exercise the environment APIs and negative access checks; removed routes, permissions, SDK

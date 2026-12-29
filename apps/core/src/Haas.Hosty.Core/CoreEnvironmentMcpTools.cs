@@ -100,10 +100,10 @@ internal sealed class CoreEnvironmentMcpTools(IHttpContextAccessor accessor, Cor
         => CoreCapabilityResults.Run(async () => await child.SetupAsync(await Actor(cancellationToken, true, true), environmentId, input, cancellationToken));
 
     [McpServerTool(Name = "environment_api", ReadOnly = false, Destructive = true)]
-    [Description("Call the authorized test child's JSON API through its private child login. Requires environment-api plus read/manage. Only relative /api/ routes are accepted; no arbitrary origin, parent credential or redirect is allowed.")]
+    [Description("Call the authorized test child's JSON API through its private child login. Requires environment-api plus read/manage. Only relative /api/ routes are accepted. For app start or restart, status 202 means pending. Check GET /api/apps for progress, health and errors without repeating the POST.")]
     public Task<CallToolResult> Api([Description("Core-issued environment ID.")] string environmentId,
         [Description("Child-relative JSON API method, path and optional body.")] CoreEnvironmentApiRequest input, CancellationToken cancellationToken)
-        => CoreCapabilityResults.Run(async () => await child.SendAsync(await Actor(cancellationToken, true, true), environmentId, input, cancellationToken));
+        => CoreCapabilityResults.Run(async () => await child.SendMcpAsync(await Actor(cancellationToken, true, true), environmentId, input, cancellationToken));
 
     [McpServerTool(Name = "environment_consumer_register", ReadOnly = false, Destructive = false, Idempotent = true)]
     [Description("Register a consumer before it starts using an environment. Core binds your current principal. Claims survive disconnects and block Stop/Restart/Finish until confirmed release; they grant no resource access. A provider-bound claim requires current access to the run and an open qualified writer scope.")]
