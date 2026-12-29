@@ -1,9 +1,9 @@
 ---
 status: Blocked
 created: 2026-10-05
-updated: 2026-10-08
+updated: 2026-12-29
 summary: Complete proof-bound app authorization rollout and native live acceptance while retaining verified browser and registry results.
-components: [apps/core, apps/cli, packages/app-sdk, apps/shell, apps/harness, apps/shell-swift]
+components: [apps/core, apps/cli, packages/app-sdk, apps/shell, apps/shell-swift]
 ---
 
 # App Code Exchange — Bind Redemption To The App And Its Sign-In Attempt

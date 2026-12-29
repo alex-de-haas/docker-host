@@ -1,8 +1,8 @@
 ---
 created: 2026-09-26
-updated: 2026-10-10
+updated: 2026-12-29
 summary: Apps request the assistant role with provides, and Core records administrator-confirmed roles.
-components: [apps/core, apps/shell, apps/harness]
+components: [apps/core, apps/shell]
 ---
 
 # Assistant Provider Permissions

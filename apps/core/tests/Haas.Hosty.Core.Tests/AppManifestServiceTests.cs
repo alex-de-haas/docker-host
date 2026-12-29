@@ -1350,7 +1350,6 @@ public sealed class AppManifestServiceTests
     }
 
     [Theory]
-    [InlineData("harness", new[] { "bot", "git-pull-request", "message-square" })]
     [InlineData("demo-app", new[] { "contact-round" })]
     public async Task LoadAsync_FirstPartyPanelsMeetTheAuthoringContract(string app, string[] expectedIcons)
     {
@@ -1358,54 +1357,6 @@ public sealed class AppManifestServiceTests
             ResolveRepoFile(Path.Combine("apps", app, "manifest.json")),
             validateAllProfiles: true, requirePanelIcons: true);
         Assert.Equal(expectedIcons, selection.Manifest.Ui!.Panels.Select(panel => panel.Icon));
-    }
-
-    [Theory]
-    [InlineData("codex-provider")]
-    [InlineData("claude-code-provider")]
-    [InlineData("ollama-provider")]
-    public async Task LoadAsync_NativeProvidersLimitBackupsAndOfferOnlyReviewedCleanup(string app)
-    {
-        var selection = await new AppManifestService().LoadAsync(
-            ResolveRepoFile(Path.Combine("apps", app, "manifest.json")), validateAllProfiles: true);
-        var layout = Assert.IsType<StorageGroupLayout>(selection.Manifest.StorageGroups);
-        Assert.Contains(PlatformCapabilities.StorageMaintenance, selection.Manifest.Provides);
-        Assert.Equal(["connections.json"], Assert.IsType<SettingsBackupPolicy>(selection.Manifest.Backup).Files);
-        var settings = Assert.Single(layout.Groups, group => group.Id == "provider-settings");
-        Assert.Equal(["data/connections.json"], settings.Paths);
-        Assert.Equal("essential", settings.Kind);
-        Assert.All(layout.Groups.Where(group => group.Kind == "essential"), group => Assert.Null(group.CleanupInterface));
-        var native = Assert.Single(layout.Groups, group => group.Id == "native-context");
-        Assert.Equal("optional", native.Kind);
-        Assert.Equal("default", native.CleanupInterface);
-        Assert.Contains(app == "codex-provider" ? "data/native-sessions" : "data/provider-sessions", native.Paths);
-        var execution = Assert.Single(layout.Groups, group => group.Id == "provider-execution");
-        Assert.Equal("essential", execution.Kind);
-        Assert.Contains("data/agent-sessions", execution.Paths);
-        var attachments = Assert.Single(layout.Groups, group => group.Id == "provider-attachments");
-        Assert.Equal("essential", attachments.Kind);
-        Assert.Equal(["data/attachments"], attachments.Paths);
-        var builds = Assert.Single(layout.Groups, group => group.Id == "provider-runtime");
-        Assert.Equal("cache", builds.Kind);
-        Assert.Equal(["cache/provider-runtime/" + app], builds.Paths);
-        Assert.NotNull(builds.Recovery);
-        Assert.Equal("default", builds.CleanupInterface);
-
-        if (app == "codex-provider")
-        {
-            Assert.Contains("data/native-sessions", native.Paths);
-            var discovery = Assert.Single(layout.Groups, group => group.Id == "codex-discovery");
-            Assert.Equal("cache", discovery.Kind);
-            Assert.Equal(["cache/codex-native-sessions"], discovery.Paths);
-            Assert.Equal("default", discovery.CleanupInterface);
-            var catalog = Assert.Single(layout.Groups, group => group.Id == "codex-marketplace");
-            Assert.Equal(native.Paths, layout.ResolvePaths(catalog).Paths);
-            Assert.Equal("cache", catalog.Kind);
-        }
-        else
-        {
-            Assert.DoesNotContain(layout.Groups, group => group.Id == "codex-discovery");
-        }
     }
 
     [Fact]

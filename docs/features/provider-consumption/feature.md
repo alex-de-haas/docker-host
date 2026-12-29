@@ -1,11 +1,13 @@
 ---
 created: 2026-09-29
-updated: 2026-12-20
+updated: 2026-12-29
 summary: Apps publish named interface implementations under scoped Core authority so Harness users can choose where to send dictation and text for read-aloud.
-components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet, apps/codex-provider, apps/harness]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Provider Consumption And Speech
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Permissions And Review
 

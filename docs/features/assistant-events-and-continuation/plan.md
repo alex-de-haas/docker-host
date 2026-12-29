@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-10-29
-updated: 2026-11-18
+updated: 2026-12-29
 summary: Bind application activities and delegated results to assistant conversations with authorized events, observable continuation and recoverable context.
-components: [apps/core, apps/harness, apps/desktop, apps/shell, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, apps/desktop, apps/shell, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Assistant Events And Session Continuation

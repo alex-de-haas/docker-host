@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
 const rustWorkflow = readFileSync(new URL('../.github/workflows/rust-sdk.yml', import.meta.url), 'utf8');
@@ -18,7 +17,7 @@ test('the PR-only workflow consumes the Nx plan and gates every runner group', (
   assert.match(jobs['ci-required'], /node scripts\/ci-pr.mjs gate/);
   const dependencyList = jobs['ci-required'].match(/needs: \[([^\]]+)\]/)[1].split(',').map(value => value.trim());
   assert.deepEqual(dependencyList.sort(), Object.keys(jobs).filter(name => name !== 'ci-required').sort());
-  for (const group of ['node', 'dotnet', 'native-aot', 'providers', 'rust', 'swift', 'cardputer', 'workflow']) {
+  for (const group of ['node', 'dotnet', 'native-aot', 'rust', 'swift', 'cardputer', 'workflow']) {
     assert.match(jobs[group], /if: .*needs\.changes\.outputs/);
   }
   assert.match(jobs.rust, /^    uses: \.\/\.github\/workflows\/rust-sdk\.yml$/m);
@@ -69,17 +68,4 @@ test('hosted workflows do not schedule the optional local integration suites', (
     assert.doesNotMatch(remainder, /check-workspace-activation\.py|check-docker-core-transport\.py|HOSTY_WHISPER_INTEGRATION|npm run test:integration/, name);
   }
   assert.match(jobs['ci-policy'], /scripts\/test-integration\.test\.mjs/);
-});
-
-test('provider validation stays a single isolated Linux projection with independent native qualification', () => {
-  const job = jobs.providers;
-  assert.match(job, /os: \[ubuntu-latest, windows-latest\]/);
-  assert.match(job, /nx run repository-checks:providers/);
-  assert.match(job, /CI_PROJECTS:.*needs.changes.outputs.providers/);
-  assert.match(job, /Delegate=yes/);
-  assert.equal((job.match(/writer-scope-acceptance\.mjs required/g) ?? []).length, 2);
-  assert.doesNotMatch(job, /continue-on-error/);
-  const runBlock = job.split('        run: |\n')[1].replace(/^ {10}/gm, '');
-  const syntax = spawnSync('bash', ['-n'], { input: runBlock, encoding: 'utf8' });
-  assert.equal(syntax.status, 0, syntax.stderr);
 });

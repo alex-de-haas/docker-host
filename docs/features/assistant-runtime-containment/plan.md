@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-09-26
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Remaining per-session execution isolation, scoped access and verified shutdown; the shared Docker worker is implemented and verified separately.
-components: [apps/harness, apps/core]
+components: [apps/core]
 ---
 
 # Agent Host And Session Containment

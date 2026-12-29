@@ -1,9 +1,9 @@
 ---
 status: In Progress
 created: 2026-10-12
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Remaining Hosty design implementation, acceptance gates and separately reviewed Core/SDK contracts, with stable deliverable IDs.
-components: [apps/shell, apps/shell-swift, packages/app-sdk, apps/core, apps/harness, assets/hosty-brand, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, apps/marketplace]
+components: [apps/shell, apps/shell-swift, packages/app-sdk, apps/core, assets/hosty-brand, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, apps/marketplace]
 ---
 
 # Design System

@@ -21,7 +21,7 @@ function select(...paths) {
 
 test('prose and known local-only acceptance fixtures do not allocate component jobs', () => {
   const { groups } = select('docs/root.md', 'docs/features/ci-feedback-loop/plan.md',
-    'scripts/decisions_acceptance.py', 'scripts/installation_history_acceptance.py');
+    'scripts/skills_acceptance.py', 'scripts/core_mcp_acceptance.py');
   assert.ok(Object.values(groups).every(group => group.length === 0), JSON.stringify(groups));
 });
 
@@ -41,24 +41,28 @@ test('Rust app SDK sources and its reusable workflow select the Rust runner', ()
   assert.deepEqual(groups.workflow, ['repository-checks']);
 });
 
-test('Harness changes keep the web prerequisite and avoid unrelated platform checks', () => {
-  const { groups, tasks, dependencies } = select('apps/harness/src/agent-providers/chat-delivery.ts',
-    'apps/harness/manifest.json', 'apps/harness/web/src/lib/assistant-stream.test.ts',
-    'scripts/decisions_acceptance.py', 'scripts/installation_history_acceptance.py', 'docs/root.md');
-  assert.deepEqual(groups.node, ['@haas/hosty-harness', '@haas/hosty-harness-web']);
-  assert.ok(Object.entries(groups).every(([name, group]) => name === 'node' || group.length === 0));
-  assert.ok(tasks['@haas/hosty-harness:test']);
-  assert.ok(dependencies['@haas/hosty-harness:test'].some(dependency => dependency.id === '@haas/hosty-harness-web:ci-build'));
-});
-
 test('shared theme and Documents parser inputs reach their actual consumers', () => {
   const { groups } = select('shared/web/hosty-theme.css');
-  for (const app of ['shell', 'desktop', 'demo-app', 'documents', 'harness-web', 'marketplace', 'telemetry-ui']) {
+  for (const app of ['shell', 'desktop', 'demo-app', 'documents', 'marketplace', 'telemetry-ui']) {
     assert.ok(groups.node.includes('@haas/hosty-' + app), app);
   }
-  assert.equal(groups.providers.length, 3);
   assert.deepEqual(select('apps/documents/src/lib/parser.ts').groups.node, ['@haas/hosty-documents']);
   assert.deepEqual(select('scripts/docs-format.mjs').groups.node, ['@haas/hosty-documents']);
+});
+
+test('a Core edit and platform version bump stay within Core and CLI', () => {
+  const { groups } = select('apps/core/src/Haas.Hosty.Core/AppSourceService.cs',
+    'Directory.Build.props', 'channels/product-channels.json');
+  assert.deepEqual(groups.dotnet, ['Haas.Hosty.Cli', 'Haas.Hosty.Cli.Tests', 'Haas.Hosty.Core', 'Haas.Hosty.Core.Tests']);
+  assert.deepEqual(groups['native-aot'], ['core-native-qualification']);
+  assert.deepEqual(groups.node, []);
+});
+
+test('changes to a linked Core contract still reach SDK and Telemetry', () => {
+  const { groups } = select('apps/core/src/Haas.Hosty.Core/SharedTaskContract.cs');
+  for (const project of ['HostySdk.App.Tests', 'Haas.Hosty.TelemetryBackend', 'Haas.Hosty.TelemetryBackend.Tests']) {
+    assert.ok(groups.dotnet.includes(project), project);
+  }
 });
 
 test('linked native inputs and real platform sources select the appropriate toolchains', () => {
@@ -85,16 +89,13 @@ test('embedded resources select the managed and native products that consume the
 });
 
 test('SDK source consumers are selected without inventing a build dependency', () => {
-  const { groups, dependencies, projects } = select('packages/app-sdk/src/install-react.tsx');
+  const { groups, projects } = select('packages/app-sdk/src/install-react.tsx');
   assert.ok(groups.node.includes('@hosty-sdk/app'));
-  assert.ok(groups.node.includes('@haas/hosty-harness-web'));
   assert.ok(groups.node.includes('@haas/hosty-documents'));
-  assert.ok(!dependencies['@haas/hosty-harness-web:ci-build'].some(dependency => dependency.id === '@hosty-sdk/app:build'));
   const npmInputs = project => projects[project].data.namedInputs.workspaceNpm[0].externalDependencies;
   assert.ok(npmInputs('@haas/hosty-documents').includes('undici'), 'SDK source consumes undici');
   assert.ok(npmInputs('@haas/hosty-documents').includes('next'));
   assert.ok(!npmInputs('@haas/hosty-documents').includes('@openai/codex'));
-  assert.ok(npmInputs('@hosty/codex-provider').includes('@openai/codex'));
 });
 
 test('SDK CI configuration is owned by the workspace plugin and preserves the npm build and tests', () => {

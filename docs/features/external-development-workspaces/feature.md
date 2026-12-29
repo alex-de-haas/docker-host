@@ -2,7 +2,7 @@
 created: 2026-10-07
 updated: 2026-12-29
 summary: Authorized external clients use registered Core worktrees, independent test environments, canonical publication and native Git/provider reconciliation.
-components: [apps/core, apps/harness, apps/documents]
+components: [apps/core, apps/documents]
 ---
 
 # External Development Workspaces

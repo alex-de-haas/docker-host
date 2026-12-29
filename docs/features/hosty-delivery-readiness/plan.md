@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-10-13
-updated: 2026-11-05
+updated: 2026-12-29
 summary: Local demo priorities through November 5 for host-contained agents, workspace Docker sandboxes, app creation, Git review, optional feedback and gradual redesign.
-components: [apps/core, apps/harness, apps/shell]
+components: [apps/core, apps/shell]
 ---
 
 # Hosty Delivery Readiness

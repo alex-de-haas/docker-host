@@ -18,18 +18,6 @@
         "{workspaceRoot}/scripts/nx-workspace-inputs.mjs"
       ],
       "dependsOn": []
-    },
-    "providers": {
-      "command": "node scripts/ci-agent-providers.mjs",
-      "cache": false,
-      "inputs": [
-        "nodeTask",
-        "{workspaceRoot}/scripts/ci-agent-providers.mjs",
-        "{workspaceRoot}/scripts/npm-workspace.mjs",
-        "{workspaceRoot}/shared/web/hosty-theme.css",
-        "{workspaceRoot}/shared/web/fonts/**/*",
-        "^default"
-      ]
     }
   }
 }

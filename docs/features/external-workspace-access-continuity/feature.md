@@ -1,8 +1,8 @@
 ---
 created: 2026-10-29
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Existing app and initiating-user permissions cover all Core workspaces, with stable allocation identity and one UI/MCP Delete operation.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Workspace Permissions And Deletion

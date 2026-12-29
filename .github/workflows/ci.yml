@@ -25,7 +25,6 @@ jobs:
       node: ${{ steps.plan.outputs.node }}
       dotnet: ${{ steps.plan.outputs.dotnet }}
       native-aot: ${{ steps.plan.outputs['native-aot'] }}
-      providers: ${{ steps.plan.outputs.providers }}
       rust: ${{ steps.plan.outputs.rust }}
       swift: ${{ steps.plan.outputs.swift }}
       cardputer: ${{ steps.plan.outputs.cardputer }}
@@ -61,7 +60,7 @@ jobs:
         with:
           node-version: 24
       - name: Test selection, required gate and publication contracts
-        run: node --test scripts/ci-pr.test.mjs scripts/ci-workflow.test.mjs scripts/ci-agent-providers.test.mjs scripts/test-integration.test.mjs scripts/cleanup-legacy-harness-history.test.mjs .github/actions/ci-validation-gate/*.test.mjs
+        run: node --test scripts/ci-pr.test.mjs scripts/ci-workflow.test.mjs scripts/test-integration.test.mjs scripts/cleanup-legacy-harness-history.test.mjs .github/actions/ci-validation-gate/*.test.mjs
 
   # Ungated on purpose: it reads version fields out of every manifest and package.json in the repo, so
   # any filter narrow enough to be useful would also be wrong. It needs no `npm ci` and finishes in
@@ -264,52 +263,6 @@ jobs:
       - name: Publish Core and verify native paired updates
         run: npx --no-install nx run core-native-qualification:pr --rid=${{ matrix.rid }}
 
-  providers:
-    name: Agent providers (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    needs: changes
-    if: ${{ needs.changes.outputs.providers != '[]' }}
-    env:
-      NX_DOTNET_DISABLE: 'true'
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --workspaces=false --include-workspace-root --ignore-scripts
-        if: runner.os == 'Linux'
-      - name: Validate selected providers with one isolated dependency closure
-        if: runner.os == 'Linux'
-        env:
-          CI_PROJECTS: ${{ needs.changes.outputs.providers }}
-        run: npx --no-install nx run repository-checks:providers
-      - name: Install the writer qualification dependencies
-        if: hashFiles('packages/agent-provider-runtime/scripts/writer-scope-acceptance.mjs') != ''
-        run: npm ci --workspace @hosty/agent-provider-runtime --include=dev --ignore-scripts --no-audit --no-fund
-      - name: Qualify native Windows Job Object writer closure
-        if: runner.os == 'Windows' && hashFiles('packages/agent-provider-runtime/scripts/writer-scope-acceptance.mjs') != ''
-        run: node packages/agent-provider-runtime/scripts/writer-scope-acceptance.mjs required
-      - name: Verify Windows native streams, job membership and bridge reuse
-        if: runner.os == 'Windows' && hashFiles('packages/agent-provider-runtime/src/windows-job-cache.test.mjs') != ''
-        run: npm test --workspace @hosty/agent-provider-runtime -- src/windows-native.test.ts src/windows-job-cache.test.mjs scripts/doctor.test.mjs
-      - name: Qualify delegated Linux cgroup writer closure
-        if: runner.os == 'Linux' && hashFiles('packages/agent-provider-runtime/scripts/writer-scope-acceptance.mjs') != ''
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
-          sudo systemd-run --quiet --wait --pipe --collect --property=Delegate=yes --uid="$(id -u)" \
-            --working-directory="$PWD" --setenv=PATH="$PATH" "$(command -v node)" \
-            packages/agent-provider-runtime/scripts/writer-scope-acceptance.mjs required
-
   rust:
     needs: changes
     if: ${{ needs.changes.outputs.rust != '[]' }}
@@ -409,7 +362,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [changes, versions, docs, ci-policy, node, dotnet, native-aot, providers, rust, swift, cardputer, workflow]
+    needs: [changes, versions, docs, ci-policy, node, dotnet, native-aot, rust, swift, cardputer, workflow]
     steps:
       - uses: actions/checkout@v7
         with:

@@ -1,11 +1,12 @@
 ---
 created: 2026-10-22
-updated: 2026-11-06
+updated: 2026-12-29
 summary: Native context observations, recorded MCP calls and separate definition estimates in the Harness composer.
-components: [apps/harness]
 ---
 
 # Harness Context Usage
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Harness shows the latest context observation as a compact circular indicator immediately after
 the provider selector in the composer, in both the full-page chat and the embedded assistant.

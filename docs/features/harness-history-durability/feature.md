@@ -1,11 +1,12 @@
 ---
 created: 2026-11-12
-updated: 2026-12-14
+updated: 2026-12-29
 summary: Per-conversation append-only storage keeps finalized provider records in order, streams drafts from memory and isolates damaged history without replaying execution.
-components: [apps/harness]
 ---
 
 # Harness History Durability
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Importing Provider Results
 

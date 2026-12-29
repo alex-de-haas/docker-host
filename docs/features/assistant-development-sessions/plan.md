@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-09-24
-updated: 2026-11-05
+updated: 2026-12-29
 summary: Umbrella for assistant sessions that own a conversation, its source workspaces, tests and pull requests.
-components: [apps/harness, apps/core, apps/shell]
+components: [apps/core, apps/shell]
 ---
 
 # Shared Assistant Development Sessions

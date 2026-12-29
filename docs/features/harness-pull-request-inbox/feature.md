@@ -1,11 +1,13 @@
 ---
 created: 2026-10-29
-updated: 2026-11-05
+updated: 2026-12-29
 summary: Harness PR page, compact panel and manual actions backed by installed-app discovery, shared CI presentation and adaptive GitHub observation.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Harness Pull Request Inbox
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Harness exposes a **Pull requests** navigation page at `/pull-requests` and a separate list-only
 panel at `/pull-requests-panel`. Both use Core's repository-level read API. A PR needs no Hosty

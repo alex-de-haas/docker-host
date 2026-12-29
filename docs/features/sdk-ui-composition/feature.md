@@ -1,11 +1,13 @@
 ---
 created: 2026-10-11
-updated: 2026-12-10
+updated: 2026-12-29
 summary: Explicit navigation and tool policy, manifest navigation, and retained tool instances shared by Shell, desktop hosts and standalone apps.
-components: [packages/app-sdk, apps/core, apps/shell, apps/documents, apps/demo-app, apps/harness, apps/marketplace, apps/telemetry-ui, apps/shell-swift]
+components: [packages/app-sdk, apps/core, apps/shell, apps/documents, apps/demo-app, apps/marketplace, apps/telemetry-ui, apps/shell-swift]
 ---
 
 # SDK UI Composition
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 One top-level SDK coordinator composes app views, page navigation and retained tools. The current
 Shell owns app navigation and its tool workspace. A desktop host can keep navigation inside each

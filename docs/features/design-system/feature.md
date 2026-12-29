@@ -1,8 +1,8 @@
 ---
 created: 2026-10-21
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Shared web tokens, local fonts and scoped SDK chrome, with Shell, Harness, Marketplace and Telemetry adoption and an in-place credential grid.
-components: [apps/core, apps/shell, apps/desktop, apps/harness, apps/marketplace, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, packages/app-sdk, shared/web]
+components: [apps/core, apps/shell, apps/desktop, apps/marketplace, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, packages/app-sdk, shared/web]
 ---
 
 # Design System

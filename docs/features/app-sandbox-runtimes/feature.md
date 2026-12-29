@@ -1,8 +1,8 @@
 ---
 created: 2026-10-14
-updated: 2026-12-18
+updated: 2026-12-29
 summary: Parent-managed child Core environments with ordinary applications and accounts, private copied or workspace builds, lifecycle recovery and unified Dashboard controls.
-components: [apps/core, apps/harness, apps/shell, apps/demo-app, packages/app-sdk]
+components: [apps/core, apps/shell, apps/demo-app, packages/app-sdk]
 ---
 
 # Core Environments

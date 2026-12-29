@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const mandatoryJobs = ['changes', 'versions', 'docs', 'ci-policy'];
-const runnerJobs = ['node', 'dotnet', 'native-aot', 'providers', 'rust', 'swift', 'cardputer', 'workflow'];
+const runnerJobs = ['node', 'dotnet', 'native-aot', 'rust', 'swift', 'cardputer', 'workflow'];
 const localRoots = new Set(['.claude', '.claude-plugin', '.codex', '.vscode', 'assets', 'channels',
   'distribution', 'docs', 'skills']);
 const repositoryFiles = new Set(['.dockerignore', '.editorconfig', '.gitattributes', '.gitignore',
@@ -47,7 +47,7 @@ export function requiredGroups(graph) {
   for (const { target } of Object.values(graph.tasks.tasks)) {
     if (target.target !== 'pr') continue;
     const tags = graph.graph.nodes[target.project]?.data?.tags ?? [];
-    const capabilities = runnerJobs.filter(job => tags.includes('pr:' + (job === 'providers' ? 'provider' : job)));
+    const capabilities = runnerJobs.filter(job => tags.includes('pr:' + job));
     if (capabilities.length !== 1) throw new Error('PR target needs exactly one runner capability: ' + target.project);
     groups[capabilities[0]].push(target.project);
   }

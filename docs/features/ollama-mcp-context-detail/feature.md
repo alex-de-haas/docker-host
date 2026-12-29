@@ -1,11 +1,12 @@
 ---
 created: 2026-11-03
-updated: 2026-11-04
+updated: 2026-12-29
 summary: Ollama context detail shows local MCP definition estimates by server and tool, distinguishing sent definitions from the available catalog.
-components: [apps/harness]
 ---
 
 # Ollama MCP Context Detail
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Behavior
 

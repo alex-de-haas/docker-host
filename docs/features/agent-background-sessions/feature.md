@@ -1,8 +1,8 @@
 ---
 created: 2026-08-24
-updated: 2026-09-03
+updated: 2026-12-29
 summary: Assistant sessions that keep working after the tab closes and notify the operator when they wait for a person.
-components: [apps/harness, apps/shell, apps/shell-swift]
+components: [apps/shell, apps/shell-swift]
 ---
 
 # Agent Background Sessions

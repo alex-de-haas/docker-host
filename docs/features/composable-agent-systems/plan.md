@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-10-25
-updated: 2026-11-21
+updated: 2026-12-29
 summary: Compose app-owned task providers and executors through Core contracts, with Harness profiles, optional resources, decisions and artifact handoffs.
-components: [apps/core, apps/harness, apps/documents, packages/app-sdk]
+components: [apps/core, apps/documents, packages/app-sdk]
 ---
 
 # Composable Human And Agent Work

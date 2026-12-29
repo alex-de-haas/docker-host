@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-10-26
-updated: 2026-11-04
+updated: 2026-12-29
 summary: Deferred execution-source allocation, reuse and derived task observations across providers, independent of task and workspace lifecycles.
-components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Task Workspace Coordination

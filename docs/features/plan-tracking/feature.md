@@ -2,7 +2,7 @@
 created: 2026-10-07
 updated: 2026-12-29
 summary: Core source-document access, target freshness and workspace projections for Documents and other authorized readers.
-components: [apps/core, apps/documents, apps/harness, apps/shell, packages/app-sdk]
+components: [apps/core, apps/documents, apps/shell, packages/app-sdk]
 ---
 
 # Plan Tracking

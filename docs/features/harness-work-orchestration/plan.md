@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-10-26
-updated: 2026-11-18
+updated: 2026-12-29
 summary: Deferred task-list presentation, artifact and human-review composition and selected material access beyond profile-based task delegation.
-components: [apps/harness]
 ---
 
 # Harness Work Orchestration
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Goal And Deferred Boundary
 

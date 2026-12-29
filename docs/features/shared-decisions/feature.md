@@ -1,11 +1,13 @@
 ---
 created: 2026-11-03
-updated: 2026-12-11
+updated: 2026-12-29
 summary: Core-owned private questions with immutable answers, source delivery receipts and a shared Harness Decisions view.
-components: [apps/core, apps/harness, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Shared Decisions And Human Response
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Core owns addressed questions and immutable human answers. The originating application owns native
 execution, private conversation context and continuation. An answer supplies input; it grants no

@@ -1,11 +1,12 @@
 ---
 created: 2026-11-21
-updated: 2026-11-27
+updated: 2026-12-29
 summary: Harness restores a verified provider context after reinstallation or lets the owner explicitly start a fresh context in the same chat.
-components: [apps/harness, apps/codex-provider, packages/agent-provider-runtime]
 ---
 
 # Recover a Harness chat after provider reinstallation
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 A chat keeps its transcript, attachments, profile and workspace when its agent provider is reinstalled. Open **Agent settings → Change session context…** to inspect current connections for the same provider application and interface. Select a connection to see its models and reasoning levels. The owner can configure a missing account in the provider application's Shell Settings entry and refresh connections in the open chat. Accepted task attempts keep their assigned connection and model.
 

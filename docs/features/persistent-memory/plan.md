@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-11-16
-updated: 2026-11-16
+updated: 2026-12-29
 summary: Reusable provider-owned personal memory with provenance, scoped recall, corrections, forgetting and source-aware retention.
-components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Persistent Memory And Recall

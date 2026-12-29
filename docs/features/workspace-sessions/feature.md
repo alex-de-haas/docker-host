@@ -1,11 +1,13 @@
 ---
 created: 2026-10-25
-updated: 2026-12-18
+updated: 2026-12-29
 summary: Core workspaces support concurrent private sessions, permission-based source access, attributable activity and independent conversation lifetimes.
-components: [apps/core, apps/harness, apps/codex-provider]
+components: [apps/core]
 ---
 
 # Multiple Sessions In A Shared Workspace
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 A logical workspace retains its source, name and workflow independently of its conversations.
 An authorized application and initiating administrator can access every retained workspace on the Core. Each session has at most one active association; a workspace can have any number of

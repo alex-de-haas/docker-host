@@ -1,12 +1,14 @@
 ---
 status: In Progress
 created: 2026-10-20
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Track remaining worker-service acceptance and reconcile its retirement into independently installed local agent providers.
-components: [apps/core, apps/harness, apps/shell]
+components: [apps/core, apps/shell]
 ---
 
 # Harness Worker Service And Direct Execution API
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Goal And Review Boundary
 

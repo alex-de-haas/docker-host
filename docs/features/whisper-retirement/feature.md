@@ -1,11 +1,13 @@
 ---
 created: 2026-11-12
-updated: 2026-11-12
+updated: 2026-12-29
 summary: The obsolete Whisper app is retired while generic speech providers and Harness dictation remain supported.
-components: [apps/core, apps/harness, scripts, distribution]
+components: [apps/core, scripts, distribution]
 ---
 
 # Whisper Retirement
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Repository And Catalog
 

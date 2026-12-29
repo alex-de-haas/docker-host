@@ -7,8 +7,8 @@ ARG RUNTIME_IMAGE=mcr.microsoft.com/dotnet/aspnet:10.0
 FROM --platform=$BUILDPLATFORM ${SDK_IMAGE} AS builder
 WORKDIR /repo
 
-# Restore against just the project + shared build props for a cacheable layer.
-COPY global.json Directory.Build.props ./
+# Restore against just the project and SDK selection for a cacheable layer.
+COPY global.json ./
 COPY apps/telemetry-backend/src/Haas.Hosty.TelemetryBackend/packages.lock.json apps/telemetry-backend/src/Haas.Hosty.TelemetryBackend/
 COPY apps/telemetry-backend/src/Haas.Hosty.TelemetryBackend/Haas.Hosty.TelemetryBackend.csproj apps/telemetry-backend/src/Haas.Hosty.TelemetryBackend/
 COPY packages/app-sdk-dotnet/HostySdk.App/HostySdk.App.csproj packages/app-sdk-dotnet/HostySdk.App/packages.lock.json packages/app-sdk-dotnet/HostySdk.App/

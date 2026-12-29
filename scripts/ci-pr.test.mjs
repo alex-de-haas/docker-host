@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { affectedPlan, changedPaths, gateErrors, requiredGroups } from './ci-pr.mjs';
 
-const planned = { node: ['app'], dotnet: [], 'native-aot': [], providers: [], rust: [], swift: [], cardputer: [], workflow: [] };
+const planned = { node: ['app'], dotnet: [], 'native-aot': [], rust: [], swift: [], cardputer: [], workflow: [] };
 const results = Object.fromEntries(['changes', 'versions', 'docs', 'ci-policy', 'node'].map(job => [job, { result: 'success' }]));
 for (const job of Object.keys(planned).filter(key => key !== 'node')) results[job] = { result: 'skipped' };
 

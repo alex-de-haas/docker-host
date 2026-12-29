@@ -1,8 +1,8 @@
 ---
 created: 2026-10-16
-updated: 2026-12-23
+updated: 2026-12-29
 summary: Core coordinates pause, verified completion and explicit workspace deletion while protecting source used by Core or ordinary applications.
-components: [apps/core, apps/harness, apps/shell]
+components: [apps/core, apps/shell]
 ---
 
 # Workspace Lifecycle Controls

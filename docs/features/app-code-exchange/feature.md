@@ -1,8 +1,8 @@
 ---
 created: 2026-10-05
-updated: 2026-10-15
+updated: 2026-12-29
 summary: Authorization codes require target-app service identity and private S256 proof, with browser-origin and nonce-bound sign-in attempts.
-components: [apps/core, apps/cli, packages/app-sdk, apps/shell, apps/harness, apps/shell-swift]
+components: [apps/core, apps/cli, packages/app-sdk, apps/shell, apps/shell-swift]
 ---
 
 # App Code Exchange

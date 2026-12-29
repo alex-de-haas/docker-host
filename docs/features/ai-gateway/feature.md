@@ -1,11 +1,13 @@
 ---
 created: 2026-08-09
-updated: 2026-12-14
+updated: 2026-12-29
 summary: Hosty Harness, the optional administrator assistant app hosting operator chat sessions on a host-resident agent harness.
-components: [apps/harness, apps/shell]
+components: [apps/shell]
 ---
 
 # Hosty Harness
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 The Hosty assistant: an optional, removable system app (`hosty.harness`) hosting admin-only
 operator chat sessions on a host-resident agent harness, plus the Shell surface that renders them.
@@ -218,7 +220,7 @@ questions. MCP invocation policy is enforced at dispatch by the broker.
   `claude setup-token` token from Core secrets. Its own `CLAUDE_CONFIG_DIR` keeps native state
   separate from other accounts; inherited credentials for other providers are removed.
 - Every session's prompt begins with the host's own preamble
-  ([host-prompt.ts](../../../apps/harness/src/sessions/host-prompt.ts)): identity, the approval
+  ([host-prompt.ts](https://github.com/alex-de-haas/docker-host/blob/87a260786b3fbfd0b2c33e816e7b2406842e9c29/apps/harness/src/sessions/host-prompt.ts)): identity, the approval
   gate's semantics, the platform's ground rules (never a second Core, never raw docker on managed
   containers, credential hygiene), and the trust boundary for third-party text. The operator's
   settings prompt follows it. Selected skills remain complete native packages, loaded by the client

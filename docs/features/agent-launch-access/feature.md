@@ -1,8 +1,8 @@
 ---
 created: 2026-12-05
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Harness administrators independently grant agents access to exact connections and reviewed saved profiles.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Agent launch access

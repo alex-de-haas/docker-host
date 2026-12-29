@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promote, publishApps } from './publish.mjs';
 import { imageReceipt } from './artifacts.mjs';
-import { canonical } from './context.mjs';
+import { buildContext, canonical, trackedPaths } from './context.mjs';
 import { prepareRelease } from './prepare.mjs';
 import { dockerInputs } from './docker-inputs.mjs';
 import { publishVersionAliases } from './version-aliases.mjs';
@@ -27,6 +27,30 @@ function memoryStore() {
       values.set(path, structuredClone(change.value));
     } return commit; } };
 }
+test('production app contexts exclude platform version bumps and retain shared SDK contracts', () => {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const config = JSON.parse(readFileSync(join(root, 'distribution/release-publisher.json')));
+  const paths = trackedPaths(root);
+  assert.ok(config.platform.inputs.includes('Directory.Build.props'));
+  const platformOnly = ['Directory.Build.props', 'Directory.Build.targets', 'channels/product-channels.json',
+    'apps/core/src/Haas.Hosty.Core/AppSourceService.cs'];
+  for (const app of config.apps) {
+    const source = buildContext(root, { inputs: app.sourceInputs, dockerfile: app.manifest }, { paths });
+    const inputs = new Set(source.files.map(file => file.path));
+    for (const path of platformOnly) assert.ok(!inputs.has(path), app.id + ' uses ' + path);
+  }
+  for (const recipe of config.images) {
+    // Include COPY sources discovered from the real Dockerfile as well as declared inputs.
+    const context = buildContext(root, recipe, { paths });
+    const inputs = new Set(context.files.map(file => file.path));
+    for (const path of platformOnly) assert.ok(!inputs.has(path), recipe.id + ' uses ' + path);
+    if (recipe.id === 'hosty-telemetry-backend') {
+      assert.ok(inputs.has('global.json'));
+      assert.ok(inputs.has('apps/core/src/Haas.Hosty.Core/SharedTaskContract.cs'));
+    }
+  }
+});
+
 test('check scope does not order builds; core, app, shared and recovery select independently', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hosty-selection-')), store = memoryStore();
   try {
@@ -300,40 +324,6 @@ test('Demo App publication omits local sandbox profiles and retains the public i
   }
   assert.deepEqual(manifest, JSON.parse(sourceBytes));
   assert.equal(readFileSync(sourcePath, 'utf8'), sourceBytes);
-});
-
-test('an unrelated .NET build-target change does not select the Docker-only Harness release', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'hosty-harness-dotnet-input-')), store = memoryStore();
-  try {
-    execFileSync('git', ['init', '-q', root]);
-    const configured = JSON.parse(readFileSync(new URL('../../distribution/release-publisher.json', import.meta.url))).apps.find(app => app.id === 'hosty.harness');
-    assert.ok(!configured.sourceInputs.includes('Directory.Build.targets'));
-    const workspaces = ['apps/harness','apps/harness/web','packages/app-sdk'], packages = { '': { workspaces } };
-    for (const [workspace, name] of [['apps/harness','harness'],['apps/harness/web','web'],['packages/app-sdk','sdk']]) {
-      packages[workspace] = { name, ...(name === 'harness' ? { dependencies: { sdk: '*' } } : {}) };
-      packages['node_modules/' + name] = { link: true, resolved: workspace };
-      write(root, workspace + '/package.json', JSON.stringify(packages[workspace]));
-    }
-    const config = { schemaVersion: 'hosty-publisher.0.1', metadataBranch: 'releases', feeds: [{ id: 'edge', policy: 'validated-source' }], apps: [configured], images: [],
-      platform: { rids: ['fixture'], inputs: ['Directory.Build.props','Directory.Build.targets'] } };
-    write(root, 'distribution/release-publisher.json', JSON.stringify(config));
-    write(root, configured.manifest, JSON.stringify({ id: configured.id, version: '0.99.0',
-      runtimeProfiles: [{ key: 'docker', type: 'docker' }] }));
-    write(root, 'package.json', JSON.stringify({ workspaces })); write(root, 'package-lock.json', JSON.stringify({ lockfileVersion: 3, packages }));
-    write(root, 'Directory.Build.props', '<Project><Version>0.180.0</Version></Project>'); write(root, 'Directory.Build.targets', 'native build metadata');
-    write(root, 'scripts/npm-workspace.mjs', 'locked projection');
-    const options = { root, sourceCommit: commit, sourceEvidence: evidenceFixture(commit), repository: 'example/repo', store, resolveExternal: false, releaseTargets: mockedReleaseTargets };
-    const before = await prepareRelease({ ...options, output: join(root,'.git/before') });
-    store.values.set(`apps/${configured.id}/candidate.json`, { inputFingerprint: before.apps[0].inputFingerprint, releaseId: hash });
-    store.values.set(`apps/${configured.id}/feed-state.json`, { feeds: { edge: { releaseId: hash } } });
-    store.values.set('platform/candidate.json', { inputFingerprint: before.platform.inputFingerprint, releaseId: hash });
-    store.values.set('platform/feed-state.json', { feeds: { edge: { releaseId: hash } } });
-    write(root, 'Directory.Build.targets', 'changed native build metadata');
-    const nativeOnly = await prepareRelease({ ...options, output: join(root,'.git/native') });
-    assert.equal(nativeOnly.apps[0].selected, false); assert.equal(nativeOnly.platform.selected, true);
-    write(root, 'scripts/npm-workspace.mjs', 'changed locked projection');
-    const ownInput = await prepareRelease({ ...options, output: join(root,'.git/own') }); assert.equal(ownInput.apps[0].selected, true);
-  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('retry preserves the original digest and evidence before manual stable promotion', async () => {

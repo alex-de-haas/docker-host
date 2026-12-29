@@ -65,7 +65,7 @@ Keep service credentials on the server and use `appFetch` for app-local browser 
 
 For a plain Node server, call `createHostySessionResponse(validatedSession, recovery, options)` from
 `@hosty-sdk/app/session/server` and forward its response. Pass a server-validated session, never an
-identity supplied by the request body. Harness is the in-repository example. Shell retains its
+identity supplied by the request body. Shell retains its
 HttpOnly-only code exchange; the shared coordinator also accepts a successful exchange without a
 browser-readable token.
 

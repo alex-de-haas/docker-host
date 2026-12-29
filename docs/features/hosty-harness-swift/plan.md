@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-09-25
-updated: 2026-10-27
+updated: 2026-12-29
 summary: A native Swift client for Hosty Harness sessions, approvals and changes, aimed at phone use.
-components: [apps/harness]
 ---
 
 # Hosty Harness Swift Client
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Goal And Owner Direction
 

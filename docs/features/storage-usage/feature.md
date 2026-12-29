@@ -1,11 +1,13 @@
 ---
 created: 2026-11-06
-updated: 2026-12-20
+updated: 2026-12-29
 summary: Core measures storage hourly and supports reviewed cleanup, optional cache policies and installation-scoped reset on Linux and macOS.
 components: [apps/core, apps/shell]
 ---
 
 # Managed storage usage
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Core measures disk usage inside its configured data root. Shell presents the measurement under
 administrator-only Settings > Host > Storage and the Storage tab in application details. The overview

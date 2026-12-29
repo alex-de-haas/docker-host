@@ -1,6 +1,6 @@
 ---
 created: 2026-07-15
-updated: 2026-11-04
+updated: 2026-12-29
 summary: The shared app-side Host integration published as an npm package and a NuGet package.
 components: [packages/app-sdk, packages/app-sdk-dotnet]
 ---
@@ -266,9 +266,8 @@ system mode independently follow the same operating system.
 
 Shell consumes the sender half — `appendThemeLaunchParams` on every frame URL and
 `createShellThemeMessage` in its post — so the reference sender and the shipped one are the same
-code. Every embedded first-party page reads the protocol from this slice: no app implements it
-again, and `apps/harness/web` declares the SDK itself rather than relying on the gateway
-package's copy, because npm scopes a nested-workspace install to the workspace it is run from. The native client (`apps/shell-swift`) declares no theme; its web view reads the operating
+code. Embedded first-party pages use this protocol. The native client (`apps/shell-swift`)
+declares no theme. Its web view reads the operating
 system, which is what a native app's chrome follows anyway.
 
 ## Embedded App Sign-In

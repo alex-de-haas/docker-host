@@ -1,9 +1,9 @@
 ---
 status: In Progress
 created: 2026-09-16
-updated: 2026-10-31
+updated: 2026-12-29
 summary: Deferred source-override migration assessment and retained legacy development-request refusal recovery after unified ordinary-app development.
-components: [apps/core, apps/cli, apps/harness, apps/shell]
+components: [apps/core, apps/cli, apps/shell]
 ---
 
 # Development Controls For Existing Apps

@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-09-26
-updated: 2026-11-03
+updated: 2026-12-29
 summary: A session timeline for analysing how agents work and which MCP tools would help them.
-components: [apps/harness]
 ---
 
 # Assistant Timeline And Tool Analysis
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Part of [shared assistant development sessions](../assistant-development-sessions/plan.md).
 The umbrella's common invariants apply; this feature has independent scope and requires its own Ready approval.

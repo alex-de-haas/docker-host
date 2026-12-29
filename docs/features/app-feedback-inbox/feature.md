@@ -1,11 +1,13 @@
 ---
 created: 2026-10-30
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Core-owned annotated feedback with app-owned local drafts, reviewed Harness chat delivery, exact-prompt outcomes and workspace-aware retention.
-components: [apps/core, apps/harness, apps/shell, apps/desktop, packages/app-sdk]
+components: [apps/core, apps/shell, apps/desktop, packages/app-sdk]
 ---
 
 # App Feedback Inbox
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Core stores submitted feedback and its evidence. The JavaScript SDK supplies capture inside an
 application. Harness supplies the administrator Feedback page and the Feedback section in workspace

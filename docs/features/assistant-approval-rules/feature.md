@@ -1,8 +1,8 @@
 ---
 created: 2026-09-29
-updated: 2026-12-09
+updated: 2026-12-29
 summary: MCP access settings, per-tool Ask and automatic invocation, and dispatch-time authorization.
-components: [apps/harness, apps/core]
+components: [apps/core]
 ---
 
 # Assistant MCP Approval Rules

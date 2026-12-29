@@ -1,9 +1,9 @@
 ---
 status: In Progress
 created: 2026-12-08
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Run agents autonomously and use tool access settings to control which operations they can invoke.
-components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet, apps/core]
+components: [packages/app-sdk, packages/app-sdk-dotnet, apps/core]
 ---
 
 # Autonomous agent execution

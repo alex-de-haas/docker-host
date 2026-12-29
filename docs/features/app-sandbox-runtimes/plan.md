@@ -1,9 +1,9 @@
 ---
 status: In Progress
 created: 2026-09-25
-updated: 2026-10-29
+updated: 2026-12-29
 summary: Remaining child-Core host and runtime acceptance and the separately approved remote preview decision.
-components: [apps/core, apps/harness, apps/shell, packages/app-sdk]
+components: [apps/core, apps/shell, packages/app-sdk]
 ---
 
 # Core Environment Acceptance

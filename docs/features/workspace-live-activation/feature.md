@@ -1,11 +1,13 @@
 ---
 created: 2026-10-19
-updated: 2026-12-24
+updated: 2026-12-29
 summary: Select named app workspaces or installed package runtimes with scoped access review, retained package choices and recoverable Core-owned transitions.
-components: [apps/core, apps/cli, apps/shell, apps/harness, shared]
+components: [apps/core, apps/cli, apps/shell, shared]
 ---
 
 # Core Source And Workspace Activation
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Core exposes configurable development source, immutable build provenance and one package/workspace execution selector for apps. Shell, Harness, direct MCP and local CLI use retained Core-owned selection requests. Execution uses ordinary data in the selected Core; sandbox preview is separate. Explicit Core handover retains its supervised group operations.
 

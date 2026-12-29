@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-10-20
-updated: 2026-10-20
+updated: 2026-12-29
 summary: Typed app-owned object links with Core target resolution and SDK host placement, leaving shared-object viewers and defaults as separately approved extensions.
-components: [apps/core, apps/shell, apps/harness, packages/app-sdk]
+components: [apps/core, apps/shell, packages/app-sdk]
 ---
 
 # Object Links

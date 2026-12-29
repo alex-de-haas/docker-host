@@ -1,11 +1,12 @@
 ---
 created: 2026-11-03
-updated: 2026-11-25
+updated: 2026-12-29
 summary: Recovery of an admitted Harness turn through its original provider, including durable intent, agent exit and loss of contact.
-components: [apps/harness]
 ---
 
 # Interrupted Harness Session Recovery
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Harness keeps the user's accepted input and its immutable command identity in the conversation database. When delivery is interrupted, the reconciliation worker queries the original provider. If that attempt exists, the saved snapshot supplies its outcome. A missing attempt can be admitted by replaying its exact saved bytes while the original authority remains valid. A revoked grant leaves the input available for its owner.
 
