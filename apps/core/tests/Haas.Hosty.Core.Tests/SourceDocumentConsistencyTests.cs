@@ -25,11 +25,11 @@ public sealed partial class CoreLifecycleServiceTests
         await RunGitAsync(root, ["fetch", origin, "refs/heads/main:refs/hosty/targets/" + DevelopmentWorkspaceService.Hash("main")]);
         var head = (await RunGitAsync(origin, ["rev-parse", "HEAD"])).Trim();
         await workspaces.SetDefaultBranchAsync(repository, "main", default);
-        await workspaces.Fetches.FetchAsync(root, repository, "main", false, _ => Task.FromResult(head), default, anonymous: true);
+        await workspaces.Fetches.FetchAsync(repository, "main", false, _ => Task.FromResult(head), default, anonymous: true);
         var listed = await documents.ListDocumentsAsync(provisional.Id, "admin", false, default);
         Assert.NotEqual(provisional.Id, listed.RepositoryId);
         var restartedWorkspaces = new DevelopmentWorkspaceService(fixture.Paths, fixture.Apps, fixture.Clock);
-        await restartedWorkspaces.Fetches.FetchAsync(root, repository, "main", false, _ => Task.FromResult(head), default, anonymous: true);
+        await restartedWorkspaces.Fetches.FetchAsync(repository, "main", false, _ => Task.FromResult(head), default, anonymous: true);
         var restart = new SourceDocumentService(fixture.Apps, restartedWorkspaces);
         var canonical = Assert.Single((await restart.ListRepositoriesAsync("admin", default)).Repositories);
         Assert.Equal(listed.RepositoryId, canonical.Id);
@@ -72,7 +72,7 @@ public sealed partial class CoreLifecycleServiceTests
         var finish = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var count = 0;
         async Task<string> Fetch(CancellationToken ct) { Interlocked.Increment(ref count); started.SetResult(); return await finish.Task.WaitAsync(ct); }
-        var inflight = workspaces.Fetches.FetchAsync(workspaces.RepositoryPath(first.Repository), first.Repository, "main", true, Fetch, default, anonymous: true);
+        var inflight = workspaces.Fetches.FetchAsync(first.Repository, "main", true, Fetch, default, anonymous: true);
         await started.Task;
         var entry = Assert.Single((await documents.ListRepositoriesAsync("admin", default)).Repositories);
         var read = documents.ListDocumentsAsync(entry.Id, "admin", false, default);

@@ -28,27 +28,46 @@ public sealed class ProcessRunnerTests
     }
 
     [Fact]
-    public async Task FetchDeadline_StopsScanningDuringDelayedCancellation()
+    public async Task FetchAcceptsRepositoryGrowthBeyond128MiB()
     {
-        var scans = 0;
-        var coordinator = new SourceRepositoryFetchCoordinator(new SystemClock(), TimeSpan.FromMilliseconds(50), _ => ++scans);
-        var failure = await Assert.ThrowsAsync<AppLifecycleException>(() => coordinator.FetchAsync("", "sample", "main", true, async token =>
+        var coordinator = new SourceRepositoryFetchCoordinator(new SystemClock());
+        var repository = Directory.CreateTempSubdirectory("hosty-fetch-");
+        try
         {
-            try { await Task.Delay(Timeout.Infinite, token); }
-            finally { await Task.Delay(80); }
-            return "unreachable";
+            var head = await coordinator.FetchAsync(repository.FullName, "main", true, _ =>
+            {
+                // Simulate a large pack without downloading or allocating the contents.
+                using var pack = File.Create(Path.Combine(repository.FullName, "large.pack"));
+                pack.SetLength(129L * 1024 * 1024);
+                return Task.FromResult("head");
+            }, default);
+            Assert.Equal("head", head);
+            Assert.NotNull(coordinator.LastFetched(repository.FullName, "main"));
+        }
+        finally { repository.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task FetchDeadline_DoesNotCacheALateSuccess()
+    {
+        var coordinator = new SourceRepositoryFetchCoordinator(new SystemClock(), TimeSpan.FromMilliseconds(50));
+        var failure = await Assert.ThrowsAsync<AppLifecycleException>(() => coordinator.FetchAsync("sample", "main", true, async token =>
+        {
+            var late = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = token.Register(() => late.SetResult("late-head"));
+            return await late.Task;
         }, default));
         Assert.Equal("workspace_git_timeout", failure.Code);
-        Assert.Equal(1, scans);
+        Assert.Null(coordinator.LastFetched("sample", "main"));
     }
 
     [Fact]
     public async Task FetchDeadline_BoundsUnresponsiveTransportAndSerializesRetry()
     {
-        var coordinator = new SourceRepositoryFetchCoordinator(new SystemClock(), TimeSpan.FromMilliseconds(100), _ => 0);
+        var coordinator = new SourceRepositoryFetchCoordinator(new SystemClock(), TimeSpan.FromMilliseconds(100));
         var pending = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         int calls = 0;
-        Task<string> Start() => coordinator.FetchAsync("", "sample", "main", true, _ =>
+        Task<string> Start() => coordinator.FetchAsync("sample", "main", true, _ =>
         {
             calls++;
             return pending.Task;

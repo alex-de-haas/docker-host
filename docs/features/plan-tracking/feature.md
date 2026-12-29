@@ -1,6 +1,6 @@
 ---
 created: 2026-10-07
-updated: 2026-10-27
+updated: 2026-12-29
 summary: Core source-document access, target freshness and workspace projections for Documents and other authorized readers.
 components: [apps/core, apps/documents, apps/harness, apps/shell, packages/app-sdk]
 ---
@@ -94,8 +94,10 @@ unchanged for tracked branches, workspace bases and working copies.
 
 Target fetches share an in-flight operation per repository and branch with workspace preparation,
 refresh and merge. Ordinary reads reuse a fetch for 30 seconds; explicit refresh joins an existing
-fetch or starts a fresh one. Transport has a 30-second deadline and a 128 MiB repository-growth
-limit. A fetch does not hold a global workspace lock. The observer skips a workspace owner busy in
+fetch or starts a fresh one. Git has a ten-minute deadline and no byte limit. A document
+request waits up to 30 seconds for each fetch. If the wait expires, the transfer continues
+and a later request can reuse the result after the usual access checks.
+A fetch does not hold a global workspace lock. The observer skips a workspace owner busy in
 a managed mutation and continues observing other owners.
 
 Visible document subscriptions use the same fetch window for installed and workspace-derived
@@ -122,9 +124,8 @@ for every workspace on every hint. Actual document requests retain registered-tr
 Scoped event data contains authorized repository IDs only; unknown/global changes retain the empty
 full-invalidation payload for older clients.
 
-The app's source client allows 75 seconds for fetch, queued transport and local metadata work;
-caller cancellation still interrupts the request. This covers Core's 30-second fetch budget without
-ending an otherwise valid cold read after 15 seconds.
+The app's source client allows 75 seconds for branch discovery, waiting for a fetch and
+local metadata work. Caller cancellation still interrupts the request.
 
 ## Parsing, Cache And MCP
 

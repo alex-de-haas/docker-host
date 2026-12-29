@@ -140,7 +140,7 @@ internal sealed class PrivateSourceService(UserConnectionService connections, Ht
         var start = AppSourceService.CreateGitStartInfo(directory, args);
         ConfigureGit(start, grant.Repository, connections.Providers.Resolve(connection.Provider).GitAuthorization(connection).ToString());
         ProcessRunResult result;
-        try { result = await ProcessRunner.RunAsync(start, TimeSpan.FromMinutes(10), ct, 256 * 1024); }
+        try { result = await ProcessRunner.RunAsync(start, AppSourceService.GitTimeout, ct, 256 * 1024); }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
         { throw Denied("Git is unavailable for authenticated source operations."); }
         if (result.TimedOut || result.ExitCode != 0) throw Denied("Authenticated Git operation failed. Check the connection, repository access and network, then retry.");

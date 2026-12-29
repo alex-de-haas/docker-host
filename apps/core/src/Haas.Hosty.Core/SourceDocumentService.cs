@@ -12,6 +12,7 @@ internal sealed partial class SourceDocumentService(AppRegistryStore apps,
     internal const int FileLimit = 1024 * 1024;
     internal const int DocumentLimit = 10000;
     internal const long MetadataLimit = 64 * 1024 * 1024;
+    private static readonly TimeSpan TargetTimeout = TimeSpan.FromSeconds(30);
     private sealed record Binding(SourceRepository Entry, AppRecord[] Apps, DevelopmentWorkspace[] Workspaces);
     private sealed record TreeFile(string Path, string Sha, long Size, string Mode);
     private static AppLifecycleException Error(string code, string message) => new("source_document_" + code, message);
@@ -187,7 +188,7 @@ internal sealed partial class SourceDocumentService(AppRegistryStore apps,
         {
             if (grant is null) await PrivateSourceService.ValidateGitConfigAsync(path, repository, ct);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(SourceRepositoryFetchCoordinator.Timeout);
+            deadline.CancelAfter(TargetTimeout);
             var output = grant is null
                 ? (await DevelopmentWorkspaceService.Git(path, ["ls-remote", "--symref", repository, "HEAD"], deadline.Token)).StandardOutput
                 : await (privateSources ?? throw PrivateSourceService.Denied()).GitAsync(grant, repository, path, ["ls-remote", "--symref", repository, "HEAD"], deadline.Token);
@@ -198,13 +199,23 @@ internal sealed partial class SourceDocumentService(AppRegistryStore apps,
             binding = binding with { Entry = binding.Entry with { Branch = branch, Id = RepositoryEntryId(repository, branch) } };
         }
         await DevelopmentWorkspaceService.Git(path, ["check-ref-format", "refs/heads/" + binding.Entry.Branch], ct);
-        // Installed and retained-workspace sources share the same freshness window and effective
-        // source authority. Refreshing the tracked ref never changes a workspace's working files.
-        await workspaces.Fetch(path, repository, binding.Entry.Branch, ct, grant, refresh);
+        // Bound each document wait independently of the shared Git transfer. A workspace can
+        // still be preparing this branch after the reader's deadline expires.
+        async Task FetchTargetAsync(bool force)
+        {
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            wait.CancelAfter(TargetTimeout);
+            try { await workspaces.Fetch(path, repository, binding.Entry.Branch, wait.Token, grant, force); }
+            catch (OperationCanceledException) when (wait.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                throw DevelopmentWorkspaceService.Error("git_timeout", "Timed out waiting for the repository fetch.");
+            }
+        }
+        await FetchTargetAsync(refresh);
         var current = await CurrentTargetAsync(binding.Entry, ct);
         if (grant is null && !workspaces.Fetches.HasPublicProof(repository, binding.Entry.Branch, current))
         {
-            await workspaces.Fetch(path, repository, binding.Entry.Branch, ct, refresh: true);
+            await FetchTargetAsync(force: true);
             if (!workspaces.Fetches.HasPublicProof(repository, binding.Entry.Branch, await CurrentTargetAsync(binding.Entry, ct)))
                 throw Error("forbidden", "Cached repository bytes are unavailable until anonymous access to the tracked branch succeeds.");
         }

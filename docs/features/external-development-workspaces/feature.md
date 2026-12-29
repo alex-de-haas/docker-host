@@ -1,6 +1,6 @@
 ---
 created: 2026-10-07
-updated: 2026-12-19
+updated: 2026-12-29
 summary: Authorized external clients use registered Core worktrees, independent test environments, canonical publication and native Git/provider reconciliation.
 components: [apps/core, apps/harness, apps/documents]
 ---
@@ -383,13 +383,18 @@ Return. Runtime consumers persist independently of workspace Close and sandbox F
 participation requires separate Core authority; ordinary source or lifecycle access is insufficient.
 Return preserves current data and live source edits.
 
-Repository transfer size checks stop at the fetch deadline. A command's deadline also
-covers draining its output if a descendant inherits the pipes. Timeout results retain
-the captured prefix, while cancellation by the caller remains distinct.
+Workspace preparation and refresh fetch the target branch without a byte limit or a
+directory scan to measure repository growth. The shared fetch uses the same ten-minute
+deadline as application source transfers, including when a document reader starts it.
+If Git is still stopping after a timeout, retries report that timeout until the previous
+writer exits. A command's deadline also covers draining its output
+if a descendant inherits the pipes. Timeout results retain the captured prefix, while
+cancellation by the caller remains distinct.
 
 ## Testing Expectations
 
-- Hold a transport open during cancellation and assert no further repository scans.
+- Verify that a fetch can grow the repository by more than 128 MiB. Hold a transport
+  open during cancellation and verify that a retry cannot start a second writer.
   Leave output streams open after parent exit and check the timeout and partial output.
 
 - Exercise a shared-workspace commit through direct MCP: require a current exact-file review receipt, reject missing/stale receipts, preserve unselected changes and retain same-request replay. The optional reviewId is present in the MCP schema.
