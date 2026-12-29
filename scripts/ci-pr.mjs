@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const mandatoryJobs = ['changes', 'versions', 'docs', 'ci-policy'];
-const runnerJobs = ['node', 'dotnet', 'native-aot', 'rust', 'swift', 'cardputer', 'workflow'];
+const runnerJobs = ['node', 'dotnet', 'native-aot', 'rust', 'cardputer', 'workflow'];
 const localRoots = new Set(['.claude', '.claude-plugin', '.codex', '.vscode', 'assets', 'channels',
   'distribution', 'docs', 'skills']);
 const repositoryFiles = new Set(['.dockerignore', '.editorconfig', '.gitattributes', '.gitignore',
@@ -71,7 +71,12 @@ function unownedPaths(paths, base, graph) {
   const filesets = declared.filter(input => typeof input === 'string' && input.startsWith(prefix)).map(input => input.slice(prefix.length));
   const match = filesets.length ? createRequire(require.resolve('nx/package.json'))('minimatch').minimatch : () => false;
   const existingTools = new Set(git('ls-tree', '-r', '-z', '--name-only', base, '--', 'scripts/').split('\0'));
+  // A removed standalone Nx app no longer has a root in the active graph.
+  // Limit base ownership to deleted files in the same project as its deleted descriptor.
+  const deletedApps = new Set(git('diff', '--name-only', '--no-renames', '--diff-filter=D', '-z',
+    base, 'HEAD', '--', 'apps/').split('\0'));
   return paths.filter(path => !repositoryFiles.has(path) && !localRoots.has(path.split('/')[0])
+    && !(deletedApps.has(path) && deletedApps.has(path.split('/').slice(0, 2).join('/') + '/project.json'))
     && !roots.some(root => path.startsWith(root + '/'))
     && !filesets.some(pattern => match(path, pattern, { dot: true }))
     && !existingTools.has(path) && !path.startsWith('scripts/experiments/'));

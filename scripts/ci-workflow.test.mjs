@@ -17,7 +17,7 @@ test('the PR-only workflow consumes the Nx plan and gates every runner group', (
   assert.match(jobs['ci-required'], /node scripts\/ci-pr.mjs gate/);
   const dependencyList = jobs['ci-required'].match(/needs: \[([^\]]+)\]/)[1].split(',').map(value => value.trim());
   assert.deepEqual(dependencyList.sort(), Object.keys(jobs).filter(name => name !== 'ci-required').sort());
-  for (const group of ['node', 'dotnet', 'native-aot', 'rust', 'swift', 'cardputer', 'workflow']) {
+  for (const group of ['node', 'dotnet', 'native-aot', 'rust', 'cardputer', 'workflow']) {
     assert.match(jobs[group], /if: .*needs\.changes\.outputs/);
   }
   assert.match(jobs.rust, /^    uses: \.\/\.github\/workflows\/rust-sdk\.yml$/m);

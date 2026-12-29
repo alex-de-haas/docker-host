@@ -69,9 +69,7 @@ test('linked native inputs and real platform sources select the appropriate tool
   const { groups } = select('shared/CoreBuildProvenance.cs');
   assert.deepEqual(groups.dotnet, ['Haas.Hosty.Cli', 'Haas.Hosty.Cli.Tests', 'Haas.Hosty.Core', 'Haas.Hosty.Core.Tests']);
   assert.deepEqual(groups['native-aot'], ['core-native-qualification']);
-  assert.deepEqual(groups.swift, []);
   assert.deepEqual(groups.cardputer, []);
-  assert.deepEqual(select('apps/shell-swift/version.txt').groups.swift, ['swift-shell']);
   assert.deepEqual(select('apps/shell-cardputer/version.txt').groups.cardputer, ['cardputer-shell']);
 });
 

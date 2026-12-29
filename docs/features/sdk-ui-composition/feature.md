@@ -2,7 +2,7 @@
 created: 2026-10-11
 updated: 2026-12-29
 summary: Explicit navigation and tool policy, manifest navigation, and retained tool instances shared by Shell, desktop hosts and standalone apps.
-components: [packages/app-sdk, apps/core, apps/shell, apps/documents, apps/demo-app, apps/marketplace, apps/telemetry-ui, apps/shell-swift]
+components: [packages/app-sdk, apps/core, apps/shell, apps/documents, apps/demo-app, apps/marketplace, apps/telemetry-ui]
 ---
 
 # SDK UI Composition
@@ -468,7 +468,6 @@ Verification recorded on 2026-10-11:
 | `npm test` in Shell / Plans / Harness / Marketplace / Workspaces / Demo / Telemetry UI | 191 Node + 244 component / 117 / 536 / 111 / 7 / 4 / 10 passed |
 | `npm run build --workspace=@hosty-sdk/app` and overlay upgrade contract script | Passed, including optional Next export and unchanged consumer compatibility |
 | `npm run build -- --webpack` in all seven affected web apps | Passed; affected app lint checks passed with no errors |
-| `swift test --scratch-path /tmp/hosty-ui-composition-swift` in `apps/shell-swift/HostyKit` | 183 passed; native launch helper coverage, without a WKWebView runtime session |
 | `node scripts/check-versions.mjs`, `node scripts/docs-index.mjs --check`, `git diff --check` | Passed |
 
 Browser acceptance was repeated for Shell and standalone on the implementation builds. The later

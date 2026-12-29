@@ -1,6 +1,6 @@
 ---
 created: 2026-06-16
-updated: 2026-12-14
+updated: 2026-12-29
 summary: A Core-owned per-user notification inbox with app and Core producers and live delivery to any client.
 components: [apps/core, apps/shell]
 ---
@@ -183,9 +183,6 @@ stream's semantics.
   existing mark-read action and safe HTTP(S) navigation. Mark all read stays available.
   Reads started before a mark-read action or live delivery cannot overwrite newer state. Overlapping
   writes or delivery during a write trigger a single inbox reconciliation after the last write.
-- **Swift client**: `CoreEventStream` models the `notification` event and consumes the stream, so the
-  transport is in place; raising an OS banner from it shipped with
-  [agent-background-sessions](../agent-background-sessions/feature.md).
 
 ## Storage And Retention
 

@@ -47,8 +47,7 @@ cross-feature integration and acceptance; each feature below has an independent 
   Git/provider actions must reconcile into observed state without requiring exclusive Core mediation.
 - Remote operation uses clients of the server-resident agent. Owner follow-up, 2026-09-25 selects
   a dedicated [Hosty Harness Swift client](../hosty-harness-swift/plan.md), focused on sessions,
-  approvals and changes over AHP, separately from the full Swift Shell. Generic side-panel support
-  in Swift Shell is not selected in this scope. A remote path is not a locally accessible worktree.
+  approvals and changes over AHP. A remote path is not a locally accessible worktree.
 
 - Owner follow-up, 2026-09-25: collect app feedback with a comment and, when available, a screenshot
   of a region, page context and selected UI element. Ordinary users can submit observations without

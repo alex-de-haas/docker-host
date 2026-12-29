@@ -2,8 +2,8 @@
 status: Blocked
 created: 2026-10-05
 updated: 2026-12-29
-summary: Complete proof-bound app authorization rollout and native live acceptance while retaining verified browser and registry results.
-components: [apps/core, apps/cli, packages/app-sdk, apps/shell, apps/shell-swift]
+summary: Complete proof-bound app authorization rollout while retaining verified browser and registry results.
+components: [apps/core, apps/cli, packages/app-sdk, apps/shell]
 ---
 
 # App Code Exchange — Bind Redemption To The App And Its Sign-In Attempt
@@ -26,7 +26,7 @@ The owner approved the original service-token plan on 2026-10-05 and the expande
 the same day. Core, SDK, Harness, Shell, first-party app, Swift, CLI and both external-client source
 changes are implemented. SDK 0.21.0 is published with verified npm integrity; both external clients
 use actual registry locks and pass clean-install, CI and Core-managed acceptance. Production client
-rollout and native live acceptance remain tracked below.
+rollout remains tracked below.
 
 Inspection found that an app's public code handler forwards an arbitrary supplied code using its
 own credential. On 2026-10-05 the owner chose to expand this same plan and review the protocol
@@ -37,15 +37,10 @@ CLI/Swift behavior and HTTP constraints. Implementation proceeds in the isolated
 ## Completion Blockers
 
 The owner-approved IPv6 CSP amendment, SDK publication, actual external registry locks, CI and
-isolated Core-managed client-first acceptance are complete. Native live acceptance remains blocked
-by UI automation: after the owner unlocked the Mac, inventory returned the running isolated QA
-clone, but acquiring it by bundle ID or exact path still returned no accessibility state and was
-aborted. No native GUI scenario has passed. Its temporary QA signature does not establish Keychain
-persistence. Both external client PRs are merged, but production release/deployment before Core
-enforcement remains open; isolated QA deployment does not establish production rollout. The owner
-authorized source integration and merge of PR #547 on 2026-10-06 after conflict resolution.
-This approval does not establish native live acceptance or production deployment. The plan
-stays blocked by native UI automation; its remaining deliverables stay unchecked.
+isolated Core-managed client-first acceptance are complete. Both external client PRs are merged.
+Production deployment before Core enforcement remains unverified. The owner authorized source
+integration and merge of PR #547 on 2026-10-06. D20 was retired with Swift Shell on 2026-12-29.
+The native GUI check never passed and supplies no deployment evidence.
 
 ## Current Behavior And The Two Bypasses
 
@@ -173,9 +168,7 @@ The browser GET broker never substitutes for these authenticated APIs.
 Native in-place renewal sets `interactiveRenewal: true` only after a fresh normal Core password
 login in a separate nonpersistent sheet. Core accepts this flag only from a live primary session
 bearer: device, delegated, app-service and audience/scoped credentials cannot establish activity.
-The confirmation must identify the same user as the native host session. Swift preserves its saved
-device credential and the mounted app document; confirmation sessions remain only in workspace
-memory for ordinary Core logout cleanup on native logout, eviction or host replacement. Every
+The confirmation must identify the same user as the native host session. Every
 renewal requires fresh login, so an app timer cannot reuse a cached primary session to extend
 activity. Cancellation and document-generation changes invalidate pending confirmation.
 
@@ -232,7 +225,7 @@ the published SDK handler. Raw proof/request bodies are excluded from auth logs 
 
 ### 5. Native and CLI launch changes
 
-Swift first loads the approved app URL with `hosty_launch=native`, without a preissued code.
+Compatible clients load the approved app URL with `hosty_launch=native`, without a preissued code.
 The app SDK creates its attempt locally. In native mode it builds the existing Core `/open` GET
 navigation with public challenge, method, state and redirect fields; the native coordinator intercepts
 it before network dispatch. Enforcing Core refuses that GET if interception does not occur. Native
@@ -246,13 +239,9 @@ the unchanged initiating app document. The SDK pairs it with its memory-held ver
 reject wrong state, late/duplicate completion, stale document generation and logout; no callback
 navigation discards the draft during renewal. Only a specifically
 tracked continuation may originate elsewhere. Native never reads/transfers the verifier or accepts
-an arbitrary `/login` navigation as authority to mint a code. Preserve page reuse, the four-view
-LRU, nonpersistent stores, logout clearing and recovery throttle.
+an arbitrary `/login` navigation as authority to mint a code.
 
-Swift "Open in Browser" opens the plain app URL. The external browser creates its own attempt and
-uses its own Core account; it can require login or use a different account than native Shell.
-
-CLI/control `open-link` likewise returns a validated credential-free app or Shell workspace URL,
+CLI/control `open-link` returns a validated credential-free app or Shell workspace URL,
 with no code and no expiry/claimed user identity. Remove `--user` from `hosty apps open`; old explicit
 `--user` requests fail with migration guidance rather than being ignored. The control endpoint also
 rejects a supplied legacy user field. Opening no longer impersonates a selected user; the browser
@@ -376,12 +365,6 @@ Expanded protocol and remaining work:
 - [x] D19. Implement the approved IPv6-only CSP exception; verify real submission and unchanged
   destination construction, Origin/nonce checks and proof confidentiality.
 
-### Native Live Acceptance
-
-- [ ] D20. Complete native live first-open, switch/LRU, draft-preserving renewal and browser handoff.
-  Use normal password login; do not infer GUI acceptance or Keychain persistence from tests,
-  builds or the temporary ad-hoc QA signature.
-
 ## Phases
 
 1. Implement the approved complete clients and compatibility discovery.
@@ -401,13 +384,11 @@ SDK/app cases cover the RFC S256 vector, CSPRNG/state independence, callback/pro
 storage refusal, attacker-selected fields passed to app bootstrap, popup cancellation/activation,
 Strict Mode, stale responses, renewal/logout,
 redirect refusal and metadata errors/downgrade limits. CLI tests verify secret-free text/JSON links
-and explicit --user errors. Swift tests verify request fields and strict native navigation origin,
-frame, app, redirect/state, duplicate/late-callback and logout handling.
+and explicit --user errors.
 
-Run `npm run sdk:test`, `npm run core:test`, `npm run cli:test`, `npm run harness:test`,
+Run `npm run sdk:test`, `npm run core:test`, `npm run cli:test`,
 `npm run shell:test`, `npm run marketplace:test`, `npm run telemetry-ui:test`, demo and external
 client suites; exact Core/CLI, SDK and all changed production web builds; docs-index/version checks.
-Run Swift HostyKit tests and macOS/iOS Simulator builds according to its repository instructions.
 
 Live acceptance uses a fresh isolated Core-managed data root, normal setup and password login:
 
@@ -424,9 +405,7 @@ Live acceptance uses a fresh isolated Core-managed data root, normal setup and p
    cookie injection on HTTPS.
 4. Harness protected settings, Shell login/renewal, demo, Marketplace, Telemetry and updated
    Project Manager/Media Server sign-in work through Core-managed lifecycle.
-5. Native first-open, page switch/LRU reopen and renewal retain drafts; external-browser handoff
-   and CLI open use the browser's account, including logged-out and different-account cases.
-   Foreign WebView source origins cannot invoke native launch-code authority.
+5. CLI open uses the browser's account, including logged-out and different-account cases.
 6. Old-Core compatibility is checked separately before upgrading; enforcing Core never creates
    or redeems an unbound code. External clients are deployed before enforcement is released.
 
@@ -483,7 +462,7 @@ upgrade checks in a separate normally authenticated runtime.
   Shell frame recreation reuses its per-tab grant without a new intent/exchange; own-session
   logout produces `token_revoked`/401, clears the grant and leaves explicit app-owned sign-in
   available without framing Core login.
-- Native live acceptance remains open under D20.
+- Historical native QA of the retired client (D20) did not establish acceptance.
   The QA clone launches with sandbox/network access, unique preferences and the exact production
   text section after removing restricted rights from its temporary ad-hoc signature. The owner
   unlocked the Mac; native inventory sees the running clone, but both bundle-ID and exact-path
@@ -491,11 +470,11 @@ upgrade checks in a separate normally authenticated runtime.
   calls were aborted without an onboarding, password-login or app scenario passing. Keychain
   persistence is outside the temporary signature's evidence. The operator app was never launched.
   Only the isolated Core/runtime graph and exact QA clone were stopped; private fixtures/evidence
-  are retained for resuming acceptance when native UI control works.
+  were retained at the time.
 - Verified: Complete SDK registry publication, real external dependency locks and isolated client-first
   deployment acceptance following the approved IPv6 amendment. Production release remains the
   separate unchecked deliverable D14; source integration is owner-authorized on 2026-10-06
-  while native acceptance and production deployment remain open.
+  while production deployment remains open.
 
 External source integration is available in [Project Manager #103](https://github.com/alex-de-haas/project-manager/pull/103)
 and [Media Server #318](https://github.com/alex-de-haas/media-server/pull/318). Final Project Manager

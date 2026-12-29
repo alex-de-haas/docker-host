@@ -35,9 +35,10 @@ source revisions selected by publication, rather than a separate hard-coded tool
 
 `scripts/ci-pr.mjs` reads the task graph from `nx affected --target=pr`. Each selected project
 declares one runner capability for its `pr` target. Node and managed .NET jobs execute the
-selected targets with Nx. NativeAOT, Rust, Swift, Cardputer and workflow checks use their
-own runner and toolchain setup. A changed path without a known owner or an ambiguous runner
-capability fails planning.
+selected targets with Nx. NativeAOT, Rust, Cardputer and workflow checks use their
+own runner and toolchain setup. When a standalone app and its project.json are removed,
+the base revision accounts for the deleted files. New files still need an owner.
+A changed path without a known owner or an ambiguous runner capability fails planning.
 
 The [Rust SDK workflow](../../../.github/workflows/rust-sdk.yml) runs once as a required
 job when Nx selects `app-sdk-rust:pr`, including changes to the workflow itself. The same
@@ -71,8 +72,7 @@ development. This configuration uses no Nx Cloud account or token.
 
 NativeAOT runs a cold compile and zero-new-warning check on Linux ARM64/x64 and Windows x64.
 Publication builds the Core/CLI pair at its protected source revision for each of these targets.
-Hosted macOS Core/CLI builds are paused due to runner availability. Swift Shell changes still
-select the separate Xcode check.
+Hosted macOS Core/CLI builds are paused due to runner availability.
 
 ## Local Integration Checks
 

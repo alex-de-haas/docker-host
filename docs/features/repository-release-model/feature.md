@@ -22,7 +22,6 @@ Hosty uses one repository for:
 - `apps/demo-app` - the first-party example runtime app;
 - `apps/cli` - the standalone `hosty` CLI;
 - `apps/telemetry`, `apps/telemetry-backend` and `apps/telemetry-ui` - the independently versioned Telemetry app,
-- `apps/shell-swift` - the native Apple client (iOS, iPadOS, macOS) for a Hosty host;
 - `apps/shell-cardputer` - native M5Stack Cardputer ADV operator-console firmware;
 - `skills/hosty-app-skill` - the repository-shipped Codex skill for wrapping apps as Hosty runtime apps;
 - product/channel metadata and documentation.
@@ -42,19 +41,15 @@ flowchart LR
   Shell --> ShellImage["Shell image"]
   Marketplace --> MarketplaceImage["Marketplace image"]
   Demo --> DemoImage["Demo App image"]
-  SwiftShell["apps/shell-swift Hosty (Apple)"] --> Core
   CardputerShell["apps/shell-cardputer Cardputer ADV"] --> Core
 ```
 
 Core owns API, auth, app lifecycle, source/feed state, backup state, local control discovery, and runtime adapters. Shell owns the host browser UI. Marketplace owns its catalog source and storefront UI. The CLI bootstraps local Core and calls Core APIs for ordinary operations.
 
-`apps/shell-swift` sits outside the runtime-app model entirely. It is a client installed on the operator's device, not on a host: it has no manifest, Core neither installs nor supervises it, and it is never a `ui-client` Core can redirect a browser to. It consumes the same browser API as Shell. Its version lives in `apps/shell-swift/Config/Version.xcconfig` and moves independently of every other artifact here.
-
-`apps/shell-cardputer` is also a native operator client rather than a runtime
-app. It is ESP-IDF firmware installed on an M5Stack Cardputer ADV, consumes a
+`apps/shell-cardputer` is ESP-IDF firmware installed on an M5Stack Cardputer ADV. It consumes a
 bounded administrative subset of the Core API, and has no runtime-app manifest.
 Its version lives only in `apps/shell-cardputer/version.txt` and moves
-independently of the platform, browser Shell, and Apple client.
+independently of the platform and browser Shell.
 
 ### .NET build toolchain
 
@@ -125,7 +120,6 @@ The [CI migration plan](../ci-feedback-loop/plan.md) tracks hosted acceptance of
 A push to protected `main` starts [Ready releases](../../../.github/workflows/ready-releases.yml).
 The workflow validates the push identity and builds from that exact SHA. A rerun uses the original
 event. SDK registry publication and Cardputer firmware retain their own workflow identities.
-The native Apple client has no publishing workflow.
 
 1. Nx plans PR checks before merge. A PR has read-only validation permissions.
 2. On each protected push, `scripts/releases/prepare.mjs` compares effective build inputs with
@@ -379,14 +373,11 @@ through `version` in its `manifest.json`. The repository version check validates
 
 `version` is a separate axis from `schemaVersion` (`app.0.1` or `app.0.2`), which is the manifest *contract* version owned by Core (`RuntimeAppManifest.cs`). Bump `schemaVersion` only when the manifest format changes; it is unrelated to any single app's `version`. An app declares the `schemaVersion` it targets, and that declaration is the compatibility handshake, so no cross-repository version matrix is required.
 
-### Tier 3 - Native clients (`apps/shell-swift`, `apps/shell-cardputer`)
+### Tier 3 - Cardputer firmware (`apps/shell-cardputer`)
 
-Native clients install on operator-owned devices and do not have runtime-app
-manifests. The Apple client uses `MARKETING_VERSION` in
-`apps/shell-swift/Config/Version.xcconfig`. Cardputer firmware uses the single
-line in `apps/shell-cardputer/version.txt`, which ESP-IDF consumes as
-`PROJECT_VER` and `scripts/check-versions.mjs` validates as semantic versioning.
-Each native client versions independently.
+Cardputer firmware uses the single line in `apps/shell-cardputer/version.txt`.
+ESP-IDF consumes it as `PROJECT_VER` and `scripts/check-versions.mjs` validates
+its semantic version.
 
 ### Bump rules
 

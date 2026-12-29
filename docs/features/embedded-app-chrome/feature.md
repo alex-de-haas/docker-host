@@ -1,8 +1,8 @@
 ---
 created: 2026-08-04
-updated: 2026-10-11
+updated: 2026-12-29
 summary: Navigation visibility uses explicit SDK composition policy while legacy launch modes retain transport and old-client compatibility.
-components: [packages/app-sdk, apps/shell, apps/shell-swift]
+components: [packages/app-sdk, apps/shell]
 ---
 
 # Embedded App Chrome
@@ -62,17 +62,13 @@ The browser Shell sends explicit navigation-hide and child-launcher-hide with to
 alongside `hosty_launch=embedded` for legacy apps. Its standalone links omit embedded composition
 hints. Host policy updates change the current document without reloading it.
 
-The native client sends `hosty_launch=native` plus `hosty_navigation=hide`, `hosty_tools=disabled`
-and `hosty_tool_launcher=hide`, on fresh launches and SDK-managed page navigation. Its web view
-provides no browser panel-host capability; separate opening remains explicit recovery. Open in
-Browser starts a standalone document. The URL helper replaces duplicate hints while preserving
-application query items and fragments; invalid/non-absolute input stays unchanged.
+The SDK still accepts `hosty_launch=native` with explicit navigation and tool hints.
+Separate browser launches use standalone defaults.
 
 ## Links
 
 - [SDK UI composition](../sdk-ui-composition/feature.md) — policy and navigation API.
 - [Shell navigation](../shell-navigation/feature.md) — manifest pages in Shell's sidebar.
-- [Swift Shell](../swift-shell/feature.md) — native launch and recovery interception.
 - [Continuous app access](../continuous-app-access/feature.md) — renewal and offline boundaries.
 
 ## Testing Expectations
@@ -84,6 +80,4 @@ application query items and fragments; invalid/non-absolute input stays unchange
   and contextual actions that remain available.
 - Verify current Shell hides app navigation, standalone shows it, and the two-window desktop
   fixture keeps it inside app windows while sharing tools.
-- Cover native hint idempotence and parameter/fragment preservation, with native unit tests and
-  browser checks for separate-opening standalone defaults. No WKWebView runtime check is implied
-  by the browser composition fixture.
+- Check native hint compatibility in the SDK and standalone defaults in a separate browser window.

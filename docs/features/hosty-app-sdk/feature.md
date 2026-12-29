@@ -266,9 +266,7 @@ system mode independently follow the same operating system.
 
 Shell consumes the sender half — `appendThemeLaunchParams` on every frame URL and
 `createShellThemeMessage` in its post — so the reference sender and the shipped one are the same
-code. Embedded first-party pages use this protocol. The native client (`apps/shell-swift`)
-declares no theme. Its web view reads the operating
-system, which is what a native app's chrome follows anyway.
+code. Embedded first-party pages use this protocol.
 
 ## Embedded App Sign-In
 

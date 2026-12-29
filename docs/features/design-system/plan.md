@@ -3,7 +3,7 @@ status: In Progress
 created: 2026-10-12
 updated: 2026-12-29
 summary: Remaining Hosty design implementation, acceptance gates and separately reviewed Core/SDK contracts, with stable deliverable IDs.
-components: [apps/shell, apps/shell-swift, packages/app-sdk, apps/core, assets/hosty-brand, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, apps/marketplace]
+components: [apps/shell, packages/app-sdk, apps/core, assets/hosty-brand, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, apps/marketplace]
 ---
 
 # Design System
@@ -2042,8 +2042,8 @@ The owner resumes D10 after the merged redesign, D8 and D6. Complete remaining l
 read loading and empty-state placement using the adopted shared marks. Cover independent sandbox
 inventories, unavailable service observations and shared-folder search/assignment results; retain
 confirmed data and drafts while refreshing. Audit residual read loaders in the adopted web apps.
-Operation status remains separate under D6. D4 owns new app-specific artwork; deferred Plans/native
-adoption stays with D19/D3. Verify affected tests/builds and managed sandbox light/dark, narrow and
+Operation status remains separate under D6. D4 owns new app-specific artwork. Deferred Plans
+adoption stays with D19. Verify affected tests/builds and managed sandbox light/dark, narrow and
 browser-emulated reduced-motion behavior before marking D10 complete.
 
 Verification on macOS with Docker Desktop passes `npm run shell:test` (206 unit and 739 component
@@ -2086,7 +2086,7 @@ Testing Expectations rather than repeating completed implementation as new work.
 ### Remaining Implementation
 
 - [x] D1. Finish Shell control-token conformance: the D44 mount/control adoption and shared Field selected state use lime selection tokens. Preserve one 2 px lime (`#A3E635`) focus treatment without halo, red invalid states and parent-only grouped focus. Focused control-flow checks, lint and the production build pass; D16 separately owns measured accessibility acceptance.
-- [ ] D3. Complete the deferred native AppIcon adoption and its independent Swift version outcome when the owner reopens native scope. The web portion is implemented: canonical SDK/shared mark geometry, generated light/dark/icon/favicon cuts, outlined IBM Plex Sans 600 lockups, tokens/README and Shell public assets. Web-only generation preserves native outputs. D31 consumes the shared source; Shell and SDK version outcomes remain with the current web batch.
+- D3 was retired with the Apple client. The web mark, icons, wordmarks and Shell assets remain covered by the [design system](feature.md).
 - [ ] D4. Complete remaining Plans/Telemetry/Demo App chart accents, required distinct-series swaps and own-app empty artwork. Telemetry swaps Hosty Blue with chart-2 and Demo App with chart-3; retain the implemented Harness/Marketplace chart-4 swaps and Shell Hosty Blue. Preserve baked ink tiles in both themes and appropriate dark-card separation. Seven manifest cell icons are already implemented. Frame strips and tool accent treatment depend on a reviewed and approved outcome of D39; D14 owns tool-icon composition and D10 owns placement of empty states.
 - [x] D5. Demo App and Telemetry use theme-legible external navigation SVGs while preserving their manifest paths and navigation behavior. Demo neutral strokes measure at least 3:1 on the adopted light/dark surfaces, and Core-managed Shell rendering confirms the external artwork. Telemetry retains its earlier verified neutral strokes; neither app relies on inherited `currentColor` through an external image.
 - [x] D6. Finish status-semantic and motion adoption: Info-blue labelled working, amber needs-you, red failure and distinct state shapes cover the remaining Shell update/Core-transition/sandbox/installation and Harness workspace-operation feedback. Completion and unconfirmed outcomes stay static even with retained busy guards; reduced motion preserves labelled static rings. Managed Core/Docker checks cover both themes and the actual motion preference with real readiness/update states. Unit/component tests, lint and production/Docker builds pass; Shell 0.112.2 → 0.112.3, Harness 0.67.5 → 0.67.6. Lime remains an interaction/progress color. D16 retains full contrast/grayscale acceptance.

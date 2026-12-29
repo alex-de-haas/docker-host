@@ -2,7 +2,7 @@
 created: 2026-08-24
 updated: 2026-12-29
 summary: Assistant sessions that keep working after the tab closes and notify the operator when they wait for a person.
-components: [apps/shell, apps/shell-swift]
+components: [apps/shell]
 ---
 
 # Agent Background Sessions
@@ -10,9 +10,8 @@ components: [apps/shell, apps/shell-swift]
 Leaving an agent working while you close the tab is a feature rather than a way to lose work: the
 session is findable when you come back, and it reaches you when it needs you.
 
-Spans three features and belongs to none: [ai-gateway](../ai-gateway/feature.md) owns sessions,
-[notifications](../notifications/feature.md) owns delivery, and `apps/shell-swift` is the only client
-that can raise a real OS banner. **No Core change** — everything needed already existed there.
+[AI Gateway](../ai-gateway/feature.md) owns sessions and [Notifications](../notifications/feature.md)
+owns delivery to the Shell inbox.
 
 ## Waiting Is A State, Not A Pause
 
@@ -50,16 +49,6 @@ Publishing is fire-and-forget. A missed notification costs a slower reply; a ses
 because a notification could not be delivered would be a far worse trade. A Core that cannot be
 reached is reported once and then muted: the gateway retries on every wait, and a line per attempt
 would bury the log the warning exists to explain.
-
-**On the Mac**, the same event raises a banner — the only thing this client can do that a browser tab
-cannot. Permission is asked on the first notification rather than at launch: a prompt shown before the
-operator has seen anything that would ever notify them is the prompt people deny, and a denial is far
-harder to undo than a delay. The banner is identified by the host's own notification id, so a
-reconnect replaying what was missed replaces it rather than stacking a second. The banner shows even
-while the app is frontmost — suppressing it, which is the default, would mean an operator watching one
-session never learns another has stopped for them. Only host-relative links are followed, re-checked
-at the moment of acting on one rather than only where it was stored — a notification is written by an app, and one that could send the operator
-anywhere would make an installed app a phishing vector with the host's own banner as the delivery.
 
 ## The Draft Is The Client's Alone
 
@@ -134,6 +123,3 @@ and a process that will not exit, the torn record is the lesser failure.
   drain passes bounded nothing, since the first pass waits as long as its slowest write.
 - **Abandonment as a pair**: left alone before the deadline, stopped after it, and a merely running
   session untouched however long it runs — reclaiming that one on a clock would kill live work.
-- **The Swift payload**: what a banner needs decoded, fields it cannot use ignored, an unreadable
-  payload costing only the banner, host-relative links only, and read state understood — a live event
-  is new by definition, an inbox row may not be.
