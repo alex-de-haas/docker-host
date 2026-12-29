@@ -6,7 +6,8 @@ namespace Haas.Hosty.Core;
 
 // The parent owns transport to a selected child, never credentials to the main Core. Setup invokes
 // the ordinary password bootstrap and login contracts; the resulting child cookie stays private.
-internal sealed class CoreEnvironmentAccess(CoreEnvironmentStore store, CoreEnvironmentService service, DevelopmentWorkspaceService? workspaces = null)
+internal sealed class CoreEnvironmentAccess(CoreEnvironmentStore store, CoreEnvironmentService service,
+    DevelopmentWorkspaceService? workspaces = null, ILogger<CoreEnvironmentAccess>? logger = null)
 {
     private static HttpClient Client(bool previewCheck = false) => new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         { Timeout = TimeSpan.FromMinutes(previewCheck ? 6 : 3) };
@@ -101,11 +102,46 @@ internal sealed class CoreEnvironmentAccess(CoreEnvironmentStore store, CoreEnvi
     public Task<CoreEnvironmentApiResponse> SendAsync(SandboxActor actor, string id, CoreEnvironmentApiRequest input, CancellationToken ct, WorkspaceOwner? idleOwner = null)
         => SendCoreAsync(actor, id, input, serialize: true, ct, idleOwner);
 
-    private async Task<CoreEnvironmentApiResponse> SendCoreAsync(SandboxActor actor, string id, CoreEnvironmentApiRequest input, bool serialize, CancellationToken ct, WorkspaceOwner? idleOwner = null)
+    internal async Task<CoreEnvironmentApiResponse> SendMcpAsync(SandboxActor actor, string id, CoreEnvironmentApiRequest input,
+        CancellationToken ct, TimeSpan? launchWait = null)
+    {
+        if (input is not { Method: "GET", Path: "/api/apps", Body: null })
+            return await SendCoreAsync(actor, id, input, serialize: true, ct, mcpWait: launchWait ?? TimeSpan.FromSeconds(15));
+
+        // As in ApplicationsAsync, only the fixed inventory read can bypass an active launch.
+        // Bound this probe too, so checking progress cannot consume the MCP call's whole budget.
+        using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        probe.CancelAfter(TimeSpan.FromSeconds(15));
+        try { return await SendCoreAsync(actor, id, input, serialize: false, probe.Token); }
+        catch (OperationCanceledException) when (probe.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            return new(504, JsonElement.Parse("""
+                {"state":"unavailable","message":"Inventory timed out. Retry GET /api/apps later without resubmitting a launch."}
+                """));
+        }
+    }
+
+    private async Task<CoreEnvironmentApiResponse> SendCoreAsync(SandboxActor actor, string id, CoreEnvironmentApiRequest input,
+        bool serialize, CancellationToken ct, WorkspaceOwner? idleOwner = null, TimeSpan? mcpWait = null)
     {
         using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, service.Stopping);
         ct = stopping.Token;
-        var gate = service.Gate(id); if (serialize) await gate.WaitAsync(ct);
+        var gate = service.Gate(id);
+        var launch = mcpWait.HasValue && input.Method == "POST"
+            && input.Path.Split('?', 2)[0].TrimEnd('/').Split('/') is ["", "api", "apps", var appId, "start" or "restart"]
+            && AppManifestService.IsSafeIdentifier(appId);
+        if (serialize)
+        {
+            // Never queue a second launch behind one that may outlive its MCP call.
+            var wait = !mcpWait.HasValue ? Timeout.InfiniteTimeSpan : launch ? TimeSpan.Zero : TimeSpan.FromSeconds(10);
+            if (!await gate.WaitAsync(wait, ct))
+            {
+                var busy = await service.RequireAsync(actor, id, ct);
+                await service.RequireConsentAsync(actor, busy, false, ct);
+                throw new SandboxException("environment_busy", "Request not sent. Check GET /api/apps for a pending operation.", 409);
+            }
+        }
+        var releaseGate = serialize;
         try
         {
             var record = await service.RequireAsync(actor, id, ct);
@@ -120,24 +156,63 @@ internal sealed class CoreEnvironmentAccess(CoreEnvironmentStore store, CoreEnvi
                 throw new SandboxException("environment_api_invalid", "Only bounded JSON requests to the selected child Core are supported.", 400);
             var session = await JsonStorage.ReadAsync<CoreEnvironmentSession>(SessionPath(id), ct)
                 ?? throw new SandboxException("environment_setup_required", "Complete normal child Core setup/password login first.", 409);
-            using var client = Client(uri.AbsolutePath.EndsWith("/preview-checks/run", StringComparison.Ordinal));
-            using var request = new HttpRequestMessage(new HttpMethod(input.Method), uri);
-            request.Headers.Add("Cookie", session.Cookie); request.Headers.Add("X-Hosty-CSRF", session.Csrf);
-            request.Headers.Add("Origin", origin.ToString().TrimEnd('/'));
-            if (input.Body is { } body) request.Content = new StringContent(body.GetRawText(), Encoding.UTF8, "application/json");
-            async Task<CoreEnvironmentApiResponse> Send()
+            async Task<CoreEnvironmentApiResponse> Send(CancellationToken token)
             {
-                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-                return await ResultAsync(response, ct);
+                using var client = Client(uri.AbsolutePath.EndsWith("/preview-checks/run", StringComparison.Ordinal));
+                if (launch) client.Timeout = Timeout.InfiniteTimeSpan; // The launch deadline covers the body too.
+                using var request = new HttpRequestMessage(new HttpMethod(input.Method), uri);
+                request.Headers.Add("Cookie", session.Cookie); request.Headers.Add("X-Hosty-CSRF", session.Csrf);
+                request.Headers.Add("Origin", origin.ToString().TrimEnd('/'));
+                if (input.Body is { } body) request.Content = new StringContent(body.GetRawText(), Encoding.UTF8, "application/json");
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                return await ResultAsync(response, token);
+            }
+            if (launch && mcpWait is { } waitForResponse)
+            {
+                ct.ThrowIfCancellationRequested();
+                // Hand off only after all checks. The original POST owns the gate through completion,
+                // including when the MCP caller disconnects or gets a pending response.
+                releaseGate = false;
+                var operation = LaunchAsync(id, gate, Send);
+                try { return await operation.WaitAsync(waitForResponse, ct); }
+                catch (TimeoutException)
+                {
+                    if (operation.IsCompleted) return await operation;
+                    return new(202, JsonElement.Parse("""
+                        {"state":"pending","message":"App launch pending. Do not repeat the POST. Check GET /api/apps for launchProgress, runtimeState, health and lastError."}
+                        """));
+                }
             }
             // Keep environment -> source-owner lock order, also used by Finish when it releases
             // source consumers. The ordinary agent API gets the same check/writer serialization.
             if (idleOwner is null && input.Method == "POST" && uri.AbsolutePath.EndsWith("/preview-checks/run", StringComparison.Ordinal) && workspaces is not null)
                 idleOwner = (await workspaces.ListAsync(null, true, ct)).Workspaces.FirstOrDefault(w =>
                     w.Owner.UserId == record.Owner.UserId && (w.WorkspaceId == record.WorkspaceContext?.WorkspaceId || record.Request.WorktreeIds?.Contains(w.Id) == true))?.Owner;
-            return idleOwner is not null && workspaces is not null ? await workspaces.WithIdleSourceAsync(idleOwner, Send, ct) : await Send();
+            return idleOwner is not null && workspaces is not null ? await workspaces.WithIdleSourceAsync(idleOwner, () => Send(ct), ct) : await Send(ct);
         }
-        finally { if (serialize) gate.Release(); }
+        finally { if (releaseGate) gate.Release(); }
+    }
+
+    private async Task<CoreEnvironmentApiResponse> LaunchAsync(string id, SemaphoreSlim gate,
+        Func<CancellationToken, Task<CoreEnvironmentApiResponse>> send)
+    {
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(service.Stopping);
+            deadline.CancelAfter(TimeSpan.FromMinutes(10));
+            var result = await send(deadline.Token);
+            if (result.Status >= 400)
+                logger?.LogWarning("Child app launch in {EnvironmentId} returned HTTP {Status}.", id, result.Status);
+            return result;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            logger?.LogWarning("Child app launch in {EnvironmentId} lost its response ({Reason}).", id, ex.GetType().Name);
+            return new(502, JsonElement.Parse("""
+                {"state":"unknown","message":"Child launch response unavailable. Check GET /api/apps before taking further action."}
+                """));
+        }
+        finally { gate.Release(); }
     }
     public async Task<CoreEnvironmentApplications> ApplicationsAsync(SandboxActor actor, string id, CancellationToken ct)
     {
