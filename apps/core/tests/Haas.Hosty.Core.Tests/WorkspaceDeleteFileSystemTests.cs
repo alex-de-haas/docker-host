@@ -4,7 +4,7 @@ namespace Haas.Hosty.Core.Tests;
 
 public sealed partial class CoreLifecycleServiceTests
 {
-    private static async Task CreateDeleteDirectoryLink(string link, string target)
+    internal static async Task CreateDeleteDirectoryLink(string link, string target)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -14,7 +14,7 @@ public sealed partial class CoreLifecycleServiceTests
         // Junctions exercise Windows reparse points without requiring symlink privileges.
         // Both arguments are freshly allocated isolated test paths, never host resources.
         var start = new System.Diagnostics.ProcessStartInfo("cmd.exe") { UseShellExecute = false };
-        foreach (var argument in new[] { "/c", "mklink", "/J", link, target }) start.ArgumentList.Add(argument);
+        foreach (var argument in new[] { "/d", "/c", "mklink", "/J", link, target }) start.ArgumentList.Add(argument);
         var result = await ProcessRunner.RunAsync(start, TimeSpan.FromSeconds(10), default);
         Assert.Equal(0, result.ExitCode);
     }

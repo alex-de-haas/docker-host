@@ -179,6 +179,7 @@ public sealed partial class CoreLifecycleServiceTests
         await File.WriteAllTextAsync(file, "before");
         var plan = await f.Service.CreateRemovalPlanAsync("test.created", new(DeleteSource: true), default);
         Assert.Contains(plan.SourceReview!.Details, d => d.Contains("uncommitted changes"));
+        Assert.True(plan.SourceReview.DeletingUncommittedChanges);
         Assert.Contains(plan.SourceReview.Details, d => d.Contains("local only"));
         Assert.Contains(plan.SourceReview.Details, d => d.Contains("Integration into canonical source is not verified"));
         await File.WriteAllTextAsync(file, "after!");

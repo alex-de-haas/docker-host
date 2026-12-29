@@ -49,7 +49,7 @@ internal sealed class HostPathApprovalService(CoreDataPaths paths, AppRegistrySt
                 }
                 if (app.PrivateSources is not null)
                     await (privateSources ?? throw PrivateSourceService.Denied()).ValidateAsync(app.PrivateSources, ct);
-                var sourceReview = await new AppSourceSafety(paths, apps).ReviewAsync(id, false, ct);
+                var sourceReview = await new AppSourceSafety(paths, apps).ReviewAsync(id, removal: null, ct);
                 fingerprint.Add(sourceReview.Fingerprint);
                 details.AddRange(sourceReview.Details);
                 details.Add("Changing source selects a runtime folder. It does not move, overwrite or delete the previous source or retarget existing worktrees.");

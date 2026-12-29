@@ -21,12 +21,15 @@ internal interface IStorageFileSystem
 internal sealed partial class StorageFileSystem : IStorageFileSystem
 {
     public IEnumerable<StorageFileEntry> Walk(string root, CancellationToken ct)
+        => OperatingSystem.IsWindows() ? new StorageWindowsFileSystem().Walk(root, ct) : WalkUnix(root, false, ct);
+
+    // Removal must check every mount, even inside dependency directories. It needs neither the
+    // storage report's sorted, bounded list of siblings nor the contents of registry documents.
+    internal static bool HasUnsafeRemovalEntry(string root, CancellationToken ct)
+        => WalkUnix(root, true, ct).Any(entry => entry.Mount || entry.Error is not null);
+
+    private static IEnumerable<StorageFileEntry> WalkUnix(string root, bool forRemoval, CancellationToken ct)
     {
-        if (OperatingSystem.IsWindows())
-        {
-            foreach (var entry in new StorageWindowsFileSystem().Walk(root, ct)) yield return entry;
-            yield break;
-        }
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
         {
             yield return Error("", "filesystem_metadata_unavailable");
@@ -41,7 +44,7 @@ internal sealed partial class StorageFileSystem : IStorageFileSystem
             var mounts = MacMounts();
             if (mounts is null) { yield return Error("", "filesystem_metadata_unavailable"); yield break; }
             yield return new("", identity.Value.Device, identity.Value.Inode, identity.Value.Blocks * 512, 0, true, false, false);
-            foreach (var entry in WalkDirectory(rootFd, "", MountPathPolicy.ResolveRealPath(root), identity.Value, mounts, 0, ct))
+            foreach (var entry in WalkDirectory(rootFd, "", MountPathPolicy.ResolveRealPath(root), identity.Value, mounts, 0, forRemoval, ct))
                 yield return entry;
         }
         finally { Close(rootFd); }
@@ -114,15 +117,21 @@ internal sealed partial class StorageFileSystem : IStorageFileSystem
     }
 
     private static IEnumerable<StorageFileEntry> WalkDirectory(int fd, string relative, string root,
-        FileMetadata boundary, HashSet<string> mounts, int depth, CancellationToken ct)
+        FileMetadata boundary, HashSet<string> mounts, int depth, bool forRemoval, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (depth > 256) { yield return Error(relative, "depth_limit"); yield break; }
-        var names = ReadNames(fd, ct, out var enumerationError);
-        if (enumerationError is not null) yield return Error(relative, enumerationError);
-        foreach (var name in WithAppStateFirst(relative, names))
+        IEnumerable<string?> names;
+        if (forRemoval) names = EnumerateNames(fd, ct);
+        else
+        {
+            names = WithAppStateFirst(relative, ReadNames(fd, ct, out var enumerationError));
+            if (enumerationError is not null) yield return Error(relative, enumerationError);
+        }
+        foreach (var name in names)
         {
             ct.ThrowIfCancellationRequested();
+            if (name is null) { yield return Error(relative, "directory_unreadable"); yield break; }
             var path = relative.Length == 0 ? name : relative + "/" + name;
             var metadata = Stat(fd, name);
             if (metadata is null) { yield return Error(path, "entry_unreadable"); continue; }
@@ -132,11 +141,12 @@ internal sealed partial class StorageFileSystem : IStorageFileSystem
             var mount = m.Device != boundary.Device || (m.MountId != 0 && m.MountId != boundary.MountId)
                 || mounts.Contains(Path.Combine(root, path));
             byte[]? document = null;
-            if (!symbolic && !mount && (m.Mode & 0xf000) == 0x8000 && m.Size <= 1024 * 1024 && IsMetadata(path))
+            var isMetadata = !forRemoval && !symbolic && !mount && IsMetadata(path);
+            if (isMetadata && (m.Mode & 0xf000) == 0x8000 && m.Size <= 1024 * 1024)
                 document = ReadMetadata(fd, name, m);
             yield return new(path, m.Device, m.Inode, m.Blocks * 512, isDirectory ? 0 : m.Size,
                 isDirectory, symbolic, mount, document,
-                IsMetadata(path) && !symbolic && !mount && document is null ? "metadata_unreadable" : null);
+                isMetadata && document is null ? "metadata_unreadable" : null);
             if (!isDirectory || symbolic || mount) continue;
             var child = OpenAt(fd, name, DirectoryFlags);
             if (child < 0) { yield return Error(path, "directory_changed_or_unreadable"); continue; }
@@ -146,7 +156,7 @@ internal sealed partial class StorageFileSystem : IStorageFileSystem
                 if (opened is null || opened.Value.Device != m.Device || opened.Value.Inode != m.Inode
                     || opened.Value.MountId != m.MountId)
                 { yield return Error(path, "directory_changed"); continue; }
-                foreach (var entry in WalkDirectory(child, path, root, boundary, mounts, depth + 1, ct)) yield return entry;
+                foreach (var entry in WalkDirectory(child, path, root, boundary, mounts, depth + 1, forRemoval, ct)) yield return entry;
             }
             finally { Close(child); }
         }
@@ -156,14 +166,28 @@ internal sealed partial class StorageFileSystem : IStorageFileSystem
     private static string[] ReadNames(int fd, CancellationToken ct, out string? error)
     {
         error = null;
+        var names = new List<string>();
+        foreach (var name in EnumerateNames(fd, ct))
+        {
+            if (name is null) { error = "directory_unreadable"; break; }
+            if (names.Count >= 100_000) { error = "directory_entry_limit"; break; }
+            names.Add(name);
+        }
+        names.Sort(StringComparer.Ordinal);
+        return names.ToArray();
+    }
+
+    // A null entry distinguishes a failed enumeration from the end of the directory.
+    private static IEnumerable<string?> EnumerateNames(int fd, CancellationToken ct)
+    {
         var copy = Dup(fd);
         var directory = copy < 0 ? IntPtr.Zero : FdOpenDir(copy);
         if (directory == IntPtr.Zero)
         {
             if (copy >= 0) Close(copy);
-            error = "directory_unreadable"; return [];
+            yield return null;
+            yield break;
         }
-        var names = new List<string>();
         try
         {
             while (true)
@@ -174,18 +198,15 @@ internal sealed partial class StorageFileSystem : IStorageFileSystem
                     ? DarwinReadDir64(directory) : ReadDir(directory);
                 if (pointer == IntPtr.Zero)
                 {
-                    if (Marshal.GetLastPInvokeError() != 0) error = "directory_unreadable";
+                    if (Marshal.GetLastPInvokeError() != 0) yield return null;
                     break;
                 }
                 var name = Marshal.PtrToStringUTF8(IntPtr.Add(pointer, OperatingSystem.IsMacOS() ? 21 : 19));
                 if (string.IsNullOrEmpty(name) || name is "." or "..") continue;
-                if (names.Count >= 100_000) { error = "directory_entry_limit"; break; }
-                names.Add(name);
+                yield return name;
             }
         }
         finally { CloseDir(directory); }
-        names.Sort(StringComparer.Ordinal);
-        return names.ToArray();
     }
 
     // Installed group bindings must be observed before the contents of data and cache.

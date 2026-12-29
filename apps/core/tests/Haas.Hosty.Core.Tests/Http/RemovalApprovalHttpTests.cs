@@ -131,6 +131,40 @@ public sealed class RemovalApprovalHttpTests
         foreach (var file in DataFiles(host)) Assert.False(File.Exists(file));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FullRemoval_WarnsAboutUncommittedChangesAndAllowsConfirmation(bool hasCommit)
+    {
+        await using var host = await CoreHttpHarness.StartAsync();
+        using var app = await Setup(host);
+        var source = host.Services.GetRequiredService<CoreDataPaths>().ResolveManagedCheckoutPath(Target);
+        await DevelopmentWorkspaceService.Git(source, ["init"], default);
+        if (hasCommit)
+        {
+            await DevelopmentWorkspaceService.Git(source, ["add", "keep.txt"], default);
+            await DevelopmentWorkspaceService.Git(source,
+                ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Initial"], default);
+            await File.WriteAllTextAsync(Path.Combine(source, "keep.txt"), "unsaved draft");
+        }
+        var id = await Prepare(app, Internal, false);
+        (await app.PostAsJsonAsync($"{Internal}/{id}/submit", new { })).EnsureSuccessStatusCode();
+        using var browser = Browser(host);
+        var original = await browser.GetStringAsync($"/install/confirm/{id}");
+        Assert.DoesNotContain("permanently delete uncommitted changes", original);
+        using var changed = await DecideChoices(browser, id, original, "removal-options", deleteAll: true);
+        var review = await AssertRemovalForm(changed, "Removing app…");
+        Assert.Contains("permanently delete uncommitted changes", review);
+        Assert.Contains("Confirm removal", review);
+        Assert.True(Directory.Exists(source));
+
+        using var confirmed = await DecideChoices(browser, id, review, "approve", deleteAll: true);
+        confirmed.EnsureSuccessStatusCode();
+        Assert.Equal("succeeded", await Wait(host, id));
+        Assert.False(Directory.Exists(source));
+        Assert.Null(await Apps(host).GetAppAsync(Target));
+    }
+
     [Fact]
     public async Task RemovalReview_ShowsNoGitSourceAndRefusesEditsAfterConfirmation()
     {

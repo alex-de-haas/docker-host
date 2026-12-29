@@ -1,6 +1,6 @@
 ---
 created: 2026-09-18
-updated: 2026-12-20
+updated: 2026-12-29
 summary: A shared install dialog for Marketplace and Shell, with final authorization on a separate Core-origin confirmation page.
 components: [packages/app-sdk, apps/marketplace, apps/shell, apps/core]
 ---
@@ -154,8 +154,10 @@ App submit payloads cannot change cleanup flags.
 Full removal requires verified runtime shutdown. Core checks managed directory boundaries and
 does not follow links to external data. The registry lock fences state and secret writes through
 folder deletion. Incomplete cleanup is reported as a failure. Files already removed are not restored.
-Source deletion retains its bounded source review, repository admission and execution-time checks.
-Combining source deletion with ignored runtime errors or unverifiable source contents keeps
+Source deletion has no file count or byte limit. The second step warns about uncommitted changes
+in the managed checkout and allows confirmation. Core rechecks source and workspace facts under
+repository admission before deletion.
+Combining source deletion with ignored runtime errors or unverifiable source paths keeps
 the choices editable and shows a warning. Core withholds the confirmation action and revalidates
 the requesting app/user grants and checks the installation identity under the target lifecycle lock
 immediately before removal. Missing, reinstalled or changed targets require a new review. Audit
@@ -311,7 +313,8 @@ Verification at the same baseline passes:
   fresh impact/source facts, nonce/digest rotation, legacy frozen decisions and explicit runtime-state
   compatibility. Cover unsafe source choices, denial/replay, missing or reinstalled targets, revoked
   grants and trusted operator cleanup.
-- Verify that full removal clears extra app files without affecting link targets or sibling apps.
+- Verify that full removal warns about uncommitted changes and clears extra app files without
+  affecting link targets or sibling apps.
   Verify retention on failed runtime verification, edited source and ordinary uninstall.
 - Test both removal steps with default and changed choices, editing, double submission, the form
   script hash, progress until completion, error visibility and narrow layouts.
