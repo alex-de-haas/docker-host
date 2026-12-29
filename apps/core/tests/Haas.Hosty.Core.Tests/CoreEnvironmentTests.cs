@@ -1,9 +1,143 @@
 using Haas.Hosty.Core;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 
 namespace Haas.Hosty.Core.Tests;
 
 public sealed class CoreEnvironmentTests
 {
+    [Theory]
+    [InlineData("start")]
+    [InlineData("restart")]
+    public async Task McpLaunch_ReportsPendingAndKeepsOnePostAliveWhileInventoryRemainsReadable(string action)
+    {
+        using var f = new Fixture();
+        await using var child = TestChild();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posts = 0;
+        var path = $"/api/apps/example.widget/{action}";
+        child.MapPost(path, async (HttpContext http) =>
+        {
+            Interlocked.Increment(ref posts);
+            started.TrySetResult();
+            await finish.Task.WaitAsync(http.RequestAborted);
+            return action == "start" ? Results.Text("""{"result":"started"}""", "application/json")
+                : Results.Text("""{"code":"launch_failed"}""", "application/json", statusCode: 409);
+        });
+        child.MapGet("/api/apps", () => Results.Json(new
+        {
+            apps = new[] { new { id = "example.widget", launchProgress = new
+            {
+                stage = !finish.Task.IsCompleted ? "building" : action == "start" ? "ready" : "failed"
+            } } }
+        }));
+        var id = await f.ConnectAsync(child);
+        var access = new CoreEnvironmentAccess(f.Store, f.Service);
+        var gate = f.Service.Gate(id);
+        using var caller = new CancellationTokenSource();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var launch = new CoreEnvironmentApiRequest("POST", path);
+        var inventory = new CoreEnvironmentApiRequest("GET", "/api/apps");
+        async Task<string?> Stage()
+        {
+            var result = await access.SendMcpAsync(f.Actor, id, inventory, limit.Token);
+            return result.Body!.Value.GetProperty("apps")[0].GetProperty("launchProgress").GetProperty("stage").GetString();
+        }
+        try
+        {
+            var pending = await access.SendMcpAsync(f.Actor, id, launch, caller.Token, TimeSpan.Zero).WaitAsync(limit.Token);
+            Assert.Equal(202, pending.Status);
+            Assert.Equal("pending", pending.Body!.Value.GetProperty("state").GetString());
+            caller.Cancel();
+            await started.Task.WaitAsync(limit.Token);
+            Assert.Equal("building", await Stage());
+            await Assert.ThrowsAsync<SandboxException>(() => access.SendMcpAsync(new("other"), id, inventory, limit.Token));
+            var duplicate = await Assert.ThrowsAsync<SandboxException>(() => access.SendMcpAsync(f.Actor, id, launch, limit.Token));
+            Assert.Equal("environment_busy", duplicate.Code);
+            Assert.Equal(0, gate.CurrentCount);
+            Assert.Equal(1, posts);
+        }
+        finally
+        {
+            finish.TrySetResult();
+            await gate.WaitAsync(limit.Token);
+            gate.Release();
+        }
+        Assert.Equal(action == "start" ? "ready" : "failed", await Stage());
+        Assert.Equal(1, posts);
+    }
+
+    [Fact]
+    public async Task McpLaunch_PreservesFastErrorsAndCancelsPendingPostAtShutdown()
+    {
+        using var f = new Fixture();
+        await using var child = TestChild();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var aborted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        child.MapPost("/api/apps/example.missing/start", () =>
+            Results.Text("""{"code":"missing"}""", "application/json", statusCode: 404));
+        child.MapPost("/api/apps/example.widget/start", async (HttpContext http) =>
+        {
+            using var registration = http.RequestAborted.Register(() => aborted.TrySetResult());
+            started.TrySetResult();
+            await aborted.Task;
+        });
+        var id = await f.ConnectAsync(child);
+        var access = new CoreEnvironmentAccess(f.Store, f.Service);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var error = await access.SendMcpAsync(f.Actor, id, new("POST", "/api/apps/example.missing/start"), limit.Token);
+        Assert.Equal(404, error.Status);
+        Assert.Equal("missing", error.Body!.Value.GetProperty("code").GetString());
+        var pending = await access.SendMcpAsync(f.Actor, id, new("POST", "/api/apps/example.widget/start"), limit.Token, TimeSpan.Zero);
+        Assert.Equal(202, pending.Status);
+        await started.Task.WaitAsync(limit.Token);
+        await f.Service.ShutdownAsync(keep: true, limit.Token);
+        await aborted.Task.WaitAsync(limit.Token);
+        Assert.Equal(1, f.Service.Gate(id).CurrentCount);
+    }
+
+    [Theory]
+    [InlineData(true, "/api/apps/example.widget/stop")]
+    [InlineData(true, "/api/apps/example.widget/other/start")]
+    [InlineData(false, "/api/apps/example.widget/start")]
+    public async Task OnlyMcpAppLaunchesOutliveTheCallingRequest(bool mcp, string path)
+    {
+        using var f = new Fixture();
+        await using var child = TestChild();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        child.MapPost(path, async (HttpContext http) =>
+        {
+            started.TrySetResult();
+            await finish.Task.WaitAsync(http.RequestAborted);
+        });
+        var id = await f.ConnectAsync(child);
+        var access = new CoreEnvironmentAccess(f.Store, f.Service);
+        using var caller = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var input = new CoreEnvironmentApiRequest("POST", path);
+        var request = mcp ? access.SendMcpAsync(f.Actor, id, input, caller.Token, TimeSpan.Zero)
+            : access.SendAsync(f.Actor, id, input, caller.Token);
+        try
+        {
+            await started.Task.WaitAsync(caller.Token);
+            caller.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+            Assert.Equal(1, f.Service.Gate(id).CurrentCount);
+        }
+        finally { finish.TrySetResult(); }
+    }
+
+    private static WebApplication TestChild()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        return builder.Build();
+    }
+
     [Fact]
     public async Task SupervisorObservation_DetectsExitedCoreWithoutAnyInventoryRead()
     {
@@ -569,6 +703,21 @@ public sealed class CoreEnvironmentTests
             Store = new(CoreDataPaths.FromConfig(config)); Service = new(Store, Runtime, new Clock());
         }
         public Task<CoreEnvironmentView> Create() => Service.CreateAsync(Actor, new(Guid.NewGuid().ToString(), "QA"), default);
+        public async Task<string> ConnectAsync(WebApplication child)
+        {
+            await child.StartAsync();
+            var item = await Command(await Create(), "start");
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            var record = (await Store.ReadAsync(item.Id, default))!;
+            await Store.WriteAsync(record with
+            {
+                Port = new Uri(child.Urls.Single()).Port,
+                Process = new(process.Id, process.StartTime.ToUniversalTime())
+            }, default);
+            await JsonStorage.WriteAsync(Path.Combine(Store.Root(item.Id), "core", "parent-session.json"),
+                new CoreEnvironmentSession("hosty_session=test", "test"), true, default);
+            return item.Id;
+        }
         public Task<CoreEnvironmentView> Command(CoreEnvironmentView item, string kind)
             => Service.CommandAsync(Actor, item.Id, kind, new(Guid.NewGuid().ToString(), item.Revision), default);
         public void Dispose() { if (Directory.Exists(Root)) Directory.Delete(Root, true); }

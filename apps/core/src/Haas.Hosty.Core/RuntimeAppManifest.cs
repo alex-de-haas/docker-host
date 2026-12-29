@@ -1178,7 +1178,7 @@ internal sealed class AppManifestService(HttpClient? httpClient = null, PrivateS
             ? value.GetString()
             : null;
 
-    private static bool IsSafeIdentifier(string value)
+    internal static bool IsSafeIdentifier(string value)
         => AppIdPattern.IsMatch(value) &&
             value is not "." and not ".." &&
             CoreDataPaths.IsSafePathSegment(value);
