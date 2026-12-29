@@ -1148,7 +1148,7 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
 
     internal Task<string> Fetch(string repo, string repository, string branch, CancellationToken ct,
         SourceReadGrant? grant = null, bool refresh = true)
-        => Fetches.FetchAsync(repo, repository, branch, refresh, token => FetchTarget(repo, repository, branch, token, grant), ct,
+        => Fetches.FetchAsync(repository, branch, refresh, token => FetchTarget(repo, repository, branch, token, grant), ct,
             anonymous: grant is null);
 
     private async Task<string> FetchTarget(string repo, string repository, string branch, CancellationToken ct, SourceReadGrant? grant)
@@ -1157,18 +1157,19 @@ internal sealed partial class DevelopmentWorkspaceService(CoreDataPaths paths, A
         if (grant is null)
         {
             await PrivateSourceService.ValidateGitConfigAsync(repo, repository, ct);
-            await Git(repo, ["-c", "http.extraHeader=", "-c", "http.followRedirects=false", "fetch", "--no-tags", repository, "+refs/heads/" + branch + ":" + reference], ct);
+            await Git(repo, ["-c", "http.extraHeader=", "-c", "http.followRedirects=false", "fetch", "--no-tags", repository, "+refs/heads/" + branch + ":" + reference],
+                ct, timeout: AppSourceService.GitTimeout);
         }
         else await (privateSources ?? throw PrivateSourceService.Denied()).GitAsync(grant, repository, repo,
             ["fetch", "--no-tags", "--", repository, "+refs/heads/" + branch + ":" + reference], ct);
         return (await Git(repo, ["rev-parse", reference], ct)).StandardOutput.Trim();
     }
     internal static async Task<ProcessRunResult> Git(string cwd, string[] args, CancellationToken ct, bool allowFailure = false,
-        string? index = null, WorkspaceCommand? author = null, string? standardInput = null)
+        string? index = null, WorkspaceCommand? author = null, string? standardInput = null, TimeSpan? timeout = null)
     {
         var start = GitStartInfo(cwd, args, index, author);
         ProcessRunResult result;
-        try { result = await ProcessRunner.RunAsync(start, TimeSpan.FromSeconds(90), ct, 4 * 1024 * 1024, standardInput); }
+        try { result = await ProcessRunner.RunAsync(start, timeout ?? TimeSpan.FromSeconds(90), ct, 4 * 1024 * 1024, standardInput); }
         catch (System.ComponentModel.Win32Exception) { throw Error("git_unavailable", "Git is unavailable."); }
         if (result.TimedOut) throw Error("git_timeout", "Git timed out. Recover with the same request ID.");
         if (result.StandardOutput.Length > 4 * 1024 * 1024) throw Error("output_limit", "Git output exceeded the inspection limit.");

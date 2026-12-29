@@ -22,7 +22,7 @@ public sealed partial class CoreLifecycleServiceTests
         // fetch's freshness, as in the snapshot fixtures, without establishing anonymous access.
         // This isolated provider validates real reviewed grants; its file transport is refused by
         // production's HTTPS-only private Git configuration once the fetch window expires.
-        await workspaces.Fetches.FetchAsync(workspaces.RepositoryPath(workspace.Repository), workspace.Repository,
+        await workspaces.Fetches.FetchAsync(workspace.Repository,
             "main", true, _ => Task.FromResult(workspace.OriginalBase), default);
         var documents = new SourceDocumentService(fixture.Apps, workspaces, access);
         var entry = Assert.Single((await documents.ListRepositoriesAsync("admin", default)).Repositories);
