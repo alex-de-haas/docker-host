@@ -218,19 +218,23 @@ public sealed partial class CoreLifecycleServiceTests
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finish = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var count = 0;
-        var root = Path.Combine(Path.GetTempPath(), "hosty-fetch-" + Guid.NewGuid().ToString("N"));
         async Task<string> Fetch(CancellationToken ct) { Interlocked.Increment(ref count); started.SetResult(); return await finish.Task.WaitAsync(ct); }
-        var first = coordinator.FetchAsync(root, "one", "main", false, Fetch, default);
+        var first = coordinator.FetchAsync("one", "main", false, Fetch, default);
         await started.Task;
-        var second = coordinator.FetchAsync(root, "one", "main", true, Fetch, default);
-        Assert.Equal("other", await coordinator.FetchAsync(root, "two", "main", false, _ => Task.FromResult("other"), default));
+        using var reader = new CancellationTokenSource();
+        var read = coordinator.FetchAsync("one", "main", false, Fetch, reader.Token);
+        reader.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+        Assert.False(first.IsCompleted);
+        var second = coordinator.FetchAsync("one", "main", true, Fetch, default);
+        Assert.Equal("other", await coordinator.FetchAsync("two", "main", false, _ => Task.FromResult("other"), default));
         finish.SetResult("head");
         Assert.Equal("head", await first); Assert.Equal("head", await second); Assert.Equal(1, count);
-        Assert.Equal("head", await coordinator.FetchAsync(root, "one", "main", false, _ => throw new InvalidOperationException(), default));
+        Assert.Equal("head", await coordinator.FetchAsync("one", "main", false, _ => throw new InvalidOperationException(), default));
         Assert.Null(coordinator.LastFetched("one", "different"));
-        Assert.Equal("branch", await coordinator.FetchAsync(root, "one", "different", false, _ => Task.FromResult("branch"), default));
+        Assert.Equal("branch", await coordinator.FetchAsync("one", "different", false, _ => Task.FromResult("branch"), default));
         clock.UtcNow += SourceRepositoryFetchCoordinator.Interval;
-        Assert.Equal("fresh", await coordinator.FetchAsync(root, "one", "main", false, _ => Task.FromResult("fresh"), default));
+        Assert.Equal("fresh", await coordinator.FetchAsync("one", "main", false, _ => Task.FromResult("fresh"), default));
     }
 
     [Theory]

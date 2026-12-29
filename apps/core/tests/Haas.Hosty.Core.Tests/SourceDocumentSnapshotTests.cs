@@ -192,7 +192,7 @@ public sealed partial class CoreLifecycleServiceTests
         var head = (await RunGitAsync(origin, ["rev-parse", "HEAD"])).Trim();
         // A prior successful private transport populated this target. Once its TTL expires, an
         // unreachable private remote must refuse reads rather than treating cached bytes as fresh.
-        await workspaces.Fetches.FetchAsync(root, repository, "main", true, _ => Task.FromResult(head), default);
+        await workspaces.Fetches.FetchAsync(repository, "main", true, _ => Task.FromResult(head), default);
         var documents = new SourceDocumentService(fixture.Apps, workspaces, access);
         var entry = Assert.Single((await documents.ListRepositoriesAsync("admin", default)).Repositories);
         var first = await documents.ListDocumentsAsync(entry.Id, "admin", false, default);
@@ -214,7 +214,7 @@ public sealed partial class CoreLifecycleServiceTests
         Directory.CreateDirectory(root); await RunGitAsync(root, ["init", "--bare"]);
         await RunGitAsync(root, ["fetch", origin, "refs/heads/main:refs/hosty/targets/" + DevelopmentWorkspaceService.Hash("main")]);
         var head = (await RunGitAsync(origin, ["rev-parse", "HEAD"])).Trim();
-        await workspaces.Fetches.FetchAsync(root, repository, "main", true, _ => Task.FromResult(head), default);
+        await workspaces.Fetches.FetchAsync(repository, "main", true, _ => Task.FromResult(head), default);
         var documents = new SourceDocumentService(fixture.Apps, workspaces, access);
         var entry = Assert.Single((await documents.ListRepositoriesAsync("admin", default)).Repositories);
         Assert.Single((await documents.ListDocumentsAsync(entry.Id, "admin", false, default)).Documents);

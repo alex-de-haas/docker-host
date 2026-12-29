@@ -664,9 +664,8 @@ internal sealed partial class AppSourceService(CoreDataPaths paths, AppRegistryS
     private static async Task<string> RunGitAsync(string workingDirectory, IReadOnlyList<string> args, CancellationToken cancellationToken)
         => await RunGitProcessAsync(workingDirectory, args, cancellationToken);
 
-    // Git clone/fetch on small source repos should never approach this; it bounds a hung git (e.g. an
-    // interactive-credential prompt that the env vars in CreateGitStartInfo try to suppress).
-    private static readonly TimeSpan GitTimeout = TimeSpan.FromMinutes(10);
+    // Shared by source and workspace transfers to bound a hung Git process on large repositories.
+    internal static readonly TimeSpan GitTimeout = TimeSpan.FromMinutes(10);
 
     private static async Task<string> RunGitProcessAsync(string? workingDirectory, IReadOnlyList<string> args, CancellationToken cancellationToken)
     {

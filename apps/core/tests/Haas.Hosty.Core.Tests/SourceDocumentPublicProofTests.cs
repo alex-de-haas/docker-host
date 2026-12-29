@@ -9,15 +9,14 @@ public sealed partial class CoreLifecycleServiceTests
     {
         var clock = new FakeClock(DateTimeOffset.UtcNow);
         var coordinator = new SourceRepositoryFetchCoordinator(clock);
-        var root = Path.Combine(Path.GetTempPath(), "hosty-public-proof-" + Guid.NewGuid().ToString("N"));
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finish = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var anonymousCalls = 0;
         async Task<string> Private(CancellationToken ct) { started.SetResult(); return await finish.Task.WaitAsync(ct); }
         Task<string> Public(CancellationToken ct) { Interlocked.Increment(ref anonymousCalls); return Task.FromResult("public-head"); }
-        var privateRead = coordinator.FetchAsync(root, "repository", "main", false, Private, default);
+        var privateRead = coordinator.FetchAsync("repository", "main", false, Private, default);
         await started.Task;
-        var publicRead = coordinator.FetchAsync(root, "repository", "main", false, Public, default, anonymous: true);
+        var publicRead = coordinator.FetchAsync("repository", "main", false, Public, default, anonymous: true);
         Assert.False(publicRead.IsCompleted);
         Assert.Equal(0, anonymousCalls);
         finish.SetResult("private-head");
@@ -25,9 +24,9 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.Equal("public-head", await publicRead);
         Assert.Equal(1, anonymousCalls);
         Assert.True(coordinator.HasPublicProof("repository", "main", "public-head"));
-        await coordinator.FetchAsync(root, "repository", "main", true, _ => Task.FromResult("secret-head"), default);
+        await coordinator.FetchAsync("repository", "main", true, _ => Task.FromResult("secret-head"), default);
         Assert.False(coordinator.HasPublicProof("repository", "main", "public-head"));
-        await Assert.ThrowsAsync<AppLifecycleException>(() => coordinator.FetchAsync(root, "repository", "main", false,
+        await Assert.ThrowsAsync<AppLifecycleException>(() => coordinator.FetchAsync("repository", "main", false,
             _ => throw new AppLifecycleException("fixture_anonymous_denied", "Anonymous fetch refused."), default, anonymous: true));
         Assert.False(coordinator.HasPublicProof("repository", "main", "secret-head"));
     }
@@ -49,7 +48,7 @@ public sealed partial class CoreLifecycleServiceTests
         var head = (await RunGitAsync(origin, ["rev-parse", "HEAD"])).Trim();
         // Simulate the successful authenticated transport that populated the shared target before
         // the app's reviewed grant was cleared. No remote is started for this fixture.
-        await workspaces.Fetches.FetchAsync(root, repository, "main", true, _ => Task.FromResult(head), default);
+        await workspaces.Fetches.FetchAsync(repository, "main", true, _ => Task.FromResult(head), default);
         var entry = Assert.Single((await documents.ListRepositoriesAsync("bob", default)).Repositories);
         Assert.False(workspaces.Fetches.HasPublicProof(repository, "main", head));
         await Assert.ThrowsAsync<AppLifecycleException>(() => documents.ListDocumentsAsync(entry.Id, "bob", false, default));
