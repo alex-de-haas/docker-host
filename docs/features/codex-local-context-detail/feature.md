@@ -1,11 +1,12 @@
 ---
 created: 2026-11-04
-updated: 2026-11-06
+updated: 2026-12-29
 summary: Local Codex estimates for Hosty instructions and MCP definitions by server and tool, separate from the native context total.
-components: [apps/harness]
 ---
 
 # Codex Local Context Detail
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 The context indicator opens a local estimate dialog for Codex observations. The ring, percentage,
 used tokens, window and native observation time retain their existing meaning. Local source

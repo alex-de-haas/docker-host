@@ -1,8 +1,8 @@
 ---
 created: 2026-10-08
-updated: 2026-10-30
+updated: 2026-12-29
 summary: SDK-owned React overlay combines session and required-permission readiness, hides blocked content and preserves same-user state through recovery.
-components: [packages/app-sdk, apps/shell, apps/marketplace, apps/documents, apps/demo-app, apps/harness, apps/telemetry-ui]
+components: [packages/app-sdk, apps/shell, apps/marketplace, apps/documents, apps/demo-app, apps/telemetry-ui]
 ---
 
 # Hosty Overlay

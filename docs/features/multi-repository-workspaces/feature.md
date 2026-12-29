@@ -1,8 +1,8 @@
 ---
 created: 2026-11-27
-updated: 2026-11-27
+updated: 2026-12-29
 summary: One workspace prepares the named Git repositories of an installed application as separate worktrees.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Multi-Repository Application Workspaces

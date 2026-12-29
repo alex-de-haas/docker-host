@@ -12,7 +12,6 @@
         "default",
         "^default",
         "{workspaceRoot}/global.json",
-        "{workspaceRoot}/Directory.Build.props",
         "{workspaceRoot}/Directory.Build.targets",
         "{workspaceRoot}/NuGet.config",
         "{workspaceRoot}/scripts/HostyBuildIdentity.cs",

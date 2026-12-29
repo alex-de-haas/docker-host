@@ -1,11 +1,13 @@
 ---
 created: 2026-10-16
-updated: 2026-12-10
+updated: 2026-12-29
 summary: Harness combines conversations and workspace groups in Sessions, with shared navigation, multi-repository details, environment previews and verified lifecycle actions.
-components: [apps/harness, apps/core, apps/shell, packages/app-sdk]
+components: [apps/core, apps/shell, packages/app-sdk]
 ---
 
 # Harness Development UI
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Standalone Harness uses the SDK page navigation from its manifest, exposing Sessions, Tasks and the other declared pages.
 Wide windows show the page sidebar; narrow windows use the Page navigation drawer. Embedded

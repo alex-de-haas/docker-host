@@ -4,8 +4,6 @@
   "private": true,
   "license": "AGPL-3.0-only",
   "workspaces": [
-    "apps/harness",
-    "apps/harness/web",
     "apps/demo-app",
     "apps/marketplace",
     "apps/documents",
@@ -13,11 +11,7 @@
     "apps/telemetry-ui",
     "packages/app-sdk",
     "apps/opus",
-    "apps/desktop",
-    "packages/agent-provider-runtime",
-    "apps/codex-provider",
-    "apps/claude-code-provider",
-    "apps/ollama-provider"
+    "apps/desktop"
   ],
   "overrides": {
     "postcss": "^8.5.26"
@@ -26,9 +20,9 @@
     "test:integration": "node scripts/test-integration.mjs",
     "dev": "node scripts/dev-local.mjs",
     "check-versions": "node scripts/check-versions.mjs",
-    "lint": "npm run shell:lint && npm run demo-app:lint && npm run marketplace:lint && npm run telemetry-ui:lint && npm run harness:lint && npm run documents:lint && npm run opus:lint && npm run desktop:lint",
+    "lint": "npm run shell:lint && npm run demo-app:lint && npm run marketplace:lint && npm run telemetry-ui:lint && npm run documents:lint && npm run opus:lint && npm run desktop:lint",
     "build": "npm run core:build && npm run cli:build && npm run telemetry-backend:build && npm run marketplace:build && npm run telemetry-ui:build && npm run shell:build && npm run demo-app:build && npm run documents:build && npm run opus:build && npm run desktop:build",
-    "test": "npm run sdk:test && npm run sdk:dotnet:test && npm run core:test && npm run cli:test && npm run telemetry-backend:test && npm run marketplace:test && npm run telemetry-ui:test && npm run shell:test && npm run harness:test && npm run cardputer:test && npm run documents:test && npm run opus:test && npm run desktop:test",
+    "test": "npm run sdk:test && npm run sdk:dotnet:test && npm run core:test && npm run cli:test && npm run telemetry-backend:test && npm run marketplace:test && npm run telemetry-ui:test && npm run shell:test && npm run cardputer:test && npm run documents:test && npm run opus:test && npm run desktop:test",
     "ci": "npm run lint && npm run build && npm run test",
     "core:dev": "dotnet run --project apps/core/src/Haas.Hosty.Core/Haas.Hosty.Core.csproj --launch-profile dev",
     "core:build": "dotnet build apps/core/src/Haas.Hosty.Core/Haas.Hosty.Core.csproj",
@@ -40,8 +34,6 @@
     "telemetry-backend:build": "dotnet build apps/telemetry-backend/src/Haas.Hosty.TelemetryBackend/Haas.Hosty.TelemetryBackend.csproj",
     "telemetry-backend:test": "dotnet test apps/telemetry-backend/tests/Haas.Hosty.TelemetryBackend.Tests/Haas.Hosty.TelemetryBackend.Tests.csproj",
     "telemetry-backend:docker:build": "docker build -f apps/telemetry-backend/Dockerfile -t ghcr.io/alex-de-haas/hosty-telemetry-backend:latest .",
-    "harness:lint": "npm run lint --workspace @haas/hosty-harness && npm run lint --workspace @haas/hosty-harness-web",
-    "harness:test": "npm run test --workspace @haas/hosty-harness",
     "marketplace:dev": "npm run dev --workspace @haas/hosty-marketplace",
     "marketplace:build": "npm run build --workspace @haas/hosty-marketplace",
     "marketplace:lint": "npm run lint --workspace @haas/hosty-marketplace",
@@ -71,7 +63,6 @@
     "demo-app:docker:build:local": "docker build -f apps/demo-app/Dockerfile -t hosty-demo-app:dev .",
     "sdk:test": "npm run test --workspace @hosty-sdk/app",
     "sdk:dotnet:test": "dotnet test packages/app-sdk-dotnet/HostySdk.App.Tests/HostySdk.App.Tests.csproj",
-    "harness:build-web": "npm run build --workspace @haas/hosty-harness-web",
     "documents:dev": "npm run dev --workspace @haas/hosty-documents",
     "documents:build": "npm run build --workspace @haas/hosty-documents",
     "documents:start": "npm run start --workspace @haas/hosty-documents",
@@ -85,10 +76,7 @@
     "desktop:build": "npm run build --workspace @haas/hosty-desktop",
     "desktop:start": "npm run start --workspace @haas/hosty-desktop",
     "desktop:lint": "npm run lint --workspace @haas/hosty-desktop",
-    "desktop:test": "npm run test --workspace @haas/hosty-desktop",
-    "agent-providers:lint": "npm run lint --workspace @hosty/agent-provider-runtime && npm run lint --workspace @hosty/codex-provider && npm run lint --workspace @hosty/claude-code-provider && npm run lint --workspace @hosty/ollama-provider",
-    "agent-providers:test": "npm run test --workspace @hosty/agent-provider-runtime && npm run test --workspace @hosty/codex-provider && npm run test --workspace @hosty/claude-code-provider && npm run test --workspace @hosty/ollama-provider",
-    "agent-providers:doctor": "node packages/agent-provider-runtime/scripts/doctor.mjs"
+    "desktop:test": "npm run test --workspace @haas/hosty-desktop"
   },
   "devDependencies": {
     "@nx/dotnet": "24.1.1",

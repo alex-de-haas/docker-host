@@ -1,8 +1,8 @@
 ---
 created: 2026-10-31
-updated: 2026-12-11
+updated: 2026-12-29
 summary: Provider-owned conversation history with Core API/MCP read, sharing, lexical search, attachment access and explicit consumer-bound exports.
-components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Conversation History

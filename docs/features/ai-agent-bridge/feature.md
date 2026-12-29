@@ -1,6 +1,6 @@
 ---
 created: 2026-08-14
-updated: 2026-12-08
+updated: 2026-12-29
 summary: The umbrella model for Hosty's AI integration, covering component boundaries, execution profiles, token mechanics and the decision log.
 ---
 
@@ -209,8 +209,7 @@ upgrade a delegated token or the external client's access.
   was removed on 2026-08-17: no command ever spent it, and a login that logs into nothing is worse
   than none ([access-tokens](../access-tokens/feature.md)). The CLI is local-only, and a remote fleet
   is reached by running the CLI *on that host* over SSH.
-  Core's web API still accepts an access token as `Authorization: Bearer`, and other clients use it —
-  the Swift Shell signs in this way. Unlike the local channel's unconditional power, such a credential
+  Core's web API accepts an access token as `Authorization: Bearer`. The credential
   is bound to a Host user and role.
 
 ## Standing Constraints

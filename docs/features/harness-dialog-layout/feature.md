@@ -1,11 +1,12 @@
 ---
 created: 2026-10-30
-updated: 2026-10-30
+updated: 2026-12-29
 summary: Harness modal forms and choosers keep their headers and actions visible while only their central content scrolls.
-components: [apps/harness]
 ---
 
 # Harness Dialog Layout
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Harness dialogs use a bounded vertical layout: a non-scrolling title and explanation, a scrolling
 body, and non-scrolling primary actions. The close control stays visible beside the header. The

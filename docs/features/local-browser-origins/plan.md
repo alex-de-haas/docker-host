@@ -1,12 +1,14 @@
 ---
 status: In Progress
 created: 2026-09-30
-updated: 2026-10-10
+updated: 2026-12-29
 summary: Every local browser workflow works without a domain, DNS or configured public origin.
-components: [apps/core, apps/shell, packages/app-sdk, apps/harness]
+components: [apps/core, apps/shell, packages/app-sdk]
 ---
 
 # Local Browser Origins Without Public-Origin Configuration
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Goal
 

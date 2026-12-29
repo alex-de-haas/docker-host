@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-09-26
-updated: 2026-11-12
+updated: 2026-12-29
 summary: Evaluate AHP as a replaceable external client interface over Hosty's existing session implementation.
-components: [apps/harness]
 ---
 
 # AHP Client Interface For Hosty Sessions
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Goal And Owner Direction
 

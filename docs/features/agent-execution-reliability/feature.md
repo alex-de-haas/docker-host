@@ -1,11 +1,13 @@
 ---
 created: 2026-11-25
-updated: 2026-12-18
+updated: 2026-12-29
 summary: Provider-owned attempts, durable chat delivery and server-owned removal in the agent v2 execution protocol.
-components: [apps/core, apps/harness, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Agent execution reliability
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 The provider observes the exit of each agent and owns the cleanup of its descendants. A confirmed agent exit frees the conversation for its next turn. Harness owns the conversation and its transcript. Core binds the caller, actor, provider installation and exact command bytes. The [incident review](../../reviews/2026-11-25-provider-harness-reliability.md) traces the earlier contradictory stop messages, lost acknowledgements, stalled history and inconsistent workspace counts to the individual operations that produced them.
 

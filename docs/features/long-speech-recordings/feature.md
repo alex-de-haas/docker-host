@@ -1,11 +1,13 @@
 ---
 created: 2026-11-09
-updated: 2026-11-12
+updated: 2026-12-29
 summary: Chat dictation supports capability-aware recordings up to ten minutes with bounded transcription and cancellation.
-components: [apps/harness, packages/app-sdk]
+components: [packages/app-sdk]
 ---
 
 # Longer Chat Speech Recordings
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Capture And Upload
 

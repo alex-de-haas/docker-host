@@ -2,7 +2,7 @@
 created: 2026-10-17
 updated: 2026-12-29
 summary: Local Git app creation, child Core Docker preview, local acceptance, remote publication and versioned development guidance through Harness, MCP and CLI.
-components: [apps/core, apps/cli, apps/harness]
+components: [apps/core, apps/cli]
 ---
 
 # Local App Creation From Harness

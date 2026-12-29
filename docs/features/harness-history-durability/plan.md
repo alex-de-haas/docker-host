@@ -1,12 +1,13 @@
 ---
 status: In Progress
 created: 2026-12-07
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Store only finalized provider records in an append-only per-chat NDJSON transcript, keep streaming fragments in memory and process chats in parallel.
-components: [apps/harness]
 ---
 
 # Fast provider transcript delivery
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 This plan is stage A of a two-stage simplification. It changes only Harness and keeps the
 current provider protocol. Stage B (fragments without durable positions, no provider

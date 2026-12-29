@@ -1,8 +1,8 @@
 ---
 created: 2026-10-18
-updated: 2026-11-20
+updated: 2026-12-29
 summary: Core-owned execution selection runs installed packages or registered workspace manifests on ordinary app data, with scoped access review and recoverable lifecycle operations.
-components: [apps/core, apps/cli, apps/harness, apps/shell]
+components: [apps/core, apps/cli, apps/shell]
 ---
 
 # Development Controls For Existing Apps

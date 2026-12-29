@@ -1,11 +1,12 @@
 ---
 created: 2026-11-03
-updated: 2026-11-04
+updated: 2026-12-29
 summary: Claude context diagnostics expose estimated MCP definition tokens by server and tool, with loaded, deferred and unknown inclusion states.
-components: [apps/harness]
 ---
 
 # Claude MCP Context Detail
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Behavior
 

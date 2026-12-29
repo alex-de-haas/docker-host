@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-11-19
-updated: 2026-11-24
+updated: 2026-12-29
 summary: Connect an agent to its own child Core MCP server within the originating chat and active turn.
-components: [apps/core, apps/harness, packages/app-sdk, packages/agent-provider-runtime, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider]
+components: [apps/core, packages/app-sdk]
 ---
 
 # Connect agents to a child Core MCP server

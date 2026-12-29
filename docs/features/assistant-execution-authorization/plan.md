@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-10-09
-updated: 2026-10-29
+updated: 2026-12-29
 summary: Deferred execution-scoped credentials for assistant and external-agent source operations, independently of the workspace viewer.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Assistant Execution Authorization

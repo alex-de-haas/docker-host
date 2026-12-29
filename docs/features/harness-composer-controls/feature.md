@@ -1,11 +1,12 @@
 ---
 created: 2026-11-03
-updated: 2026-12-12
+updated: 2026-12-29
 summary: Responsive composer controls with a durable message stack, transcript suggestions, shared agent settings and capability-aware dictation.
-components: [apps/harness]
 ---
 
 # Compact Harness Composer Controls
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 The shared chat, workspace and embedded composer has one action row: Add, Agent settings,
 Provider limits when applicable, Context usage, Dictation and Send. While the agent is

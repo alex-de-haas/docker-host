@@ -1,7 +1,7 @@
 ---
 status: In Progress
 created: 2026-11-12
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Use Nx for affected PR checks, admit changes through protected main, publish daily on merge and manually promote verified releases to other channels.
 components: [.github, scripts, apps, packages, distribution]
 ---
@@ -45,8 +45,8 @@ to the trusted release jobs. Changes to `app-releases` and release tags must not
 ### The Nx graph
 
 Pin a compatible Nx version and use existing npm workspaces, package scripts and supported
-plugins. Represent ordinary .NET build/test dependencies through MSBuild. Expose NativeAOT,
-Swift/Xcode and Cardputer/ESP-IDF work as targets with their actual tools and platform
+plugins. Represent ordinary .NET build/test dependencies through MSBuild. Expose NativeAOT
+and Cardputer/ESP-IDF work as targets with their actual tools and platform
 requirements. Mark explicitly local acceptance suites as local, including the opt-in `tasks`
 suite. Keep local contributor commands usable and give shared prerequisites one execution per
 compatible runner environment.
@@ -184,7 +184,7 @@ previously published releases against the evidence format under which they were 
 1. Compare the Nx plan with recorded changes before giving it control of runner allocation.
    Replay #885, an SDK/lockfile update, a shared theme edit, a linked C# source change, a
    docs-only edit and a real Documents parser change. Record the expected tasks and omissions.
-   For #885 the known local acceptance scripts must not allocate Swift, NativeAOT or firmware jobs.
+   For #885 the known local acceptance scripts must not allocate NativeAOT or firmware jobs.
 2. On two fresh GitHub runners, compare the same cacheable task cold and warm, deleting local
    outputs before restoration. Run its consumer, then change an input and verify a miss. Test
    PR cache isolation, backend outage and failed commands. Separate task savings from runner

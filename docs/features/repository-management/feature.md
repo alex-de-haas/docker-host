@@ -1,8 +1,8 @@
 ---
 created: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-29
 summary: Core MCP looks up, lists and creates empty GitHub repositories with the acting user's selected connection.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # GitHub repository management

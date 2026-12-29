@@ -114,7 +114,7 @@ public sealed class DistributionAppsProviderTests : IDisposable
 
         Assert.Equal("embedded default", result.Source);
         Assert.Empty(result.Problems);
-        Assert.Equal(4, result.Apps.Count);
+        Assert.Equal(3, result.Apps.Count);
         Assert.All(result.Apps, entry => {
             Assert.Null(entry.ManifestRef);
             Assert.Contains("/app-releases/apps/", entry.FeedsUrl, StringComparison.Ordinal);
@@ -122,7 +122,7 @@ public sealed class DistributionAppsProviderTests : IDisposable
         });
         Assert.False(result.Apps.Single(entry => entry.Id == "hosty.telemetry").DefaultEnabled);
         // The assistant stays optional: never auto-installed by the boot bootstrap.
-        Assert.False(result.Apps.Single(entry => entry.Id == "hosty.harness").DefaultEnabled);
+        Assert.DoesNotContain(result.Apps, entry => entry.Id == "hosty.harness");
     }
 
     [Fact]

@@ -24,12 +24,10 @@ node assets/hosty-brand/build-assets.mjs --web-only
 
 Requires Node.js 24 and the repository's `sharp` dependency. The command rewrites
 the SVG masters, PNG variants, ICO, preview sheet and public favicons for Shell, Desktop,
-Documents, Harness, Marketplace and Telemetry. Each app gets `favicon.svg`, `favicon-light.svg`,
+Documents, Marketplace and Telemetry. Each app gets `favicon.svg`, `favicon-light.svg`,
 `favicon-dark.svg` and `favicon.ico`, derived from its own `assets/icon.svg` cells and accent.
 Shell also gets its own tiled `apple-touch-icon.png`. Use `--favicons-only` to regenerate just
-these browser app files. **`--web-only` preserves
-every Swift AppIcon file.** Without that flag, the existing native generation
-branch also runs; native outputs require their own approved scope and version change.
+these browser app files. The default command and `--web-only` generate the same web assets.
 
 `wordmark.json` records the bundled font SHA-256, weight and glyph paths. The
 generator refuses a changed font until the outlines are regenerated:

@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-10-23
-updated: 2026-11-06
+updated: 2026-12-29
 summary: Context estimates by source, MCP server and tool, with correlated LLM-call tokens, timing and cache observations.
-components: [apps/harness]
 ---
 
 # Context Token Accounting By Source
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Goal And Owner Direction
 

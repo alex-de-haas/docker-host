@@ -1,8 +1,8 @@
 ---
 created: 2026-09-28
-updated: 2026-10-07
+updated: 2026-12-29
 summary: Core reads private repository manifests and sources through explicitly selected personal provider connections.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Private App Sources

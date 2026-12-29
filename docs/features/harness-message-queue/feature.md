@@ -1,11 +1,12 @@
 ---
 created: 2026-11-09
-updated: 2026-12-14
+updated: 2026-12-29
 summary: Harness confirms composer submissions to a durable ordered queue with immutable attachments and edit reservations.
-components: [apps/harness]
 ---
 
 # Harness Message Queue
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Harness owns an ordered queue for each ordinary conversation. Send moves the submitted snapshot
 into a stack above the composer; another message can be composed and queued while the agent works.

@@ -1,8 +1,8 @@
 ---
 created: 2026-09-27
-updated: 2026-12-11
+updated: 2026-12-29
 summary: Logical workspaces group repository worktrees with explicit session membership, compatible Git operations and an authorized inspection API.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Assistant Session Workspaces

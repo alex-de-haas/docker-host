@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-11-16
-updated: 2026-12-04
+updated: 2026-12-29
 summary: One continuing assistant that discusses requests, delegates work quietly, reports progress and remembers across interactions and channels.
-components: [apps/harness]
 ---
 
 # Personal Assistant
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 The owner wants to pick up a conversation naturally the next day. They can add a detail
 while work is underway, ask about another subject and get a useful answer while the first request

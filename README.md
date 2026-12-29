@@ -238,11 +238,8 @@ Hosty is licensed under the [GNU Affero General Public License v3.0](LICENSE) (A
 
 In short: you are free to use, self-host, modify, and redistribute Hosty — including for personal and internal commercial use. If you distribute a modified version, or run one that users interact with over a network — whether they are external customers or people inside your organization — you must offer those users its source code under the same license. For commercial licensing outside these terms, contact the author.
 
-### Hosty Harness replacement
+### Harness and agent providers
 
-The former AI Gateway is now **Hosty Harness** (`hosty.harness`, `apps/harness`). Update in order:
-Core/CLI **0.110.0+**, Shell **0.85.0+**, then uninstall `hosty.ai-gateway` and install Harness
-**0.35.1+** fresh. Confirm its role/permissions, configure providers again and select it in Shell.
-The old `apps/ai-gateway` manifest/feed URLs are retired; no aliases, state migration or credential
-import are provided. Reconnect external MCP clients to the newly assigned Harness endpoint.
-See the [contract and replacement procedure](docs/features/hosty-harness-rename/feature.md).
+[Harness, Codex, Claude Code and Ollama](https://github.com/alex-de-haas/harness) ship separately.
+Marketplace lists `haas.harness`, `haas.codex-provider`, `haas.claude-code-provider` and
+`haas.ollama-provider`. Removing the old listings leaves installed apps and their data intact.

@@ -1,11 +1,12 @@
 ---
 created: 2026-11-06
-updated: 2026-11-06
+updated: 2026-12-29
 summary: Transcript-derived MCP call counts and conservative outcomes separated from context and definition estimates.
-components: [apps/harness]
 ---
 
 # Recorded MCP Call Diagnostics
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 The Harness context dialog starts with recorded MCP calls grouped by server and tool, with counts
 for completed, failed/refused, cancelled and unknown outcomes. It opens from the composer even when

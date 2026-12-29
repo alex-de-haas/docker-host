@@ -1,11 +1,12 @@
 ---
 created: 2026-10-27
-updated: 2026-11-11
+updated: 2026-12-29
 summary: Harness local production starts reuse isolated compiled API and worker bundles with a static UI and locked runtime dependencies.
-components: [apps/harness]
 ---
 
 # Harness Local Production Runtime
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Preparation And Start
 

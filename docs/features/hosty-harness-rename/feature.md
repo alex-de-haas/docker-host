@@ -1,15 +1,15 @@
 ---
 created: 2026-09-27
-updated: 2026-10-21
-summary: Hosty Harness replaces the former AI Gateway as the administrator assistant and MCP facade app.
-components: [apps/harness, apps/core, apps/shell]
+updated: 2026-12-29
+summary: Assistant discovery and the integration contract retained after retirement of the bundled Hosty Harness.
+components: [apps/core, apps/shell]
 ---
 
 # Hosty Harness Integration
 
-Hosty Harness (`hosty.harness`, `apps/harness`) is the optional administrator assistant and MCP facade.
-It continues the former Gateway release line at 0.35.1. Core/CLI 0.110.0, Shell 0.85.0 and
-`@hosty-sdk/app` 0.16.1 carry the matching integration. Historical feature-folder names remain stable.
+[Harness](https://github.com/alex-de-haas/harness) ships independently as `haas.harness`.
+The historical `hosty.harness` app is retired. The contract below describes its integration
+with Core and Shell and the assistant interface used by clients.
 Session storage, provider connections, conversation naming and UI belong to Harness. Core owns
 identity, installation, lifecycle and discovery. This integration does not implement AHP or the
 separate [development-session workspace plan](../assistant-development-sessions/plan.md).
@@ -141,30 +141,10 @@ GET of a removed record returns 404. Retained cancelled/expired records remain i
 
 ## Operator Transition
 
-This is a coordinated breaking replacement without aliases, data migration or credential import.
-Wait until matching artifacts are available; one merged PR does not make publication atomic.
-
-1. Update Core/CLI to 0.110.0 or later and verify readiness. Its distribution descriptor points to
-   the new manifest/feed and identity.
-2. Update Shell to 0.85.0 or later. Assistant actions can remain unavailable during the pause;
-   the rest of Shell works. A stale stored selection requires choosing the new assistant.
-3. Uninstall `hosty.ai-gateway`, then install `hosty.harness` from
-   `apps/harness/manifest.json` (or its published main URL). Review/confirm the assistant role and
-   `apps.skills.read`, configure provider connections anew, and select Harness in Shell.
-4. Discover the new app's assigned endpoint; do not assume the old origin or port. Re-register
-   Codex and Claude MCP clients and the Hosty connector/plugin against that Harness facade's
-   `/mcp` resource, then authorize fresh credentials. Old tokens and grants are not imported.
-
-The old raw `main/apps/ai-gateway/manifest.json` and `feeds.json` paths are removed. They return 404
-rather than a different app ID, frozen copy or redirect. Old app update checks and old Core
-installers can report unavailable sources and must follow the order above. The old installation's
-sessions/settings are not preserved by this replacement. Normal subsequent Harness updates use its
-own manifest/feed and retain its app identity. The MCP facade remains in Harness.
-
-For local/source verification use Core-managed install/start with the `dev` runtime, rebuild the
-static web export after UI edits, and open through Core/Shell. Native Apple/Cardputer clients have
-no hard-coded Gateway discovery contract to migrate in this slice; external MCP registrations use
-the actual resolved facade resource. No live operator installation is replaced by development tests.
+Marketplace advertises the independent Harness and providers. The retired app IDs have no
+automatic replacement. Removing their catalog entries does not change installed applications,
+permissions, credentials or conversations. Review the selected assistant and its permissions
+when installing a separate implementation.
 
 ## Verification At Delivery
 

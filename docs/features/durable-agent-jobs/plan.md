@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-10-26
-updated: 2026-11-18
+updated: 2026-12-29
 summary: Durable jobs and recoverable Harness sessions with scheduling, bounded context, same-provider continuation, budgets and decision waits.
-components: [apps/harness, apps/core, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Durable Agent Jobs And Continuation

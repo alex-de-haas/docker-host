@@ -1,8 +1,8 @@
 ---
 created: 2026-09-28
-updated: 2026-11-30
+updated: 2026-12-29
 summary: Shell manages personal GitHub accounts and Git identity through Core-owned connections and narrow app permissions.
-components: [apps/core, apps/shell, apps/harness]
+components: [apps/core, apps/shell]
 ---
 
 # User Profile And Provider Connections

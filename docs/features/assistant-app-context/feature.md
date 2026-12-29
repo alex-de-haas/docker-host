@@ -1,8 +1,8 @@
 ---
 created: 2026-09-16
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Administrators and session-bound agents manage up to 16 descriptive app associations independently of source preparation and execution grants.
-components: [apps/harness, apps/shell]
+components: [apps/shell]
 ---
 
 # Assistant App Context

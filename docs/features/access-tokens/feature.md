@@ -1,21 +1,15 @@
 ---
 created: 2026-07-31
-updated: 2026-10-21
+updated: 2026-12-29
 summary: Device-flow access tokens that let clients without a browser engine sign in to Core, with Shell metadata management and compact trusted Core credential actions.
-components: [apps/core, apps/shell, apps/shell-swift]
+components: [apps/core, apps/shell]
 ---
 
 # Access Tokens — Credentials For Clients Without A Browser
 
-Core accepts a session as `Authorization: Bearer <session id>`, but a session could once only be created
-by posting Core's HTML login form — which is why the Swift Shell used to sign in through a `WKWebView`
-on `/login`. A client with no browser engine had no way in at all.
-
-Two ways in now exist. A device shows a short code and someone approves it on Core `/account/device`; or a credential is
-created on that Core page directly and its value shown once. Both produce the same thing. The Swift Shell is
-the consumer — it signs in this way rather than in a web view, because an embedded web view is where a
-saved password cannot be reached ([swift-shell](../swift-shell/feature.md)). `hosty login` was the
-first, and was removed on 2026-08-17; see below.
+Core accepts a session as `Authorization: Bearer <session id>`. A device can show a short
+code for approval on Core `/account/device`. Users can also create a credential on that
+page and copy its value once. Both flows produce the same credential type.
 
 ## One credential type, marked by kind
 
@@ -166,11 +160,8 @@ order would strand every entry permanently.
 The notice it prints says what it did not do: deleting the local copy does **not** revoke the
 credential, which stays valid on the host until it is revoked in Shell.
 
-Nothing on the Core side changed. The device flow, manual credentials, `Kind`, revocation and the
-logout cascade are all untouched and all in use — Shell approves device requests, and the Swift Shell
-signs in this way rather than in a web view
-([DeviceLogin.swift](../../../apps/shell-swift/HostyKit/Sources/HostyKit/DeviceLogin.swift)). An
-access token remains usable by the Cardputer console, a script, or `curl`.
+Core supports device authorization, manual credentials, revocation and the logout cascade.
+An access token works with the Cardputer console, scripts and `curl`.
 
 The CLI's trusted local control channel is untouched. It remains the bootstrap path before any user
 exists and the recovery path when every credential is lost.

@@ -2,7 +2,7 @@
 """Native Core activation/Return acceptance with isolated users, Git source and data.
 
 Build Core and CLI in Debug first, then run with repository path and optional scenario:
-return (default), stop-failure, auto, cancel, direct, catalog, documents, sessions, desktop, agent-providers. The catalog scenario verifies
+return (default), stop-failure, auto, cancel, direct, catalog, documents, desktop, core-mcp. The catalog scenario verifies
 read-only Core workspace discovery without an activation or runtime switch. The direct scenario verifies
 workspace-to-workspace handover, same-workspace restart continuity and baseline Return. --managed runs inside a parent-owned child
 Core and requires the local Docker engine for the supported child environment lifecycle.
@@ -13,6 +13,9 @@ import urllib.request, urllib.error, urllib.parse, http.cookiejar, http.server
 
 workspace = pathlib.Path(sys.argv[1]).resolve()
 scenario = sys.argv[2] if len(sys.argv)>2 else 'return'
+if scenario not in ('return', 'stop-failure', 'auto', 'cancel', 'direct', 'catalog', 'documents', 'desktop',
+                    'core-mcp', 'skills', 'shell', 'observability', 'storage-layout'):
+    sys.exit('Unknown workspace acceptance scenario: ' + scenario)
 # Git for Windows bounds linked-worktree administrative paths even with long file paths enabled.
 base = pathlib.Path(tempfile.mkdtemp(prefix='hwa-' if os.name == 'nt' else 'hosty-activation-'))
 managed = '--managed' in sys.argv
@@ -21,7 +24,7 @@ child_id = None
 windows = os.name == 'nt'
 # Windows can resolve the fixture's *.localhost app URL to ::1 alone, while
 # Docker publishes this test service on IPv4. Preserve the advertised Host and cookies.
-if windows and scenario in ('sessions', 'pull-requests', 'shell'):
+if windows and scenario == 'shell':
     resolve = socket.getaddrinfo
     def resolve_fixture(host, *args, **kwargs):
         if isinstance(host, str) and host.endswith('.localhost'):
@@ -244,11 +247,6 @@ try:
         if not source.is_file(): continue
         destination=remote/name; destination.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(source,destination)
-    if scenario == 'agent-providers':
-        # Commit a self-contained public-SDK consumer; its managed checkout needs no npm install
-        # or Harness/native-runtime modules to run before Harness is installed.
-        run(['node', workspace/'scripts/build-agent-consumer-fixture.mjs',
-            remote/'scripts/fixtures/agent-consumer/main.mjs'], workspace)
     if scenario == 'direct':
         # A separate native service verifies keep-apps adoption through each Core replacement.
         (remote/'acceptance-idle.cjs').write_text("require('node:fs').writeFileSync(process.argv[2], String(process.pid)); setInterval(()=>{}, 1000);\n")
@@ -300,8 +298,9 @@ try:
     if managed:
         parent = (root, origin, jar, browser, csrf)
         environment_request = {'requestId':str(uuid.uuid4()), 'label':'Workspace activation acceptance', 'mode':'source', 'projectPath':str(workspace/project)}
-        if scenario == 'pull-requests':
-            environment_request['projectPath'] = str(workspace/'apps/core/tests/Haas.Hosty.PrAcceptance/Haas.Hosty.PrAcceptance.csproj')
+        if scenario == 'core-mcp':
+            # Exercise the same freshly built Core as the test parent with a new, empty registry.
+            environment_request.update(mode='current', projectPath=None)
         if scenario == 'documents':
             child_mode = os.environ.get('HOSTY_DOCUMENTS_CHILD_MODE', 'source')
             assert child_mode in ('source', 'current'), 'Documents comparison supports source or current Core only'
@@ -335,31 +334,17 @@ try:
         check(globals())
         success = True
         sys.exit(0)
-    if scenario == 'codex-storage':
-        assert managed, 'Codex storage acceptance requires a managed child Core'
+    if scenario == 'core-mcp':
+        assert managed, 'Core MCP acceptance requires a managed child Core'
         sys.dont_write_bytecode = True
-        from codex_storage_acceptance import check
-        check(globals())
-        success = True
-        sys.exit(0)
-    if scenario == 'agent-cutover':
-        assert managed, 'Execution cutover acceptance requires a managed child Core'
-        sys.dont_write_bytecode = True
-        from execution_cutover_acceptance import check
-        check(globals())
+        from core_mcp_acceptance import empty_core
+        empty_core(globals())
         success = True
         sys.exit(0)
     if scenario == 'skills':
         assert managed, 'Skills acceptance requires a managed child Core'
         sys.dont_write_bytecode = True
         from skills_acceptance import check
-        check(globals())
-        success = True
-        sys.exit(0)
-    if scenario == 'pull-requests':
-        assert managed, 'PR acceptance requires a managed child Core'
-        sys.dont_write_bytecode = True
-        from pull_requests_acceptance import check
         check(globals())
         success = True
         sys.exit(0)
@@ -380,16 +365,6 @@ try:
         check(globals())
         success = True
         sys.exit(0)
-    if scenario in ('harness-local', 'feedback', 'agent-providers', 'native-storage'):
-        assert managed, 'Harness local acceptance requires a managed child Core'
-        import importlib.util
-        sys.dont_write_bytecode = True
-        spec = importlib.util.spec_from_file_location('harness_local_acceptance', workspace/'apps/harness/test/local_runtime_acceptance.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        module.check(globals())
-        success = True
-        sys.exit(0)
     if scenario == 'desktop':
         assert managed, 'Desktop acceptance requires a managed child Core'
         sys.dont_write_bytecode = True
@@ -401,20 +376,6 @@ try:
         assert managed, 'Documents acceptance requires a managed child Core'
         sys.dont_write_bytecode = True
         from documents_acceptance import check
-        check(globals())
-        success = True
-        sys.exit(0)
-    if scenario == 'tasks':
-        assert managed, 'Task acceptance requires a managed child Core'
-        sys.dont_write_bytecode = True
-        from tasks_acceptance import check
-        check(globals())
-        success = True
-        sys.exit(0)
-    if scenario == 'sessions':
-        assert managed, 'Session acceptance requires a managed child Core'
-        sys.dont_write_bytecode = True
-        from workspace_sessions_acceptance import check
         check(globals())
         success = True
         sys.exit(0)

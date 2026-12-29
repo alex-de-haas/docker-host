@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { affectedPlan, changedPaths, gateErrors, requiredGroups } from './ci-pr.mjs';
 
-const planned = { node: ['app'], dotnet: [], 'native-aot': [], providers: [], rust: [], swift: [], cardputer: [], workflow: [] };
+const planned = { node: ['app'], dotnet: [], 'native-aot': [], rust: [], cardputer: [], workflow: [] };
 const results = Object.fromEntries(['changes', 'versions', 'docs', 'ci-policy', 'node'].map(job => [job, { result: 'success' }]));
 for (const job of Object.keys(planned).filter(key => key !== 'node')) results[job] = { result: 'skipped' };
 
@@ -18,7 +18,7 @@ test('only a complete planned result can pass the required check', () => {
     }
   }
   assert.notDeepEqual(gateErrors(null, results), []);
-  assert.notDeepEqual(gateErrors(planned, { ...results, swift: { result: 'cancelled' } }), []);
+  assert.notDeepEqual(gateErrors(planned, { ...results, cardputer: { result: 'cancelled' } }), []);
 });
 
 test('a planned Rust project requires a successful Rust job', () => {
@@ -37,7 +37,7 @@ test('grouped targets use exactly one capability and exclude task prerequisites'
     } } };
   }
   assert.deepEqual(requiredGroups(graph(['pr:node'])), planned);
-  for (const tags of [[], ['pr:node', 'pr:swift']]) {
+  for (const tags of [[], ['pr:node', 'pr:rust']]) {
     assert.throws(() => requiredGroups(graph(tags)), /one runner capability/);
   }
 });
@@ -55,16 +55,25 @@ test('PR planning reports both sides of renames and rejects unowned changes', ()
   try {
     git('init', '-q');
     writeFileSync(join(root, 'README.md'), 'documentation');
+    const app = join(root, 'apps', 'retired');
+    mkdirSync(app, { recursive: true });
+    writeFileSync(join(app, 'project.json'), '{"name":"retired"}');
+    writeFileSync(join(app, 'main.txt'), 'retired source');
     const base = commit('base');
+    rmSync(app, { recursive: true });
+    const removed = commit('remove standalone project');
+    process.chdir(root);
+    assert.deepEqual(affectedPlan(base, removed, () => graph).paths, ['apps/retired/main.txt', 'apps/retired/project.json']);
+    mkdirSync(app);
+    writeFileSync(join(app, 'new.txt'), 'no project');
     renameSync(join(root, 'README.md'), join(root, 'unowned name.txt'));
     for (const directory of ['scripts', 'shared']) {
       mkdirSync(join(root, directory));
       writeFileSync(join(root, directory, 'unowned.mjs'), 'export {};');
     }
     const head = commit('rename');
-    process.chdir(root);
-    assert.deepEqual(changedPaths(base, head), ['README.md', 'scripts/unowned.mjs', 'shared/unowned.mjs', 'unowned name.txt']);
-    assert.throws(() => affectedPlan(base, head, () => graph), /scripts\/unowned\.mjs.*shared\/unowned\.mjs.*unowned name\.txt/);
+    assert.deepEqual(changedPaths(removed, head), ['README.md', 'apps/retired/new.txt', 'scripts/unowned.mjs', 'shared/unowned.mjs', 'unowned name.txt']);
+    assert.throws(() => affectedPlan(base, head, () => graph), /apps\/retired\/new\.txt.*scripts\/unowned\.mjs.*shared\/unowned\.mjs.*unowned name\.txt/);
     assert.throws(() => affectedPlan(head, base, () => graph), /tested PR merge checkout/);
   } finally {
     process.chdir(previous);

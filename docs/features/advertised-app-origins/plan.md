@@ -1,7 +1,7 @@
 ---
 status: Draft
 created: 2026-07-30
-updated: 2026-07-30
+updated: 2026-12-29
 summary: Advertise endpoints already published beyond loopback at one host-wide address that other devices can use.
 components: [apps/core, apps/shell]
 ---
@@ -144,8 +144,6 @@ Shell and native client keeps serving the old URLs until something else forces a
 ### Phase 2 — Clients
 
 - Shell: the field in the Settings Core tab; loopback-only marked where an endpoint URL is offered.
-- Native client: exact diagnosis from bind scope, replacing the heuristic
-      [swift-shell](../swift-shell/feature.md) ships.
 
 ### Phase 3 — Decision from open question 1
 
@@ -182,7 +180,6 @@ Shell and native client keeps serving the old URLs until something else forces a
 
 ## Links
 
-- [Swift Shell](../swift-shell/feature.md) — the client blocked by this on a LAN; ships the diagnosis.
 - [Automatic Runtime App Ports](../automatic-runtime-app-ports/feature.md) — bind scopes, endpoint URL
   projection, `publicOrigin`.
 - [Auth And Gateway Model](../auth-gateway/feature.md) — the redirect allowlist, and the standing

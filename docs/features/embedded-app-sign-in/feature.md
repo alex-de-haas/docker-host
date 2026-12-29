@@ -1,11 +1,13 @@
 ---
 created: 2026-10-05
-updated: 2026-10-11
+updated: 2026-12-29
 summary: Embedded apps keep their own per-tab sign-in grant and sign in silently through Core without Shell handling their codes.
 components: [apps/core, apps/shell, packages/app-sdk]
 ---
 
 # Embedded App Sign-In
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Embedded apps keep their own sign-in grant for the tab and attempt silent initial sign-in directly
 through Core. Shell mounts only the selected workspace and destroys its frame when the user leaves;

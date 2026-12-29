@@ -1,11 +1,13 @@
 ---
 created: 2026-10-16
-updated: 2026-11-11
+updated: 2026-12-29
 summary: Harness expires reconciled chats, protects attached development sessions and recovers previously accepted cleanup without deleting shared source implicitly.
-components: [apps/harness, apps/core]
+components: [apps/core]
 ---
 
 # Harness Session Retention
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Settings And Eligibility
 

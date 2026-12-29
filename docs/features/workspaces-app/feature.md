@@ -1,8 +1,8 @@
 ---
 created: 2026-10-09
-updated: 2026-10-20
+updated: 2026-12-29
 summary: Retirement of the standalone Workspaces app; Core workspace inspection and Harness agent sandbox workflows remain available.
-components: [apps/core, apps/harness, apps/shell]
+components: [apps/core, apps/shell]
 ---
 
 # Workspaces App Retirement

@@ -1,6 +1,6 @@
 ---
 created: 2026-07-30
-updated: 2026-11-13
+updated: 2026-12-29
 summary: Shell routes, role-specific home, sidebar app launchers and phone navigation.
 components: [apps/shell]
 ---
@@ -12,9 +12,6 @@ personal configuration. Apps open directly from the sidebar rather than a separa
 The neutral root resolves to Dashboard for administrators and empty Home content for ordinary users.
 This document owns the route table and the sidebar; [Core App Shell](../core-app-shell/feature.md) owns what the Shell *is*, and
 [Shell Access And System Apps](../shell-access-and-system-apps/feature.md) owns who sees what.
-
-The same information architecture is being applied to the native client — see
-[Swift Shell](../swift-shell/feature.md). The two share the shape and no code.
 
 ## The line the structure draws
 

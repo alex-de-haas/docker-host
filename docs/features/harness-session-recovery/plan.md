@@ -1,12 +1,13 @@
 ---
 status: Blocked
 created: 2026-11-24
-updated: 2026-11-25
+updated: 2026-12-29
 summary: Keep unrelated chats running when provider storage fails and offer one truthful recovery notice with an available next action.
-components: [apps/harness, packages/agent-provider-runtime]
 ---
 
 # Recover from provider storage failures
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Observed failure
 

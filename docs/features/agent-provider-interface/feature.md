@@ -1,8 +1,8 @@
 ---
 created: 2026-11-12
-updated: 2026-12-19
+updated: 2026-12-29
 summary: Independent Local agent apps expose installation-qualified HTTP/SSE execution with provider-owned native state and Core-scoped authority.
-components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Agent Provider Execution
@@ -16,20 +16,11 @@ of the provider's vendor or application name.
 
 ## Application And Data Ownership
 
-The distribution contains three independently installed Local applications:
-
-| Application directory | Distribution app ID | Native implementation |
-| --- | --- | --- |
-| `apps/codex-provider` | `hosty.codex-provider` | Pinned Codex CLI/app-server |
-| `apps/claude-code-provider` | `hosty.claude-code-provider` | Pinned Claude Agent SDK/Claude Code |
-| `apps/ollama-provider` | `hosty.ollama-provider` | Hosty agent loop using a configured Ollama endpoint |
-
-`packages/agent-provider-runtime` supplies engine-neutral implementation mechanisms; it is not another
-running service. Each provider application owns its native adapter, account authentication and
-refresh, history/skill layout, capabilities, input preparation and settings presentation policy.
-The application passes those contracts to the runtime at startup. The runtime owns shared
-HTTP/SSE delivery, durable bookkeeping, execution coordination and process containment; it has no
-native engine catalogue or vendor SDK dependency.
+The [Harness repository](https://github.com/alex-de-haas/harness) owns the Codex, Claude Code and
+Ollama implementations. Marketplace lists `haas.codex-provider`, `haas.claude-code-provider`
+and `haas.ollama-provider`. Core and the application SDKs retain the provider interface.
+Implementation details and acceptance results for the former bundled providers below describe
+the [retired implementation](https://github.com/alex-de-haas/docker-host/tree/87a260786b3fbfd0b2c33e816e7b2406842e9c29).
 
 Each installed app owns its connection settings, Core secret namespace, selected
 native homes, session aggregates, execution journal, attachments, pending native questions and

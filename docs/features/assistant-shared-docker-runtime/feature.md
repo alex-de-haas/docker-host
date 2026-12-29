@@ -1,11 +1,13 @@
 ---
 created: 2026-10-15
-updated: 2026-11-12
+updated: 2026-12-29
 summary: Harness runs its conversation API and UI in one Docker service and consumes independently installed Local agent providers through their public interface.
-components: [apps/harness, apps/core]
+components: [apps/core]
 ---
 
 # Shared Docker Agent Runtime
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Harness Runtime Boundary
 

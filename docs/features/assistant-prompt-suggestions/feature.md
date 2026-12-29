@@ -1,11 +1,12 @@
 ---
 created: 2026-10-28
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Native next-message suggestions retained in Harness conversation history with explicit recorded choices, guarded draft insertion and bounded collection.
-components: [apps/harness]
 ---
 
 # Contextual Prompt Suggestions
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Harness offers one optional next message after a successful interactive chat answer. It uses
 the selected provider's native conversation. Suggestions appear as separate cards in conversation

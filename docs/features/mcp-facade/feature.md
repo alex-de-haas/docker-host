@@ -1,11 +1,12 @@
 ---
 created: 2026-08-24
-updated: 2026-10-26
+updated: 2026-12-29
 summary: A Harness MCP endpoint that exposes Core and every enabled app's tools through one remote entry.
-components: [apps/harness]
 ---
 
 # MCP Facade — One Remote Endpoint For The Whole Fleet
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 `POST /mcp` on the `hosty.harness` app is an MCP server that is the whole host: one entry in an
 external agent client's configuration yields Core's control-plane tools and every enabled app's tools
@@ -74,7 +75,7 @@ interfaces, installation identity and readiness.
   Anything else — `false`, absent, a string, the hint at the wrong nesting — means "we do not know
   what this does". A filtered tool is hidden from the listing **and refused on call**: hiding alone
   would still let a client call from a list it cached.
-- **Names are the connector's** ([tool-key.ts](../../../apps/harness/src/facade/tool-key.ts)), a
+- **Names are the connector's** ([tool-key.ts](https://github.com/alex-de-haas/docker-host/blob/87a260786b3fbfd0b2c33e816e7b2406842e9c29/apps/harness/src/facade/tool-key.ts)), a
   deliberate port rather than a second scheme. Client permission rules are written against these
   strings, so a divergence would mean a rule that works through `hosty mcp` and silently does not
   here. The tests assert the port against the connector's own worked examples.
@@ -92,7 +93,7 @@ interfaces, installation identity and readiness.
   therefore no tools. No access rule is re-implemented here.
 - **A failed source costs that source.** An app that cannot be reached, or a page that cannot be
   read, leaves the rest of the catalog intact — the opposite policy from
-  [readonly.ts](../../../apps/harness/src/mcp/readonly.ts), which produces a permission answer and
+  [readonly.ts](https://github.com/alex-de-haas/docker-host/blob/87a260786b3fbfd0b2c33e816e7b2406842e9c29/apps/harness/src/mcp/readonly.ts), which produces a permission answer and
   refuses on any doubt. Both are correct for what they produce. A discovery failure retains the previous catalog and adds no targets. Core is subject to the
   same directory policy as every app.
 

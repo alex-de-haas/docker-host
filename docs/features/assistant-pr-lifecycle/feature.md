@@ -1,8 +1,8 @@
 ---
 created: 2026-09-29
-updated: 2026-12-23
+updated: 2026-12-29
 summary: GitHub pull request publication, review, merge and completion for assistant session workspaces.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Assistant Pull Request Lifecycle
