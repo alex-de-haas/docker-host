@@ -1,12 +1,14 @@
 ---
 status: In Progress
 created: 2026-10-10
-updated: 2026-12-19
+updated: 2026-12-29
 summary: Extract independent local agent-provider apps consumed by Docker-hosted Harness, with explicit discovery, authority, recovery and host-tool readiness.
-components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Independent Local Agent Providers
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Goal And Owner Direction
 

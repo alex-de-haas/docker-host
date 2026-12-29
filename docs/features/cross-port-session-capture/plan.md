@@ -1,7 +1,7 @@
 ---
 status: Draft
 created: 2026-10-05
-updated: 2026-10-06
+updated: 2026-12-29
 summary: Prevent captured Core browser cookies from authorizing requests replayed by an app on another port.
 ---
 
@@ -43,7 +43,7 @@ investigation" that [embedded app sign-in](../embedded-app-sign-in/feature.md) a
   cookie too."* That guard covers the popup authorization-code flow only — not the general API, and not
   the cookie's mere presence on the app's own inbound request.
 - Browser sessions are distinguishable from non-browser ones: `CreateSessionAsync` leaves
-  `Kind == null`, while access tokens and native clients (Swift Shell, Cardputer) carry a `Kind`.
+  `Kind == null`, while access tokens such as those used by Cardputer carry a `Kind`.
   `RequireBrowserSessionAsync` already keys off `Kind is not null` and cookie presentation.
 
 ## Current-Code Recheck (2026-10-06)
@@ -55,8 +55,8 @@ origin-held proof in `CoreSessionAuthorization.ResolveSessionAsync`.
 
 Two assumptions in the original proposal need correction before implementation:
 
-- `Kind == null` does not mean browser-only use. Swift's fresh-password confirmation passes a
-  primary session as bearer, and `POST /api/apps/{appId}/launch-code` explicitly requires that
+- `Kind == null` does not mean browser-only use. A native client can present a primary session
+  as bearer, and `POST /api/apps/{appId}/launch-code` explicitly requires that
   presentation with `Kind == null` for `interactiveRenewal`. Rejecting every such bearer would
   break the proof-bound native renewal shipped by app code exchange. Native primary authority
   needs an explicit migration; retaining the same browser credential as a bearer exception
@@ -174,7 +174,7 @@ Listed strongest first. They compose; a likely answer is **1 + 2**.
    resistance. Does the threat model include XSS on Core's own origin, which would read a bearer secret
    but not a non-extractable key?
 2. **Native and access-token clients:** confirm every non-browser credential carries a `Kind` so that
-   refusing bearer for `Kind == null` (mitigation 2) breaks nothing. Swift Shell and Cardputer paths
+   refusing bearer for `Kind == null` (mitigation 2) breaks nothing. Native renewal and Cardputer
    need explicit coverage.
 3. **Rollout:** a browser with an old Core page and a new Core (or the reverse) must not be locked out.
    Likely a grace period where the PoP header is accepted-if-present, then required — mirroring the
@@ -220,7 +220,7 @@ Listed strongest first. They compose; a likely answer is **1 + 2**.
 - [ ] D2. Core: establish and verify the PoP secret/key for `Kind == null` sessions; require it on
   credentialed browser routes through `ResolveSessionAsync` (one gate, not per-route).
 - [ ] D3. Core: refuse a `Kind == null` session on the bearer path; confirm `Kind`-bearing clients are
-  unaffected, with tests for Swift Shell / Cardputer / access-token shapes.
+  unaffected, with tests for native renewal, Cardputer and access tokens.
 - [ ] D4. Core: retire or re-home the cross-port-leaking `hosty_csrf` cookie per the chosen PoP shape.
 - [ ] D5. Core tests: a leaked id as bearer is refused; a cookie without the PoP proof is refused; a bogus
   Host no longer matters because the proof, not the origin, is the gate; a genuine Core-origin page
@@ -235,7 +235,7 @@ Listed strongest first. They compose; a likely answer is **1 + 2**.
   (minor platform for a Core contract change; patched SDK and in-repo apps whose bundles carry the
   changed slice), this `plan.md` deleted and the index regenerated.
 
-- [ ] D10. Migrate Swift primary-session confirmation to authority distinct from a capturable
+- [ ] D10. Migrate native primary-session confirmation to authority distinct from a capturable
   browser cookie, and inventory direct session consumers outside `ResolveSessionAsync` so session
   probes, logout, browser approvals and authorization continuations enforce the chosen proof.
 

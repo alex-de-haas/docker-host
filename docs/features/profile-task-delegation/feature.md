@@ -1,11 +1,13 @@
 ---
 created: 2026-11-04
-updated: 2026-12-10
+updated: 2026-12-29
 summary: Harness task trees select saved profiles or scoped configurations, retain execution history and coordinate optional source access through Core.
-components: [apps/harness, apps/core, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Profile-Based Task Delegation
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Harness coordinates a tree of ordinary tasks through the existing version-one task interfaces.
 The previously unused task schema is replaced in place, as explicitly approved in

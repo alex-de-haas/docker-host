@@ -1,8 +1,8 @@
 ---
 created: 2026-10-07
-updated: 2026-10-07
+updated: 2026-12-29
 summary: Core owns a typed source-provider registry with built-in GitHub, owner-scoped connections and Shell account management.
-components: [apps/core, apps/shell, apps/harness]
+components: [apps/core, apps/shell]
 ---
 
 # Source Providers

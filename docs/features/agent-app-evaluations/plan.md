@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-09-26
-updated: 2026-10-30
+updated: 2026-12-29
 summary: Use agents as bounded exploratory app testers whose findings are reproduced and triaged independently.
-components: [apps/harness]
 ---
 
 # Synthetic Agent App Evaluations
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 A consumer of the independent [Core sandbox API](../app-sandbox-runtimes/plan.md), with optional
 integration into [shared assistant development sessions](../assistant-development-sessions/plan.md).

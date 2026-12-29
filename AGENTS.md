@@ -14,10 +14,8 @@ Where the version lives:
 
 - **Platform (`apps/core` + `apps/cli`)** share one version in the root `Directory.Build.props`. Bump it there; do not add `<Version>` to individual `.csproj` files.
 - **`apps/shell`**, **`apps/desktop`**, **`apps/marketplace`**, **`apps/documents`**, and **`apps/demo-app`** are first-party runtime apps: bump `version` in their respective `manifest.json` (the artifact source of truth) and keep their `package.json` in step. They version independently from the platform.
-- **`apps/harness`** (Hosty Harness, including its web UI) continues the former Gateway release line. Bump `version` in `apps/harness/manifest.json`, `apps/harness/package.json` and `apps/harness/web/package.json` together. It versions independently from Core and Shell.
-- **`apps/telemetry`** (collector + backend + `apps/telemetry-ui`) ships as one app: bump `version` in `apps/telemetry/manifest.json` and keep the first-party service image tags (`backend`, `ui`) and `apps/telemetry-ui/package.json` in step (`scripts/check-versions.mjs` enforces this). The collector is a third-party image and is exempt.
+- **`apps/telemetry`** ships as one app. Keep the manifest version, first-party backend and UI image tags, backend `<Version>` in `Haas.Hosty.TelemetryBackend.csproj` and `apps/telemetry-ui/package.json` in sync. The collector uses a third-party image.
 - **`apps/opus`** is an independent local translation runtime app: bump `version` in `apps/opus/manifest.json` and keep `apps/opus/package.json` in step. `scripts/check-versions.mjs` checks both.
-- **`apps/shell-swift`** is the native Apple client, not a runtime app: it is installed on the operator's own device rather than on a host, so it has no `manifest.json`. Bump `MARKETING_VERSION` in `apps/shell-swift/Config/Version.xcconfig`. It versions independently from the platform and from `apps/shell`.
 - **`apps/shell-cardputer`** is the native M5Stack Cardputer ADV firmware, not a runtime app. Bump its single version source in `apps/shell-cardputer/version.txt`; ESP-IDF reads that file as `PROJECT_VER`, and `scripts/check-versions.mjs` validates it. It versions independently from every other artifact.
 - **SDK packages** (`packages/app-sdk` → npm `@hosty-sdk/app`, `packages/app-sdk-dotnet/HostySdk.App` → NuGet) version independently from the platform and from each other. Every non-documentation change to a package bumps its version in the same commit (patch/minor per the rules above): `version` in `packages/app-sdk/package.json`, `<Version>` in `HostySdk.App.csproj`. Merging to main publishes automatically — the publish workflows skip the run when the version is already in the registry — and dependent repositories pick releases up via Dependabot, or via a hand-written bump inside the PR that needs the new API.
 - **Runtime app manifests** (including external apps like project-manager, media-server, torrent-engine) follow the hosty-app-skill rules in `skills/hosty-app-skill/references/app-manifest.md`. Do not bump `schemaVersion` for ordinary changes - it only tracks the manifest contract format.
@@ -36,10 +34,7 @@ Where the version lives:
   [local integration guide](docs/features/ci-feedback-loop/feature.md#local-integration-checks).
   Record commands, platforms and results in the PR's Verification section, including any
   checks that could not run and why. Documentation-only changes need no runtime suite.
-  The heavyweight `tasks` integration suite is an exception: run it only on the user's explicit
-  request or under a user-approved verification plan. It is not a routine PR prerequisite, even
-  for task/Harness changes. Run affected fast unit/component tests and builds as usual; describe
-  an unselected `tasks` suite as optional, not as a blocking missing check.
+  Run affected fast unit and component tests and builds as usual.
 - **PR descriptions track the plan.** When the work is driven by a `plan.md`, the
   description lists the deliverables this PR completes by ID (`D3`, `D5`) and
   links the feature folder. Always state the version outcome ("0.4.2 → 0.5.0" or "No version
@@ -115,7 +110,7 @@ frontmatter block, followed by the `# Title` heading:
 ---
 status: In Progress
 created: 2026-09-24
-updated: 2026-10-05
+updated: 2026-12-29
 summary: One plain-text sentence saying what this document covers.
 components: [apps/core, apps/shell]
 ---

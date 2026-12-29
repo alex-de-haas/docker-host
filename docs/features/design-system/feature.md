@@ -1,8 +1,8 @@
 ---
 created: 2026-10-21
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Shared web tokens, local fonts and scoped SDK chrome, with Shell, Harness, Marketplace and Telemetry adoption and an in-place credential grid.
-components: [apps/core, apps/shell, apps/desktop, apps/harness, apps/marketplace, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, packages/app-sdk, shared/web]
+components: [apps/core, apps/shell, apps/desktop, apps/marketplace, apps/documents, apps/telemetry, apps/telemetry-ui, apps/demo-app, packages/app-sdk, shared/web]
 ---
 
 # Design System
@@ -61,12 +61,11 @@ The Core brand mark and each app's own empty-state artwork remain inline illustr
 The web brand library in `assets/hosty-brand` generates its seven-cell geometry from
 `packages/app-sdk/src/core-mark-geometry.ts`, the same source consumed by SDK chrome and the
 Shell inline mark. Light/dark marks, baked ink tiles, small Core favicon cuts use that geometry. Horizontal wordmarks contain IBM Plex Sans 600 paths from the bundled font,
-with a recorded font hash and reproducible outline helper. Web-only generation leaves native
-AppIcon outputs untouched; the stable light/dark/brand tile names remain compatibility aliases.
+with a recorded font hash and reproducible outline helper. The stable light/dark/brand tile names remain compatibility aliases.
 Core browser pages use the transparent Hosty mark with a lime center, including login, setup,
 account pages and action/sign-in popups. The embedded SVG follows the browser color preference
 without requiring an installed app or a session; Core also serves an ICO fallback.
-Shell, Desktop, Documents, Harness, Marketplace and Telemetry each use their own manifest icon's
+Shell, Desktop, Documents, Marketplace and Telemetry each use their own manifest icon's
 cell layout and accent, enlarged to the same transparent favicon cut. Neutral cells are ink on
 light surfaces and white on dark surfaces. Each app renders one SVG favicon link: before hydration
 the adaptive SVG follows the browser preference, then a fixed light/dark SVG follows the resolved

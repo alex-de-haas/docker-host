@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-10-08
-updated: 2026-10-27
+updated: 2026-12-29
 summary: Early ideas for an optional plan-provider interface across Markdown specification-driven plans, task trackers and checklists, with possible MCP tools.
-components: [apps/documents, apps/harness, apps/core, packages/app-sdk]
+components: [apps/documents, apps/core, packages/app-sdk]
 ---
 
 # Plan Provider Interface

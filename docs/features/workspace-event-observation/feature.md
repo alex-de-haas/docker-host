@@ -1,8 +1,8 @@
 ---
 created: 2026-10-19
-updated: 2026-12-19
+updated: 2026-12-29
 summary: Core observes workspace changes through filesystem and mutation events, while Harness consumes authorized SSE updates.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Workspace Event Observation

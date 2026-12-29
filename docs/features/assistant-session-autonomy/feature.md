@@ -1,11 +1,12 @@
 ---
 created: 2026-10-05
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Agents run available native commands and edits autonomously while configured MCP Ask rules require an operator decision.
-components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime]
 ---
 
 # Assistant Session Autonomy
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 New chats, resumed chats, handoffs, feedback conversations and task attempts use the provider’s available native tools without prompting for individual commands or file changes. The composer and launch settings offer a single execution policy. The next turn of a conversation saved with Normal uses the same policy. Task adoption retains its execution checkpoint and proceeds without a mode decision.
 

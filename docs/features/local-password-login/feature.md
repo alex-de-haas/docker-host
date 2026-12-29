@@ -1,6 +1,6 @@
 ---
 created: 2026-07-06
-updated: 2026-11-07
+updated: 2026-12-29
 summary: Core-owned email and password setup, recovery, invitations and login.
 components: [apps/core]
 ---
@@ -14,9 +14,7 @@ the normal case — that path exists for break-glass only.
 
 Shell stays a browser client that redirects an unauthenticated visitor to Core-owned `/login`. Keeping
 the form inside Core's page is what lets a provider Core gains later work everywhere without a client
-change. The native client signs in through the browser instead, over the device authorization flow, and
-falls back to this page in a web view only where that flow cannot run
-([swift-shell](../swift-shell/feature.md)).
+change. Other clients can use [device authorization](../access-tokens/feature.md).
 
 ## Where a sign-in returns to
 

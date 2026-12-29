@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-11-16
-updated: 2026-12-11
+updated: 2026-12-29
 summary: Generic provider admission for responsive short interactions, explicit capacity classes and capability-checked execution limits.
-components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
+components: [packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Agent Invocation Admission And Limits

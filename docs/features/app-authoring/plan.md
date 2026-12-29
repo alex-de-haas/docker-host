@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-09-16
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Epic for prompt-driven app creation, live iteration, integration with installed apps and optional publication.
-components: [apps/core, apps/harness, apps/shell]
+components: [apps/core, apps/shell]
 ---
 
 # App Authoring In Hosty

@@ -1,8 +1,8 @@
 ---
 created: 2026-08-09
-updated: 2026-12-23
+updated: 2026-12-29
 summary: Canonical Core tools group platform features and mediate provider-owned tasks, sessions and history with current authority and conservative Harness policy migration.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Core MCP

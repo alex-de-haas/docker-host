@@ -1,8 +1,8 @@
 ---
 created: 2026-08-15
-updated: 2026-10-20
+updated: 2026-12-29
 summary: Core grants individual assistants access to selected MCP targets through administrator-configured delegation.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Assistant MCP Delegation

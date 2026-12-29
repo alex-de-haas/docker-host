@@ -1,8 +1,8 @@
 ---
 created: 2026-08-21
-updated: 2026-10-26
+updated: 2026-12-29
 summary: Apps supply multiple complete SKILL.md packages to Core through stable agent.skills declarations.
-components: [apps/core, apps/harness, apps/documents, apps/demo-app]
+components: [apps/core, apps/documents, apps/demo-app]
 ---
 
 # App-Provided Skill Packages

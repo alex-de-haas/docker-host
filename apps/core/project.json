@@ -42,7 +42,6 @@
         "default",
         "{workspaceRoot}/scripts/test-integration.mjs",
         "{workspaceRoot}/scripts/check-workspace-activation.py",
-        "{workspaceRoot}/scripts/check-workspace-discard.py",
         "{workspaceRoot}/scripts/workspace_permission_acceptance.py"
       ]
     },
@@ -93,13 +92,14 @@
         "{workspaceRoot}/scripts/skills_acceptance.py"
       ]
     },
-    "acceptance-pull-requests": {
-      "command": "npm run test:integration -- pull-requests",
+    "acceptance-core-mcp": {
+      "command": "npm run test:integration -- core-mcp",
       "cache": false,
       "inputs": [
         "default",
         "{workspaceRoot}/scripts/test-integration.mjs",
-        "{workspaceRoot}/scripts/pull_requests_acceptance.py"
+        "{workspaceRoot}/scripts/check-workspace-activation.py",
+        "{workspaceRoot}/scripts/core_mcp_acceptance.py"
       ]
     }
   }

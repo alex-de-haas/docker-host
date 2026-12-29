@@ -1,11 +1,12 @@
 ---
 created: 2026-10-26
-updated: 2026-12-10
+updated: 2026-12-29
 summary: Shared Harness profiles configure a new conversation and let its owner hand a completed reply to another executor in the same chat.
-components: [apps/harness]
 ---
 
 # Shared Agent Profiles
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Harness stores a shared collection of reusable agent configurations. A profile has a unique display
 name, description, role instructions, connection reference, model, reasoning effort and selected

@@ -1,11 +1,12 @@
 ---
 created: 2026-09-17
-updated: 2026-12-12
+updated: 2026-12-29
 summary: Harness discovers independent local agent providers and pins qualified accounts while provider applications own credentials, native execution and history.
-components: [apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime]
 ---
 
 # Hosty Harness Provider Connections
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Behavior
 

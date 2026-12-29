@@ -1,8 +1,8 @@
 ---
 created: 2026-09-26
-updated: 2026-12-16
+updated: 2026-12-29
 summary: Core reviews installation-bound MCP tool grants and checks the active rule and caller before execution.
-components: [apps/core, apps/harness, apps/shell]
+components: [apps/core, apps/shell]
 ---
 
 # Agent MCP Directory

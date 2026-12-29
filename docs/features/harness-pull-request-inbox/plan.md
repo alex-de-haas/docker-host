@@ -1,12 +1,14 @@
 ---
 status: In Progress
 created: 2026-10-29
-updated: 2026-11-03
+updated: 2026-12-29
 summary: A dedicated Harness page with detailed PR views and a compact list-only side panel for repositories of installed applications, including Dependabot.
-components: [apps/harness, apps/core, packages/app-sdk]
+components: [apps/core, packages/app-sdk]
 ---
 
 # Harness Pull Request Inbox
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Goal And Authorization
 
@@ -216,9 +218,9 @@ Inspected source at the baseline above implements two separate stages:
 Relevant source: [publication observer](../../../apps/core/src/Haas.Hosty.Core/PublicationService.cs),
 [external reference budget](../../../apps/core/src/Haas.Hosty.Core/PublicationExternalReferences.cs),
 [publication invalidation](../../../apps/core/src/Haas.Hosty.Core/WorkspaceObservationState.cs),
-[shared UI subscription](../../../apps/harness/web/src/lib/workspace-events.ts),
-[browser stream transport](../../../apps/harness/web/src/lib/event-stream.ts) and
-[workspace PR presentation](../../../apps/harness/web/src/components/workspace-pull-request.tsx).
+[shared UI subscription](https://github.com/alex-de-haas/docker-host/blob/87a260786b3fbfd0b2c33e816e7b2406842e9c29/apps/harness/web/src/lib/workspace-events.ts),
+[browser stream transport](https://github.com/alex-de-haas/docker-host/blob/87a260786b3fbfd0b2c33e816e7b2406842e9c29/apps/harness/web/src/lib/event-stream.ts) and
+[workspace PR presentation](https://github.com/alex-de-haas/docker-host/blob/87a260786b3fbfd0b2c33e816e7b2406842e9c29/apps/harness/web/src/components/workspace-pull-request.tsx).
 These observations describe existing workspace PRs, not the unbuilt repository-wide inbox.
 
 ## Observation And Freshness

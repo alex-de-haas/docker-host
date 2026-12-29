@@ -1,6 +1,6 @@
 ---
 created: 2026-08-19
-updated: 2026-12-04
+updated: 2026-12-29
 ---
 
 # Hosty Platform Vision
@@ -235,8 +235,7 @@ Decisions 1–5: 2026-08-19.
     Hosty Harness sessions over AHP, including remote conversation, permission/question requests,
     changed files/diffs and supported session actions. Agents and workspaces remain on the host.
     Phone usability is a primary requirement; compact navigation need not mimic desktop sidebars.
-    The existing full Swift Shell remains separate. Generic panels in Swift Shell were considered
-    but are not the selected scope, and this decision does not retire that client. The
+    The web Shell handles general host management. The
     [Hosty Harness Swift plan](features/hosty-harness-swift/plan.md) owns native delivery, depends on
     the shared session server contract and remains Draft pending platform/UX/protocol decisions.
 

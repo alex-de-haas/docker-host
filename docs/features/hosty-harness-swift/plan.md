@@ -1,24 +1,22 @@
 ---
 status: Draft
 created: 2026-09-25
-updated: 2026-10-27
+updated: 2026-12-29
 summary: A native Swift client for Hosty Harness sessions, approvals and changes, aimed at phone use.
-components: [apps/harness]
 ---
 
 # Hosty Harness Swift Client
 
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
+
 ## Goal And Owner Direction
 
 Build a dedicated native Swift client for **Hosty Harness**, focused on assistant sessions rather
-than management of all installed Hosty apps. The owner selected this direction on 2026-09-25 after
-considering sidebar/panel support in the existing Swift Shell. The primary scenario is using the
+than management of all installed Hosty apps. The primary scenario is using the
 assistant from a phone while the agent and its workspaces run on a remote Hosty machine.
 
 This is an early Draft. It captures the requested client, not approval to implement or a final
-screen design. It is a separate application from `apps/shell-swift`. The existing
-[Swift Shell](../swift-shell/feature.md) remains the full host-management client; this work does not
-retire it or add generic app side panels to it. The web Shell remains available independently.
+screen design. The web Shell remains available independently.
 
 ## Dependencies And Ownership
 
@@ -30,10 +28,8 @@ Its related features own [AHP](../assistant-ahp/plan.md), [session recovery](../
 [timeline analysis](../assistant-timeline-analysis/plan.md). This client consumes their advertised
 capabilities without implementing host-side policy or Git operations on the device.
 
-`apps/shell-swift/HostyKit` already contains CoreClient, DeviceLogin, HostConnection, CoreEventStream
-and HostNotification. Prefer reusing a shared Swift package, possibly relocating it after dependency
-review, over an independently maintained copy. Decide the package/release boundary and app-specific
-storage before implementation. Existing Core credentials still need correct Harness/AHP audience
+Choose a client library for the Core API, device login, event stream and notifications. Decide the
+package boundary and app-specific storage before implementation. Existing Core credentials need correct Harness/AHP audience
 and permission checks. Keep native app identity/versioning independent and choose bundle id, source
 directory and Apple platforms before Ready; this is an operator-installed client without a runtime
 app manifest.
@@ -113,11 +109,10 @@ that is acceptable for the first release or whether remote notification delivery
 ## Notifications And Session Links
 
 [Background sessions](../agent-background-sessions/feature.md) already emits waiting-session
-notifications with `?assistantSession=` links into Shell; Swift Shell can show macOS banners. Reuse
+notifications with `?assistantSession=` links into Shell. Reuse
 their stable notification/session identity. Define web fallback and authenticated native routing
 when Harness is installed, including environment selection and revoked/deleted session handling.
-Choose an explicit receiving-app preference and deduplication ownership when both native clients
-are present, so one notification does not produce duplicate OS banners. Opening a link never
+Deduplicate notifications by their stable identity. Opening a link never
 answers an approval automatically.
 
 [Notifications](../notifications/plan.md) owns the proposed web/mobile push delivery channel;
@@ -131,10 +126,10 @@ release boundary before Ready.
 
 - [ ] D1. Decide first Apple platforms, deployment target, bundle/source identity, independent version
       source and release/distribution route; review a phone navigation proposal before Ready.
-- [ ] D2. Reuse HostyKit through the selected shared-package boundary and validate app-specific credentials/storage.
+- [ ] D2. Validate the selected Core client library and app-specific credentials and storage.
 - [ ] D3. Verify the pinned official AHP Swift client against the AHP client-adapter contracts, including host
       selection, sign-in, reconnection and unsupported-version handling.
-- [ ] D4. Implement session notification routing, web fallback and dual-client banner deduplication;
+- [ ] D4. Implement session notification routing, web fallback and duplicate notification handling,
       define the notification release boundary and integrate device registration if push is selected.
 - [ ] D5. Implement native session list/history/composer, streamed activity, supported attachments and
       pre-start profile/provider selection with preserved drafts and server-authoritative state.
@@ -156,8 +151,7 @@ approval and does not inherit implementation approval from the server's Draft.
 Open questions: iOS-first or broader Apple support; minimum OS; exact app/bundle/source naming;
 native AHP dependency and its supported channels; server action mapping; sign-in/discovery route;
 attachment limits/access; device-local history/cache retention; testing-app presentation; signing,
-distribution and component reuse boundaries with Swift Shell; foreground-only versus push-dependent
-first release, native-link ownership and coexistence with Swift Shell notifications.
+distribution and component boundaries, foreground delivery, push support and native-link ownership.
 
 ## Verification
 

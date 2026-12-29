@@ -1,8 +1,8 @@
 ---
 created: 2026-10-25
-updated: 2026-10-25
+updated: 2026-12-29
 summary: Per-user tool activity flows from app servers through Core to Tools, including unopened panels, presence expiry and restart recovery.
-components: [apps/core, packages/app-sdk, apps/shell, apps/harness]
+components: [apps/core, packages/app-sdk, apps/shell]
 ---
 
 # Tool Activity

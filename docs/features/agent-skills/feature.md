@@ -1,8 +1,8 @@
 ---
 created: 2026-10-26
-updated: 2026-12-09
+updated: 2026-12-29
 summary: A shared library of Core, Git and app skill packages with stable selections, current-file exports and platform context for native agents.
-components: [apps/core, apps/cli, apps/harness]
+components: [apps/core, apps/cli]
 ---
 
 # Shared Agent Skills

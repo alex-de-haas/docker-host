@@ -4,7 +4,6 @@ import { CORE_MARK, CORE_MARK_CELLS } from "../../packages/app-sdk/src/core-mark
 const marks: Record<string, { cells: readonly string[]; accent: string }> = {
   "hosty.core": { cells: CORE_MARK_CELLS, accent: CORE_MARK.accent },
   "hosty.shell": { cells: ["XX.", "X*X", ".XX"], accent: "#22D3EE" },
-  "hosty.harness": { cells: [".X.", "X*X", "X.X"], accent: "#FB923C" },
   "hosty.marketplace": { cells: ["XXX", "X*X", "X.X"], accent: "#FACC15" },
 };
 

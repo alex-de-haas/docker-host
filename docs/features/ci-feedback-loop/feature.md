@@ -1,6 +1,6 @@
 ---
 created: 2026-10-20
-updated: 2026-12-18
+updated: 2026-12-29
 summary: Nx-selected pull request checks, local integration and daily publication from protected main.
 components: [.github, scripts]
 ---
@@ -35,24 +35,25 @@ source revisions selected by publication, rather than a separate hard-coded tool
 
 `scripts/ci-pr.mjs` reads the task graph from `nx affected --target=pr`. Each selected project
 declares one runner capability for its `pr` target. Node and managed .NET jobs execute the
-selected targets with Nx. NativeAOT, provider, Rust, Swift, Cardputer and workflow checks use their
-own runner and toolchain setup. A changed path without a known owner or an ambiguous runner
-capability fails planning.
+selected targets with Nx. NativeAOT, Rust, Cardputer and workflow checks use their
+own runner and toolchain setup. When a standalone app and its project.json are removed,
+the base revision accounts for the deleted files. New files still need an owner.
+A changed path without a known owner or an ambiguous runner capability fails planning.
 
 The [Rust SDK workflow](../../../.github/workflows/rust-sdk.yml) runs once as a required
 job when Nx selects `app-sdk-rust:pr`, including changes to the workflow itself. The same
 workflow checks affected pushes to `main`. Run `npx --no-install nx run app-sdk-rust:pr`
 locally with stable Rust, rustfmt and Clippy installed.
 
-The project graph records shared SDK code, linked managed sources, provider runtime, web
-assets and build prerequisites. For example, Harness tests depend on their web export.
+The project graph records shared SDK code, linked managed sources, web assets and build prerequisites.
+The platform version selects Core and CLI. Linked contracts also select SDK and Telemetry checks.
 Repository prose runs the documentation index, format and reservation checks. Documents
 uses its own parser fixtures and contributes an application job when its inputs change.
 Local runtime acceptance targets are independent of the PR target.
 
 Nx compares the two revisions of the npm lockfile and reads each workspace's declared
 external dependencies. Multiple installed versions of a package or optional peers can select
-additional Node projects. Provider builds still use their isolated npm dependency projections.
+additional Node projects.
 
 With Node 24, the root SDK from `global.json`, and `npm ci`, inspect a committed change locally:
 
@@ -71,21 +72,13 @@ development. This configuration uses no Nx Cloud account or token.
 
 NativeAOT runs a cold compile and zero-new-warning check on Linux ARM64/x64 and Windows x64.
 Publication builds the Core/CLI pair at its protected source revision for each of these targets.
-Hosted macOS Core/CLI builds are paused due to runner availability. Swift Shell changes still
-select the separate Xcode check.
+Hosted macOS Core/CLI builds are paused due to runner availability.
 
 ## Local Integration Checks
 
 Run affected runtime acceptance locally before creating a pull request. Record commands,
 platforms and results in the PR's Verification section, including any checks that could not
 run and why. Documentation-only changes need no runtime suite.
-
-The heavyweight `tasks` suite is an optional manual diagnostic, not a routine PR prerequisite.
-Run it only on the user's explicit request or under a user-approved verification plan; changing
-task or Harness code alone does not select it. Ordinary changes still require affected fast
-unit/component tests and builds. Leaving this suite unselected is not a blocking verification gap.
-Its full Core/provider/MCP, identity and cleanup journey remains available for a deliberately selected
-end-to-end investigation. The optional browser journey follows the same selection rule.
 
 GitHub CI has no activation,
 Windows process-control, Docker transport, provider-native acceptance or native speech jobs, nightly risk schedule
@@ -102,12 +95,10 @@ npm run test:integration -- activation
 npm run test:integration -- dependencies
 npm run test:integration -- windows
 npm run test:integration -- transport
-npm run test:integration -- agent-providers
-npm run test:integration -- sessions
-npm run test:integration -- pull-requests
-npm run test:integration -- tasks
-npm run test:integration -- harness-local
-npm run test:integration -- feedback
+npm run test:integration -- core-mcp
+npm run test:integration -- storage-layout
+npm run test:integration -- observability
+npm run test:integration -- documents
 npm run test:integration -- opus
 npm run test:integration -- desktop
 npm run test:integration -- shell
@@ -130,13 +121,10 @@ GitHub Actions. Its small command-construction tests remain in the CI policy job
 | dependencies | Requires .NET, Python and Docker; builds Core/CLI and checks dependency waits, recovery, cancellation and boot in a parent-owned isolated Core. |
 | skills | Requires .NET, Git, Python and Docker; builds Core/CLI, verifies selected public Git imports, table/JSON output, exports and atomic failures in a parent-owned child Core, then probes the requested awesome-copilot package and Finishes the child. |
 | transport | Requires .NET, Python and Docker; builds Core and runs its isolated real-Docker listener/transport fixture. |
-| agent-providers | Requires Node 24/npm, .NET, Git, Python and Docker for the parent-managed child Core; builds the production Harness consumer image, checks scripted native transports, installs all three Local providers, and checks Settings, qualified discovery, public session continuity/stop proof and Docker consumer recovery. No personal account or inference credential is used. |
+| core-mcp | Checks provider discovery with an empty registry, canonical MCP tools and environment lifecycle in a managed child Core. |
+| documents | Builds the Documents fixture and checks workspace progress and scoped events in a managed child Core. |
+| observability | Builds Shell and Telemetry images and checks API counters, logs and traces in a managed child Core. |
 | shell | Requires .NET, Git, Python and Docker; builds Shell and verifies password identity and workspace inventory in a managed child Core. `HOSTY_SHELL_BROWSER_REVIEW` names a private temporary browser checkpoint; its `.continue` marker resumes Finish cleanup. |
-| harness-local | Requires Node 24/npm, .NET, Git, Python and Docker for the parent-managed child Core; installs the independent Local providers and verifies cached Harness Local development cold/warm startup, password/app identity, compiled assets, cache recovery and Finish cleanup. |
-| feedback | Requires the harness-local prerequisites and Playwright Chromium; verifies annotated capture/drafts, one reviewed batch, exact-prompt outcomes, partial repeat, workspace retention and Finish cleanup. See [feedback acceptance](../app-feedback-inbox/feature.md#testing-expectations). |
-| tasks | Optional manual diagnostic under the selection rule above; requires Node 24/npm, .NET, Git, Python and Docker; builds Core/CLI and the Harness consumer image, installs the independent Local providers, and checks human/profile tasks, explicit MCP results, cancellation, existing workspaces and restart in a managed child Core. `HOSTY_TASKS_BROWSER=1` adds the Playwright browser journey. |
-| pull-requests | Requires .NET, Git, Python and Docker; uses a test-only provider executable in a parent-managed child Core to verify installed repositories, PR reads, scoped SSE, access isolation and Finish cleanup. |
-| sessions | Requires .NET, Git, Python and Docker; builds Core/CLI and the Harness consumer image, then runs multi-user workspace acceptance in a parent-managed child Core with separate password-authenticated users and data. |
 | opus | Requires Node 24 and uv; builds the app, verifies real OPUS-MT Big inference, cancellation and model-cache reuse/recovery. `HOSTY_OPUS_TEST_CACHE` reuses a dedicated cache. |
 
 On an isolated native test host without Docker, build Core and CLI in Debug and run
@@ -153,26 +141,6 @@ remain available for focused scenarios and supported native modes; see
 Passing on macOS does not establish Windows or Linux readiness. Failure diagnostics and
 cleanup retain each fixture's existing ownership rules; ordinary app data and provider
 credentials remain outside these checks.
-
-The native provider checker is also available as `node scripts/check-agent-provider-native.mjs`.
-Its default uses synthetic CLI peers, temporary homes and native child processes. Real installed-CLI
-metadata probes require `--installed-clis`; neither mode submits a paid model turn. These checks
-cover native process/environment contracts rather than browser identity. The managed scenario
-uses normal Core password login and separate app-owned proofs before provider Settings access.
-Its default actual agent execution uses the scripted Codex peer; Claude and Ollama installation,
-configuration and usage checks are separate from the native transport fixtures. Optional Ollama
-inference and browser checks retain their explicit environment gates.
-
-Harness Local acceptance and Docker-to-Local provider transport are distinct checks. Passing the
-Local scenario does not establish the Docker consumer path. See the
-[agent provider interface](../agent-provider-interface/feature.md#testing-expectations) for the
-public execution contract, supported platform matrix and required managed-runtime evidence.
-
-Harness production source preparation uses a Webpack build worker that exits before TypeScript
-checking, memory optimizations and one static-page worker. This reduces overlapping build memory
-inside the app's Core resource budget while retaining type checking and the static export. The
-ordinary direct web build keeps its default bundler. A successful native build does not prove the
-same preparation fits a particular Docker memory limit; managed startup checks retain that evidence.
 
 Run the affected target locally to investigate a CI failure. GitHub records the results for each
 PR revision in its own run.
@@ -253,30 +221,14 @@ CPU inference passes its Russian speech, silence, capacity and cancellation chec
 Windows acceptance is not run because the local host is macOS; launcher tests cover its
 command selection and refusal on unsupported hosts. Local results do not establish Windows
 or Linux native readiness. Hosted validation is reported separately in the pull request.
-The worker image and its launcher are retired; the current command above is `agent-providers`.
-
-The `sessions` local integration suite builds Core/CLI and Docker Harness, then exercises explicit
-workspace sharing, private conversations, independent session deletion and source retention with
-three invited/password-authenticated users in a parent-managed child Core. See
-[workspace sessions](../workspace-sessions/feature.md#testing-expectations).
 
 ## Testing Expectations
 
-Harness Vitest workers use the test build of React even when a native provider starts with
-`NODE_ENV=production`. In that environment use `npm ci --include=dev` to install the test tools.
 File-symlink fixtures require a Windows account that can create symbolic links or a test host with
 that capability.
 
 - Graph and planner tests cover shared inputs, docs-only changes, actual Documents changes, changed path ownership, deletion/rename handling, merge-candidate identity and exclusion of local acceptance from PR groups.
 - Local launcher tests cover explicit selection, prerequisite and command failures, unsupported platforms, shell-free arguments, native inference opt-in and side-effect-free previews.
-- Provider runtime tests cover exact-operation authorization, durable public sessions/controls,
-  event replay, bounded snapshots, process-stop evidence, configuration/skill pins and independent
-  account ownership without personal credentials. Managed acceptance separately covers normal
-  Core/app identity, consumer/provider restart independence and isolated resource cleanup.
-  Storage-isolation fixtures observe completed event writes through the journal serialization
-  boundary used by runtime reads; missing records and storage failures still fail the check.
-  Timer-driven failure fixtures observe the real sampler invocation before checking unhealthy
-  state, rather than racing a polling deadline equal to the production sampling interval.
 - Aggregate tests cover invalid plans, missing results, cancellations, failed or skipped required jobs and coverage of workflow groups.
 - Publication tests cover protected-push identity, original and current provenance formats, complete verified artifacts, retry and release-pointer concurrency.
 - Recovery checks exercise missing receipts, unchanged releases, incomplete uploads and preservation of existing channel pointers.

@@ -1,11 +1,13 @@
 ---
 created: 2026-10-27
-updated: 2026-11-10
+updated: 2026-12-29
 summary: Provider-owned tasks with qualified numbers, human or app assignment, durable execution, Harness profile options, review and a live Tasks UI.
-components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Basic Tasks And Execution
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 ## Ownership And Scope
 

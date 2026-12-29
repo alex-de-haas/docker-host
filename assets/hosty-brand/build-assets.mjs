@@ -2,9 +2,8 @@
 // Hosty brand asset generator.
 //
 // Generates the seven-cell Hosty mark from the shared SDK geometry. Writes the SVG
-// masters (assets/hosty-brand/svg/), the browser app assets, and the native
-// Swift app icons. It rasterizes every PNG + the multi-size favicon.ico from
-// those SVGs so the whole library stays in sync with the canonical grid.
+// masters (assets/hosty-brand/svg/) and browser app assets. It rasterizes every
+// PNG and the multi-size favicon.ico from those SVGs to keep the library in sync.
 //
 //   node assets/hosty-brand/build-assets.mjs --web-only
 //
@@ -20,27 +19,17 @@ import { CORE_MARK } from "../../packages/app-sdk/src/core-mark-geometry.ts";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BRAND = __dirname; // assets/hosty-brand
 const faviconsOnly = process.argv.includes("--favicons-only");
-const webOnly = process.argv.includes("--web-only") || faviconsOnly;
 if (process.argv.slice(2).some((argument) => !["--web-only", "--favicons-only"].includes(argument))) {
   throw new Error("Usage: node assets/hosty-brand/build-assets.mjs [--web-only | --favicons-only]");
 }
 const REPO = join(BRAND, "..", "..");
 const SHELL_PUBLIC = join(REPO, "apps", "shell", "public");
-const SWIFT_APP_ICONS = join(
-  REPO,
-  "apps",
-  "shell-swift",
-  "Hosty",
-  "Assets.xcassets",
-  "AppIcon.appiconset",
-);
 
 // ---------------------------------------------------------------------------
 // Palette
 // ---------------------------------------------------------------------------
 const C = {
   ink: "#0F1B2D", // dark mark / dark surface
-  offWhite: "#F8FAFC", // mark on dark
   white: "#FFFFFF",
   lime: CORE_MARK.accent,
   darkTile: "#22324B",
@@ -68,16 +57,6 @@ const tile = (bg, color, scale = 1) =>
   svg(
     "0 0 100 100",
     `<rect width="100" height="100" rx="22" fill="${bg}"/>` +
-      `<g transform="translate(50 50) scale(${scale}) translate(-50 -50)">${markBody(color, true)}</g>`,
-  );
-
-// iOS applies the platform mask itself, so its source artwork is square and
-// opaque. Feeding it the rounded brand tile would create transparent corners
-// and visually double-inset the icon on the Home Screen.
-const platformTile = (bg, color, scale = 1) =>
-  svg(
-    "0 0 100 100",
-    `<rect width="100" height="100" fill="${bg}"/>` +
       `<g transform="translate(50 50) scale(${scale}) translate(-50 -50)">${markBody(color, true)}</g>`,
   );
 
@@ -149,9 +128,6 @@ function buildMasters() {
 const png = (svgStr, w, h = w) =>
   sharp(Buffer.from(svgStr)).resize(w, h).png().toBuffer();
 
-const opaquePng = (svgStr, w, h = w) =>
-  sharp(Buffer.from(svgStr)).resize(w, h).removeAlpha().png().toBuffer();
-
 function cleanPngs(dir) {
   mkdirSync(dir, { recursive: true });
   for (const f of readdirSync(dir)) {
@@ -192,18 +168,6 @@ function buildIco(entries) {
 // ---------------------------------------------------------------------------
 const ICON_SIZES = [16, 20, 24, 32, 48, 64, 96, 128, 256, 512];
 const FAVICON_SIZES = [16, 32, 48, 64, 128, 256];
-const MAC_APP_ICON_SLOTS = [
-  [16, 1],
-  [16, 2],
-  [32, 1],
-  [32, 2],
-  [128, 1],
-  [128, 2],
-  [256, 1],
-  [256, 2],
-  [512, 1],
-  [512, 2],
-];
 
 // Rasterize an SVG to PNG at a fixed height, preserving its aspect ratio.
 const pngH = (svgStr, h) =>
@@ -228,7 +192,7 @@ function appMark(icon) {
 
 async function buildBrowserFavicons() {
   for (const [app, web] of [["shell", "shell"], ["desktop", "desktop"],
-    ["documents", "documents"], ["harness", "harness/web"],
+    ["documents", "documents"],
     ["marketplace", "marketplace"], ["telemetry", "telemetry-ui"]]) {
     const icon = readFileSync(join(REPO, "apps", app, "assets/icon.svg"), "utf8");
     const renderMark = appMark(icon);
@@ -288,39 +252,6 @@ async function run() {
   writeFileSync(join(logos, "hosty-logo-horizontal-dark.png"), await pngH(masters["hosty-logo-horizontal-dark.svg"], 300));
   writeFileSync(join(logos, "hosty-logo-horizontal-on-white.png"), await pngH(masters["hosty-logo-horizontal-on-white.svg"], 300));
 
-  if (!webOnly) {
-    // Native app icons. iOS gets explicit light, dark, and tinted variants; macOS gets the existing
-    // rounded brand tile at every catalog size because macOS does not apply the iOS icon mask.
-    mkdirSync(SWIFT_APP_ICONS, { recursive: true });
-    for (const file of readdirSync(SWIFT_APP_ICONS)) {
-      if (file.startsWith("HostyAppIcon-") && file.endsWith(".png")) {
-        rmSync(join(SWIFT_APP_ICONS, file));
-      }
-    }
-
-    writeFileSync(
-      join(SWIFT_APP_ICONS, "HostyAppIcon-iOS.png"),
-      await opaquePng(platformTile(C.ink, C.white), 1024),
-    );
-    writeFileSync(
-      join(SWIFT_APP_ICONS, "HostyAppIcon-iOS-dark.png"),
-      await opaquePng(platformTile(C.ink, C.offWhite), 1024),
-    );
-    writeFileSync(
-      join(SWIFT_APP_ICONS, "HostyAppIcon-iOS-tinted.png"),
-      await opaquePng(platformTile(C.white, C.ink), 1024),
-    );
-
-    for (const [points, scale] of MAC_APP_ICON_SLOTS) {
-      const pixels = points * scale;
-      writeFileSync(
-        join(SWIFT_APP_ICONS, `HostyAppIcon-mac-${points}@${scale}x.png`),
-        await png(masters["hosty-icon-brand.svg"], pixels),
-      );
-    }
-
-  }
-
   // Preview contact sheet.
   const swatch = async (svgStr, size = 200) => png(svgStr, size);
   const cells = [
@@ -341,7 +272,7 @@ async function run() {
     .png()
     .toFile(join(BRAND, "preview.png"));
 
-  console.log(`Brand assets generated${webOnly ? " (web only; native icons preserved)" : ""}.`);
+  console.log("Brand assets generated.");
 }
 
 run().catch((e) => {

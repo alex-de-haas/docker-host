@@ -1,12 +1,13 @@
 ---
 status: On Hold
 created: 2026-08-24
-updated: 2026-10-10
+updated: 2026-12-29
 summary: Remaining MCP facade work, on hold since agents moved to the host.
-components: [apps/harness]
 ---
 
 # MCP Facade — One Remote Endpoint For The Whole Fleet
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 The facade ships on the `hosty.ai-gateway` system app ([feature.md](feature.md)). It was built so that
 full external clients with their own agents — Claude Code, Codex, VS Code — could reach the whole host

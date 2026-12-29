@@ -1,6 +1,6 @@
 ---
 created: 2026-05-12
-updated: 2026-12-18
+updated: 2026-12-29
 summary: The repository layout, release artifacts and versioning rules for every component.
 ---
 
@@ -21,10 +21,7 @@ Hosty uses one repository for:
 - `apps/marketplace` - Hosty Marketplace, the optional catalog storefront system app;
 - `apps/demo-app` - the first-party example runtime app;
 - `apps/cli` - the standalone `hosty` CLI;
-- `apps/harness` - the conversation/task coordinator, with its API/UI Docker service;
-- `apps/codex-provider`, `apps/claude-code-provider` and `apps/ollama-provider` - independent Local agent apps;
-- `packages/agent-provider-runtime` - shared provider mechanisms, without a separate running service;
-- `apps/shell-swift` - the native Apple client (iOS, iPadOS, macOS) for a Hosty host;
+- `apps/telemetry`, `apps/telemetry-backend` and `apps/telemetry-ui` - the independently versioned Telemetry app,
 - `apps/shell-cardputer` - native M5Stack Cardputer ADV operator-console firmware;
 - `skills/hosty-app-skill` - the repository-shipped Codex skill for wrapping apps as Hosty runtime apps;
 - product/channel metadata and documentation.
@@ -44,19 +41,15 @@ flowchart LR
   Shell --> ShellImage["Shell image"]
   Marketplace --> MarketplaceImage["Marketplace image"]
   Demo --> DemoImage["Demo App image"]
-  SwiftShell["apps/shell-swift Hosty (Apple)"] --> Core
   CardputerShell["apps/shell-cardputer Cardputer ADV"] --> Core
 ```
 
 Core owns API, auth, app lifecycle, source/feed state, backup state, local control discovery, and runtime adapters. Shell owns the host browser UI. Marketplace owns its catalog source and storefront UI. The CLI bootstraps local Core and calls Core APIs for ordinary operations.
 
-`apps/shell-swift` sits outside the runtime-app model entirely. It is a client installed on the operator's device, not on a host: it has no manifest, Core neither installs nor supervises it, and it is never a `ui-client` Core can redirect a browser to. It consumes the same browser API as Shell. Its version lives in `apps/shell-swift/Config/Version.xcconfig` and moves independently of every other artifact here.
-
-`apps/shell-cardputer` is also a native operator client rather than a runtime
-app. It is ESP-IDF firmware installed on an M5Stack Cardputer ADV, consumes a
+`apps/shell-cardputer` is ESP-IDF firmware installed on an M5Stack Cardputer ADV. It consumes a
 bounded administrative subset of the Core API, and has no runtime-app manifest.
 Its version lives only in `apps/shell-cardputer/version.txt` and moves
-independently of the platform, browser Shell, and Apple client.
+independently of the platform and browser Shell.
 
 ### .NET build toolchain
 
@@ -80,18 +73,11 @@ publication and execution on one architecture do not establish other release tar
 
 ### The shared root lockfile
 
-The Node runtime apps, agent providers, shared agent runtime and `packages/app-sdk` resolve
+The Node runtime apps and `packages/app-sdk` resolve
 through one root `package.json` / `package-lock.json` pair (npm workspaces). Artifact inputs project
 that lock's reachable workspace/dependency graph rather than treating every archive entry as an
 input to every application. `scripts/npm-workspace.mjs` preserves actual nested installation paths,
 resolved archives/integrities and required peer/optional dependencies.
-
-Local providers prepare immutable generations in their separate Core app caches. Their snapshot
-contains the selected app, shared runtime/SDK and build dependencies; it excludes other providers'
-optional native SDK peers and SDK test/UI toolchains. Setup installs and bundles inside that private
-snapshot, with input/Node/OS/architecture keys and atomic publication. Starting a provider imports its
-prepared executable. It does not prune shared worktree `node_modules` or alter an older generation
-used by another process. See [Agent provider execution](../agent-provider-interface/feature.md).
 
 The root `overrides` block is that shared tree's **security floor**. It currently holds
 `"postcss": "^8.5.26"`, above the `8.5.23` that patches GHSA-fxqj-rqcc-2cmp. Two properties of how it is
@@ -134,7 +120,6 @@ The [CI migration plan](../ci-feedback-loop/plan.md) tracks hosted acceptance of
 A push to protected `main` starts [Ready releases](../../../.github/workflows/ready-releases.yml).
 The workflow validates the push identity and builds from that exact SHA. A rerun uses the original
 event. SDK registry publication and Cardputer firmware retain their own workflow identities.
-The native Apple client has no publishing workflow.
 
 1. Nx plans PR checks before merge. A PR has read-only validation permissions.
 2. On each protected push, `scripts/releases/prepare.mjs` compares effective build inputs with
@@ -148,10 +133,14 @@ their actual consumers. Unsupported Docker input syntax conservatively includes 
 and disables reuse with an explicit reason. npm contexts project the workspace lockfile's nested,
 peer and optional dependency closure; the builder receives those exact files, modes and symlinks.
 Fingerprints also include the Dockerfile, resolved base images, frontend, builder and build arguments.
-The three Local agent source recipes explicitly exclude unused optional native peers; direct native
-SDK dependencies remain inputs. A Codex-only archive update selects Codex Provider without selecting
-Claude Code Provider, Ollama Provider or Harness. Shared provider runtime source selects all three.
-Other recipes retain their existing peer closure. Recipes with unpinned package-manager/network setup explicitly disable reuse.
+Recipes with unpinned package-manager or network setup disable reuse.
+
+The root `Directory.Build.props` supplies the Core and CLI version. The platform build targets
+do not enter the Node-based OPUS source recipe. Telemetry uses its own
+assembly version from the backend project, synchronized with its manifest. Its Docker build
+takes the repository SDK selection, the .NET app SDK and the four linked Core contracts.
+An ordinary platform version bump leaves every app context unchanged. Changed base image
+digests and unfinished releases can still select work on the same push.
 
 The publisher's `profiles` list identifies production profiles. Development profiles are retained
 unless the app's `excludedDevelopmentProfiles` lists them as local-only. The same selection drives
@@ -233,29 +222,14 @@ The rollout sequence is explicit; code availability does not establish public re
    the feed URL, default ID and exact default manifest reference for catalog consumers; old static
    main URLs do not become stable merely because Core supports feeds.
 
-The publisher declares eleven repository app targets: Shell, Desktop, Documents, Marketplace, Demo
-App, Harness, Telemetry, OPUS, Codex Provider, Claude Code Provider and Ollama Provider.
-The three agent providers publish independent Local source recipes with full commit pins and no OCI
-image. Harness publishes only its production Docker coordinator API/UI image; Local execution is a
-development recipe and is not a second production release profile. The final image contains the
-compiled Node API, static UI and projected production dependencies; build tools, source, native
-vendor SDKs and the former worker image are absent. Docker development retains its separately
-verified Node base image rather than inheriting the production image's digest.
+The publisher targets Shell, Desktop, Documents, Marketplace, Demo App, Telemetry and OPUS.
+[Harness and its providers](https://github.com/alex-de-haas/harness) publish their own releases.
+The official [catalog](https://github.com/alex-de-haas/hosty-catalog) lists their independent
+`haas.*` identities. The old `hosty.*` assistant and provider listings, installer choices and
+migration suggestions are retired. Existing installations, saved sources and immutable release
+history remain intact.
 
-The previously published app feeds and the platform feed are seeded. Codex Provider, Claude Code
-Provider and Ollama Provider also publish stable 0.1.0 Local source releases from commit
-`f1acc57c108eee0b6ec9f8bdafdf4c2f5b3d17c4`. Their public feed documents select stable for fresh
-installation and retain independently verified manifest and icon digests. The exact
-[Codex](https://github.com/alex-de-haas/docker-host/actions/runs/43884264273),
-[Claude Code](https://github.com/alex-de-haas/docker-host/actions/runs/43884268733) and
-[Ollama](https://github.com/alex-de-haas/docker-host/actions/runs/43884273750) promotions reuse the
-completed candidates without rebuilding. These apps require Core 0.180.0 or newer; the platform
-stable default remains 0.172.0 and the daily feed supplies 0.180.0. Provider publication does not
-change that platform selection. [Catalog PR 26](https://github.com/alex-de-haas/hosty-catalog/pull/26)
-and its [Pages deployment](https://github.com/alex-de-haas/hosty-catalog/actions/runs/43885883055)
-list these three feeds and vendor their immutable icons. A fresh managed macOS Core 0.180.0
-installation verifies Marketplace-to-Core approval, production Local startup and authenticated
-settings for each app without Harness. The [initial publisher](https://github.com/alex-de-haas/docker-host/actions/runs/41800939028)
+The [initial publisher](https://github.com/alex-de-haas/docker-host/actions/runs/41800939028)
 retains the nine complete app releases present at that baseline, including the since-retired Whisper
 app, and the four native Core/CLI pairs. Explicit initial stable
 promotions publish both entries with stable as the fresh-install default; every promotion revalidates
@@ -265,12 +239,7 @@ part of distribution installation data and has no separate catalog entry.
 
 The [recovery publication](https://github.com/alex-de-haas/docker-host/actions/runs/41805032955)
 uses retained candidates after an overlapping cold-start run was cancelled before publication.
-For the Harness-only source change, seven app images and all native platform artifacts are unchanged;
-the retained publication builds the Harness API and former worker images. The current extraction
-recipe contains only the Harness coordinator image. Harness, OPUS and each Local provider qualify
-source/setup inputs independently. Their daily advancement preserves the previously approved stable pointers. Unpinned
-build inputs still require the documented conservative rebuild; a skipped unchanged app does not
-claim that its recipe is generally reusable.
+Automatic advancement preserves the previously approved stable pointers.
 
 Two metadata publication attempts receive GitHub's Internal Server Error. The authorized local
 publisher connection revalidates signed CI receipts and retains the two immutable alias claims
@@ -400,20 +369,15 @@ Core and CLI are tightly coupled and ship together as one immutable platform bun
 ### Tier 2 - Runtime apps (`apps/shell`, `apps/marketplace`, `apps/demo-app`, and external apps such as project-manager, media-server, torrent-engine)
 
 Each runtime app is its own release artifact (image or pinned source recipe) and versions independently
-through `version` in its `manifest.json`. Shell, Marketplace, Harness and each Local agent provider
-follow this rule rather than the platform version. Provider manifest/package/feed copies stay in step;
-the shared private runtime ships through its consuming provider artifacts.
+through `version` in its `manifest.json`. The repository version check validates mirrored values.
 
 `version` is a separate axis from `schemaVersion` (`app.0.1` or `app.0.2`), which is the manifest *contract* version owned by Core (`RuntimeAppManifest.cs`). Bump `schemaVersion` only when the manifest format changes; it is unrelated to any single app's `version`. An app declares the `schemaVersion` it targets, and that declaration is the compatibility handshake, so no cross-repository version matrix is required.
 
-### Tier 3 - Native clients (`apps/shell-swift`, `apps/shell-cardputer`)
+### Tier 3 - Cardputer firmware (`apps/shell-cardputer`)
 
-Native clients install on operator-owned devices and do not have runtime-app
-manifests. The Apple client uses `MARKETING_VERSION` in
-`apps/shell-swift/Config/Version.xcconfig`. Cardputer firmware uses the single
-line in `apps/shell-cardputer/version.txt`, which ESP-IDF consumes as
-`PROJECT_VER` and `scripts/check-versions.mjs` validates as semantic versioning.
-Each native client versions independently.
+Cardputer firmware uses the single line in `apps/shell-cardputer/version.txt`.
+ESP-IDF consumes it as `PROJECT_VER` and `scripts/check-versions.mjs` validates
+its semantic version.
 
 ### Bump rules
 
@@ -440,11 +404,8 @@ Bump the relevant component's version in the same change that ships the work.
 - Core-only, app-only, shared-input and missed-publication fixtures select the correct builds.
 - Demo App publication uses the repository manifest and never resolves local sandbox image names in
   a registry. Development profiles with published Docker images still verify their own base image.
-- Local provider source recipes retain direct native SDK dependencies while excluding another
-  provider's unused optional native peer. Codex-only lock changes select Codex alone; shared runtime
-  changes select all three providers. Harness has no worker image or native SDK build dependency.
-- Cached Local provider preparations preserve source installs and active older generations, serialize
-  concurrent setup, reject moving source snapshots and recover failed/incomplete output.
+- Production Docker contexts exclude the platform version file. Telemetry retains the linked
+  contracts used by its .NET SDK dependency.
 - Version aliases stay on their first digest across same-version rebuilds and recovery.
 
 - Cardputer host tests and the ESP32-S3 firmware build pass, the binary fits a 3.8125 MiB OTA slot, and release assets carry checksums and provenance.

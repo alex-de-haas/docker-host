@@ -1,8 +1,8 @@
 ---
 created: 2026-10-05
-updated: 2026-10-15
+updated: 2026-12-29
 summary: Authorization codes require target-app service identity and private S256 proof, with browser-origin and nonce-bound sign-in attempts.
-components: [apps/core, apps/cli, packages/app-sdk, apps/shell, apps/harness, apps/shell-swift]
+components: [apps/core, apps/cli, packages/app-sdk, apps/shell]
 ---
 
 # App Code Exchange
@@ -115,19 +115,12 @@ Pending proof and established grant lifetimes remain separate.
 
 ## Native and CLI launch
 
-Swift first loads the approved app with `hosty_launch=native`. The SDK creates proof locally;
-Swift intercepts its public proof-bearing Core navigation before network dispatch and checks Core
-origin, app, callback, state, challenge, source/target main frame and source origin/document generation.
-It calls authenticated launch-code and loads the validated app callback. It never reads the verifier.
+The SDK supports `hosty_launch=native` for compatible clients. It keeps proof locally and
+exposes only the public challenge. The client must validate the source, Core origin, callback,
+app and state before calling the authenticated launch-code API. In-place renewal requires fresh
+confirmation for the same account. The SDK correlates returned code and state with the pending proof.
 
-Every in-place native renewal opens a fresh nonpersistent normal Core login sheet and verifies the
-same account as the native host session. It keeps the app document mounted and returns public
-code/state through a fixed completion event, paired by the SDK with its memory proof. The saved
-device credential is unchanged. Owned primary confirmation sessions remain only in workspace memory
-for ordinary logout cleanup; cancellation, eviction, logout and host replacement invalidate pending
-work and preserve revocation semantics.
-
-Swift Open in Browser and CLI/control open links are credential-free. The browser signs in using
+CLI/control open links are credential-free. The browser signs in using
 its own Core account. `apps open` emits its plain URL or JSON without terminal line wrapping, so redirects and
 script-parsed URLs remain intact. `apps open --user` is refused with migration guidance; the separate diagnostic
 `apps identity --user` remains available. Cardputer and the .NET identity SDK do not exchange app codes.
@@ -135,7 +128,7 @@ script-parsed URLs remain intact. `apps open --user` is refused with migration g
 ## Protocol discovery
 
 Enforcing Core exposes fixed read-only `/api/auth/apps/protocol` metadata `{ version: 2 }`. App
-servers include it in recovery responses and native discovers it on its configured connection.
+servers include it in recovery responses.
 Only an actual metadata 404 plus strict public Core status identifying a running version below
 0.120.0 permits old-Core protocol 1 with additive challenge/proof/service fields. Timeout, 5xx,
 malformed data, unknown version and protocol-2 refusal never downgrade. Once protocol 2 is observed,
@@ -148,8 +141,8 @@ Unknown metadata and protocol-2 refusals remain terminal. Old-Core compatibility
 the new protection.
 
 SDK 0.21.0 is published; both external clients use its verified npm artifact in their actual
-dependency locks. Production client rollout before Core enforcement and native live acceptance
-remain tracked in [the plan](plan.md); isolated QA deployment is not production release evidence.
+dependency locks. [The plan](plan.md) tracks production client rollout before Core enforcement.
+Isolated QA deployment does not establish production rollout.
 
 ## Testing Expectations
 
@@ -166,6 +159,4 @@ remain tracked in [the plan](plan.md); isolated QA deployment is not production 
 - Real Core-managed browser acceptance uses normal setup/password login and checks standalone,
   silent/popup, blocked cookie/storage fallback, attack relay/public-proxy refusal, concurrent tabs,
   HTTPS sibling cookie injection, mounted renewal and external clients.
-- Swift tests/builds and native acceptance cover strict frame/source authority, account matching,
-  fresh-login renewal, draft retention, page reuse/LRU, late completion and primary-session cleanup.
-  CLI tests require credential-free URLs and explicit rejection of legacy impersonation options.
+- CLI tests require credential-free URLs and explicit rejection of legacy impersonation options.

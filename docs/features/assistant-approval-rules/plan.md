@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-09-02
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Session-scoped MCP permissions, development grants, revocation controls and permission-decision audit.
-components: [apps/harness]
 ---
 
 # Assistant Approval Rules
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 ## Scope And Owner Direction
 

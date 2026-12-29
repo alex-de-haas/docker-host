@@ -1,8 +1,8 @@
 ---
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-29
 summary: Agent v2 delivers typed file results from a run to its owning application.
-components: [apps/core, apps/codex-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-rust]
+components: [apps/core, packages/app-sdk, packages/app-sdk-rust]
 ---
 
 # Agent output files

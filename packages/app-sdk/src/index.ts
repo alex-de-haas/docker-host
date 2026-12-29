@@ -207,7 +207,7 @@ export function buildCoreOpenUrl(
  * - `embedded` — framed by the browser Shell. The shell renders navigation for this app. The
  *   app restores its per-tab grant, tries a silent Core redirect on first load, then uses its
  *   own Core popup when interaction is required. No credential passes through the parent.
- * - `native` — the top frame inside a native shell's web view (`apps/shell-swift`). The shell
+ * - `native` — the top frame inside a native shell's web view. The shell
  *   renders navigation, but there is no parent to post to, so recovery takes the standalone
  *   redirect — which is exactly the navigation that client intercepts to re-mint a launch code.
  * - `standalone` — a plain browser tab on the app's own origin. Nothing else renders navigation

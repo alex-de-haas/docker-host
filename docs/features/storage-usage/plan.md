@@ -1,9 +1,9 @@
 ---
 status: In Progress
 created: 2026-11-26
-updated: 2026-12-20
+updated: 2026-12-29
 summary: Show hourly storage measurements and offer host-wide or per-app cleanup, a separate app reset and declarative migration of existing storage groups.
-components: [apps/core, apps/cli, apps/shell, apps/codex-provider, apps/harness, packages/agent-provider-runtime]
+components: [apps/core, apps/cli, apps/shell]
 ---
 
 # Managed storage cleanup

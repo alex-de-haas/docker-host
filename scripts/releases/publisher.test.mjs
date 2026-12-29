@@ -14,6 +14,12 @@ test('repository publication targets resolve existing production apps and migrat
   const read = path => JSON.parse(readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8'));
   const publisher = validatePublisher(read('distribution/release-publisher.json'));
   const appIds = new Set(publisher.apps.map(app => app.id));
+  for (const { id } of read('distribution-apps.json').apps) {
+    assert.ok(appIds.has(id), id + ' is missing its publication target');
+  }
+  for (const id of ['hosty.harness', 'hosty.codex-provider', 'hosty.claude-code-provider', 'hosty.ollama-provider']) {
+    assert.ok(!appIds.has(id) && !publisher.images.some(image => image.appId === id), id);
+  }
   for (const app of publisher.apps) {
     const manifest = read(app.manifest);
     assert.equal(manifest.id, app.id, app.manifest);
@@ -175,22 +181,6 @@ test('build results must belong to the selected plan', () => {
 });
 
 
-test('local provider recipes pin source independently and never require a Harness worker image', () => {
-  const publisher = validatePublisher(JSON.parse(readFileSync(new URL('../../distribution/release-publisher.json', import.meta.url))));
-  assert.ok(!publisher.images.some(image => image.id === 'hosty-harness-worker'));
-  for (const component of ['codex-provider', 'claude-code-provider', 'ollama-provider']) {
-    const app = publisher.apps.find(app => app.id === `hosty.${component}`);
-    const manifest = JSON.parse(readFileSync(new URL(`../../apps/${component}/manifest.json`, import.meta.url)));
-    assert.deepEqual(app.profiles, ['local']); assert.ok(app.sourceInputs.includes('packages/agent-provider-runtime'));
-    assert.equal(app.sourceIgnoreOptionalPeers, true);
-    assert.ok(app.sourceInputs.includes('shared/web/hosty-theme.css'));
-    assert.ok(app.sourceInputs.includes('shared/web/fonts'));
-    const result = appRelease({ manifest, app, sourceCommit: commit, sourceFingerprint: hash, artifacts: [] });
-    assert.equal(result.descriptor.source.commit, commit);
-    assert.ok(result.descriptor.artifacts.every(artifact => artifact.type === 'source'));
-  }
-});
-
 test('source and image fingerprints ignore an unreachable native SDK lock entry but retain their own graph', () => {
   const root = mkdtempSync(join(tmpdir(), 'hosty-independent-source-'));
   try {
@@ -229,37 +219,4 @@ test('explicit local provider projection ignores optional native peers while kee
     assert.equal(fingerprint(true),provider);assert.notEqual(fingerprint(false),ordinary);
     lock.packages['node_modules/x'].integrity='sha512-direct-native';assert.notEqual(fingerprint(true),provider);
   } finally {rmSync(root,{recursive:true,force:true});}
-});
-
-
-test('Harness publishes only its Docker production profile while retaining declared development profiles', () => {
-  const publisher = JSON.parse(readFileSync(new URL('../../distribution/release-publisher.json', import.meta.url)));
-  const app = publisher.apps.find(app => app.id === 'hosty.harness');
-  const manifest = JSON.parse(readFileSync(new URL('../../apps/harness/manifest.json', import.meta.url)));
-  assert.deepEqual(app.profiles, ['docker']);
-  const image = publisher.images.find(image => image.appId === app.id);
-  assert.ok(image.inputs.includes('scripts/npm-workspace.mjs'));
-  const artifacts = [{ service: 'api', profile: 'docker', repository: image.repository, digest: `sha256:${hash}`, platforms: image.platforms },
-    ...manifest.runtimeProfiles.filter(profile => profile.development && profile.type === 'docker').map(profile => ({ service: 'api', profile: profile.key, repository: 'node', digest: `sha256:${'c'.repeat(64)}`, platforms: image.platforms }))];
-  const result = appRelease({ manifest, app, sourceCommit: commit, sourceFingerprint: hash, artifacts });
-  assert.ok(!result.manifest.runtimeProfiles.some(profile => profile.key === 'local'));
-  assert.ok(result.manifest.runtimeProfiles.some(profile => profile.key === 'dev' && profile.development));
-  assert.ok(!result.descriptor.artifacts.some(artifact => artifact.type === 'source'));
-});
-
-test('provider settings theme and font bytes invalidate source release fingerprints', () => {
-  const root = mkdtempSync(join(tmpdir(), 'provider-shared-inputs-'));
-  try {
-    const publisher = JSON.parse(readFileSync(new URL('../../distribution/release-publisher.json', import.meta.url)));
-    for (const slug of ['codex-provider', 'claude-code-provider', 'ollama-provider']) {
-      const app = publisher.apps.find(app => app.id === `hosty.${slug}`);
-      const files = { [app.manifest]: '{}', 'shared/web/hosty-theme.css': 'theme', 'shared/web/fonts/font.woff2': 'font', 'shared/web/unrelated.tsx': 'component' };
-      for (const [file, content] of Object.entries(files)) { mkdirSync(join(root, file, '..'), { recursive: true }); writeFileSync(join(root, file), content); }
-      const recipe = { inputs: app.sourceInputs, dockerfile: app.manifest, platforms: [] }, paths = Object.keys(files);
-      const fingerprint = () => buildContext(root, recipe, { paths }).fingerprint;
-      const before = fingerprint(); writeFileSync(join(root, 'shared/web/unrelated.tsx'), 'different'); assert.equal(fingerprint(), before);
-      writeFileSync(join(root, 'shared/web/hosty-theme.css'), 'new theme'); assert.notEqual(fingerprint(), before);
-      const afterTheme = fingerprint(); writeFileSync(join(root, 'shared/web/fonts/font.woff2'), 'new font'); assert.notEqual(fingerprint(), afterTheme);
-    }
-  } finally { rmSync(root, { recursive: true, force: true }); }
 });

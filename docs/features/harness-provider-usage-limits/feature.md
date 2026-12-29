@@ -1,11 +1,12 @@
 ---
 created: 2026-10-28
-updated: 2026-12-14
+updated: 2026-12-29
 summary: Optional connection-level quota and credit observations for Codex and Claude, with bounded diagnostics, retained snapshots and shared Limits controls.
-components: [apps/harness, packages/agent-provider-runtime, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider]
 ---
 
 # Harness Provider Usage Limits
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Provider-owned settings expose optional account usage beside each connection. Harness displays
 the same observations beside the provider/context controls in both conversation surfaces, including

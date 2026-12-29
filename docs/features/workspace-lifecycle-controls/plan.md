@@ -1,9 +1,9 @@
 ---
 status: On Hold
 created: 2026-11-04
-updated: 2026-11-04
+updated: 2026-12-29
 summary: Retain completed workspace history while releasing source storage, restore source on Resume, and archive completed workspaces separately from deletion.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Retained Workspaces Without Resident Source

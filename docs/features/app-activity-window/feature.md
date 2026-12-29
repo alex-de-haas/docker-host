@@ -1,8 +1,8 @@
 ---
 created: 2026-10-02
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Legacy activity-window compatibility and current continuous authority for privileged app operations and assistant conversations.
-components: [apps/core, apps/harness, apps/shell, packages/app-sdk]
+components: [apps/core, apps/shell, packages/app-sdk]
 ---
 
 # App Activity Window

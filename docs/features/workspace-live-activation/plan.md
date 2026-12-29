@@ -1,9 +1,9 @@
 ---
 status: Blocked
 created: 2026-11-20
-updated: 2026-11-20
+updated: 2026-12-29
 summary: Switch a live app by stopping it, backing up its data, selecting a workspace and using normal startup, with manual package return and data restore.
-components: [apps/core, apps/harness, apps/shell]
+components: [apps/core, apps/shell]
 ---
 
 # Switch a live app and fix it in its workspace

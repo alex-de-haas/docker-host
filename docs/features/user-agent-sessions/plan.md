@@ -1,9 +1,9 @@
 ---
 status: On Hold
 created: 2026-10-10
-updated: 2026-10-10
+updated: 2026-12-29
 summary: Deferred non-admin agent conversations with verified execution isolation and MCP calls limited to the acting user's current rights.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # Isolated User Agent Sessions

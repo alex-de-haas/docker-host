@@ -1,11 +1,12 @@
 ---
 created: 2026-11-11
-updated: 2026-11-11
+updated: 2026-12-29
 summary: Personal prompt templates saved in Harness settings and inserted literally into a conversation draft using shortcuts or the Add menu.
-components: [apps/harness]
 ---
 
 # Harness Prompt Templates
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Harness administrators save personal reusable prompts in **Settings → Prompt templates** at
 `/settings/templates`. Each template has a title, a shortcut and multiline prompt text. Create,

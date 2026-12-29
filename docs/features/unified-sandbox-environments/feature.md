@@ -1,11 +1,13 @@
 ---
 created: 2026-10-29
-updated: 2026-11-03
+updated: 2026-12-29
 summary: One child Core per sandbox, retired relay contracts and unified Core-instance presentation with ordinary identity, independent builds and process resources.
-components: [apps/core, apps/cli, apps/harness, apps/shell, apps/demo-app, packages/app-sdk, scripts]
+components: [apps/core, apps/cli, apps/shell, apps/demo-app, packages/app-sdk, scripts]
 ---
 
 # Unified Sandbox Environments
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Every sandbox is a parent-managed child Core with zero or more ordinary applications. The
 [environment lifecycle](../app-sandbox-runtimes/feature.md) owns its instance identity, separate

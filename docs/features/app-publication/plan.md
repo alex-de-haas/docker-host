@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-09-16
-updated: 2026-12-08
+updated: 2026-12-29
 summary: Repository provisioning, installable releases and feeds, and catalog promotion for apps built in Hosty.
-components: [apps/core, apps/harness]
+components: [apps/core]
 ---
 
 # App Publication

@@ -221,7 +221,7 @@ internal static class CoreSessionAuthorization
     // page provoked, which is the entire reason mutations carry a CSRF token. A bearer header is attached
     // deliberately by a client that holds the session id — and page script cannot read it, because the
     // session cookie is HttpOnly — so a cross-origin page cannot construct one and there is nothing for a
-    // CSRF pair to defend. Native clients use the bearer form; see docs/features/swift-shell/.
+    // CSRF pair to defend. Native clients use the bearer form described in docs/features/core-api/.
     //
     // The cookie is read first and wins outright. If a request that carries a session cookie could select
     // the bearer path merely by adding a header, it would select its own way out of the CSRF check.

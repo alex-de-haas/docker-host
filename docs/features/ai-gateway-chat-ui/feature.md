@@ -1,11 +1,12 @@
 ---
 created: 2026-09-22
-updated: 2026-12-11
+updated: 2026-12-29
 summary: The chat components Harness uses for messages, code blocks, attachments, the composer and collapsible activity.
-components: [apps/harness]
 ---
 
 # Hosty Harness Chat Components
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 The [Hosty Harness assistant](../ai-gateway/feature.md#shell-surface) uses Message Scroller,
 Code Block, Attachment, Input Group and collapsible activity in its existing Radix/shadcn

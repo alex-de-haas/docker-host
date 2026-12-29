@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-09-26
-updated: 2026-10-27
+updated: 2026-12-29
 summary: Let an authenticated local external agent read a Hosty session, work in its registered folders and save a report back.
-components: [apps/harness]
 ---
 
 # External Agent Session Context
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Part of [shared assistant development sessions](../assistant-development-sessions/plan.md).
 The umbrella's common invariants apply; this feature has independent scope and requires its own Ready approval.

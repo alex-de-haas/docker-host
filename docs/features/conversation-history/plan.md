@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-11-16
-updated: 2026-11-16
+updated: 2026-12-29
 summary: Extend shared conversation history with temporal recall, bounded surrounding context and match-centered excerpts without a second transcript store.
-components: [apps/core, apps/harness, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Temporal And Contextual Conversation Recall

@@ -21,13 +21,6 @@
       "description": "App discovery storefront.",
       "defaultEnabled": true,
       "feedsUrl": "https://raw.githubusercontent.com/alex-de-haas/docker-host/app-releases/apps/hosty.marketplace/feeds.json"
-    },
-    {
-      "id": "hosty.harness",
-      "title": "Hosty Harness",
-      "description": "Admin-only Hosty assistant: operator chat sessions on a host-resident agent harness.",
-      "defaultEnabled": false,
-      "feedsUrl": "https://raw.githubusercontent.com/alex-de-haas/docker-host/app-releases/apps/hosty.harness/feeds.json"
     }
   ]
 }

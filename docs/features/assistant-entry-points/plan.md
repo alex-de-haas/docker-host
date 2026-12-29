@@ -1,9 +1,9 @@
 ---
 status: In Progress
 created: 2026-08-18
-updated: 2026-10-30
+updated: 2026-12-29
 summary: Remaining assistant entry points, letting apps hand context to the assistant without driving it.
-components: [apps/shell, apps/harness, packages/app-sdk]
+components: [apps/shell, packages/app-sdk]
 ---
 
 # Assistant Entry Points

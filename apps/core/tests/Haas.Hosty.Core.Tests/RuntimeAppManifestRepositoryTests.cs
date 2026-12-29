@@ -28,32 +28,10 @@ public sealed class RuntimeAppManifestRepositoryTests
     }
 
     [Fact]
-    public async Task Harness_UsesOneDockerServiceAndKeepsLocalExecutionDevelopmentOnly()
+    public async Task LoadAsync_RejectsRetiredAgentWorkerContract()
     {
-        var path = Path.Combine(FindRepositoryRoot(), "apps", "harness", "manifest.json");
-        var manifests = new AppManifestService();
-        var initial = await manifests.LoadAsync(path, validateAllProfiles: true);
-        Assert.Equal("docker", initial.RuntimeProfile.Key);
-        Assert.Equal("docker", initial.RuntimeProfile.Type);
-        Assert.False(initial.RuntimeProfile.Development);
-        Assert.Null(initial.Manifest.AgentWorker);
-        Assert.Equal("api", Assert.Single(initial.Services).Key);
-        var local = await manifests.LoadAsync(path, "dev");
-        Assert.Equal("localCommand", local.RuntimeProfile.Type);
-        Assert.True(local.RuntimeProfile.Development);
-        Assert.All(local.Services, service => Assert.Equal("native", service.Runtime.Environment["HOSTY_HARNESS_RUNTIME"]));
-        var dockerDev = await manifests.LoadAsync(path, "docker-dev");
-        Assert.Equal("docker", dockerDev.RuntimeProfile.Type);
-        Assert.True(dockerDev.RuntimeProfile.Development);
-        await Assert.ThrowsAsync<AppManifestException>(() => manifests.LoadAsync(path, "local", forceRead: true));
-    }
-
-    [Fact]
-    public async Task Harness_RejectsRetiredAgentWorkerContract()
-    {
-        var document = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(
-            Path.Combine(FindRepositoryRoot(), "apps/harness/manifest.json")))!;
-        document["agentWorker"] = new System.Text.Json.Nodes.JsonObject { ["service"] = "api", ["image"] = "registry.example/worker:1.0" };
+        var document = System.Text.Json.Nodes.JsonNode.Parse(CreateManifestJson("1.0.0"))!;
+        document["agentWorker"] = new System.Text.Json.Nodes.JsonObject { ["service"] = "app", ["image"] = "registry.example/worker:1.0" };
         var root = Path.Combine(Path.GetTempPath(), "hosty-worker-manifest-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try

@@ -1,11 +1,13 @@
 ---
 created: 2026-11-02
-updated: 2026-11-20
+updated: 2026-12-29
 summary: App-provided feedback tools own forms and drafts while verified SDK source services supply selection, capture and scoped intake.
-components: [apps/core, packages/app-sdk, apps/harness, apps/shell, apps/desktop]
+components: [apps/core, packages/app-sdk, apps/shell, apps/desktop]
 ---
 
 # Feedback Composer Tools
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 A feedback composer is an ordinary `ui.panels` entry with `feedbackComposer: true`. Core preserves
 this explicit declaration in the panel catalog and resolved surface. It never discovers a provider

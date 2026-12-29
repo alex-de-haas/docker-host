@@ -1,11 +1,13 @@
 ---
 created: 2026-11-20
-updated: 2026-12-08
+updated: 2026-12-29
 summary: An ordinary Harness chat delegates work to saved profiles, tracks child chats and resumes with their results.
-components: [apps/harness, apps/core, packages/app-sdk, packages/agent-provider-runtime]
+components: [apps/core, packages/app-sdk]
 ---
 
 # Harness chat subagents
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 An operator can ask the current chat to give implementation to one saved profile and pass the completed work to a testing profile. Each assignment opens a full chat for the same owner, with the selected profile revision, its connection, model, instructions and skills. The parent stays open to operator messages while any number of admitted children work independently, subject to provider capacity. [Task delegation](../profile-task-delegation/feature.md) has its own task records and assignment workflow.
 

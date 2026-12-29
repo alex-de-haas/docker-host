@@ -1,9 +1,9 @@
 ---
 status: Draft
 created: 2026-11-18
-updated: 2026-11-18
+updated: 2026-12-29
 summary: Let a user send additional input to a running agent through a discovered provider capability, with an explicit choice to queue a later turn.
-components: [apps/core, apps/harness, apps/codex-provider, apps/claude-code-provider, apps/ollama-provider, packages/agent-provider-runtime, packages/app-sdk, packages/app-sdk-dotnet]
+components: [apps/core, packages/app-sdk, packages/app-sdk-dotnet]
 ---
 
 # Input During An Active Agent Run

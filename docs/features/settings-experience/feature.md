@@ -1,8 +1,8 @@
 ---
 created: 2026-10-20
-updated: 2026-12-09
+updated: 2026-12-29
 summary: Shell unifies personal, host and application settings; Core confirms protected changes while Harness owns invocation preferences and skill selections.
-components: [apps/core, apps/shell, apps/harness, apps/marketplace]
+components: [apps/core, apps/shell, apps/marketplace]
 ---
 
 # Settings Experience

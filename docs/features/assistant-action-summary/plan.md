@@ -1,12 +1,13 @@
 ---
 status: Draft
 created: 2026-09-26
-updated: 2026-10-29
+updated: 2026-12-29
 summary: Correlated native invocation evidence and readable summaries of the tools and MCP calls used during a session.
-components: [apps/harness]
 ---
 
 # Assistant Action Summary
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 Part of [shared assistant development sessions](../assistant-development-sessions/plan.md).
 The umbrella's common invariants apply; this feature has independent scope and requires its own Ready approval.

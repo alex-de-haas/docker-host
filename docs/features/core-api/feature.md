@@ -1,6 +1,6 @@
 ---
 created: 2026-05-13
-updated: 2026-12-14
+updated: 2026-12-29
 summary: Core's browser and control APIs and the serialization rules every endpoint must follow.
 components: [apps/core]
 ---
@@ -15,7 +15,7 @@ Every request-body record reachable from a mapped endpoint carries a `[JsonSeria
 
 ## Browser APIs
 
-A Host user session may be presented either as the `hosty_session` cookie or as `Authorization: Bearer <session id>`. The bearer form exists for non-browser clients (the native Apple client in `apps/shell-swift`); it carries the same session record, expiry, and revocation, and mints nothing new. Two rules hold it together: the cookie takes precedence whenever both are present, and only a bearer-presented session is exempt from the CSRF pair below — a browser request cannot opt itself out. See [Auth And Gateway Model](../auth-gateway/feature.md).
+A Host user session may be presented either as the `hosty_session` cookie or as `Authorization: Bearer <session id>`. The bearer form for non-browser clients uses the same session record, expiry and revocation. The cookie takes precedence when both are present. Only a bearer-presented session is exempt from the CSRF pair below. See [Auth And Gateway Model](../auth-gateway/feature.md).
 
 Mutating browser endpoints are CSRF-protected: `GET /api/auth/csrf` sets the double-submit cookie and returns the token to echo in `X-Hosty-CSRF`.
 

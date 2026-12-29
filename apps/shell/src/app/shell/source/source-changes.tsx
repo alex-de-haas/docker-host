@@ -130,6 +130,6 @@ export function SourceToolsLink({ context = "source code" }: { context?: string 
     <p>Inspect and edit {context} in your source tools.</p>
     {tools.map(app => <a className="block underline" key={app.id} target="_blank" rel="noopener noreferrer"
       href={`${coreOrigin}/api/apps/${encodeURIComponent(app.id)}/open?redirectUri=${encodeURIComponent(app.embeddedUrl!)}`}>Open {app.displayName}</a>)}
-    {!tools.length && <p>No app with source access is available. Install and authorize Hosty Harness to work with source code.</p>}
+    {!tools.length && <p>No app with source access is available. Install an assistant and grant it source access.</p>}
   </div>;
 }

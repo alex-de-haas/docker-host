@@ -1,8 +1,8 @@
 ---
 created: 2026-08-19
-updated: 2026-10-08
+updated: 2026-12-29
 summary: The assistant docks as a Shell panel reachable from every page, and apps can hand it context without driving it.
-components: [apps/shell, apps/harness, packages/app-sdk]
+components: [apps/shell, packages/app-sdk]
 ---
 
 # Assistant Entry Points

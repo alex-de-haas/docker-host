@@ -1,11 +1,13 @@
 ---
 created: 2026-10-28
-updated: 2026-12-17
+updated: 2026-12-29
 summary: Core supplies portable platform and app-development skills, versioned catalog provenance and a platform introduction for every Harness agent.
-components: [apps/core, apps/cli, apps/harness, skills]
+components: [apps/core, apps/cli, skills]
 ---
 
 # Core Platform Skills
+
+> Commands for the bundled Harness and providers refer to the [historical checkout](../../root.md#harness-and-provider-history).
 
 Core embeds two complete packages from the repository's `skills/` directory in its executable:
 

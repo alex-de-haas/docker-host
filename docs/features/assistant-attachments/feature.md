@@ -1,11 +1,12 @@
 ---
 created: 2026-09-03
-updated: 2026-12-09
+updated: 2026-12-29
 summary: Composer files retain immutable accepted snapshots in app data and use ordinary per-session cache copies for native execution.
-components: [apps/harness]
 ---
 
 # Assistant Attachments
+
+> This document covers the [retired implementation](../../root.md#harness-and-provider-history).
 
 An operator hands the assistant a file from the composer. The
 [message queue](../harness-message-queue/feature.md) retains an immutable snapshot before accepting
