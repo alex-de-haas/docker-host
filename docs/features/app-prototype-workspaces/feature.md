@@ -322,12 +322,19 @@ whether committed worktree HEAD is included in canonical source. A clean canonic
 reported as proof that its worktrees are complete. Selecting another folder never moves or deletes
 canonical source, external folders or old worktrees.
 
-A removal review is bound to source/workspace facts and rechecked under repository admission. For
-explicit source deletion it also hashes regular file contents, including ignored files, without
-following symlinks; Git storage is represented by HEAD and refs. The review is bounded to 20,000
-entries and 256 MiB of non-Git file contents. Unreadable or over-limit source is unknown and cannot
-be deleted through that review; keeping source remains available when activity is verifiably idle.
-Source changes after review, including edits with unchanged Git status, require a fresh review.
+A removal review is bound to source/workspace facts and rechecked under repository admission.
+Explicit source deletion has no file count or byte limit. Core compares paths, file sizes,
+modification times and link targets without reading file contents or following links. Git HEAD
+and refs represent Git storage. The source review skips `node_modules` directories at any depth.
+Deletion still removes these directories and checks filesystem boundaries. A change to the
+reviewed facts requires a fresh review. Edits that preserve both file metadata and Git status
+can go undetected.
+
+Uncommitted changes in a checkout selected for deletion trigger a warning on the confirmation
+page. The operator can proceed without committing or discarding them. If Git takes too long
+to list changes or produces more output than Core can capture, the page warns that the Git
+check is incomplete and still allows confirmation. Unreadable source paths, metadata or Git
+repositories still block source deletion.
 Core verifies the facts again after successful runtime removal. Ignoring runtime errors cannot be
 combined with source deletion. On Windows, Core clears read-only attributes on files in current
 and legacy managed checkouts during deletion, including Git pack files. It removes links without
@@ -458,7 +465,8 @@ are Core/CLI 0.140.0 and Harness 0.57.0; local acceptance does not attest to reg
   registration across restart, while active leases and malformed activity still block source changes.
 - Reviewed removal deletes read-only Git packs from current and legacy checkouts on Windows
   and preserves the upstream repository.
-- Destructive review detects content-only edits; runtime failure and late edits retain source.
+- Large or numerous files and dependency trees allow confirmed removal. Changes to file metadata
+  after review and runtime failures retain source. Uncommitted changes alone allow confirmation.
 - Repeated keep-source uninstall and restart preserve provenance and all retained source files;
   explicit reinstall does not accept new work or take over an old workspace.
 - Explicit source deletion preserves unrelated external folders/worktrees; stale confirmation cannot

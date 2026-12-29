@@ -5,6 +5,71 @@ namespace Haas.Hosty.Core.Tests;
 public sealed partial class CoreLifecycleServiceTests
 {
     [Fact]
+    public async Task FullRemoval_LargeFilesAndManyEntriesAllowConfirmation()
+    {
+        const string id = "com.example.notes";
+        var f = await LifecycleFixture.CreateAsync(shortPaths: true);
+        await f.Service.InstallAsync(new(await f.WriteManifestAsync("1.0.0")));
+        var source = Directory.CreateDirectory(f.Paths.ResolveManagedCheckoutPath(id)).FullName;
+        await RunGitAsync(source, ["init"]);
+        try
+        {
+            // Exceed the previous file count and byte limits, the Git runner's 4 MiB output
+            // budget and, on Unix, the storage report's per-directory limit for mount checks.
+            var (count, prefix) = OperatingSystem.IsWindows() ? (20_001, 210) : (100_001, 48);
+            var many = Directory.CreateDirectory(Path.Combine(source, new string('x', prefix))).FullName;
+            for (var i = 0; i < count; i++)
+                File.Create(Path.Combine(many, $"{i}.txt")).Dispose();
+            var large = Path.Combine(source, "large.bin");
+            using (var file = File.Create(large)) file.SetLength(256L * 1024 * 1024 + 1);
+            AppRemovalPlan plan;
+            using (File.Open(large, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                plan = await f.Service.CreateRemovalPlanAsync(id, AppRemoveRequest.FullRemoval(), default);
+                Assert.False(plan.SourceReview!.Unknown);
+                Assert.True(plan.SourceReview.GitCheckIncomplete);
+            }
+
+            await f.Service.ApplyRemovalAsync(plan, default);
+            Assert.False(Directory.Exists(source));
+            Assert.Null(await f.Apps.GetAppAsync(id));
+        }
+        finally { CoreOwnedDirectoryCleanup.Delete(source); }
+    }
+
+    [Fact]
+    public async Task FullRemoval_DependencyChangesDoNotInvalidateReviewOrRemoveLinkTargets()
+    {
+        const string id = "com.example.notes";
+        var f = await LifecycleFixture.CreateAsync(shortPaths: true);
+        await f.Service.InstallAsync(new(await f.WriteManifestAsync("1.0.0")));
+        var source = Directory.CreateDirectory(f.Paths.ResolveManagedCheckoutPath(id)).FullName;
+        await RunGitAsync(source, ["init"]);
+        await WriteRemovalMarker(Path.Combine(source, "web"));
+        await RunGitAsync(source, ["add", "."]);
+        await RunGitAsync(source, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Initial"]);
+        var top = await WriteRemovalMarker(Path.Combine(source, "node_modules"));
+        var nested = Path.Combine(source, "web", "node_modules");
+        await WriteRemovalMarker(nested);
+        var outside = Path.Combine(f.Root, "outside");
+        var keep = await WriteRemovalMarker(outside);
+        await CreateDeleteDirectoryLink(Path.Combine(nested, "linked"), outside);
+
+        var first = await f.Service.CreateRemovalPlanAsync(id, new(), default);
+        Assert.DoesNotContain(first.SourceReview!.Details, detail => detail.Contains("uncommitted changes"));
+        var plan = await f.Service.SelectRemovalOptionsAsync(first, AppRemoveRequest.FullRemoval(), default);
+        Assert.False(plan.SourceReview!.Unknown);
+        Assert.False(plan.SourceReview.DeletingUncommittedChanges);
+        Assert.False(plan.SourceReview.GitCheckIncomplete);
+        await File.WriteAllTextAsync(top, "changed dependency");
+        await File.WriteAllTextAsync(Path.Combine(nested, "new.js"), "new dependency");
+        await f.Service.ApplyRemovalAsync(plan, default);
+
+        Assert.False(Directory.Exists(source));
+        Assert.Equal("original", await File.ReadAllTextAsync(keep));
+    }
+
+    [Fact]
     public async Task FullRemoval_DeletesOwnedDirectoriesWithoutFollowingLinksToAnotherApp()
     {
         const string id = "com.example.notes";

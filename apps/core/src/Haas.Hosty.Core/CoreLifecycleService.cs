@@ -3033,7 +3033,7 @@ internal sealed partial class CoreLifecycleService(
             // Stop/remove must really succeed before deleting executable source. IgnoreRuntimeErrors
             // cannot waive this constraint. Failed deletion retains the app record for a fresh review.
             var safety = new AppSourceSafety(paths, apps);
-            var current = await safety.ReviewAsync(appId, true, cancellationToken);
+            var current = await safety.ReviewAsync(appId, request, cancellationToken);
             if (current.Unknown || current.Fingerprint != sourceReview.Fingerprint)
                 throw new AppLifecycleException("removal_source_changed", "Source changed while stopping the runtime. Files are kept; review removal again.");
             try

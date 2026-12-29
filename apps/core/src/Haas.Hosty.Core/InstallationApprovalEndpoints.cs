@@ -949,6 +949,10 @@ internal static partial class InstallationApprovalEndpoints
             ? "<ul>" + string.Join("", source.Details.Select(d => $"<li>{E(d)}</li>")) + "</ul>" : "";
         return (reviewed && (options.DeleteData || options.DeleteBackups || options.DeleteSource)
                 ? "<p class=warning>Selected items will be permanently deleted. This cannot be undone through Hosty.</p>" : "")
+            + (reviewed && options.DeleteSource && plan.SourceReview?.DeletingUncommittedChanges == true
+                ? "<p class=warning>Removing this app will permanently delete uncommitted changes in its local source checkout. Save a copy first if you need them.</p>" : "")
+            + (reviewed && options.DeleteSource && plan.SourceReview?.GitCheckIncomplete == true
+                ? "<p class=warning>Git could not check all changes. Confirming removal deletes the local checkout, including any unsaved work.</p>" : "")
             + (options.DeleteSource && plan.SourceReview?.Unknown == true ? "<p class=warning id=source-warning>Source contents cannot be verified. Keep app data or resolve the reported source issue before trying full removal again.</p>" : "")
             + (impact.System ? "<p class=warning>This is a system app. Its provided functions become unavailable after removal.</p>" : "")
             + (plan.AppId == ShellBootstrap.AppId ? $"<p class=warning>This is the Shell serving the Hosty web interface. Removing it takes this UI offline; Core and other apps keep running and remain reachable from the terminal. Reinstall with <code>hosty setup --with {E(plan.AppId)}</code>.</p>" : "")

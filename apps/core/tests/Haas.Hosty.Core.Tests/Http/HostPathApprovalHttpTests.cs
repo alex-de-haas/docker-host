@@ -8,6 +8,16 @@ namespace Haas.Hosty.Core.Tests.Http;
 
 public sealed class HostPathApprovalHttpTests
 {
+    private static async Task LinkDirectoryAsync(string path, string target)
+    {
+        try { Directory.CreateSymbolicLink(path, target); }
+        catch (IOException ex) when (OperatingSystem.IsWindows() && ex.HResult == unchecked((int)0x80070522))
+        {
+            // ERROR_PRIVILEGE_NOT_HELD. Exercise the same path change with a directory junction.
+            await CoreLifecycleServiceTests.CreateDeleteDirectoryLink(path, target);
+        }
+    }
+
     private static async Task<(AppRecord App, string Source)> Target(CoreHttpHarness host)
     {
         var paths = host.Services.GetRequiredService<CoreDataPaths>();
@@ -113,7 +123,7 @@ public sealed class HostPathApprovalHttpTests
         using var client = await AppManagementHttpTests.CreateAppClient(host, "example.shell", [CoreAppPermissions.AppLifecycle]);
         var (target, source) = await Target(host);
         var path = source;
-        if (change == "symlink") { path = source + "-link"; Directory.CreateSymbolicLink(path, source); }
+        if (change == "symlink") { path = source + "-link"; await LinkDirectoryAsync(path, source); }
         var entry = await Prepare(host, client, new { kind = "source-override", appId = target.Id, source = new { path } });
         var apps = host.Services.GetRequiredService<AppRegistryStore>();
         if (change == "manifest") await File.AppendAllTextAsync(Path.Combine(source, "manifest.json"), "\n");
@@ -123,7 +133,8 @@ public sealed class HostPathApprovalHttpTests
         {
             var other = Directory.CreateDirectory(source + "-other").FullName;
             File.Copy(Path.Combine(source, "manifest.json"), Path.Combine(other, "manifest.json"));
-            Directory.Delete(path); Directory.CreateSymbolicLink(path, other);
+            Directory.Delete(path);
+            await LinkDirectoryAsync(path, other);
         }
         await Decide(host, entry, true);
         Assert.Equal("failed", entry.Status);
@@ -141,7 +152,8 @@ public sealed class HostPathApprovalHttpTests
         Assert.Equal("denied", entry.Status);
         var paths = host.Services.GetRequiredService<CoreDataPaths>();
         var storage = Directory.CreateDirectory(Path.Combine(paths.AppsRoot, "example.shell", "data")).FullName;
-        var link = Path.Combine(paths.DataRoot, "storage-link"); Directory.CreateSymbolicLink(link, storage);
+        var link = Path.Combine(paths.DataRoot, "storage-link");
+        await LinkDirectoryAsync(link, storage);
         foreach (var path in new[] { storage, link })
         {
             using var denied = await client.PostAsJsonAsync($"/api/apps/{target.Id}/source/override", new { path });

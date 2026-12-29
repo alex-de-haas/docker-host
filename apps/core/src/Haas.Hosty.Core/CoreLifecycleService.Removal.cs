@@ -22,8 +22,7 @@ internal sealed partial class CoreLifecycleService
             if (StorageFileSystem.ReadManagedEntry(paths.DataRoot, relative) is not { Directory: true }) throw UnsafePath();
             // The Windows remover unlinks junctions without entering them. Unix recursive delete
             // skips symlinks but would cross a nested mount, including a same-device bind mount.
-            if (inspectContents && !OperatingSystem.IsWindows() &&
-                new StorageFileSystem().Walk(path, ct).Any(entry => entry.Mount || entry.Error is not null))
+            if (inspectContents && !OperatingSystem.IsWindows() && StorageFileSystem.HasUnsafeRemovalEntry(path, ct))
                 throw UnsafePath();
         }
     }
@@ -39,7 +38,7 @@ internal sealed partial class CoreLifecycleService
                 await GetRemovalImpactAsync(app.Id, ct))
             {
                 Identity = RemovalIdentity(app),
-                SourceReview = await new AppSourceSafety(paths, apps).ReviewAsync(appId, options.DeleteSource, ct),
+                SourceReview = await new AppSourceSafety(paths, apps).ReviewAsync(appId, options, ct),
             };
         }, ct);
 
@@ -55,7 +54,7 @@ internal sealed partial class CoreLifecycleService
                 await GetRemovalImpactAsync(app.Id, ct))
             {
                 Identity = reviewed.Identity,
-                SourceReview = await new AppSourceSafety(paths, apps).ReviewAsync(app.Id, options.DeleteSource, ct),
+                SourceReview = await new AppSourceSafety(paths, apps).ReviewAsync(app.Id, options, ct),
             };
         }, ct);
 
@@ -78,7 +77,7 @@ internal sealed partial class CoreLifecycleService
             if (options.DeleteSource && options.IgnoreRuntimeErrors)
                 throw new AppLifecycleException("removal_source_runtime_required", "Source deletion requires verified runtime removal. Retry without Ignore runtime errors.");
             await safety.RequireIdleAsync(appId, ct);
-            var current = await safety.ReviewAsync(appId, options.DeleteSource, ct);
+            var current = await safety.ReviewAsync(appId, options, ct);
             if (reviewed is not null && current.Fingerprint != reviewed.Fingerprint)
                 throw new AppLifecycleException("removal_source_changed", "Source or workspace state changed after review. Prepare a new removal request; no files were deleted.");
             if (options.DeleteSource && current.Unknown)
