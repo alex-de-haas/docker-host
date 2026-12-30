@@ -70,6 +70,62 @@ public sealed class InstallationApprovalHttpTests
     [Theory]
     [InlineData("approve")]
     [InlineData("deny")]
+    public async Task CorePermissionRecovery_ReviewsActiveDevelopmentSourceOnIsolatedPage(string decision)
+    {
+        await using var harness = await CoreHttpHarness.StartAsync();
+        var session = await SeedAdmin(harness);
+        var paths = harness.Services.GetRequiredService<CoreDataPaths>();
+        var apps = harness.Services.GetRequiredService<AppRegistryStore>();
+        var source = Path.Combine(paths.DataRoot, "review-source");
+        Directory.CreateDirectory(source);
+        await File.WriteAllTextAsync(Path.Combine(source, "manifest.json"), """
+            {"schemaVersion":"app.0.1","id":"example.dev","name":"Dev","version":"1.0.1",
+             "corePermissions":["apps.read"],"optionalCorePermissions":["apps.logs"],
+             "runtimeProfiles":[{"key":"dev","type":"localCommand","development":true,"default":true}],"defaultRuntime":"dev",
+             "services":[{"key":"app","runtimes":{"dev":{"type":"localCommand","command":"echo unused","workingDirectory":"."}}}]}
+            """);
+        var now = DateTimeOffset.UtcNow;
+        var op = new AppDevOperation(Guid.NewGuid().ToString(), "example.dev", now, new("admin", "manual"),
+            "dev", source, null, "digest", "previous.json", "docker", null, null, true, "configuration", "active");
+        await AppDevStore.SaveAsync(paths, op, default);
+        await apps.UpsertAppAsync(new AppRecord(op.AppId, "Dev", null, "1.0.0", "runtime", false,
+            "manifest", null, null, "dev", "installed", "running", null, null, [], new Dictionary<string, AppSettingValue>(),
+            [], [], [], now, now, RuntimeProfiles: [new("dev", "localCommand", true, true)],
+            SourceState: new("local", null, null, null, null, source, now), DevModeId: op.Id,
+            GrantedCorePermissions: [], RequiredCorePermissions: [], OptionalCorePermissions: []));
+        using var browser = harness.CreateClient();
+        browser.DefaultRequestHeaders.Add("Cookie", $"hosty_session={session}");
+        using var response = await browser.GetAsync("/install/permissions/example.dev");
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        var location = response.Headers.Location!;
+        Assert.StartsWith("/install/confirm/", location.OriginalString);
+        var html = await browser.GetStringAsync(location);
+        Assert.Contains("Development mode", html);
+        Assert.Contains("apps.read", html);
+        Assert.Contains("value=\"apps.logs\"", html);
+        Assert.DoesNotContain("value=\"apps.logs\" checked", html);
+        Assert.Empty((await apps.GetAppAsync(op.AppId))!.GrantedCorePermissions!);
+        var nonce = Regex.Match(html, "name=nonce value=\"([^\"]+)\"").Groups[1].Value;
+        using var request = new HttpRequestMessage(HttpMethod.Post, location)
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+                { ["nonce"] = nonce, ["decision"] = decision, ["optionalPermission"] = "apps.logs" }),
+            Headers = { { "Origin", "http://localhost" } },
+        };
+        using var result = await browser.SendAsync(request);
+        result.EnsureSuccessStatusCode();
+        var entry = harness.Services.GetRequiredService<InstallationApprovalStore>().Get(location.OriginalString.Split('/')[^1]);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (entry.Status == "executing") await Task.Delay(10, timeout.Token);
+        Assert.Equal(decision == "approve" ? "succeeded" : "denied", entry.Status);
+        var actual = (await apps.GetAppAsync(op.AppId))!;
+        Assert.Equal(decision == "approve" ? new[] { "apps.logs", "apps.read" } : [], actual.GrantedCorePermissions);
+        Assert.Equal("running", actual.RuntimeState);
+    }
+
+    [Theory]
+    [InlineData("approve")]
+    [InlineData("deny")]
     public async Task AuditFailure_TerminatesDecision_ClearsSecrets_AndReleasesCapacity(string decision)
     {
         var clock = new DecisionClock();

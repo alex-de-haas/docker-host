@@ -387,13 +387,14 @@ internal sealed partial class CoreLifecycleService
             // Unified switching returns to the current installed package; captured bytes are only
             // for legacy recovery. Current settings, source edits and permission revocations survive.
             if (!op.PackageReturn) await manifests.SaveManifestCopyAsync(previous, GetAppRoot(op.AppId), ct);
+            var restorePermissions = op.ExecutionManifest is not null || app.DevelopmentPermissions is not null;
             var restored = BuildAppRecord(previous, app.ManifestPath!, app.ManifestUrl, app.System, app) with
             { InstallManifestPath = app.InstallManifestPath, SourceState = ReturnDevSource(op, app),
                 ArtifactLocks = op.PackageReturn ? null : op.PreviousArtifacts, DevModeId = op.Id,
-                GrantedCorePermissions = op.ExecutionManifest is null ? app.GrantedCorePermissions :
-                    DevelopmentBaseGrants(app, op).Intersect(previous.Manifest.CorePermissions.Concat(previous.Manifest.OptionalCorePermissions), StringComparer.Ordinal).ToArray(),
-                RequiredCorePermissions = op.ExecutionManifest is null ? app.RequiredCorePermissions : previous.Manifest.CorePermissions.ToArray(),
-                OptionalCorePermissions = op.ExecutionManifest is null ? app.OptionalCorePermissions : previous.Manifest.OptionalCorePermissions.ToArray(),
+                GrantedCorePermissions = restorePermissions ? DevelopmentBaseGrants(app, op)
+                    .Intersect(previous.Manifest.CorePermissions.Concat(previous.Manifest.OptionalCorePermissions), StringComparer.Ordinal).ToArray() : app.GrantedCorePermissions,
+                RequiredCorePermissions = restorePermissions ? previous.Manifest.CorePermissions.ToArray() : app.RequiredCorePermissions,
+                OptionalCorePermissions = restorePermissions ? previous.Manifest.OptionalCorePermissions.ToArray() : app.OptionalCorePermissions,
                 ConfirmedRoles = op.ExecutionManifest is null ? app.ConfirmedRoles : DevelopmentBaseRoles(app, op),
                 RuntimeState = "stopped", OperationStatus = "development-returning", ManifestError = null, LiveChanges = null };
             if (op.ExecutionManifest is not null)

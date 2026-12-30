@@ -2056,6 +2056,9 @@ internal sealed partial class CoreLifecycleService(
         {
             var app = await apps.GetAppAsync(plan.AppId, ct)
                 ?? throw new AppLifecycleException("permission_review_stale", "The app is no longer installed.");
+            var development = await PermissionDevelopmentAsync(app, ct);
+            if (plan.DevelopmentOperationId != development?.Id || (development is not null && plan.Identity is null))
+                throw new AppLifecycleException("permission_review_stale", "The active development session changed. Review permissions again.");
             if (plan.Identity is not null)
             {
                 var candidate = await ReadPermissionCandidateAsync(app, ct, forceRead: true);
@@ -2063,9 +2066,11 @@ internal sealed partial class CoreLifecycleService(
                     || candidate.Runtime != plan.Runtime || candidate.Digest != plan.ManifestDigest)
                     throw new AppLifecycleException("permission_review_stale", "The source manifest or app changed. Review permissions again.");
             }
+            var admitted = development?.ExecutionAccessPlan is null ? null :
+                await ReadAdmittedExecutionConsentAsync(app, development, development.SourcePath, development.TargetRuntime, development.Actor, ct);
             await apps.UpdateAppAsync(plan.AppId, current =>
             {
-                if (current.InstalledAt != plan.InstalledAt || current.PermissionRevision != plan.Revision
+                if (current.InstalledAt != plan.InstalledAt || current.PermissionRevision != plan.Revision || current.DevModeId != app.DevModeId
                     || !(current.OptionalCorePermissions ?? []).SequenceEqual(plan.AcceptedOptional ?? plan.Optional)
                     || !(current.RequiredCorePermissions ?? current.GrantedCorePermissions ?? []).SequenceEqual(plan.AcceptedRequired ?? plan.Required)
                     || (plan.Identity is not null && PermissionIdentity(current) != plan.Identity))
@@ -2092,12 +2097,16 @@ internal sealed partial class CoreLifecycleService(
                     RequiredCorePermissions = plan.Required.ToArray(),
                     OptionalCorePermissions = plan.Optional.ToArray(),
                     GrantedCorePermissions = granted,
+                    DevelopmentPermissions = development is null ? null : new(
+                        granted.Except(DevelopmentBaseGrants(current, development), StringComparer.Ordinal).ToArray(),
+                        revision, (current.GrantedCorePermissions ?? []).Except(granted, StringComparer.Ordinal).Any()
+                            ? null : admitted?.Consent.Plan.PlanDigest),
                     PermissionRevision = revision,
                     AgentContinuity = keepRuns && current.AgentExecutionEpoch is { } epoch ? new(revision, epoch) : null,
                 };
             }, ct);
             return true;
-        }, ct);
+        }, ct, allowDevelopment: true);
 
     public Task<AppLifecycleResponse> ApplyUpdateAsync(string appId, AppUpdateApplyRequest request, CancellationToken cancellationToken = default)
         => ApplyUpdateAsync(appId, request, cancellationToken, preserveGrants: false, requireRoutine: false);

@@ -147,15 +147,18 @@ def check(context):
             leases.append((tree['id'], lease))
             path = pathlib.Path(tree['path'])/'manifest.json'
             candidate = json.loads(path.read_text(encoding='utf-8'))
-            candidate.update(corePermissions=['apps.read', 'apps.logs'], optionalCorePermissions=[])
+            candidate.update(corePermissions=['apps.read', 'apps.logs'], optionalCorePermissions=['apps.skills.read'])
             path.write_text(json.dumps(candidate), encoding='utf-8')
             return {'kind': 'workspace', 'runtime': 'dev', 'workspaceId': tree['workspaceId'], 'worktreeId': tree['id']}
 
         first = prepare('Verify permanent permission continuity')
         selected({'requestId': str(uuid.uuid4()), **first}, expect_review=True)
         permissions(['apps.read', 'apps.logs'])
+        approve_page('/install/permissions/'+app_id, optional=['apps.skills.read'])
+        permissions(['apps.read', 'apps.logs', 'apps.skills.read'])
+        assert request('/api/apps/'+app_id+'/health')['status'] == 'healthy'
         package(['apps.read'])
-        say('PASS: workspace-only permission is reviewed and removed by Return')
+        say('PASS: active workspace review grants optional access and Return removes both temporary grants')
 
         # The inactive operation remains in Core's supported history. A new permanent grant
         # must not be subtracted as if it still belonged to that old workspace execution.

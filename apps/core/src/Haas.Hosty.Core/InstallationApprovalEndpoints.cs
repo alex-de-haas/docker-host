@@ -705,6 +705,8 @@ internal static partial class InstallationApprovalEndpoints
             ? sourceReview + "<ul>" + string.Join("", workspaceReview.Changes.Select(change => $"<li>{E(change)}</li>")) + "</ul><p>Allow this exact workspace manifest to use the listed additional access. The installed package stays unchanged.</p>"
             : entry.EnvironmentPlan is { } environment ? RenderEnvironmentConsent(environment) : entry.AssistantAccessPlan is not null ? "" : entry.HostPathPlan is { } pathPlan ? "<ul>" + string.Join("", pathPlan.Details.Select(d => $"<li>{E(d)}</li>")) + "</ul>"
             : $"{sourceAndRoles}{(permissions.Count == 0 && !removed.Any() ? "" : $"<h2>Core permissions</h2><ul class=permission-list>{rights}{string.Join("", removed)}</ul>")}{warning}{accessReview}";
+        if (entry.PermissionPlan is { DevelopmentOperationId: not null } development)
+            review = $"<p class=warning><strong>Development mode</strong> · {E(development.Runtime)}<br>New permissions apply only to this development session. Returning to the package removes them. Revocations also apply to the package.</p><p class=source>{E(development.Source)}</p>" + review;
         if (entry.UpdatePlan is { } updatePlan)
             review = RenderUpdateMetadata(updatePlan) + review;
         if (entry.InstallPlan is { ConfigurationReadiness.Required: true } installPlan)

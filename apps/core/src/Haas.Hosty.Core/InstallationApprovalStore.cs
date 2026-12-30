@@ -425,4 +425,8 @@ internal sealed record AppRemovalPlan(string AppId, string DisplayName, string V
 internal sealed record AppPermissionPlan(string AppId, string DisplayName, DateTimeOffset InstalledAt,
     string? Revision, IReadOnlyList<string> Required, IReadOnlyList<string> Optional, IReadOnlyList<string> Granted,
     string? Source = null, string? Runtime = null, string? ManifestDigest = null, string? Identity = null,
-    IReadOnlyList<string>? AcceptedRequired = null, IReadOnlyList<string>? AcceptedOptional = null);
+    IReadOnlyList<string>? AcceptedRequired = null, IReadOnlyList<string>? AcceptedOptional = null)
+{
+    // Server-side binding for this one-use review, never supplied by the requesting app.
+    internal string? DevelopmentOperationId { get; init; }
+}
