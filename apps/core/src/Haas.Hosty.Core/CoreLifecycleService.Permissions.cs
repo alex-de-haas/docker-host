@@ -171,15 +171,28 @@ internal sealed partial class CoreLifecycleService
         }
     }
 
+    private async Task<AppDevOperation?> PermissionDevelopmentAsync(AppRecord app, CancellationToken ct)
+    {
+        var operation = await AppDevStore.ReadAsync(paths, app, ct);
+        if (operation is not { Active: true }) return null;
+        if (operation.Phase != "active" || operation.ExecutionProjectionPending ||
+            operation.Installation != app.InstalledAt || operation.TargetRuntime != app.SelectedRuntime ||
+            operation.SourcePath != app.SourceState?.LocalOverridePath)
+            throw new AppLifecycleException("permission_review_stale", "The development binding changed. Check the active source and review permissions again.");
+        return operation;
+    }
+
     internal Task<AppPermissionPlan> CreatePermissionPlanAsync(string appId, CancellationToken ct)
         => WithAppLockAsync(appId, async () =>
         {
             var app = await apps.GetAppAsync(appId, ct) ?? throw new AppLifecycleException("app_not_found", "The app is no longer installed.");
+            var development = await PermissionDevelopmentAsync(app, ct);
             var candidate = await ReadPermissionCandidateAsync(app, ct, forceRead: true);
             _ = CoreAppPermissions.ResolveGrants(candidate.Required, candidate.Optional, []);
             return new AppPermissionPlan(app.Id, app.DisplayName, app.InstalledAt, app.PermissionRevision,
                 candidate.Required, candidate.Optional, app.GrantedCorePermissions ?? [],
                 candidate.Source, candidate.Runtime, candidate.Digest, PermissionIdentity(app),
-                app.RequiredCorePermissions ?? app.GrantedCorePermissions ?? [], app.OptionalCorePermissions ?? []);
-        }, ct);
+                app.RequiredCorePermissions ?? app.GrantedCorePermissions ?? [], app.OptionalCorePermissions ?? [])
+                { DevelopmentOperationId = development?.Id };
+        }, ct, allowDevelopment: true);
 }

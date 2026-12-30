@@ -535,6 +535,9 @@ internal sealed record AppRecord(
     // Only an optional-grant edit can carry an epoch forward. Any other revision
     // change (including a rollback or an older Core writing the file) breaks it.
     public AgentPermissionContinuity? AgentContinuity { get; init; }
+    // Permission-only reviews commit the temporary subset with the effective grants. A fresh
+    // execution projection moves that scope back to its journal. Package Return drops it.
+    public string[]? DevelopmentPermissionGrants { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public string? AgentExecutionEpoch => AgentContinuity is { } link && link.Revision == PermissionRevision
         ? link.Epoch : PermissionRevision;

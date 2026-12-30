@@ -286,7 +286,7 @@ public sealed partial class CoreLifecycleServiceTests
         ManifestNativeAdapter Native, AppExecutionOperation Selection)> NativeProviderManifestFixture(bool withPermissions = true)
     {
         var native = new ManifestNativeAdapter();
-        var f = await LifecycleFixture.CreateAsync(localRuntimeAdapter: native);
+        var f = await LifecycleFixture.CreateAsync(localRuntimeAdapter: native, shortPaths: OperatingSystem.IsWindows());
         var owner = WorkspaceTestOwner(f);
         var created = await f.Service.CreateLocalAppAsync(owner, NewApp(), null, default);
         var workspaces = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock);
@@ -554,7 +554,7 @@ public sealed partial class CoreLifecycleServiceTests
     public async Task WorkspaceManifest_PreservesNativeAndMixedRecipesForOrdinaryAndSystemApps(bool system, bool mixed)
     {
         var native = new ManifestNativeAdapter();
-        var f = await LifecycleFixture.CreateAsync(localRuntimeAdapter: native);
+        var f = await LifecycleFixture.CreateAsync(localRuntimeAdapter: native, shortPaths: OperatingSystem.IsWindows());
         var owner = WorkspaceTestOwner(f);
         var created = await f.Service.CreateLocalAppAsync(owner, NewApp(), null, default);
         var workspaces = new DevelopmentWorkspaceService(f.Paths, f.Apps, f.Clock);

@@ -1,6 +1,6 @@
 ---
 created: 2026-09-30
-updated: 2026-12-18
+updated: 2026-12-30
 summary: Per-app permission reviews and a host-wide Security overview of Core permissions, provider roles and their installed-app holders.
 components: [apps/shell, apps/core, packages/app-sdk]
 ---
@@ -82,6 +82,18 @@ persisted grants in the reviewed plan, including a previously granted required r
 optional. The isolated Core page displays required permissions, optional choices, transitions and removals. Only its authenticated
 administrator decision with a session-bound single-use nonce authorizes changes. Apply rechecks the
 candidate under the app operation lock and rejects stale reviews.
+
+In active [development mode](../app-development-controls/feature.md), the same page shows the
+live manifest path and runtime. It binds the decision to the active development operation as well
+as the reviewed manifest. An interrupted transition blocks preparation and application. Leaving
+and re-entering the same workspace invalidates an open development review.
+
+An administrator can approve required permissions and change optional choices without publishing
+or restarting the app. Core stores the temporary grants with the effective permissions in one
+registry write. The same workspace can retain still-requested grants on restart. A different
+workspace and the installed package receive none of those additions, even when the package
+declares the same optional permission. Revocations and reviewed removals persist on Return.
+Permission review does not admit changes to provider roles, host access or startup commands.
 
 Accepted required/optional declarations, effective grants and a new permission revision are persisted
 together. No install, build, restart, unrelated manifest adoption or provider-role approval occurs.
@@ -270,6 +282,8 @@ No automatic stopping policy, migration of old sandboxes or new permission alias
 - Verify that known and new codes appear verbatim, descriptions come from Core on hover, focus
   and tap, and codes without a description have no empty or duplicate tooltip.
 - Cover legacy declarations, additions, removals, required/optional transitions and optional revocation.
+- Exercise the active development page, approval, denial, stale decisions and interrupted transitions.
+  Verify temporary grants across restart, workspace replacement and package Return.
 - Reject stale installation, source, runtime, revision and full manifest changes, including unchanged
   file stamps; reject replay, foreign callers and non-administrator browser access.
 - Assert permission-only application preserves unrelated app state. Start apps with missing or

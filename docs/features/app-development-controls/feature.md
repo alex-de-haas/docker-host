@@ -1,6 +1,6 @@
 ---
 created: 2026-10-18
-updated: 2026-12-29
+updated: 2026-12-30
 summary: Core-owned execution selection runs installed packages or registered workspace manifests on ordinary app data, with scoped access review and recoverable lifecycle operations.
 components: [apps/core, apps/cli, apps/shell]
 ---
@@ -74,6 +74,12 @@ Approval records scoped consent; it does not update the installed manifest or im
 permissions to the package. The active workspace receives admitted required rights and explicitly
 selected optional rights through its execution projection. Switching away removes those temporary
 additions. Later revocations are respected rather than restored from a captured grant list.
+
+While the development operation is active, administrators can also use
+[Review permissions](../app-permission-management/feature.md#confirmation) for the live manifest.
+New grants belong to that development session, including for legacy Enter/Return operations.
+The review leaves execution snapshots and runtime consent unchanged. Legacy restart still checks
+the installed contract. Return restores the package declarations and drops temporary permissions.
 
 Returned development journals remain available for recovery and replay, but no longer reduce the
 current package permissions or confirmed provider roles. A right approved for the package after

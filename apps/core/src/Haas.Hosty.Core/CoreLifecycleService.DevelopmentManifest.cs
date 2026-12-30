@@ -5,7 +5,7 @@ internal sealed partial class CoreLifecycleService
     // Returned journals retain replay evidence, not scoped authority over later package grants.
     private static string[] DevelopmentBaseGrants(AppRecord app, AppDevOperation? operation)
         => operation is { Active: true }
-            ? (app.GrantedCorePermissions ?? []).Except((operation.ExecutionGrantedPermissions ?? [])
+            ? (app.GrantedCorePermissions ?? []).Except(app.DevelopmentPermissionGrants ?? (operation.ExecutionGrantedPermissions ?? [])
                 .Except(operation.BaseGrantedPermissions ?? [], StringComparer.Ordinal), StringComparer.Ordinal).ToArray()
             : (app.GrantedCorePermissions ?? []).ToArray();
     private static string[] DevelopmentBaseRoles(AppRecord app, AppDevOperation? operation)
@@ -31,7 +31,7 @@ internal sealed partial class CoreLifecycleService
         // authority into a restart of that same source/runtime. Return keeps its base.
         var sameWorkspace = operation is { Active: true, ExecutionManifest: not null } &&
             operation.SourcePath == sourcePath && operation.TargetRuntime == runtime;
-        var effectiveGrants = grants.Concat(sameWorkspace ? (operation!.ExecutionGrantedPermissions ?? [])
+        var effectiveGrants = grants.Concat(sameWorkspace ? (app.DevelopmentPermissionGrants ?? operation!.ExecutionGrantedPermissions ?? [])
             .Intersect(app.GrantedCorePermissions ?? [], StringComparer.Ordinal)
             .Intersect(candidate.Manifest.CorePermissions.Concat(candidate.Manifest.OptionalCorePermissions), StringComparer.Ordinal) : [])
             .Distinct(StringComparer.Ordinal).ToArray();
@@ -257,10 +257,11 @@ internal sealed partial class CoreLifecycleService
 
     private async Task RemoveDevelopmentAuthorityAsync(AppRecord app, AppDevOperation operation, CancellationToken ct)
     {
-        if (operation.ExecutionManifest is null) return;
+        if (operation.ExecutionManifest is null && app.DevelopmentPermissionGrants is null) return;
         var installed = await manifests.LoadAsync(app.ManifestPath!, null, ct);
         await apps.UpdateAppAsync(app.Id, current => current with {
             GrantedCorePermissions = DevelopmentBaseGrants(current, operation),
+            DevelopmentPermissionGrants = null,
             ConfirmedRoles = DevelopmentBaseRoles(current, operation),
             RequiredCorePermissions = installed.Manifest.CorePermissions.ToArray(),
             OptionalCorePermissions = installed.Manifest.OptionalCorePermissions.ToArray(),
