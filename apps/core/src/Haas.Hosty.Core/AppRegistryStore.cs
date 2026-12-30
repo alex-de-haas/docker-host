@@ -413,6 +413,9 @@ internal sealed record RetainedAppConfig(
 
 internal sealed record AgentPermissionContinuity(string Revision, string Epoch);
 
+// Only an additive review can bind the prior runtime approval to the new permission revision.
+internal sealed record DevelopmentPermissionScope(string[] Grants, string Revision, string? ConsentDigest);
+
 internal sealed record AppRecord(
     string Id,
     string DisplayName,
@@ -535,9 +538,9 @@ internal sealed record AppRecord(
     // Only an optional-grant edit can carry an epoch forward. Any other revision
     // change (including a rollback or an older Core writing the file) breaks it.
     public AgentPermissionContinuity? AgentContinuity { get; init; }
-    // Permission-only reviews commit the temporary subset with the effective grants. A fresh
-    // execution projection moves that scope back to its journal. Package Return drops it.
-    public string[]? DevelopmentPermissionGrants { get; init; }
+    // Permission-only reviews commit the temporary subset with the effective grants.
+    // Package Return drops this scope even if the package requests the same permissions.
+    public DevelopmentPermissionScope? DevelopmentPermissions { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public string? AgentExecutionEpoch => AgentContinuity is { } link && link.Revision == PermissionRevision
         ? link.Epoch : PermissionRevision;

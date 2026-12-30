@@ -5,7 +5,7 @@ internal sealed partial class CoreLifecycleService
     // Returned journals retain replay evidence, not scoped authority over later package grants.
     private static string[] DevelopmentBaseGrants(AppRecord app, AppDevOperation? operation)
         => operation is { Active: true }
-            ? (app.GrantedCorePermissions ?? []).Except(app.DevelopmentPermissionGrants ?? (operation.ExecutionGrantedPermissions ?? [])
+            ? (app.GrantedCorePermissions ?? []).Except(app.DevelopmentPermissions?.Grants ?? (operation.ExecutionGrantedPermissions ?? [])
                 .Except(operation.BaseGrantedPermissions ?? [], StringComparer.Ordinal), StringComparer.Ordinal).ToArray()
             : (app.GrantedCorePermissions ?? []).ToArray();
     private static string[] DevelopmentBaseRoles(AppRecord app, AppDevOperation? operation)
@@ -31,7 +31,7 @@ internal sealed partial class CoreLifecycleService
         // authority into a restart of that same source/runtime. Return keeps its base.
         var sameWorkspace = operation is { Active: true, ExecutionManifest: not null } &&
             operation.SourcePath == sourcePath && operation.TargetRuntime == runtime;
-        var effectiveGrants = grants.Concat(sameWorkspace ? (app.DevelopmentPermissionGrants ?? operation!.ExecutionGrantedPermissions ?? [])
+        var effectiveGrants = grants.Concat(sameWorkspace ? (app.DevelopmentPermissions?.Grants ?? operation!.ExecutionGrantedPermissions ?? [])
             .Intersect(app.GrantedCorePermissions ?? [], StringComparer.Ordinal)
             .Intersect(candidate.Manifest.CorePermissions.Concat(candidate.Manifest.OptionalCorePermissions), StringComparer.Ordinal) : [])
             .Distinct(StringComparer.Ordinal).ToArray();
@@ -77,15 +77,22 @@ internal sealed partial class CoreLifecycleService
         return candidate;
     }
 
+    private static DevelopmentPermissionScope? ReviewedAdditions(AppRecord app, AppDevOperation? operation)
+        => app.DevelopmentPermissions is { ConsentDigest: not null } scope &&
+            scope.Revision == app.PermissionRevision && scope.ConsentDigest == operation?.ExecutionAccessPlan?.PlanDigest
+            ? scope : null;
+
     private async Task<(AppDevelopmentConsent Consent, RuntimeAppManifestSelection Selection)?> ReadAdmittedExecutionConsentAsync(
         AppRecord app, AppDevOperation? operation, string sourcePath, string runtime, AppDevActor actor, CancellationToken ct)
     {
+        var additions = ReviewedAdditions(app, operation);
         if (operation is not { Active: true, ExecutionManifest: not null, ExecutionAccessPlan: { } plan } ||
             operation.Installation != app.InstalledAt || operation.SourcePath != sourcePath || operation.TargetRuntime != runtime ||
             app.SelectedRuntime != runtime || app.SourceState?.LocalOverridePath != sourcePath ||
             operation.Actor.UserId != actor.UserId || operation.Actor.Via != actor.Via ||
             plan.AppId != app.Id || plan.Installation != app.InstalledAt || plan.SourcePath != sourcePath || plan.Runtime != runtime ||
-            plan.UserId != actor.UserId || plan.Via != actor.Via || operation.ExecutionPermissionRevision != app.PermissionRevision ||
+            plan.UserId != actor.UserId || plan.Via != actor.Via ||
+            (operation.ExecutionPermissionRevision != app.PermissionRevision && additions is null) ||
             !plan.BaseGrantedPermissions.ToHashSet(StringComparer.Ordinal).SetEquals(DevelopmentBaseGrants(app, operation)) ||
             !plan.BaseConfirmedRoles.ToHashSet(StringComparer.Ordinal).SetEquals(DevelopmentBaseRoles(app, operation)) ||
             (operation.ExecutionGrantedPermissions ?? []).Except(app.GrantedCorePermissions ?? [], StringComparer.Ordinal).Any() ||
@@ -101,7 +108,8 @@ internal sealed partial class CoreLifecycleService
         {
             var consent = await JsonStorage.ReadAsync<AppDevelopmentConsent>(DevelopmentConsentPath(app.Id, plan.PlanDigest), ct);
             if (consent is null || CoreJson.Text(consent.Plan) != CoreJson.Text(plan) ||
-                (operation.ExecutionGrantedPermissions ?? []).Except(consent.GrantedPermissions, StringComparer.Ordinal).Any() ||
+                (operation.ExecutionGrantedPermissions ?? []).Except(consent.GrantedPermissions, StringComparer.Ordinal)
+                    .Except(additions?.Grants ?? [], StringComparer.Ordinal).Any() ||
                 (operation.ExecutionConfirmedRoles ?? []).Except(consent.ConfirmedRoles, StringComparer.Ordinal).Any())
                 return null;
             var selection = await manifests.LoadAsync(Path.Combine(AppDevStore.Root(paths, app.Id),
@@ -216,7 +224,12 @@ internal sealed partial class CoreLifecycleService
     private AppRecord BuildDevelopmentRecord(AppRecord app, RuntimeAppManifestSelection selection, AppDevOperation operation)
     {
         var next = BuildAppRecord(selection, app.ManifestPath!, app.ManifestUrl, app.System, app);
+        // A restart moves reviewed additions into the execution journal. Keep their separate
+        // approval evidence for subsequent restarts without expanding the original consent.
+        var additions = ReviewedAdditions(app, operation);
         return next with { Version = app.Version, InstallManifestPath = app.InstallManifestPath, SourceState = app.SourceState, Backup = app.Backup,
+            DevelopmentPermissions = additions is null ? null : additions with {
+                Grants = additions.Grants.Intersect(operation.ExecutionGrantedPermissions ?? [], StringComparer.Ordinal).ToArray() },
             RequiredCorePermissions = selection.Manifest.CorePermissions.ToArray(),
             OptionalCorePermissions = selection.Manifest.OptionalCorePermissions.ToArray(),
             GrantedCorePermissions = (operation.BaseGrantedPermissions ?? DevelopmentBaseGrants(app, operation)).Concat(operation.ExecutionGrantedPermissions ?? [])
@@ -257,11 +270,11 @@ internal sealed partial class CoreLifecycleService
 
     private async Task RemoveDevelopmentAuthorityAsync(AppRecord app, AppDevOperation operation, CancellationToken ct)
     {
-        if (operation.ExecutionManifest is null && app.DevelopmentPermissionGrants is null) return;
+        if (operation.ExecutionManifest is null && app.DevelopmentPermissions is null) return;
         var installed = await manifests.LoadAsync(app.ManifestPath!, null, ct);
         await apps.UpdateAppAsync(app.Id, current => current with {
             GrantedCorePermissions = DevelopmentBaseGrants(current, operation),
-            DevelopmentPermissionGrants = null,
+            DevelopmentPermissions = null,
             ConfirmedRoles = DevelopmentBaseRoles(current, operation),
             RequiredCorePermissions = installed.Manifest.CorePermissions.ToArray(),
             OptionalCorePermissions = installed.Manifest.OptionalCorePermissions.ToArray(),

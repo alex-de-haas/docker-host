@@ -93,7 +93,8 @@ or restarting the app. Core stores the temporary grants with the effective permi
 registry write. The same workspace can retain still-requested grants on restart. A different
 workspace and the installed package receive none of those additions, even when the package
 declares the same optional permission. Revocations and reviewed removals persist on Return.
-Permission review does not admit changes to provider roles, host access or startup commands.
+An additive review keeps existing runtime consent for the same workspace across restarts.
+Permission review does not approve additional provider roles or host access.
 
 Accepted required/optional declarations, effective grants and a new permission revision are persisted
 together. No install, build, restart, unrelated manifest adoption or provider-role approval occurs.

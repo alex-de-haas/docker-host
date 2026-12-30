@@ -387,7 +387,7 @@ internal sealed partial class CoreLifecycleService
             // Unified switching returns to the current installed package; captured bytes are only
             // for legacy recovery. Current settings, source edits and permission revocations survive.
             if (!op.PackageReturn) await manifests.SaveManifestCopyAsync(previous, GetAppRoot(op.AppId), ct);
-            var restorePermissions = op.ExecutionManifest is not null || app.DevelopmentPermissionGrants is not null;
+            var restorePermissions = op.ExecutionManifest is not null || app.DevelopmentPermissions is not null;
             var restored = BuildAppRecord(previous, app.ManifestPath!, app.ManifestUrl, app.System, app) with
             { InstallManifestPath = app.InstallManifestPath, SourceState = ReturnDevSource(op, app),
                 ArtifactLocks = op.PackageReturn ? null : op.PreviousArtifacts, DevModeId = op.Id,

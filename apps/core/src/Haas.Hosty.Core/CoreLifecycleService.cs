@@ -2066,6 +2066,8 @@ internal sealed partial class CoreLifecycleService(
                     || candidate.Runtime != plan.Runtime || candidate.Digest != plan.ManifestDigest)
                     throw new AppLifecycleException("permission_review_stale", "The source manifest or app changed. Review permissions again.");
             }
+            var admitted = development?.ExecutionAccessPlan is null ? null :
+                await ReadAdmittedExecutionConsentAsync(app, development, development.SourcePath, development.TargetRuntime, development.Actor, ct);
             await apps.UpdateAppAsync(plan.AppId, current =>
             {
                 if (current.InstalledAt != plan.InstalledAt || current.PermissionRevision != plan.Revision || current.DevModeId != app.DevModeId
@@ -2095,8 +2097,10 @@ internal sealed partial class CoreLifecycleService(
                     RequiredCorePermissions = plan.Required.ToArray(),
                     OptionalCorePermissions = plan.Optional.ToArray(),
                     GrantedCorePermissions = granted,
-                    DevelopmentPermissionGrants = development is null ? null :
+                    DevelopmentPermissions = development is null ? null : new(
                         granted.Except(DevelopmentBaseGrants(current, development), StringComparer.Ordinal).ToArray(),
+                        revision, (current.GrantedCorePermissions ?? []).Except(granted, StringComparer.Ordinal).Any()
+                            ? null : admitted?.Consent.Plan.PlanDigest),
                     PermissionRevision = revision,
                     AgentContinuity = keepRuns && current.AgentExecutionEpoch is { } epoch ? new(revision, epoch) : null,
                 };

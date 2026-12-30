@@ -6,6 +6,55 @@ namespace Haas.Hosty.Core.Tests;
 public sealed partial class CoreLifecycleServiceTests
 {
     [Theory]
+    [InlineData("network-access")]
+    [InlineData("revision")]
+    [InlineData("revocation")]
+    public async Task DevelopmentPermissionReview_NativeConsentSurvivesOnlyReviewedAdditions(string change)
+    {
+        var (f, _, tree, native, selection) = await NativeProviderManifestFixture();
+        Assert.Equal("completed", (await f.Service.ExecuteTargetAsync(selection, default)).State);
+        const string id = "test.created";
+        await EditDevManifest(tree.Path, manifest =>
+        {
+            manifest["corePermissions"]!.AsArray().Add("apps.install");
+            manifest["optionalCorePermissions"]!.AsArray().Add("apps.skills.read");
+        });
+        await f.Service.ApplyOptionalPermissionsAsync(await f.Service.CreatePermissionPlanAsync(id, default),
+            ["apps.logs"], default);
+        var service = f.RecreateService(localRuntimeAdapter: native);
+        await service.ApplyOptionalPermissionsAsync(await service.CreatePermissionPlanAsync(id, default),
+            ["apps.logs", "apps.skills.read"], default);
+        // Check the initial change and the next restart with a refreshed execution snapshot.
+        for (var restart = 0; restart < 2; restart++)
+        {
+            await f.RecreateService(localRuntimeAdapter: native).RestartAsync(id);
+            Assert.Equal("echo native-provider", native.LastContext!.Manifest.Services[0].Runtime.Command);
+            var active = (await f.Apps.GetAppAsync(id))!;
+            Assert.Contains("apps.install", active.GrantedCorePermissions!);
+            Assert.Contains("apps.skills.read", active.GrantedCorePermissions!);
+        }
+
+        switch (change)
+        {
+            case "network-access":
+                await EditDevManifest(tree.Path, manifest => manifest["endpoints"]!.AsArray().Add(new JsonObject {
+                    ["key"] = "extra-public", ["service"] = "web", ["port"] = "http", ["protocol"] = "http", ["public"] = true }));
+                break;
+            case "revision":
+                await f.Apps.UpdateAppAsync(id, app => app with { PermissionRevision = "unrelated" });
+                break;
+            case "revocation":
+                await service.ApplyOptionalPermissionsAsync(await service.CreatePermissionPlanAsync(id, default),
+                    ["apps.skills.read"], default);
+                break;
+        }
+        var starts = native.StartCount;
+        Assert.Equal("dev_review_required", (await Assert.ThrowsAsync<AppLifecycleException>(() =>
+            f.RecreateService(localRuntimeAdapter: native).RestartAsync(id))).Code);
+        Assert.Equal(starts, native.StartCount);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task DevelopmentPermissionReview_UsesLiveManifestWithoutRestartAndDropsNewGrantsOnReturn(bool legacy)
@@ -56,7 +105,7 @@ public sealed partial class CoreLifecycleServiceTests
         Assert.Empty(restored.GrantedCorePermissions ?? []);
         Assert.Empty(restored.RequiredCorePermissions ?? []);
         Assert.Equal(["apps.logs"], restored.OptionalCorePermissions);
-        Assert.Null(restored.DevelopmentPermissionGrants);
+        Assert.Null(restored.DevelopmentPermissions);
     }
 
     [Fact]

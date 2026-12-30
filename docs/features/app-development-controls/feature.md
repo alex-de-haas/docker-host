@@ -65,8 +65,9 @@ only its previously admitted, still-granted and still-requested permissions and 
 workspace-only permissions drop out; revoked or newly requested rights require review. Package
 Return retains its separate baseline. Exact admitted host/runtime access remains approved across
 Core-owned permission and role projection for the same contract, source, runtime and actor. Current
-authority and configuration are revalidated; a permission revision change or changed access contract
-cannot reuse that consent. An interrupted Core-owned execution projection accepts only its exact
+authority and configuration are revalidated. A permission-only review that retains all existing
+grants can carry the same runtime consent into its new revision. Revocations, unrelated revision
+changes and wider runtime access require a fresh review. An interrupted Core-owned execution projection accepts only its exact
 retained previous configuration hash while projection is pending; unrelated configuration drift
 still requires review. A client cannot submit its own approval flag.
 
