@@ -79,8 +79,8 @@
     "desktop:test": "npm run test --workspace @haas/hosty-desktop"
   },
   "devDependencies": {
-    "@nx/dotnet": "24.1.1",
-    "@nx/js": "24.1.1",
-    "nx": "24.1.1"
+    "@nx/dotnet": "24.2.1",
+    "@nx/js": "24.2.1",
+    "nx": "24.2.1"
   }
 }
